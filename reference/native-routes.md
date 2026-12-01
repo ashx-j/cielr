@@ -1,0 +1,202 @@
+# Native routes
+
+The 3 routes where cielR runs the model loop itself: the ChatGPT subscription (`chatgpt`), an OpenAI API key (`openai`) and an Anthropic API key (`anthropic`). Read before working on `engine/native.rs`, `model/` or `auth/`.
+
+lunR paths are relative to `/home/server/projects/lunR`. Its checkout is 81 commits behind, so read with `git show 4b03013b:<path>` (that is `origin/master` on 2026-12-01). Line numbers below are from the local checkout and can be off by a few lines.
+
+## ChatGPT subscription: which sign-in
+
+There are 2 ways to reach the plan. Build the documented one first.
+
+| | Documented route | lunR's route |
+|---|---|---|
+| What it is | OpenAI's "Sign in with ChatGPT" with ChatGPT plan usage, a preview for open-source and locally run apps | The Codex CLI's OAuth client id and ChatGPT's private backend, as pi and lunR use |
+| Client id | Issued to cielR for this user on first sign-in | `app_EMoamEEZ73f0CkXaXp7hrann`, borrowed from the Codex CLI |
+| Inference | `POST https://api.openai.com/v1/responses` | `POST https://chatgpt.com/backend-api/codex/responses` |
+| Standing | Documented by OpenAI, in preview, eligibility per user and workspace | Works today in lunR. Nobody has checked OpenAI's terms on it. |
+| Headless sign-in | No device code. The callback must reach cielR. | Device-code flow |
+
+The documented route removes the borrowed client id and the private endpoint, and it shares most of its request code with the OpenAI key route. It has 2 risks. Ash's account may not be eligible (`subscription_sharing_user_not_eligible`). And OpenAI describes the route for open-source and locally hosted apps, while cielR is private for now. Both are Ash's to weigh, see `PLAN.md`.
+
+If the sign-in or the first live request fails because the account is not eligible, stop and ask Ash whether to build lunR's route. A `subscription_sharing_route_not_supported` or `subscription_sharing_unsupported_capability` answer is different: it means cielR sent the wrong endpoint or a field the route rejects, which is cielR's to fix.
+
+## Documented route
+
+Source: <https://developers.openai.com/siwc/token-sharing-open-source> and its pages `sign-in`, `models-and-inference`, `preview-limitations`, `self-hosted-vms`, `profiles-and-sessions`, `token-reference` and `errors-and-recovery`. They were read on 2026-12-01 through a fetch that cut 2 pages short, so read `sign-in` and `models-and-inference` in full before writing code. Where a page disagrees with this file, the page wins.
+
+**Sign-in**
+
+- Authorize `https://auth.openai.com/api/accounts/authorize`. Token `https://auth.openai.com/api/accounts/oauth/token`. Discovery `https://auth.openai.com/.well-known/openid-configuration`.
+- First sign-in: `client_id=dynamic_agent_client`, `ext_agent_host_id`, `agent_name_hint` (cielR's name, the same on every install), `response_type=code`, `redirect_uri=http://127.0.0.1:1455/auth/callback`, `scope=openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, `resource=https://api.openai.com/v1`, `state`, `nonce`, `code_challenge`, `code_challenge_method=S256`. The callback returns the issued `client_id`. Save it and use it from then on.
+- Use `127.0.0.1` in the redirect, not `localhost`. Later sign-ins may use another port.
+- The host id is `urn:uuid:<uuid v4>`, created and saved before the first sign-in, one per machine. It is an identifier, not a secret.
+- PKCE: 32 random bytes as a base64url verifier. The challenge is the base64url of its SHA-256. lunR's `packages/ai/src/auth/oauth/pkce.ts` does the same.
+- Exchange the code with the issued `client_id`, not `dynamic_agent_client`. On a later sign-in the callback may leave the id out. A callback that returns a different id than the saved one is rejected. The exchange repeats the same `redirect_uri` and `resource` the authorize request used.
+- Validate `state` on the callback. Validate the ID token: its signature against the keys the discovery document points to (`ring` can do this), issuer, audience, expiry and `nonce`.
+- Check that the granted scopes include `chatgpt.tokens.use.direct`. A valid sign-in without it is kept, and the route's state is `unavailable` with a `detail` that says plan use is off for this account and that `cielr login chatgpt` asks for it again.
+- **Registrations.** `auth.json` holds a list of registrations for the route and names one as current. A registration is: the issued client id, host id, the ID token itself, its subject, tokens, expiry, `earliest_refresh_at` from the token answer, and the granted scopes. A new thread uses the current registration and records its id. A thread keeps using the registration it was made under for as long as that one is signed in, also after the user made another one current, so a thread's history never goes to a different account. If its registration is signed out, the prompt fails with class `auth` and a message that names the account.
+- On a later sign-in, send the current registration's saved ID token as `id_token_hint`. A sign-in whose subject matches a saved registration renews it. One whose subject is new adds a registration and makes it current after the user confirms in the terminal. `cielr login chatgpt --list` shows them and `--use <n>` picks one.
+- Refresh when the token expires within 60 s, but never before `earliest_refresh_at`. A 401 before that time is class `auth` once the file, read again under the lock, still holds the token that failed.
+- Refresh: form POST with `grant_type=refresh_token`, the issued `client_id`, the saved `refresh_token` and `resource=https://api.openai.com/v1`, without `scope`. Every refresh returns a new refresh token. Access tokens last 1 hour and refresh tokens 30 days.
+- Refresh errors `invalid_grant`, `invalid_refresh_token`, `token_expired`, `refresh_token_expired`, `refresh_token_invalidated` and `refresh_token_reused` mean the sign-in is gone. Clear that registration's tokens, keep its issued client id and host id for the next sign-in, and report class `auth`. On `invalid_client`, keep everything and report class `auth` with the provider's message, because it can be a configuration fault. An `invalid_grant` on the first code exchange is a failed sign-in: `cielr login` reports it and changes nothing saved.
+- `cielr login chatgpt --sign-out` revokes the tokens at the revocation endpoint from the discovery document, then clears them.
+
+**Signing in on a server without a browser.** The callback goes to `127.0.0.1:1455` on the machine that runs the browser. `cielr login chatgpt` therefore offers 2 ways, and prints both:
+
+1. Forward the port: `ssh -L 1455:127.0.0.1:1455 <server> cielr login chatgpt`, then open the printed URL in the laptop's browser. The callback reaches cielR on the server through the tunnel.
+2. Paste: open the URL anywhere, let the browser fail to load the `127.0.0.1` page, and paste that page's full address into cielR. cielR checks the address's origin, path and `state`, and never logs it. lunR accepts a pasted redirect the same way (`packages/ai/src/auth/oauth/openai-codex.ts:459-493`).
+
+For the port forward, cielR binds the listener before it prints the URL, and the printed command includes `-o ExitOnForwardFailure=yes`.
+
+Each machine signs in for itself and owns its own refresh. Never copy a signed-in `auth.json` from one machine to another that keeps using it: 2 machines refreshing one rotating token sign each other out, and no local lock can prevent that. OpenAI documents a one-way transfer to a server that then becomes the only owner (the `self-hosted-vms` page). Build it as `cielr login chatgpt --import <file>` only if both ways above fail on Ash's server.
+
+**Requests**
+
+- `POST https://api.openai.com/v1/responses` with `Authorization: Bearer <access token>`.
+- Required over HTTP: `store: false`, `stream: true`, `input` as an array. The system prompt goes in a `developer` message, see below.
+- Rejected: `max_output_tokens`, `max_tool_calls`, `temperature`, `top_p`, `top_logprobs`, `truncation`, `metadata`, `user`, `safety_identifier`, `moderation`, `multi_agent`, `prompt`, `prompt_cache_retention`, `background`, `conversation`, and `previous_response_id` over HTTP. An unsupported `service_tier` is rejected too.
+- An input item with role `system` is rejected. The environment item uses role `developer`.
+- **Tools.** Function tools must sit in a namespace or arrive in an `additional_tools` input item. The shapes below are assembled from the Responses API reference (<https://developers.openai.com/api/reference/resources/responses/methods/create>), which has the schema and no worked example, so the first fixture and the first live check exist to prove them.
+  - In `tools`: `{"type": "namespace", "name": "cielr", "description": "...", "tools": [{"type": "function", "name": "read", "description": "...", "parameters": {...}}]}`. cielR uses 2 namespaces: `cielr` for its own tools and `ciel` for Ciel's. Function names match `^[a-zA-Z0-9_-]+$`, at most 128 characters. Namespaces do not nest.
+  - A call comes back as a `function_call` item with a separate `namespace` field next to `name`. Dispatch on both. The `function_call_output` cielR sends back carries the same `call_id`, and the same `namespace` and `name`. The stored item keeps all of them for replay.
+  - Tools found later go in as an input item at the point they were found: `{"type": "additional_tools", "role": "developer", "tools": [{"type": "namespace", "name": "ciel", ...}]}`. The `tools` array at the front of the request never changes during a thread, so the cached prefix survives a discovery. Whether the cache treats the item this way is unproven: measure it in the first live check.
+- **Web search.** OpenAI's preview page says web search is supported on this route, subject to the model and the account's policy. Phase 1's live check sends the `web_search` tool. If the route accepts it, cielR offers it, and stores its `web_search_call` items like any other finished item.
+- OpenAI's built-in `tool_search` tool is rejected on this route. Ciel's tool of the same name is an ordinary function that cielR runs, so it is allowed. Leave out lunR's `tool_search_call` and `tool_search_output` items (`openai-responses-shared.ts:266-290`).
+- The pages do not mention `include`, `reasoning`, `text` or `prompt_cache_key`. Phase 1's first live check sends them. On `subscription_sharing_unsupported_capability`, read `error.param` and decide for that one field. Never drop `include: ["reasoning.encrypted_content"]` silently: without it a resumed thread loses what the model reasoned, so stop and tell Ash.
+- Models: cielR reads the list on `--refresh`, on `cielr login`, and once a day with the day's first request, never while answering an activation. `GET https://api.openai.com/v1/models` with the same token returns `models[]`. Keep the rows whose `visibility` is `list`, in the server's order. Show `display_name` and send `slug`. Fields the row lacks (context window, image input, effort levels) come from a small table in cielR, and a model missing from the table has them left out of the status document. The OpenAI key route's `/v1/models` has a different shape and needs its own parser.
+- Errors:
+  - `subscription_sharing_usage_limit_exceeded` is class `usage_limit`. It can come as a 429 before the stream, or inside the stream in a `response.failed` event. OpenAI says not to work out a reset time from it, so cielR sends none, and its message points to <https://chatgpt.com/settings/usage>.
+  - 403 `subscription_sharing_user_not_eligible` is the eligibility failure that sends the question to Ash.
+  - 401 `subscription_sharing_invalid_user` is class `auth`.
+  - `subscription_sharing_usage_unavailable` and `subscription_sharing_user_unavailable` (503, or inside the stream) are retryable.
+  - 403 `chatpass_v2_scope_not_authorized` and `chatpass_v2_invalid_authorization_context` are class `auth` and are never retried.
+  - Before the stream starts, 401, 403 and 503 may carry `{"detail": "..."}` in place of the usual error object.
+  - Keep the response's request id in the error message for every failure.
+
+## Request and stream rules for every Responses route
+
+The documented route, lunR's route and the OpenAI key route share one encoder and one decoder. Port the behavior of `packages/ai/src/api/openai-responses-shared.ts` and the SSE path of `openai-codex-responses.ts`. Leave out lunR's WebSocket path, zstd, debug stats and cost table.
+
+- **Body.** `model`, `store: false`, `stream: true`, `input`, `text: {verbosity: "low"}`, `include: ["reasoning.encrypted_content"]`, `tool_choice: "auto"`, `parallel_tool_calls: true`. Send `tools` only when there are tools and `reasoning: {effort, summary: "auto"}` only when the model has effort levels (`openai-codex-responses.ts:483-533`).
+- **The system prompt is the first input item, with role `developer`, not the `instructions` field.** OpenAI's caching guide says models from GPT-6.2 on append `instructions` after `input`, outside the cache, and bill those tokens uncached on every request (<https://developers.openai.com/api/docs/guides/prompt-caching>). cielR sends no `instructions`.
+- **`prompt_cache_key`** is the session id on models before GPT-5.6. From 5.6 on the guide says routing is automatic, so cielR leaves it out there.
+- **A change of thinking level** is an input item, `{"type": "configuration_update", "reasoning": {"effort": "<level>"}}`, appended where the change happened. The top-level `reasoning.effort` keeps the thread's first value, because changing it rewrites hidden instructions at the front and misses the cache. If the plan route rejects the item, change the top-level value and accept one miss.
+- **Input items** (shared file, lines 93-297). User text is `input_text`. An image is `input_image` with a data URL. An assistant text is a `message` item with `output_text`, keeping its id and phase. A tool call is `function_call` with `call_id` and `arguments` as a JSON string. A tool result is `function_call_output`. A reasoning item is replayed whole, with its `encrypted_content`. The session log keeps the provider's finished items for this, not the stream deltas.
+- **Stable bytes.** Serialize tools and messages the same way every time, tools in a fixed order. Cache reuse needs the whole rendered prefix to match. A thread's history only grows at its end: anything that changes during a thread (the date, git state, a new tool, a new thinking level) is appended as a new item where it happened, and earlier items are never rewritten.
+- **The environment item comes after the first user message**, not before it. Then every thread in every folder shares the same first bytes, the system prompt and tools, and OpenAI's caching guide says to put anything with a timestamp late.
+- **Frozen prefix.** The session log stores the exact system prompt and tool list a thread started with. A resume reuses them byte for byte, so the first request after Ciel's 2 minute release still hits the cache. They are rebuilt at a compaction, and for a fork whose cwd differs from its source's.
+- **A fork keeps its parent's prefix bytes**, and its parent's `prompt_cache_key` where one is sent, until the fork's first compaction, so its first request can read the parent's cached prefix.
+- **Images** are stored as files next to the session log and encoded into a request when it is sent. The log and memory hold only their paths.
+- **SSE framing.** Handle CRLF, a UTF-8 character split across chunks, several `data:` lines per event, comment lines, and a cap on buffered bytes. lunR's parser (`openai-codex-responses.ts:709-766`) covers less.
+- **Events** (shared file, lines 451-595): `response.created`, `response.output_item.added`, `response.output_item.done`, `response.reasoning_summary_text.delta`, `response.reasoning_summary_part.done`, `response.reasoning_text.delta`, `response.output_text.delta`, `response.refusal.delta`, `response.function_call_arguments.delta`, `response.function_call_arguments.done`, `response.completed`, `response.incomplete`, `response.failed`, `error`. Treat `response.done` as `response.completed` and keep its status and incomplete reason. A stream that ends without a terminal event is an error.
+- **Usage.** Keep uncached input, cached input, output and reasoning tokens apart. `uncached = input_tokens - cached_tokens`.
+- **Retries.** Retry only before the first output event of a request, at most 3 times, with `1 s * 2^attempt` plus jitter, honoring `retry-after-ms` and `retry-after` up to 60 s, and stop at once on an interrupt. Retry 500, 502, 503, 504, a plain 429, and a connection that was refused, reset, timed out or failed its TLS handshake.
+- **Deadlines.** 10 s to connect, 120 s to the first event, and 300 s without any event after that. Each fails the request as a connection error.
+- **Usage limits are never retried.** A failure is a usage limit when its `error.code` or `error.type` is `usage_limit_reached`, `usage_not_included`, `insufficient_quota` or `subscription_sharing_usage_limit_exceeded`, or when the body carries `resets_at`. Check this for an HTTP 429 and for a `response.failed` event. lunR's `isTerminalRateLimitError` (`openai-codex-responses.ts:112-119`) misses these codes, so a straight port would retry them. Fail with class `usage_limit` and the reset time.
+- **A 401** on a subscription route triggers 1 token refresh and 1 retry. Under the lock, read the file again first: if the token there differs from the one that failed, another process already refreshed, so use it. A second 401 is class `auth`. A 401 on a key route is class `auth` at once.
+- **A stream that breaks off** fails the request. Tool calls that arrived only in part are never run.
+- **One HTTP client per process**, created at the first request and kept, with `pool_idle_timeout(None)`. hyper-util starts its idle timer only when a timeout is set (`hyper-util-0.1.20/src/client/legacy/pool.rs:425-460`), so a kept client wakes the process for nothing, and the next request after a pause reuses the open connection in place of a new handshake. A pooled connection the server closed in the meantime fails before its first byte, which the retry rule covers.
+
+## lunR's route, only if Ash chooses it
+
+Port `packages/ai/src/auth/oauth/openai-codex.ts`.
+
+| Item | Value |
+|---|---|
+| Authorize, token | `https://auth.openai.com/oauth/authorize`, `https://auth.openai.com/oauth/token` |
+| Redirect | `http://localhost:1455/auth/callback` |
+| Scope | `openid profile email offline_access` |
+| Extra authorize params | `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`, `originator` (lines 298-308) |
+| Device code | POST `https://auth.openai.com/api/accounts/deviceauth/usercode` with `{client_id}`, poll `.../deviceauth/token` with `{device_auth_id, user_code}`, exchange with redirect `https://auth.openai.com/deviceauth/callback` (lines 190-290). Honor `slow_down`. Give up after 15 minutes. |
+| Account id | JWT payload claim `"https://api.openai.com/auth".chatgpt_account_id`. Decode as base64url: lunR's `atob` (line 108) fails on `-` and `_`. |
+| Request headers | `chatgpt-account-id`, `originator`, `User-Agent`, `OpenAI-Beta: responses=experimental`, `session-id`, `x-client-request-id` (`openai-codex-responses.ts:1531-1571`) |
+| Models | `GET https://chatgpt.com/backend-api/codex/models?client_version=<v>` (`packages/ai/src/catalog/codex.ts`). An old client version answers 200 without new models. |
+
+Identity on this route: send `originator: cielr` and `User-Agent: cielr/<version> (<os> <arch>)`. lunR sends `pi`. If the backend rejects `cielr`, stop and tell Ash.
+
+## Credentials
+
+- `~/.cielr/auth.json` holds, per route, its registrations and which is current. A key route has one entry, the key. Folder mode 0700, file mode 0600. On Windows the file inherits the user profile's access list.
+- Write by temp file, flush to disk, then rename. On Windows a rename fails while another process has the file open, so retry it for up to 1 s.
+- **Lock a separate file, `~/.cielr/auth.lock`**, with `std::fs::File::lock`. A lock on `auth.json` itself protects nothing, because the rename replaces the file. Every writer takes the lock: refresh, sign-in, sign-out, key changes. Inside the lock, read the file again and act only if it is still stale.
+- Refresh when the token expires within 60 s. Two cielR processes that refresh at once lose the sign-in, because the refresh token rotates.
+- If cielR dies between the provider's answer and the write, the new refresh token is lost and the old one is spent. No lock closes that gap. The next request then fails with class `auth` and names `cielr login chatgpt`.
+- cielR keeps its own sign-in. It never reads or writes `~/.codex/auth.json`.
+- Never log a token, an authorization code or a raw OAuth error body.
+- A key comes from `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or from `cielr login anthropic` and `cielr login openai`.
+
+## OpenAI API key route
+
+The shared encoder and decoder against `POST https://api.openai.com/v1/responses` with the key. This route accepts fields the documented plan route rejects, so the encoder takes a per-route list of allowed fields. Models from `GET /v1/models`.
+
+## Anthropic API key route
+
+`POST https://api.anthropic.com/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`, streamed. lunR's version is `packages/ai/src/api/anthropic-messages.ts` (1343 lines, most of it for other providers). cielR needs:
+
+- `max_tokens` on every request.
+- Text, thinking, redacted-thinking and tool-use blocks. Thinking blocks and their signatures are stored and replayed unchanged.
+- Adaptive thinking with an effort level.
+- `cache_control` on the system prompt and on the last block of the newest message.
+- Stop reasons mapped to the contract's 4.
+- Retries as above, with 429 and 529 retryable and an `overloaded_error` event inside a stream treated like a 529.
+- All tool results of one round go in one user message, in the order of the calls.
+- Ciel's tools and the user's MCP tools go in the request in full, marked `defer_loading`, next to the API's tool search tool, so the model loads a schema when it needs one and the tool list at the front never changes. That is why Ciel's flavor lists all its tools on this route. Check <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> for the exact fields before building it.
+
+## The loop
+
+The behavior of `packages/agent/src/agent-loop.ts:166-279` and `419-562`, with one change to tool order:
+
+1. Move queued steering messages into the history.
+2. Send one model request and stream the answer.
+3. If the answer has tool calls, run them. Calls of read-only tools run at the same time. Every other call runs alone, in the order the model gave. Results are appended in the model's order. This matches what Claude Code does on the other route, and it stops a write and a shell command from racing. lunR's review recorded such a race (`HARNESS-REVIEW.md:166`).
+4. If the answer stopped for length, fail its tool calls without running them.
+5. Repeat until an answer has no tool calls and no steering message is queued.
+
+The boundary between "take this steering message" and "the turn is over" is one decision made in one place, so a steer is either in the turn or starts the next one, never lost.
+
+An interrupt aborts the request and every running tool, then ends the turn. Completed tool calls are never run again: a retry resends the request, not the tools.
+
+## The Auto reviewer
+
+In mode `auto` on a native route, cielR asks a model whether a risky tool call may run. Port lunR's reviewer, `packages/coding-agent/src/core/auto-review.ts` at `4b03013b`: `needsAutoReview`, `isOrdinaryProjectFile`, `REVIEW_SYSTEM_PROMPT` and the clipping rules.
+
+- **What is reviewed** is in "Modes and permissions" of the contract. A shell command that starts a segment with `NAME=value` is reviewed like any other, and the reviewer is told about the prefix, because it can make a harmless-looking command run code.
+- **What the reviewer sees:** the user's last 8 messages, each cut to 1,500 characters, the turn's earlier actions (20 at most), and the pending action cut to 6,000 characters with its `path`, `command` or `url` first. A long text keeps its start and its end around a marker that says how much was left out.
+- **What it never sees:** tool results, and anything a file or web page said. Instruction files are labelled as context that cannot authorize an action. This keeps text the agent read from talking the reviewer into something.
+- **Its answer** is one JSON object, `{"decision": "allow"}` or `{"decision": "block", "reason": "<one sentence>"}`. Anything else counts as a block.
+- **The model.** The setting `auto_review_model` names it. The default is the route's cheapest model that has no thinking level above low, picked from the model list, and the thread's own model when there is none. One request per reviewed action, with no tools, the lowest thinking level and a 30 s limit.
+- Reviews of one model answer's tool calls run at the same time. A read-only call never waits for one.
+- The reviewer's requests are not part of the thread's history and are not written to the session log, except for a line that records the decision and reason.
+
+## Compaction
+
+Port `packages/coding-agent/src/core/compaction/compaction.ts` at lunR `4b03013b`: `shouldCompact`, `findCutPoint` and `SUMMARIZATION_PROMPT` with its update variant.
+
+- Count the context from the last request's reported usage plus an estimate of 1 token per 4 bytes for items added since.
+- Compact when the context passes the smaller of `window - reserve` and a soft ceiling of 300,000 tokens. On a 1,000,000 token window the ceiling keeps every later request about 3 times smaller. The ceiling is a setting.
+- The reserve is 16,384 tokens and the kept tail about 20,000, each capped at a share of small windows the way lunR master caps them (`compaction.ts:181`).
+- Never split a tool call from its result.
+- Also compact when the provider reports a context overflow, then retry the request once. If the summary request itself overflows, summarize the older half first.
+- The summary is one request on the thread's model with no tools. In its input, a tool result longer than 2,000 characters is cut to its first and last 1,000.
+- After a compaction the history is: the rebuilt system prompt, the found tools the thread still offers, the summary as a user item, the thread's current thinking level if it was changed, then the kept tail. On the Responses routes the found tools are one `additional_tools` item and the thinking level one `configuration_update` item. Reasoning items from before the cut are dropped.
+- A single item too large to keep, such as a 50 KB tool result in the tail, is cut to its first and last 1,000 characters there too.
+- Instructions (`AGENTS.md`, skills) are read again at a compaction, the same moment Claude Code refreshes its frozen prompt.
+
+The Claude subscription route does not use this. Claude Code compacts its own threads.
+
+## WebSocket inside a turn
+
+A turn with many tool rounds uploads its whole history on every round over HTTP: about 1 MB a request on the 150,000 token fixture, plus 2.8 MB when it holds 2 images. OpenAI's WebSocket mode removes that (<https://developers.openai.com/api/docs/guides/websocket-mode>). cielR uses it for the rounds of one turn, after the SSE path works.
+
+- The client sends a `response.create` event whose payload is the normal request body without `stream`. The server's events are the same as on SSE.
+- The first request of a turn sends the full input. Every later request of the turn sends `previous_response_id` and only the new items: the tool outputs and any steering message.
+- This works with `store: false`. The server keeps recent responses in a cache that belongs to the connection. On the plan route, "WebSocket continuation can reference only responses from the same authenticated connection".
+- **The socket lives for one turn.** cielR opens it at the turn's first request and closes it when the turn ends, so an idle thread holds no connection and wakes for nothing. A connection lasts 60 minutes at most.
+- **When a delta is allowed.** cielR sends `previous_response_id` only when the request is the committed history of the last finished response plus new items at its end, with the same model and tools. After a compaction, a rebuilt prefix, a token refresh or a new socket, it sends the full input.
+- **Fallback.** On `previous_response_not_found`, or a socket that fails or drops before the first output event of a response, cielR sends the full input again, over a new socket or over SSE, and the turn goes on. A socket that drops after output began fails the request like a broken SSE stream: nothing is replayed, and tool results already written stay in the log.
+- One response at a time on the socket.
+- The socket's address is the API base with `/responses` over `wss`, with the same bearer token (the official `openai` SDK builds it that way, in `src/resources/responses/internal-base.ts` and `ws-base.ts`). Confirm it against the SDK's source before writing code.
+- The guide's warm-up request (`generate: false`) is left out until a measurement shows it helps.
+- OpenAI reports up to about 40% faster end to end on runs with 20 or more tool calls. That is their number for their workload. cielR keeps WebSocket turns only if phase 5's measurement shows a gain on the fixture, and SSE stays as the fallback either way.
+
+The OpenAI key route uses the same code. lunR master has a WebSocket variant for its own route (`openai-codex-responses.ts:1333`), which is a reference for the delta logic and not for the wire format.
