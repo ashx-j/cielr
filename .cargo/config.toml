@@ -1,0 +1,23 @@
+# Every C compile and link goes through scripts/zig-cc (zig cc), because this server has
+# no C compiler. The `--target=` link-arg tells the wrapper which target rustc links for.
+# scripts/rustc-wrapper adds zig's dlltool for the Windows target.
+
+[build]
+rustc-wrapper = "scripts/rustc-wrapper"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "scripts/zig-cc"
+
+# Static by default. zig links its own musl crt and libc, so rustc leaves out its copies.
+[target.x86_64-unknown-linux-musl]
+linker = "scripts/zig-cc"
+rustflags = ["-C", "link-arg=--target=x86_64-unknown-linux-musl", "-C", "link-self-contained=no"]
+
+[target.x86_64-pc-windows-gnu]
+linker = "scripts/zig-cc"
+rustflags = ["-C", "link-arg=--target=x86_64-pc-windows-gnu"]
+
+[env]
+CC_x86_64_unknown_linux_gnu = { value = "scripts/zig-cc", relative = true }
+CC_x86_64_unknown_linux_musl = { value = "scripts/zig-cc", relative = true }
+CC_x86_64_pc_windows_gnu = { value = "scripts/zig-cc", relative = true }
