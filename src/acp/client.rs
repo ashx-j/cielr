@@ -1,31 +1,47 @@
 //! What the client sends cielR: the requests and notifications of "ACP: initialize" in
 //! `reference/contract.md`, and the answers to cielR's own requests. Read leniently: a field
-//! cielR does not use is ignored.
+//! cielR does not use is ignored, because Ciel's `initialize` mixes 2 protocol versions.
+//!
+//! `Serialize` is derived for the fixture test alone. It writes each of Ciel's lines back from
+//! these types and compares the result with the fixture, so a misspelled or missing field in a
+//! fixture fails although cielR itself would ignore it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde::Deserialize;
-use serde::de::IgnoredAny;
+#[cfg(test)]
+use serde::Serialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use super::agent::PermissionOptionKind;
-use super::common::{ContentBlock, SessionId, TurnId, TurnRef};
+use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
 
-/// A request from the client, read by its method.
+/// A request from the client, read by its method with `parse`.
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(tag = "method", content = "params"))]
 pub enum ClientRequest {
+    #[cfg_attr(test, serde(rename = "initialize"))]
     Initialize(InitializeRequest),
+    #[cfg_attr(test, serde(rename = "session/new"))]
     NewSession(NewSessionRequest),
+    #[cfg_attr(test, serde(rename = "session/resume"))]
     ResumeSession(ResumeSessionRequest),
+    #[cfg_attr(test, serde(rename = "session/fork"))]
     ForkSession(ForkSessionRequest),
+    #[cfg_attr(test, serde(rename = "session/close"))]
     CloseSession(SessionRef),
+    #[cfg_attr(test, serde(rename = "session/prompt"))]
     Prompt(PromptRequest),
+    #[cfg_attr(test, serde(rename = "session/set_config_option"))]
     SetConfigOption(SetConfigOptionRequest),
 }
 
 impl ClientRequest {
     /// Reads a request's params by its method. `Ok(None)` is a method cielR does not implement,
-    /// such as `session/load`, which the reader answers with `METHOD_NOT_FOUND`.
+    /// such as `session/load`, which gets `RpcError::MethodNotFound`. An `Err` gets
+    /// `RpcError::InvalidParams`.
     pub fn parse(method: &str, params: &RawValue) -> serde_json::Result<Option<Self>> {
         let params = params.get();
         Ok(Some(match method {
@@ -41,10 +57,14 @@ impl ClientRequest {
     }
 }
 
-/// A notification from the client, read by its method.
+/// A notification from the client, read by its method with `parse`.
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(tag = "method", content = "params"))]
 pub enum ClientNotification {
+    #[cfg_attr(test, serde(rename = "session/cancel"))]
     Cancel(SessionRef),
     /// `_cielr/prewarm`: a prompt is likely soon.
+    #[cfg_attr(test, serde(rename = "_cielr/prewarm"))]
     Prewarm(SessionRef),
 }
 
@@ -63,6 +83,7 @@ impl ClientNotification {
 /// `initialize`. Ciel also sends version 2 fields (`protocolVersion: 2`, `info`,
 /// `capabilities`), which cielR ignores: it always answers in the version 1 shape.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeRequest {
     #[serde(default)]
@@ -71,38 +92,50 @@ pub struct InitializeRequest {
 
 /// The client capabilities cielR acts on. A capability is offered when its object is present.
 #[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
 pub struct ClientCapabilities {
-    session: ClientSessionCapabilities,
-    elicitation: ElicitationCapabilities,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    session: Option<ClientSessionCapabilities>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    elicitation: Option<ElicitationCapabilities>,
 }
 
+/// `clientCapabilities.session`.
 #[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
 struct ClientSessionCapabilities {
-    compaction: Option<IgnoredAny>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    compaction: Option<Empty>,
 }
 
+/// `clientCapabilities.elicitation`.
 #[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(default)]
 struct ElicitationCapabilities {
-    form: Option<IgnoredAny>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    form: Option<Empty>,
 }
 
 impl ClientCapabilities {
     /// Whether cielR may send `compaction_update`.
     pub fn compaction(&self) -> bool {
-        self.session.compaction.is_some()
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.compaction.is_some())
     }
 
     /// Whether cielR may ask questions with `elicitation/create`.
     pub fn forms(&self) -> bool {
-        self.elicitation.form.is_some()
+        self.elicitation.as_ref().is_some_and(|e| e.form.is_some())
     }
 }
 
 /// `session/new`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionRequest {
     pub cwd: PathBuf,
@@ -112,9 +145,10 @@ pub struct NewSessionRequest {
 
 /// `session/resume`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeSessionRequest {
-    pub session_id: SessionId,
+    pub session_id: SessionId<'static>,
     pub cwd: PathBuf,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
@@ -122,45 +156,77 @@ pub struct ResumeSessionRequest {
 
 /// `session/fork`. `session_id` is the source thread's.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct ForkSessionRequest {
-    pub session_id: SessionId,
+    pub session_id: SessionId<'static>,
     pub cwd: PathBuf,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
     #[serde(rename = "_meta", default)]
-    meta: Option<ForkMeta>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    meta: Option<CielrMeta<Option<ForkFrom>>>,
 }
 
-/// A fork's `_meta`. Other clients may put keys of their own next to `cielr`.
+/// `_meta.cielr` of a fork from a turn. Other clients may put keys of their own next to
+/// `cielr`, which cielR ignores.
 #[derive(Deserialize)]
-struct ForkMeta {
-    cielr: Option<TurnRef>,
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+struct ForkFrom {
+    turn_id: TurnId<'static>,
 }
 
 impl ForkSessionRequest {
     /// The turn the fork ends at, or `None` for the source's last finished turn.
-    pub fn turn_id(&self) -> Option<&TurnId> {
-        let cielr = self.meta.as_ref()?.cielr.as_ref()?;
-        Some(&cielr.turn_id)
+    pub fn turn_id(&self) -> Option<&TurnId<'static>> {
+        let from = self.meta.as_ref()?.cielr.as_ref()?;
+        Some(&from.turn_id)
     }
 }
 
-/// An MCP server of an activation. cielR uses HTTP servers only.
-#[derive(Deserialize)]
-#[serde(untagged)]
+/// An MCP server of an activation. cielR uses HTTP servers only. Any other kind (stdio, SSE)
+/// is kept by name for the warning cielR writes on stderr. An HTTP entry cielR cannot read
+/// fails the activation.
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(untagged))]
 pub enum McpServer {
     Http(HttpMcpServer),
-    /// A stdio or SSE server, which cielR skips with a warning on stderr.
     Other {
+        /// `None` for stdio, which ACP sends without a `type`.
+        #[cfg_attr(test, serde(rename = "type"))]
+        kind: Option<String>,
         name: String,
     },
 }
 
+impl<'de> Deserialize<'de> for McpServer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Other {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            name: String,
+        }
+
+        // Activations are rare, so reading the entry twice through a `Value` costs nothing.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("type").and_then(|kind| kind.as_str()) == Some("http") {
+            return serde_json::from_value(value)
+                .map(Self::Http)
+                .map_err(D::Error::custom);
+        }
+        let Other { kind, name } = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(Self::Other { kind, name })
+    }
+}
+
+/// An MCP server cielR connects to over HTTP.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct HttpMcpServer {
     #[serde(rename = "type")]
-    _kind: HttpKind,
+    kind: HttpKind,
     pub name: String,
     pub url: String,
     /// Sent unchanged with every request to the server, and never stored.
@@ -168,13 +234,17 @@ pub struct HttpMcpServer {
     pub headers: Vec<HttpHeader>,
 }
 
+/// `"type": "http"`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 enum HttpKind {
     #[serde(rename = "http")]
     Http,
 }
 
+/// One header of an HTTP MCP server.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct HttpHeader {
     pub name: String,
     pub value: String,
@@ -182,35 +252,41 @@ pub struct HttpHeader {
 
 /// `session/prompt`. A prompt during a turn steers it.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct PromptRequest {
-    pub session_id: SessionId,
-    pub prompt: Vec<ContentBlock>,
+    pub session_id: SessionId<'static>,
+    pub prompt: Vec<ContentBlock<'static>>,
 }
 
 /// `session/set_config_option`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct SetConfigOptionRequest {
-    pub session_id: SessionId,
+    pub session_id: SessionId<'static>,
     pub config_id: String,
     pub value: String,
 }
 
 /// Params that name a session only: `session/close`, `session/cancel`, `_cielr/prewarm`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRef {
-    pub session_id: SessionId,
+    pub session_id: SessionId<'static>,
 }
 
 /// The answer to `session/request_permission`.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct RequestPermissionResponse {
     pub outcome: PermissionOutcome,
 }
 
+/// The user's choice on a permission request.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum PermissionOutcome {
     /// The turn is cancelled, the same as with `session/cancel`.
@@ -224,6 +300,7 @@ pub enum PermissionOutcome {
 /// The answer to `elicitation/create`. `Decline` and `Cancel` reach the model as "the user did
 /// not answer", and neither ends the turn.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ElicitationResponse {
     Accept {
@@ -237,8 +314,25 @@ pub enum ElicitationResponse {
 
 /// The answer to one question: a choice's value or free text, or several values.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(untagged)]
 pub enum Answer {
     One(String),
     Several(Vec<String>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::McpServer;
+
+    #[test]
+    fn mcp_servers_other_than_http_are_kept_by_name_and_a_bad_http_entry_fails() {
+        let stdio = r#"{"name": "files", "command": "mcp-files", "args": [], "env": []}"#;
+        let Ok(McpServer::Other { kind: None, name }) = serde_json::from_str(stdio) else {
+            panic!("a stdio server is not Other");
+        };
+        assert_eq!(name, "files");
+        let no_url = r#"{"type": "http", "name": "t3-code", "headers": []}"#;
+        assert!(serde_json::from_str::<McpServer>(no_url).is_err());
+    }
 }
