@@ -142,7 +142,9 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 
 ## ACP: config options
 
-`session/new`, `session/resume` and `session/fork` return `configOptions`. cielR sends `config_option_update` when their choices or values change.
+`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`.
+
+A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
@@ -150,7 +152,7 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 | `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request |
 | `mode` | `mode` | `ask`, `auto`, `full`, `plan` | At the next tool call |
 
-- Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`).
+- Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
 - A change during a turn is accepted and answered with its effective value.
 - A route may add options of its own, such as a service tier or fast mode, when a live check showed the provider accepts them. Ciel shows any select option an agent advertises (`packages/provider-acp/src/server/sessionConfig.ts:60-110`).
 
@@ -173,7 +175,13 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 - Every activation (`new`, `resume`, `fork`) carries `mcpServers`. cielR uses the newest URL and headers each time, sends those headers unchanged, and never stores them.
 - `session/close` stops the thread's model process and its background commands, and releases the session.
 
-**Ciel's instructions, once.** Ciel puts its own instruction blocks at the front of a thread's first prompt and after a compaction, and it forgets that it did when a session is released, so it sends them again after every release. cielR removes the repeat: a prompt's leading blocks of the form `<name>...</name>` are each compared with the blocks the thread already holds since its last compaction, and an exact repeat is dropped before the prompt reaches the model. A block that changed is kept. cielR knows no tag name of Ciel's.
+**Ciel's instructions, once.** Ciel puts its own instruction blocks at the front of a thread's first prompt, after a compaction, and after a change of interaction mode. It records them as delivered only when the prompt ends without `cancelled` or an error, and it forgets them when a session is released, so it sends them again after every release, cancel and failed prompt (`adapter.ts:9356-9408, 9524-9531`, `orchestrationInstructions.ts:83-105`). cielR removes the repeats before a prompt reaches the model:
+
+- In each text content block of a prompt, the leading `<name>...</name>` blocks, except the last tagged block of that content block, are candidates.
+- A candidate is dropped when it exactly equals the latest block of the same name that the thread holds since its last compaction. A block the thread holds under that name with other text, or none at all, keeps the candidate. So a switch from Ciel's plan mode back to default mode keeps the default-mode block, although the thread held it earlier.
+- A block counts as held once a user message containing it was written to the thread's log. That includes the message of a cancelled or failed prompt.
+- The last tagged block of a content block is never dropped. That is Ciel's `<user_request>`, or the last block of Ciel's runtime instructions (`runtimeInstructions.ts:38-50`), so a request the user repeats word for word reaches the model.
+- cielR knows no tag names. It reads a block's name only to compare the block with earlier blocks of that name.
 
 ## ACP: a turn
 
@@ -184,13 +192,13 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 | `agent_message_chunk`, `agent_thought_chunk` | As text and thinking stream. |
 | `tool_call` | When a tool call starts: `toolCallId` (stable for the call's life), `title`, `kind`, `status`, `locations`, `rawInput`. |
 | `tool_call_update` | Status changes, `content` and `rawOutput`. |
-| `usage_update` | After every model request, and it is the last update of every reply: `used` is the tokens now in the context window, `size` the model's window, or 0 when cielR does not know it. No cost. |
+| `usage_update` | When each model request's stream ends, before any tool of that response runs. It is also the last update of every reply, a cancelled one included, so a reply whose last step was not a model request ends with one more. `used` is the tokens now in the context window, `size` the model's window, or 0 when cielR does not know it. No cost. |
 | `config_option_update` | See above. |
 | `compaction_update` | `{"sessionUpdate": "compaction_update", "compactionId": "<id>", "status": "in_progress"}`, then the same id with `completed`, `failed` or `cancelled`. `summary` is an optional list of content blocks and `error` an optional text. Sent for every compaction, automatic ones too. Ciel resends its own instructions only after it sees `completed` (`adapter.ts:2452-2477, 7386-7391`). |
 | `plan`, `plan_update` | The todo list and a proposed plan, see "Plans and todos". |
 | `available_commands_update` | Once per activation: the thread's skills and commands. |
 
-The answer to `session/prompt` carries the stop reason and `usage`: the turn's input tokens, cached input tokens, output tokens and reasoning tokens, summed over its requests, with reasoning tokens counted once.
+The answer to `session/prompt` carries the stop reason and `usage`, summed over model requests: `totalTokens`, `inputTokens` (cached reads included), `cachedReadTokens`, `outputTokens` (thought tokens included) and `thoughtTokens`. Each answer counts only the requests since the previous answer of the same turn, because Ciel adds up the answers of a steered turn (`addAcpUsage`, `adapter.ts:359-379`).
 
 Tool kinds and locations:
 
@@ -205,15 +213,21 @@ Tool kinds and locations:
 
 Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (`packages/provider-acp/src/server/clientPolicy.ts:187`), which is why `write` reports `edit`.
 
+`rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`.
+
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
 **Steering.** A second `session/prompt` during a turn is a steering message. cielR answers the running prompt with `end_turn` at once and carries the turn on under the new prompt, leaving running tools alone. The new prompt is answered when the turn ends. Every prompt is answered exactly once. This is what Ciel's `steersWithPrompt` expects (`adapter.ts:620-626`).
 
-**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1014-1021`).
+**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client.
 
 **Other text that starts with `/` or `$`.** `/<name>` or `$<name>` where a skill or a user command has that name runs it. Anything else reaches the model as plain text. Ciel sends its own instructions with no prompt that starts with `/` (`packages/provider-core/src/server/orchestrationInstructions.ts:83`).
 
 **Cancel.** On `session/cancel` cielR interrupts the model request, stops the tools the turn is running, treats every waiting permission request and question as cancelled, and answers the prompt with `cancelled`. Background commands keep running. cielR then accepts a new prompt.
+
+- A permission request answered `cancelled` ends the turn the same way. Ciel answers a waiting permission request `cancelled` first and sends `session/cancel` after it (`adapter.ts:10972, 11001`). Another ACP client may send them the other way round.
+- An answer to a request cielR already treated as cancelled is ignored. A `session/cancel` that arrives while no turn runs does nothing.
+- A form answered `cancel` does not end the turn. Ciel sends `cancel` for a form the user dismissed (`adapter.ts:7866-7870, 11082`).
 
 ## ACP: modes and permissions
 
@@ -232,7 +246,7 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 
 - These run without review: the read-only tools, `todo_write`, `ask_user`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
-- An approved call runs at once. A call the reviewer did not approve goes to the user as a `session/request_permission` whose title carries the reviewer's reason. If the user rejects it, the model gets a failed result with that reason.
+- An approved call runs at once. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
 - A reviewer that fails, times out after 30 s or answers something cielR cannot read counts as "not approved".
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
 
@@ -240,32 +254,35 @@ What Ciel does with a request is Ciel's policy (`packages/provider-acp/src/serve
 
 ## ACP: questions
 
-The model's `ask_user` tool takes 1 to 4 questions, each with 2 to 4 options, a flag for several answers, and a flag for free text. cielR sends one `elicitation/create` with `mode: "form"` and one field per question in `requestedSchema`, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-218`):
+The model's `ask_user` tool takes 1 to 4 questions, each with a short header, 2 to 4 options, a flag for several answers, and a flag for free text. cielR sends one `elicitation/create` with `mode: "form"`, the tool call's `toolCallId`, and one field per question in `requestedSchema`, named `q1` to `q4` in question order, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-245`). A field's `title` is the header and its `description` is the question, which is how Ciel shows them (`elicitationForm.ts:229-230`).
 
 | Question | Field |
 |---|---|
-| One answer | `{"type": "string", "title": "<question>", "oneOf": [{"const": "<value>", "title": "<label>"}]}` |
-| One answer, or the user's own text | The same, with `"_meta": {"cognition.ai/allowOther": true}` |
-| Several answers | `{"type": "array", "title": "<question>", "items": {"anyOf": [{"const": "<value>", "title": "<label>"}]}}`, with no `type` inside `items` |
-| Free text | `{"type": "string", "title": "<question>"}` |
+| One answer | `{"type": "string", "title": "<header>", "description": "<question>", "oneOf": [{"const": "<value>", "title": "<label>"}]}` |
+| Several answers | `{"type": "array", "title": "<header>", "description": "<question>", "items": {"anyOf": [{"const": "<value>", "title": "<label>"}]}}`, with no `type` inside `items` |
+| Free text | `{"type": "string", "title": "<header>", "description": "<question>"}` |
+
+- When any question allows free text, cielR puts `"_meta": {"cognition.ai/allowOther": true}` on the `elicitation/create` params. Ciel reads it there and then allows the user's own text on every single-choice field of that form (`adapter.ts:7855-7857`, `elicitationForm.ts:235`).
+- Every field is listed in `required`. Ciel then asks for an answer to each choice and free-text question, and still lets a several-answers field be answered with none (`elicitationForm.ts:240-243`). If a required field has no valid answer, Ciel answers the whole form `cancel` (`elicitationForm.ts:265`, `adapter.ts:7866-7870`).
 
 The answers become the tool's result. A declined or cancelled form reaches the model as "the user did not answer".
 
 ## ACP: plans and todos
 
-- **Todo list.** The model's `todo_write` tool replaces the thread's list. cielR sends a `plan` update with `entries: [{"content", "status"}]`, where status is `pending`, `in_progress` or `completed`.
-- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose content is that markdown (`PlanUpdateContent` in the schema file, read by `packages/provider-acp/src/server/runtimeModel.ts:1484-1540`), and then ends the turn itself with `end_turn`. It sends no further model request in that turn.
+- **Todo list.** The model's `todo_write` tool replaces the thread's list. cielR sends a `plan` update with `entries: [{"content", "priority", "status"}]`, where status is `pending`, `in_progress` or `completed`. `priority` is always `"medium"`, because the schema requires it and the tool has none.
+- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose `plan` is `{"type": "markdown", "planId": "<id>", "content": "<markdown>"}` (`PlanUpdateContent` in the schema file), and then ends the turn itself with `end_turn`. It sends no further model request in that turn. Ciel reads this update although it does not advertise the `plan` capability (`packages/provider-acp/src/server/runtimeModel.ts:1494-1525`).
 
 ## ACP: background commands
 
 - A `bash` call with `background: true` gives the model its result at once (the task id). Its ACP tool call stays `in_progress` while the command runs, with `rawOutput: {"type": "background_started", "taskId": "<id>"}`.
 - The command does not hold the prompt open. The prompt is answered when the model's turn ends.
-- When the command ends, for any reason, cielR sends a final `tool_call_update` on the same `toolCallId` with status `completed` or `failed`, `rawOutput: {"type": "background_exited", "taskId": "<id>", "exitCode": <n or null>, "reason": "exited" | "stopped" | "timed_out"}`, and the last 2 KB of output as `content`.
+- When the command ends, for any reason, cielR sends a final `tool_call_update` on the same `toolCallId` with `rawOutput: {"type": "background_exited", "taskId": "<id>", "exitCode": <n or null>, "reason": "exited" | "stopped" | "timed_out"}` and the last 2 KB of output as `content`. Its status is `completed` for `exited` with code 0 and for `stopped` (by `bash_stop` or `session/close`), and `failed` for `exited` with any other code and for `timed_out`. The update carries the turn id of the turn running when it is sent, which in a wake is the wake turn.
 - **Waking the agent.** If a command ends by itself while no turn is running, cielR starts a turn itself, with the exit notice as its input. It sends that turn's updates with no prompt open and ends them with `usage_update`. This is how an ACP agent continues in Ciel: a continuation run takes in the agent's own output and sends no prompt (`adapter.ts:9834-9860`, `apps/server/src/orchestration-v2/ProviderContinuationRequests.ts:26`). A `session/prompt` that arrives during such a turn joins it as a steering message and is answered when the turn ends.
 - Several commands that end close together start 1 turn. A command the model stopped with `bash_stop` wakes nobody.
 - If a command ends while a turn is running, the notice reaches the model with the turn's next tool result. If the turn ends first, the wake rule applies.
 - The exit is written to the thread's log before the notice is sent. After a crash, a notice that may not have reached the model is sent again, marked as possibly repeated.
 - A cancel leaves background commands running. `bash_stop`, `session/close` and the end of the process stop them.
+- A wake can follow a cancel, so Ciel's cielR flavor must accept a wake turn's updates after a cancel. Ciel's runtime drops assistant text and thinking after a cancel it drained, until the next prompt (`AcpSessionRuntime.ts:1872-1878, 2594-2596, 2658, 2881`). See "Answers to Ciel".
 
 ## ACP: errors
 
@@ -311,15 +328,23 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 
 ## Wire fixtures
 
-`reference/wire/<case>.ndjson` holds one exchange per case, one JSON object per line: `{"from": "client" | "agent", "message": {...}}` in the order the lines travel. Ids and paths that change per run are written as `"<any>"`.
+`reference/wire/<case>.ndjson` holds one exchange per case, one JSON object per line: `{"from": "client" | "agent", "message": {...}}` in the order the lines travel.
+
+- Request ids are concrete numbers. Ciel's start at 2^30 in each process (`packages/effect-acp/src/protocol.ts:298`), cielR's at 0. Every request is answered exactly once.
+- A second `initialize` in a file starts a new cielR process with the same `CIELR_HOME`. Both id counters start again.
+- `"<any>"` as a whole value matches any value that nothing refers to again.
+- A named placeholder `"<kind:label>"` as a whole value, such as `"<session:src>"`, `"<turn:1>"`, `"<tool:build>"`, `"<task:build>"` or `"<compaction:auto>"`, binds to the value at its first occurrence in the file. Every later occurrence must equal the bound value, and 2 different labels of the same kind must have different values. Every session id, turn id, `toolCallId`, task id and compaction id that occurs more than once in a file is a named placeholder.
+- Inside a longer string, `<any>` matches any run of characters, and the whole string must match, anchored at both ends: `"<any>/README.md"` matches a path that ends in `/README.md`.
 
 | Cases | cielR's lines written by hand | cielR's lines recorded from the binary |
 |---|---|---|
 | `initialize`, `new-and-prompt`, `permission-granted`, `permission-rejected`, `permission-always`, `auto-approved`, `auto-escalated`, `steer`, `cancel`, `set-config-option`, `close-and-resume`, `resume-missing`, `fork`, `fork-from-turn`, `prompt-error`, `question`, `todo`, `plan-mode`, `compaction`, `repeated-instructions` | phase 0 | phase 2 |
 | `background`, `background-wake` | phase 0 | phase 6 |
 
-Both agents test against these files. When the contract changes, the fixture changes in the same commit, and `reference/wire/VERSION` goes up by 1.
+Both agents test against these files. When the contract changes, the fixture changes in the same commit. Once a cielR release has shipped, `reference/wire/VERSION` also goes up by 1 with each such change.
 
 ## Answers to Ciel
 
 The harness agent answers each entry of `reference/ciel-requests.md` here, with the date.
+
+**2026-12-01: wake turns after a cancel.** Not a request from Ciel, but Ciel needs to act on it. cielR can start a wake turn after a cancel, when a background command ends while no turn runs. Ciel's runtime drops `agent_message_chunk` and `agent_thought_chunk` after a cancel it drained until the next prompt (`AcpSessionRuntime.ts:1872-1878, 2594-2596, 2658, 2881`), so it would drop the wake turn's text. Ciel's cielR flavor must accept a wake turn's updates after a cancel. cielR keeps its behavior.
