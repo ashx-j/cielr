@@ -274,24 +274,226 @@ fn provider_items_keep_their_bytes() {
     });
 }
 
+fn compaction(start: Vec<Record>) -> Record {
+    Record::Compaction(Compaction {
+        info: raw(json!({"id": "k1"})),
+        start,
+    })
+}
+
 #[test]
-fn a_compaction_starts_the_history_a_load_keeps() {
+fn a_compaction_line_holds_the_whole_new_start() {
     within(LIMIT, || {
         let home = TempHome::new();
         let records = vec![
             Record::Prefix(raw(json!({"instructions": "old"}))),
             user("before"),
-            Record::Compaction(raw(json!({}))),
-            Record::Prefix(raw(json!({"instructions": "new"}))),
-            user("after"),
+            turn_end("t1"),
+            compaction(vec![
+                Record::Prefix(raw(json!({"instructions": "new"}))),
+                user("summary"),
+                user("kept"),
+                Record::Held(Held {
+                    blocks: vec![HeldBlock {
+                        name: "mode".to_owned(),
+                        hash: "h1".to_owned(),
+                    }],
+                }),
+                Record::BackgroundExit(BackgroundExit {
+                    command_id: "b1".to_owned(),
+                    exit_code: Some(0),
+                    told: false,
+                }),
+            ]),
         ];
+        // Killed right after the compaction line.
         let (history, writer) = session(&home, "s1", records);
-        assert_eq!(summary(&history), ["after"]);
+        assert_eq!(summary(&history), ["summary", "kept"]);
         drop((history, writer));
 
         let history = History::load(&home, "s1", interrupted).unwrap();
-        assert_eq!(summary(&history), ["after"]);
+        assert_eq!(summary(&history), ["summary", "kept"]);
         assert_eq!(history.prefix().unwrap().get(), r#"{"instructions":"new"}"#);
+        let kinds: Vec<_> = history
+            .entries()
+            .iter()
+            .map(|entry| match &entry.record {
+                Record::Compaction(compaction) => {
+                    assert!(compaction.start.is_empty());
+                    "compaction"
+                }
+                Record::Held(_) => "held",
+                Record::BackgroundExit(exit) => {
+                    assert!(!exit.told);
+                    "exit"
+                }
+                _ => "item",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["compaction", "item", "item", "item", "held", "exit"]
+        );
+    });
+}
+
+#[test]
+fn a_kill_while_the_compaction_line_is_written_keeps_the_old_history() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (history, writer) = session(&home, "s1", vec![user("one"), turn_end("t1")]);
+        drop((history, writer));
+        let line = Line::encode(3, &mut compaction(vec![user("summary")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, &line.0[..line.0.len() - 2]);
+
+        let history = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(summary(&history), ["one", "end t1"]);
+    });
+}
+
+#[test]
+fn load_reads_no_record_before_the_last_compaction() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        // Valid JSON, but no tool call: only a load that reads this record whole fails on it.
+        append_raw(&log, b"{\"seq\":2,\"tool_call\":{}}\n");
+        append_raw(
+            &log,
+            &Line::encode(3, &mut compaction(vec![user("summary")])).0,
+        );
+
+        let history = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(summary(&history), ["summary"]);
+    });
+}
+
+#[test]
+fn a_failed_write_is_cut_off_before_the_next_line() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+        let line = history.push(user("two"));
+        assert!(writer.write_torn(&line, 10).is_err());
+        writer.write(&history.push(user("three"))).unwrap();
+        drop(writer);
+
+        let history = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(summary(&history), ["one", "three"]);
+    });
+}
+
+#[test]
+fn a_stale_resume_never_cuts_lines_another_process_wrote() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        // A partial line exactly as long as the line the other process writes next.
+        let next = Line::encode(2, &mut user("from C"));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, &vec![b'x'; next.0.len()]);
+        let mut stale = History::load(&home, "s1", interrupted).unwrap();
+
+        let mut other = History::load(&home, "s1", interrupted).unwrap();
+        let mut writer = other.lock().unwrap();
+        writer.write(&other.push(user("from C"))).unwrap();
+        drop(writer);
+
+        let mut writer = stale.lock().unwrap();
+        writer.write(&stale.push(user("from B"))).unwrap();
+        drop(writer);
+        let history = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(summary(&history), ["one", "from C", "from B"]);
+    });
+}
+
+#[test]
+fn memory_holds_the_bytes_the_log_does() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let item = RawValue::from_string("{\"a\":\r\n1}".to_owned()).unwrap();
+        let (history, writer) = session(&home, "s1", vec![Record::Prefix(item)]);
+        drop(writer);
+
+        let loaded = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(
+            history.prefix().unwrap().get(),
+            loaded.prefix().unwrap().get()
+        );
+        assert_eq!(loaded.prefix().unwrap().get(), "{\"a\":  1}");
+    });
+}
+
+#[test]
+fn a_log_that_cannot_be_read_fails_session_missing_naming_the_file() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let log = Paths::new(&home, "s1").unwrap().log();
+        // A folder where the log should be: it opens, or not, but never reads.
+        fs::create_dir_all(&log).unwrap();
+
+        let Err(Error::Missing(message)) = History::load(&home, "s1", interrupted) else {
+            panic!("an unreadable log loaded");
+        };
+        assert!(message.contains(&log.display().to_string()), "{message}");
+        let forked = fork(
+            &home,
+            "s1",
+            header("fk"),
+            None,
+            ForkCopy::History,
+            interrupted,
+        );
+        assert!(matches!(forked, Err(Error::Missing(_))));
+    });
+}
+
+#[test]
+fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
+        let odd = Paths::new(&home, "src").unwrap().blobs().join("odd");
+        // A folder neither links nor copies as a file.
+        fs::create_dir_all(&odd).unwrap();
+
+        let forked = fork(
+            &home,
+            "src",
+            header("fk"),
+            None,
+            ForkCopy::History,
+            interrupted,
+        );
+        let Err(Error::Missing(message)) = forked else {
+            panic!("the fork did not fail session_missing");
+        };
+        assert!(message.contains(&odd.display().to_string()), "{message}");
+        let fk = Paths::new(&home, "fk").unwrap();
+        assert!(!fk.log().exists() && !fk.blobs().exists());
+    });
+}
+
+#[test]
+fn load_marks_the_session_used() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        age(
+            &home,
+            "s1",
+            limits::SESSION_MAX_IDLE + Duration::from_secs(60),
+        );
+
+        drop(History::load(&home, "s1", interrupted).unwrap());
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let modified = fs::metadata(log).unwrap().modified().unwrap();
+        let idle = SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default();
+        assert!(idle < Duration::from_secs(60), "idle for {idle:?}");
     });
 }
 
@@ -416,6 +618,62 @@ fn a_claude_fork_copies_only_turn_ends() {
             panic!("the fork holds more than the turn end");
         };
         assert_eq!(end.claude.as_ref().unwrap().claude_session_id, "cc1");
+    });
+}
+
+fn claude_end(turn: &str, uuid: &str) -> Record {
+    Record::TurnEnd(TurnEnd {
+        turn_id: turn.to_owned(),
+        claude: Some(ClaudeTurn {
+            last_assistant_uuid: uuid.to_owned(),
+            claude_session_id: "cc1".to_owned(),
+        }),
+    })
+}
+
+#[test]
+fn a_claude_fork_cannot_start_before_a_compaction() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            user("one"),
+            claude_end("t1", "a1"),
+            compaction(Vec::new()),
+            user("two"),
+            claude_end("t2", "a2"),
+        ];
+        drop(session(&home, "src", records));
+        let claude_fork = |source: &str, id: &str, turn: Option<&str>| {
+            fork(
+                &home,
+                source,
+                header(id),
+                turn,
+                ForkCopy::TurnEnds,
+                interrupted,
+            )
+        };
+
+        assert!(matches!(
+            claude_fork("src", "f0", Some("t1")),
+            Err(Error::Missing(_))
+        ));
+        assert!(!Paths::new(&home, "f0").unwrap().log().exists());
+
+        // The fork keeps the compaction, so a fork of it cannot start before it either.
+        let first = claude_fork("src", "f1", None).unwrap();
+        let kinds: Vec<_> = first
+            .entries()
+            .iter()
+            .map(|entry| matches!(entry.record, Record::Compaction(_)))
+            .collect();
+        assert_eq!(kinds, [true, false]);
+        assert!(matches!(
+            claude_fork("f1", "f2", Some("t1")),
+            Err(Error::Missing(_))
+        ));
+        let second = claude_fork("f1", "f3", Some("t2")).unwrap();
+        assert_eq!(summary(&second), ["end t2"]);
     });
 }
 

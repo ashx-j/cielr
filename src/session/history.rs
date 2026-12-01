@@ -1,16 +1,16 @@
 //! A thread's history in memory, read from its log, and the `LogWriter` that appends to it.
 
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::ops::ControlFlow;
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
-use super::record::{Entry, Header, LOG_VERSION, Line, Record, ToolCall, ToolResult};
-use super::{Error, Paths, private_dir, private_file};
+use super::record::{Entry, Header, Kind, LOG_VERSION, Line, Peek, Record, ToolCall, ToolResult};
+use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -31,9 +31,6 @@ pub struct History {
     unwritten: Vec<u8>,
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
-    /// The file's length when it was read. Another length at `lock` means another process
-    /// appended since.
-    file_len: u64,
     interrupted: InterruptedResult,
 }
 
@@ -47,60 +44,70 @@ impl History {
     ) -> Result<History, Error> {
         let paths = Paths::new(home, &header.session_id)?;
         let line = Line::header(&header);
-        write_new_log(&paths, &line, &[])?;
-        let len = line.0.len() as u64;
+        write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
             paths,
             header,
             entries: Vec::new(),
             next_seq: 1,
             unwritten: Vec::new(),
-            whole_len: len,
-            file_len: len,
+            whole_len: line.0.len() as u64,
             interrupted,
         })
     }
 
     /// Reads a session's log for `session/resume`, without the lock. Keeps the items from the
-    /// last compaction on. A tool call without a result gets one made by `interrupted`, which
-    /// `lock` writes to the log. Marks the session as used now, for pruning.
+    /// last compaction on. Marks the session as used now, for pruning. Fails only with
+    /// `Missing`, naming the file, as the contract wants of an activation.
+    ///
+    /// A tool call without a result gets one made by `interrupted`, which `lock` writes to
+    /// the log. These results go at the end of the history, after any items that followed the
+    /// call. The Responses API pairs a result with its call by id, but an engine that needs a
+    /// result right after its call (the Anthropic key route) has to move it there when it
+    /// builds the request.
     pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<History, Error> {
         History::load_paths(Paths::new(home, id)?, interrupted)
     }
 
     fn load_paths(paths: Paths, interrupted: InterruptedResult) -> Result<History, Error> {
-        let scanned = Scanned::read(&paths)?;
-        let mut entries: Vec<Entry> = Vec::new();
-        // Indexes in `entries` of calls that have no result yet.
-        let mut open: Vec<usize> = Vec::new();
-        let last_seq = scanned.for_each(|_, entry| {
+        let (mut reader, header) = LogReader::open(&paths)?;
+        // A first pass finds the last compaction and keeps no line, so loading holds the
+        // current history and not every line of the log.
+        let mut start = reader.position();
+        while let Some(peek) = reader.next()? {
+            if peek.kind == Kind::Compaction {
+                start = reader.line_start();
+            }
+        }
+        let whole_len = reader.position().offset;
+        let mut next_seq = reader.last_seq + 1;
+        reader.rewind(start, whole_len)?;
+        let mut entries = Vec::new();
+        while reader.next()?.is_some() {
+            add(&mut entries, reader.entry()?);
+        }
+
+        let mut open: Vec<&ToolCall> = Vec::new();
+        for entry in &entries {
             match &entry.record {
-                Record::Compaction(_) => {
-                    entries.clear();
-                    open.clear();
-                }
-                Record::ToolCall(_) => open.push(entries.len()),
-                Record::ToolResult(result) => {
-                    open.retain(|&i| call_id(&entries[i]) != Some(&result.call_id));
-                }
+                Record::ToolCall(call) => open.push(call),
+                Record::ToolResult(result) => open.retain(|call| call.call_id != result.call_id),
                 _ => {}
             }
-            entries.push(entry);
-            ControlFlow::Continue(())
-        })?;
-
-        let mut next_seq = last_seq + 1;
+        }
+        let made: Vec<Record> = open
+            .into_iter()
+            .map(|call| {
+                Record::ToolResult(ToolResult {
+                    call_id: call.call_id.clone(),
+                    item: interrupted(call),
+                    interrupted: true,
+                })
+            })
+            .collect();
         let mut unwritten = Vec::new();
-        for i in open {
-            let Record::ToolCall(call) = &entries[i].record else {
-                unreachable!("`open` holds only tool calls");
-            };
-            let record = Record::ToolResult(ToolResult {
-                call_id: call.call_id.clone(),
-                item: interrupted(call),
-                interrupted: true,
-            });
-            unwritten.extend_from_slice(&Line::encode(next_seq, &record).0);
+        for mut record in made {
+            unwritten.extend_from_slice(&Line::encode(next_seq, &mut record).0);
             entries.push(Entry {
                 seq: next_seq,
                 record,
@@ -115,12 +122,11 @@ impl History {
         }
 
         Ok(History {
-            header: scanned.header,
+            header,
             entries,
             next_seq,
             unwritten,
-            whole_len: scanned.whole_len as u64,
-            file_len: scanned.bytes.len() as u64,
+            whole_len,
             paths,
             interrupted,
         })
@@ -134,7 +140,8 @@ impl History {
         &self.paths
     }
 
-    /// The items since the last compaction, in log order, the compaction line first.
+    /// The items since the last compaction, in log order, the compaction first. The records of
+    /// the compaction's `start` follow it as entries of their own, with its sequence number.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -153,16 +160,11 @@ impl History {
     /// Adds a finished item and returns its line for `LogWriter::write`. A `Compaction`
     /// drops every earlier item from memory. The engine writes the line before it relies on
     /// the item being on disk: before a tool runs, before the next request, at turn end.
-    pub fn push(&mut self, record: Record) -> Line {
-        let line = Line::encode(self.next_seq, &record);
-        if matches!(record, Record::Compaction(_)) {
-            self.entries.clear();
-        }
-        self.entries.push(Entry {
-            seq: self.next_seq,
-            record,
-        });
+    pub fn push(&mut self, mut record: Record) -> Line {
+        let seq = self.next_seq;
         self.next_seq += 1;
+        let line = Line::encode(seq, &mut record);
+        add(&mut self.entries, Entry { seq, record });
         line
     }
 
@@ -180,11 +182,11 @@ impl History {
             }
             other => other?,
         };
-        if file.metadata()?.len() != self.file_len {
+        if appended_since(&mut file, self.whole_len)? {
             *self = History::load_paths(self.paths.clone(), self.interrupted)?;
         }
         let mut changed = false;
-        if self.file_len > self.whole_len {
+        if file.metadata()?.len() > self.whole_len {
             file.set_len(self.whole_len)?;
             changed = true;
         }
@@ -196,22 +198,61 @@ impl History {
         if changed {
             file.sync_data()?;
         }
-        let len = self.whole_len + self.unwritten.len() as u64;
+        self.whole_len += self.unwritten.len() as u64;
         self.unwritten = Vec::new();
-        (self.whole_len, self.file_len) = (len, len);
         Ok(LogWriter {
             file,
+            committed: self.whole_len,
             blobs: self.paths.blobs(),
+            sessions: self.paths.dir.clone(),
             next_blob: None,
             _lock: lock,
         })
     }
 }
 
+/// Adds an entry to a history in memory. A compaction clears it first, and the records of its
+/// `start` follow it as entries of their own.
+fn add(entries: &mut Vec<Entry>, entry: Entry) {
+    let Entry { seq, mut record } = entry;
+    let start = match &mut record {
+        Record::Compaction(compaction) => {
+            entries.clear();
+            mem::take(&mut compaction.start)
+        }
+        _ => Vec::new(),
+    };
+    entries.push(Entry { seq, record });
+    entries.extend(start.into_iter().map(|record| Entry { seq, record }));
+}
+
+/// Whether another process wrote whole lines past `whole_len` since the log was read. A whole
+/// line ends in a newline and a partial one has none. A length alone cannot tell: a cut
+/// partial line and a new whole line can have the same length.
+fn appended_since(file: &mut File, whole_len: u64) -> io::Result<bool> {
+    if file.metadata()?.len() < whole_len {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(whole_len))?;
+    let mut buffer = [0; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        if buffer[..read].contains(&b'\n') {
+            return Ok(true);
+        }
+    }
+}
+
 /// Appends to a locked log. Dropping it releases the lock, which `session/close` does.
 pub struct LogWriter {
     file: File,
-    blobs: std::path::PathBuf,
+    /// Bytes of whole lines written. A failed write is cut back to it.
+    committed: u64,
+    blobs: PathBuf,
+    sessions: PathBuf,
     /// Number of the next image file, found on the first `write_blob`.
     next_blob: Option<u64>,
     _lock: SessionLock,
@@ -219,9 +260,38 @@ pub struct LogWriter {
 
 impl LogWriter {
     /// Appends a line from `History::push`. Not synced: call `sync` after a tool call that is
-    /// not read-only and at turn end.
+    /// not read-only and at turn end. A write that fails, such as on a full disk, is cut off
+    /// the file, so the next line starts on a clean line.
     pub fn write(&mut self, line: &Line) -> io::Result<()> {
-        self.file.write_all(&line.0)
+        let written = self.file.write_all(&line.0);
+        self.settle(written, line.0.len())
+    }
+
+    /// Writes only the first `keep` bytes of `line` and fails, the way a full disk does.
+    #[cfg(test)]
+    pub(super) fn write_torn(&mut self, line: &Line, keep: usize) -> io::Result<()> {
+        let written = self
+            .file
+            .write_all(&line.0[..keep])
+            .and(Err(io::Error::other("disk full")));
+        self.settle(written, line.0.len())
+    }
+
+    /// Counts a written line, or cuts a failed one off and returns its error.
+    fn settle(&mut self, written: io::Result<()>, len: usize) -> io::Result<()> {
+        match written {
+            Ok(()) => {
+                self.committed += len as u64;
+                Ok(())
+            }
+            Err(error) => {
+                // Best effort: when the cut fails too, loading still ignores the partial
+                // line if it is the last.
+                let _ = self.file.set_len(self.committed);
+                let _ = self.file.seek(SeekFrom::Start(self.committed));
+                Err(error)
+            }
+        }
     }
 
     /// Syncs the log to disk.
@@ -229,13 +299,18 @@ impl LogWriter {
         self.file.sync_data()
     }
 
-    /// Stores an image in the session's folder, synced, and returns its file name, which a
-    /// log item uses to name it. `extension` is the file type, such as `png`.
+    /// Stores an image in the session's folder, synced with its folder entry, and returns its
+    /// file name, which a log item uses to name it. `extension` is the file type, such as
+    /// `png`.
     pub fn write_blob(&mut self, bytes: &[u8], extension: &str) -> io::Result<String> {
-        private_dir(&self.blobs)?;
         let number = match self.next_blob {
             Some(number) => number,
-            None => last_blob_number(&self.blobs)? + 1,
+            None => {
+                private_dir(&self.blobs)?;
+                // The images folder may be new.
+                sync_dir(&self.sessions)?;
+                last_blob_number(&self.blobs)? + 1
+            }
         };
         let name = format!("{number}.{extension}");
         let mut file = private_file()
@@ -244,6 +319,7 @@ impl LogWriter {
             .open(self.blobs.join(&name))?;
         file.write_all(bytes)?;
         file.sync_data()?;
+        sync_dir(&self.blobs)?;
         self.next_blob = Some(number + 1);
         Ok(name)
     }
@@ -263,106 +339,184 @@ fn last_blob_number(dir: &Path) -> io::Result<u64> {
     Ok(last)
 }
 
-fn call_id(entry: &Entry) -> Option<&String> {
-    match &entry.record {
-        Record::ToolCall(call) => Some(&call.call_id),
-        _ => None,
-    }
+/// A place in a log: a line start and the number of lines before it.
+#[derive(Clone, Copy)]
+pub(super) struct Position {
+    offset: u64,
+    lines: u64,
 }
 
-/// A log read whole, for `load` and `fork`, which read it without the lock.
-pub(super) struct Scanned {
-    path: std::path::PathBuf,
-    pub(super) header: Header,
-    pub(super) bytes: Vec<u8>,
-    /// Where the line after the header starts.
-    body: usize,
-    /// Bytes of whole lines. A partial last line is past them and is ignored.
-    pub(super) whole_len: usize,
+/// Reads a log one line at a time, for `load` and `fork`, which read it without the lock while
+/// another process may append. Holds only the current line. Every failure is `Missing` and
+/// names the file.
+pub(super) struct LogReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    /// The current line, newline included.
+    line: Vec<u8>,
+    /// Where the current line starts.
+    start: Position,
+    /// Where the next line starts.
+    next: Position,
+    /// `next` returns no line that ends past this.
+    limit: u64,
+    /// The highest sequence number read.
+    pub(super) last_seq: u64,
 }
 
-impl Scanned {
-    /// Reads the log and its header. Fails with `Missing` when there is no log or no valid
-    /// header.
-    pub(super) fn read(paths: &Paths) -> Result<Scanned, Error> {
+impl LogReader {
+    /// Opens the log and reads its header.
+    pub(super) fn open(paths: &Paths) -> Result<(LogReader, Header), Error> {
         let path = paths.log();
-        let bytes = match fs::read(&path) {
+        let file = match File::open(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(paths));
             }
-            other => other?,
+            other => other.map_err(|error| unreadable(&path, &error))?,
         };
-        let whole_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let body = bytes[..whole_len]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(0, |i| i + 1);
-        let header: Header = serde_json::from_slice(&bytes[..body])
-            .map_err(|_| bad(&path, "has no valid header"))?;
+        let mut reader = LogReader {
+            path,
+            reader: BufReader::new(file),
+            line: Vec::new(),
+            start: Position {
+                offset: 0,
+                lines: 0,
+            },
+            next: Position {
+                offset: 0,
+                lines: 0,
+            },
+            limit: u64::MAX,
+            last_seq: 0,
+        };
+        let header = match reader.read_line()? {
+            true => serde_json::from_slice::<Header>(&reader.line).ok(),
+            false => None,
+        };
+        let Some(header) = header else {
+            return Err(bad(&reader.path, "has no valid header"));
+        };
         if header.version != LOG_VERSION {
             return Err(bad(
-                &path,
+                &reader.path,
                 &format!("has log format version {}", header.version),
             ));
         }
-        Ok(Scanned {
-            path,
-            header,
-            bytes,
-            body,
-            whole_len,
-        })
+        Ok((reader, header))
     }
 
-    /// Calls `each` with every whole line after the header and its entry, in order, until it
-    /// breaks. Drops a line whose sequence number repeats an earlier one. Fails with
-    /// `Missing` on a line that does not read. Returns the highest sequence number seen.
-    pub(super) fn for_each<'a>(
-        &'a self,
-        mut each: impl FnMut(&'a [u8], Entry) -> ControlFlow<()>,
-    ) -> Result<u64, Error> {
-        let mut last_seq = 0;
-        let lines = self.bytes[self.body..self.whole_len].split_inclusive(|&b| b == b'\n');
-        for (number, line) in (2..).zip(lines) {
-            let entry: Entry = serde_json::from_slice(line)
-                .map_err(|_| bad(&self.path, &format!("line {number} is not a valid record")))?;
-            if entry.seq <= last_seq {
-                continue;
-            }
-            last_seq = entry.seq;
-            if each(line, entry).is_break() {
-                break;
+    /// Reads the next whole line whose sequence number is higher than every earlier one, and
+    /// says what it is. Drops a line that repeats a sequence number. `None` at the end of the
+    /// whole lines: a partial last line is never read. Fails on a line that does not read.
+    pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
+        while self.read_line()? {
+            let peek: Peek = serde_json::from_slice(&self.line).map_err(|_| self.bad_line())?;
+            if peek.seq > self.last_seq {
+                self.last_seq = peek.seq;
+                return Ok(Some(peek));
             }
         }
-        Ok(last_seq)
+        Ok(None)
+    }
+
+    /// The line `next` returned, newline included.
+    pub(super) fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    /// The line `next` returned, read whole.
+    pub(super) fn entry(&self) -> Result<Entry, Error> {
+        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
+    }
+
+    /// Where the line `next` returned starts.
+    pub(super) fn line_start(&self) -> Position {
+        self.start
+    }
+
+    /// Where the next line starts: after the whole lines read so far.
+    pub(super) fn position(&self) -> Position {
+        self.next
+    }
+
+    /// Goes back to `to` and reads on up to `limit`, the end of the whole lines a first pass
+    /// found, as if no line had been read since `to`.
+    pub(super) fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
+        self.reader
+            .seek(SeekFrom::Start(to.offset))
+            .map_err(|error| unreadable(&self.path, &error))?;
+        (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
+        Ok(())
+    }
+
+    /// Reads one whole line into `line`. `false` at the end of the file, at a partial last
+    /// line, and at `limit`.
+    fn read_line(&mut self) -> Result<bool, Error> {
+        if self.next.offset >= self.limit {
+            return Ok(false);
+        }
+        self.line.clear();
+        let read = self
+            .reader
+            .read_until(b'\n', &mut self.line)
+            .map_err(|error| unreadable(&self.path, &error))?;
+        if self.line.last() != Some(&b'\n') {
+            // A partial line stays unread for good: `limit` stops a later call before it.
+            self.limit = self.next.offset;
+            return Ok(false);
+        }
+        self.start = self.next;
+        self.next = Position {
+            offset: self.next.offset + read as u64,
+            lines: self.next.lines + 1,
+        };
+        Ok(true)
+    }
+
+    fn bad_line(&self) -> Error {
+        let number = self.next.lines;
+        bad(&self.path, &format!("line {number} is not a valid record"))
     }
 }
 
-/// Writes a log with `header` and `body` through a temp file renamed into place.
-pub(super) fn write_new_log(paths: &Paths, header: &Line, body: &[&[u8]]) -> io::Result<()> {
+/// Writes a log with `header` through a temp file renamed into place, then syncs the folder so
+/// the new name survives a crash. `body` may append more to the temp file first.
+pub(super) fn write_new_log(
+    paths: &Paths,
+    header: &Line,
+    body: impl FnOnce(&mut File) -> Result<(), Error>,
+) -> Result<(), Error> {
     private_dir(&paths.dir)?;
     let temp = paths.temp_log();
-    let written = (|| {
+    let written = (|| -> Result<(), Error> {
         let mut file = private_file()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&temp)?;
         file.write_all(&header.0)?;
-        for line in body {
-            file.write_all(line)?;
-        }
+        body(&mut file)?;
         file.sync_all()?;
-        fs::rename(&temp, paths.log())
+        fs::rename(&temp, paths.log())?;
+        Ok(())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    written
+    written?;
+    sync_dir(&paths.dir)?;
+    Ok(())
 }
 
 fn missing_log(paths: &Paths) -> Error {
     Error::Missing(format!("no session log at {}", paths.log().display()))
+}
+
+fn unreadable(path: &Path, error: &io::Error) -> Error {
+    Error::Missing(format!(
+        "cannot read session log {}: {error}",
+        path.display()
+    ))
 }
 
 fn bad(path: &Path, what: &str) -> Error {

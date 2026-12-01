@@ -6,12 +6,15 @@
 //!
 //! - `history::History::create` writes a new log, `History::load` reads one for a resume,
 //!   and `fork::fork` copies one. None of them takes the lock, so `session/new`,
-//!   `session/resume` and `session/fork` cannot fail with `session_busy`.
+//!   `session/resume` and `session/fork` cannot fail with `session_busy`. `load` and `fork`
+//!   fail only with `Missing`.
 //! - `History::lock` takes the lock at a thread's first prompt and returns the `LogWriter`.
 //!   The engine then calls `History::push` for each finished item and writes the line it
 //!   returns.
-//! - `prune::prune_if_due` runs when `cielr acp` starts, and `prune::delete` serves
-//!   `cielr sessions delete`.
+//! - `prune::prune_if_due` runs when `cielr acp` starts, after it answered `initialize`, so
+//!   the answer stays within its 20 ms budget. `prune::delete` serves `cielr sessions delete`,
+//!   and the engine uses it to delete the header-only log of a `session/new` that a fork
+//!   replaced.
 //!
 //! Every function here does blocking file work, and `History::lock` sleeps while it waits.
 //! Callers on the runtime run them with `spawn_blocking`. The image budget of the history
@@ -147,6 +150,18 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)
+}
+
+/// Syncs a folder, so a file just made, linked or renamed in it is still there after a crash.
+/// Windows cannot open a folder for this, and its file systems need no such sync.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// `Ok(())` for a file or folder that was already gone.

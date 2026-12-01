@@ -22,7 +22,9 @@ pub struct Pruned {
 }
 
 /// Runs `prune` when the last one was `limits::SESSION_PRUNE_EVERY` or longer before `now`,
-/// and returns what it did. `cielr acp` calls it when it starts.
+/// and returns what it did. `cielr acp` calls it when it starts, after it answered
+/// `initialize`: a prune walks every session, and `initialize` must be answered within 20 ms of
+/// the spawn.
 pub fn prune_if_due(home: &Path, now: SystemTime) -> io::Result<Option<Pruned>> {
     let dir = sessions_dir(home);
     let stamp = dir.join(STAMP);

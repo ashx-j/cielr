@@ -1,32 +1,38 @@
 //! `session/fork`: a new session's log copied from another's, up to a finished turn.
 
-use std::fs;
-use std::io;
-use std::ops::ControlFlow;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use super::history::{History, InterruptedResult, Scanned, write_new_log};
-use super::record::{Header, Line, Record};
-use super::{Error, Paths, ignore_missing, private_dir};
+use super::history::{History, InterruptedResult, LogReader, write_new_log};
+use super::record::{Header, Kind, Line, Record};
+use super::{Error, Paths, ignore_missing, private_dir, sync_dir};
 
 /// Which of the source's lines a fork copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkCopy {
     /// Every line: native routes, where the log is the model's history.
     History,
-    /// Only `turn_end` lines: the Claude route, where Claude Code keeps the history and a
-    /// `turn_end` says where in it a turn ended.
+    /// Only `turn_end` and `compaction` lines: the Claude route, where Claude Code keeps the
+    /// history and a `turn_end` says where in it a turn ended. Claude Code cannot fork from a
+    /// turn older than its last compaction, so neither can this copy, nor a fork of it.
     TurnEnds,
 }
 
 /// Writes the log of `header.session_id` as a fork of `source` and loads it. Reads the
-/// source without its lock, so the source may be open in another process mid-turn.
+/// source line by line without its lock, so the source may be open in another process
+/// mid-turn.
 ///
 /// The fork holds the source's lines up to the `turn_end` of `turn`, or of the source's last
 /// finished turn when `turn` is `None`, so a half-written turn never enters it. The source's
-/// images are hard-linked into the fork's folder, or copied where linking fails. Fails with
-/// `Missing` when the source has no readable log or no turn `turn`. A failed fork leaves no
-/// files behind and the source unchanged.
+/// images are hard-linked into the fork's folder, or copied where linking fails. Its shell
+/// output (`<id>.out/`) is not: the fork inherits no command.
+///
+/// Fails only with `Missing`, naming the file: when the source has no readable log or no turn
+/// `turn`, when a file cannot be read, linked or written, and with `ForkCopy::TurnEnds` when a
+/// compaction follows the turn. A failed fork leaves no files behind and the source
+/// unchanged. The engine deletes the header-only log of the `session/new` the fork replaces,
+/// with `prune::delete`.
 pub fn fork(
     home: &Path,
     source: &str,
@@ -37,63 +43,117 @@ pub fn fork(
 ) -> Result<History, Error> {
     let from = Paths::new(home, source)?;
     let to = Paths::new(home, &header.session_id)?;
-    let scanned = Scanned::read(&from)?;
-
-    let mut lines: Vec<&[u8]> = Vec::new();
-    // How many of `lines` end with the turn the fork starts from.
-    let mut end = None;
-    scanned.for_each(|line, entry| {
-        let turn_end = match &entry.record {
-            Record::TurnEnd(turn_end) => Some(turn_end),
-            _ => None,
-        };
-        if copy == ForkCopy::History || turn_end.is_some() {
-            lines.push(line);
-        }
-        match (turn_end, turn) {
-            (Some(found), Some(wanted)) if found.turn_id == wanted => {
-                end = Some(lines.len());
-                ControlFlow::Break(())
-            }
-            (Some(_), None) => {
-                end = Some(lines.len());
-                ControlFlow::Continue(())
-            }
-            _ => ControlFlow::Continue(()),
-        }
-    })?;
-    if let (None, Some(turn)) = (end, turn) {
-        return Err(Error::Missing(format!(
-            "turn {turn} is not in session log {}",
-            from.log().display()
-        )));
-    }
-    lines.truncate(end.unwrap_or(0));
-
-    let written =
-        link_blobs(&from, &to).and_then(|()| write_new_log(&to, &Line::header(&header), &lines));
+    let (mut reader, _) = LogReader::open(&from)?;
+    let header_line = Line::header(&header);
+    let written = write_new_log(&to, &header_line, |file| {
+        let kept = copy_lines(&mut reader, file, turn, copy, &from)?;
+        file.set_len(header_line.0.len() as u64 + kept)?;
+        // Before the log is renamed into place, so a fork's log never names a missing image.
+        link_blobs(&from, &to)
+    });
     if let Err(error) = written {
         let _ = fs::remove_dir_all(to.blobs());
-        return Err(Error::Io(error));
+        return Err(match error {
+            Error::Io(error) => Error::Missing(format!(
+                "cannot write the fork's log {}: {error}",
+                to.log().display()
+            )),
+            other => other,
+        });
     }
     History::load(home, &header.session_id, interrupted)
 }
 
-/// Hard-links every image of `from` into the folder of `to`, or copies it where the file
-/// system cannot link.
-fn link_blobs(from: &Paths, to: &Paths) -> io::Result<()> {
-    let entries = match fs::read_dir(from.blobs()) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    private_dir(&to.blobs())?;
-    for entry in entries {
-        let entry = entry?;
-        let target = to.blobs().join(entry.file_name());
-        ignore_missing(fs::remove_file(&target))?;
-        if fs::hard_link(entry.path(), &target).is_err() {
-            fs::copy(entry.path(), &target)?;
+/// Appends the lines the fork copies to `file` and returns how many bytes of them it keeps:
+/// those up to the end of the turn it starts from.
+fn copy_lines(
+    reader: &mut LogReader,
+    file: &mut File,
+    turn: Option<&str>,
+    copy: ForkCopy,
+    from: &Paths,
+) -> Result<u64, Error> {
+    let mut out = BufWriter::new(file);
+    let mut written = 0;
+    let mut kept = None;
+    // A compaction came after the kept turn's end.
+    let mut compacted = false;
+    // The named turn ended. Later lines are only checked for a compaction.
+    let mut found = false;
+    while let Some(peek) = reader.next()? {
+        if found {
+            if peek.kind == Kind::Compaction {
+                compacted = true;
+                break;
+            }
+            continue;
+        }
+        if copy == ForkCopy::TurnEnds && peek.kind == Kind::Other {
+            continue;
+        }
+        out.write_all(reader.line())?;
+        written += reader.line().len() as u64;
+        match peek.kind {
+            Kind::Compaction => compacted = true,
+            Kind::TurnEnd => {
+                let Record::TurnEnd(end) = reader.entry()?.record else {
+                    unreachable!("a turn_end line reads as a turn end");
+                };
+                if turn.is_none_or(|wanted| end.turn_id == wanted) {
+                    kept = Some(written);
+                    compacted = false;
+                    found = turn.is_some();
+                    if found && copy == ForkCopy::History {
+                        break;
+                    }
+                }
+            }
+            Kind::Other => {}
         }
     }
-    Ok(())
+    out.flush()?;
+    let log = from.log();
+    if let (false, Some(turn)) = (found, turn) {
+        return Err(Error::Missing(format!(
+            "turn {turn} is not in session log {}",
+            log.display()
+        )));
+    }
+    if copy == ForkCopy::TurnEnds && compacted {
+        let turn = turn.map_or("the last finished turn".to_owned(), |turn| {
+            format!("turn {turn}")
+        });
+        return Err(Error::Missing(format!(
+            "{turn} is older than the last compaction in session log {}",
+            log.display()
+        )));
+    }
+    Ok(kept.unwrap_or(0))
+}
+
+/// Hard-links every image of `from` into the folder of `to`, or copies it where the file
+/// system cannot link, then syncs the folder.
+fn link_blobs(from: &Paths, to: &Paths) -> Result<(), Error> {
+    let source = from.blobs();
+    let failed = |path: &Path, error: io::Error| {
+        Error::Missing(format!("cannot link image {}: {error}", path.display()))
+    };
+    let entries = match fs::read_dir(&source) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other.map_err(|error| failed(&source, error))?,
+    };
+    private_dir(&to.blobs()).map_err(|error| failed(&to.blobs(), error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| failed(&source, error))?;
+        let path = entry.path();
+        let target = to.blobs().join(entry.file_name());
+        let linked = ignore_missing(fs::remove_file(&target)).and_then(|()| {
+            if fs::hard_link(&path, &target).is_err() {
+                fs::copy(&path, &target)?;
+            }
+            Ok(())
+        });
+        linked.map_err(|error| failed(&path, error))?;
+    }
+    sync_dir(&to.blobs()).map_err(|error| failed(&to.blobs(), error))
 }
