@@ -1,7 +1,8 @@
 //! `read`: a text file from a line on, or an image as image content.
 //!
 //! Text is read in one pass that keeps only the lines it shows, so a large file costs no more
-//! memory than the result.
+//! memory than the result. The pass stops on cancel, so an interrupted read frees its pool
+//! thread. Only regular files are read.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
@@ -11,7 +12,10 @@ use base64::Engine;
 use serde::Deserialize;
 
 use super::truncate::format_size;
-use super::{Content, ToolContext, ToolOutput, blocking, count, resolve, text_output};
+use super::{
+    CancelSignal, Content, ToolContext, ToolOutput, blocking, count, refuse_special, resolve,
+    text_output,
+};
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
 #[derive(Deserialize)]
@@ -21,12 +25,18 @@ pub struct Args {
     limit: Option<f64>,
 }
 
-pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub async fn run(
+    args: Args,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    blocking(move || read(&path, &args)).await
+    let cancel = cancel.clone();
+    blocking(move || read(&path, &args, &cancel)).await
 }
 
-fn read(path: &Path, args: &Args) -> Result<ToolOutput, String> {
+fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    refuse_special(path, &args.path)?;
     let mut file = File::open(path).map_err(|e| format!("Could not read {}: {e}", args.path))?;
     let mut magic = Vec::with_capacity(12);
     (&mut file)
@@ -37,7 +47,7 @@ fn read(path: &Path, args: &Args) -> Result<ToolOutput, String> {
         return read_image(file, mime_type, &args.path);
     }
     file.rewind().map_err(|e| e.to_string())?;
-    read_text(file, args)
+    read_text(file, args, cancel)
 }
 
 fn image_type(magic: &[u8]) -> Option<&'static str> {
@@ -99,10 +109,10 @@ enum Stop {
     Bytes,
 }
 
-fn read_text(file: File, args: &Args) -> Result<ToolOutput, String> {
+fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     let start = count(args.offset).unwrap_or(1).max(1);
     let user_limit = count(args.limit).unwrap_or(usize::MAX);
-    let mut lines = Lines::new(file);
+    let mut lines = Lines::new(file, cancel);
     while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
 
     let mut shown_text = Vec::new();
@@ -174,19 +184,22 @@ fn read_text(file: File, args: &Args) -> Result<ToolOutput, String> {
     Ok(text_output(text))
 }
 
-/// Reads a file line by line and counts every line, kept or not.
-struct Lines {
+/// Reads a file line by line and counts every line, kept or not. Fails with "Operation
+/// aborted" once `cancel` fires.
+struct Lines<'a> {
     reader: BufReader<File>,
+    cancel: &'a CancelSignal,
     /// The number of the line the next call to `next` reads, from 1.
     at: usize,
     /// Whether the last byte read was a newline, or nothing was read yet.
     ended_line: bool,
 }
 
-impl Lines {
-    fn new(file: File) -> Self {
+impl<'a> Lines<'a> {
+    fn new(file: File, cancel: &'a CancelSignal) -> Self {
         Lines {
             reader: BufReader::with_capacity(64 * 1024, file),
+            cancel,
             at: 1,
             ended_line: true,
         }
@@ -197,6 +210,10 @@ impl Lines {
     fn next(&mut self, mut keep: Option<&mut Vec<u8>>) -> std::io::Result<Option<usize>> {
         let mut length = 0;
         loop {
+            // Checked once per 64 KiB read from the file, not once per line.
+            if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
+                return Err(std::io::Error::other("Operation aborted"));
+            }
             let buffer = self.reader.fill_buf()?;
             if buffer.is_empty() {
                 return Ok((length > 0).then_some(length));
@@ -230,8 +247,8 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::tools::Content;
     use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+    use crate::tools::{CancelSignal, Content};
 
     #[test]
     fn read_honors_offset_and_limit_and_says_where_it_stopped() {
@@ -282,6 +299,46 @@ mod tests {
                 "\n\n[Showing lines 1-512 of 1000 (50.0KB limit). Use offset=513 to continue.]"
             ));
             assert!(text(&out).len() < crate::limits::TOOL_RESULT_MAX_BYTES + 100);
+        });
+    }
+
+    #[test]
+    fn read_stops_counting_lines_on_cancel() {
+        let scratch = Scratch::new();
+        write_file(&scratch.path("a.txt"), "one\ntwo\n");
+        let args = super::Args {
+            path: "a.txt".into(),
+            offset: None,
+            limit: None,
+        };
+        let cancel = CancelSignal::default();
+        cancel.cancel();
+        let result = super::read(&scratch.path("a.txt"), &args, &cancel);
+        assert_eq!(result.err().as_deref(), Some("Operation aborted"));
+    }
+
+    #[test]
+    fn read_write_and_edit_refuse_what_is_not_a_regular_file() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let fifo = scratch.path("fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            for path in ["/dev/zero", "/dev/stdin", fifo.to_str().unwrap()] {
+                let expected = format!("Not a regular file: {path}");
+                let out = call("read", json!({"path": path}), &ctx).await;
+                assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));
+                let args = json!({"path": path, "content": "x"});
+                let out = call("write", args, &ctx).await;
+                assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));
+                let edits = json!([{"oldText": "a", "newText": "b"}]);
+                let out = call("edit", json!({"path": path, "edits": edits}), &ctx).await;
+                assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));
+            }
         });
     }
 

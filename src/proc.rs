@@ -24,9 +24,14 @@ use std::process::ExitStatus;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 
 /// Environment variables removed from every child: provider keys and sign-in tokens.
-pub const SECRET_ENV: [&str; 6] = [
+/// The Anthropic names are the credentials of lunR's Claude Code conflict list
+/// (`packages/ai/src/api/claude-code-process.ts`). The route switches on that list carry no secret
+/// and are the Claude route's own check (`reference/claude-route.md`).
+pub const SECRET_ENV: [&str; 8] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
@@ -50,6 +55,16 @@ pub struct Child {
 /// Starts `command` as a contained child. See the module comment for what that means per
 /// platform. On Linux, call it from the main thread.
 pub fn spawn(mut command: Command) -> io::Result<Child> {
+    // The parent-death signal fires when the spawning thread exits, not the process. A child
+    // spawned from a pool thread would be killed when tokio retires that thread, so only the
+    // main thread, which lives as long as cielR, may spawn. Tests run each test on its own
+    // thread, which lives for the whole test, and one test spawns from a thread on purpose.
+    #[cfg(all(target_os = "linux", not(test)))]
+    // SAFETY: gettid and getpid only read the caller's ids.
+    debug_assert!(
+        unsafe { libc::gettid() == libc::getpid() },
+        "proc::spawn must run on the main thread"
+    );
     for name in SECRET_ENV {
         command.env_remove(name);
     }
@@ -242,7 +257,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
-    use crate::tools::test_support::run_test;
+    use crate::tools::test_support::{dead, run_test};
 
     #[test]
     fn provider_keys_do_not_reach_a_child() {
@@ -265,5 +280,32 @@ mod tests {
             child.wait().await.unwrap();
             assert_eq!(out.trim(), "unset thread");
         });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_dies_with_the_thread_that_spawned_it() {
+        let pid = std::thread::spawn(|| {
+            run_test(Duration::from_secs(10), async {
+                let mut command = Command::new("sleep");
+                command.arg("300");
+                let child = super::spawn(command).unwrap();
+                let pid = child.id().unwrap();
+                // Skips the kill on drop: only the parent-death signal may end the child.
+                std::mem::forget(child);
+                pid
+            })
+        })
+        .join()
+        .unwrap();
+        let started = std::time::Instant::now();
+        while !dead(pid) {
+            if started.elapsed() > Duration::from_secs(5) {
+                // SAFETY: killpg only sends a signal.
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                panic!("the child outlived the thread that spawned it");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

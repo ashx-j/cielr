@@ -124,7 +124,7 @@ pub async fn run(
             ToolId::Read | ToolId::Grep | ToolId::Find | ToolId::Ls => {
                 let search = async {
                     match tool.id {
-                        ToolId::Read => read::run(parse(tool, arguments)?, ctx).await,
+                        ToolId::Read => read::run(parse(tool, arguments)?, ctx, cancel).await,
                         ToolId::Grep => grep::run(parse(tool, arguments)?, ctx, cancel).await,
                         ToolId::Find => find::run(parse(tool, arguments)?, ctx, cancel).await,
                         _ => ls::run(parse(tool, arguments)?, ctx, cancel).await,
@@ -226,6 +226,16 @@ fn with_notices(mut text: String, notices: &[String]) -> String {
     text
 }
 
+/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
+/// device such as `/dev/zero` or `/dev/stdin` could block a pool thread forever. A missing path
+/// passes, for the caller to report or create.
+fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Err(format!("Not a regular file: {shown}")),
+        _ => Ok(()),
+    }
+}
+
 /// Runs file work on tokio's blocking pool, off the reactor.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -321,5 +331,17 @@ pub(crate) mod test_support {
 
     pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Whether `pid` is gone or a zombie waiting to be reaped.
+    #[cfg(unix)]
+    pub fn dead(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z')),
+        }
     }
 }

@@ -8,8 +8,9 @@
 //! removed.
 //!
 //! A timeout (counted from the start) or a cancel kills the command's process group. When the
-//! shell exits by itself, processes it left running in the background keep running; the result
-//! waits at most `PIPE_GRACE` for them to close its output.
+//! shell exits by itself, processes it left running in the background keep running, and the
+//! result keeps reading their output until it stays quiet for `PIPE_GRACE`, the pipes close, or
+//! the timeout or a cancel comes.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -20,16 +21,19 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::time::Instant;
 
 use super::truncate::{self, format_size};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
 use crate::limits::{
-    BASH_DEFAULT_TIMEOUT, COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES,
+    BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT, COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES,
+    TOOL_RESULT_MAX_LINES,
 };
 use crate::proc;
 
-/// How long the result waits for the output pipes to close after the shell exited, when a
-/// process it started in the background still holds them.
+/// How long the output may stay quiet after the shell exited before the result stops reading,
+/// when a process it started in the background still holds the pipes. Each chunk restarts it,
+/// as lunR does since pi#5303.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 /// Output kept in memory to build the result from.
@@ -58,8 +62,13 @@ pub async fn run(
         None => BASH_DEFAULT_TIMEOUT,
         Some(seconds) => Duration::try_from_secs_f64(seconds)
             .ok()
-            .filter(|t| !t.is_zero())
-            .ok_or("Invalid timeout: must be a positive number of seconds")?,
+            .filter(|t| !t.is_zero() && *t <= BASH_MAX_TIMEOUT)
+            .ok_or_else(|| {
+                format!(
+                    "Invalid timeout: must be more than 0 and at most {} seconds",
+                    BASH_MAX_TIMEOUT.as_secs()
+                )
+            })?,
     };
     if !tokio::fs::metadata(&ctx.cwd)
         .await
@@ -96,22 +105,35 @@ pub async fn run(
         tokio::select! {
             n = read(&mut stdout, &mut out_buffer), if stdout.is_some() => match n {
                 0 => stdout = None,
-                n => sink.push(&out_buffer[..n]).await,
+                n => {
+                    sink.push(&out_buffer[..n]).await;
+                    grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                }
             },
             n = read(&mut stderr, &mut err_buffer), if stderr.is_some() => match n {
                 0 => stderr = None,
-                n => sink.push(&err_buffer[..n]).await,
+                n => {
+                    sink.push(&err_buffer[..n]).await;
+                    grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                }
             },
             status = child.wait(), if exited.is_none() => {
                 let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
                 exited = Some(status);
-                grace.as_mut().reset(tokio::time::Instant::now() + PIPE_GRACE);
+                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
             }
             () = &mut grace, if exited.is_some() => break End::Exited(exited.unwrap_or_default()),
-            () = &mut deadline, if exited.is_none() => break End::TimedOut(timeout.as_secs_f64()),
-            () = cancel.cancelled(), if exited.is_none() => break End::Cancelled,
+            () = &mut deadline => break match exited {
+                Some(status) => End::Exited(status),
+                None => End::TimedOut(timeout.as_secs_f64()),
+            },
+            () = cancel.cancelled() => break End::Cancelled,
         }
     };
+    // Processes the command left running in the background (`&`) differ by platform once the
+    // shell exited by itself. On Linux they keep running: the shell was reaped, so its group id
+    // may already name another group and is never killed. On Windows dropping `child` closes its
+    // job, which ends them. PLAN phases 6 and 7 decide which way both platforms go.
     if !matches!(end, End::Exited(_)) {
         child.kill_group();
         let _ = child.wait().await;
@@ -162,6 +184,10 @@ struct Sink {
     total: u64,
     newlines: u64,
     ends_with_newline: bool,
+    /// Bytes of the line not yet ended by a newline.
+    open_line: u64,
+    /// Bytes of the line the last newline ended.
+    ended_line: u64,
 }
 
 impl Sink {
@@ -184,6 +210,8 @@ impl Sink {
             total: 0,
             newlines: 0,
             ends_with_newline: false,
+            open_line: 0,
+            ended_line: 0,
         })
     }
 
@@ -191,6 +219,16 @@ impl Sink {
         self.total += bytes.len() as u64;
         self.newlines += bytes.iter().filter(|&&b| b == b'\n').count() as u64;
         self.ends_with_newline = bytes.last() == Some(&b'\n');
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(last) => {
+                self.ended_line = match bytes[..last].iter().rposition(|&b| b == b'\n') {
+                    Some(before) => (last - before - 1) as u64,
+                    None => self.open_line + last as u64,
+                };
+                self.open_line = (bytes.len() - last - 1) as u64;
+            }
+            None => self.open_line += bytes.len() as u64,
+        }
         let room = COMMAND_OUTPUT_MAX_BYTES.saturating_sub(self.saved);
         let keep = &bytes[..bytes.len().min(room as usize)];
         if !keep.is_empty() && self.file.write_all(keep).await.is_ok() {
@@ -206,10 +244,13 @@ impl Sink {
     async fn finish(mut self, end: End, path: &Path) -> ToolOutput {
         let _ = self.file.flush().await;
         let tail = Vec::from(std::mem::take(&mut self.tail));
-        // When older output fell out of memory, start at the first whole line kept.
+        // When older output fell out of memory, start at the first whole line kept. When the
+        // last line alone fills memory, only its final newline (if any) is in the tail, and its
+        // end is kept from the first whole character.
         let lost_front = self.total > tail.len() as u64;
         let start = if lost_front {
-            match tail.iter().position(|&b| b == b'\n') {
+            let body = &tail[..tail.len() - usize::from(self.ends_with_newline)];
+            match body.iter().position(|&b| b == b'\n') {
                 Some(newline) => newline + 1,
                 None => tail.iter().take_while(|&&b| b & 0xC0 == 0x80).count(),
             }
@@ -227,9 +268,15 @@ impl Sink {
             let shown = full.display();
             let first = total_lines + 1 - cut.output_lines as u64;
             let notice = if cut.last_line_partial {
+                let line = if self.ends_with_newline {
+                    self.ended_line
+                } else {
+                    self.open_line
+                };
                 format!(
-                    "[Showing the last {} of line {total_lines}. Full output: {shown}]",
-                    format_size(cut.text.len())
+                    "[Showing last {} of line {total_lines} (line is {}). Full output: {shown}]",
+                    format_size(cut.text.len()),
+                    format_size(line as usize)
                 )
             } else if cut.by_bytes || (lost_front && !cut.truncated) {
                 format!(
@@ -306,19 +353,8 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::tools::test_support::{Scratch, call, run_test, text};
+    use crate::tools::test_support::{Scratch, call, dead, run_test, text};
     use crate::tools::{CancelSignal, find, run};
-
-    /// Whether `pid` is gone or a zombie waiting to be reaped by init.
-    fn dead(pid: u32) -> bool {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => true,
-            Ok(stat) => stat
-                .rsplit(") ")
-                .next()
-                .is_some_and(|rest| rest.starts_with('Z')),
-        }
-    }
 
     #[test]
     fn an_interrupt_kills_the_whole_process_group() {
@@ -364,6 +400,96 @@ mod tests {
             assert!(out.is_error);
             assert_eq!(text(&out), "started\n\nCommand timed out after 1 seconds");
             assert_eq!(out.raw_output, Some(json!({ "exitCode": null })));
+        });
+    }
+
+    #[test]
+    fn the_timeout_counts_from_the_start_while_output_flows() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let started = Instant::now();
+            let args =
+                json!({ "command": "while true; do echo tick; sleep 0.2; done", "timeout": 1 });
+            let out = call("bash", args, &scratch.context()).await;
+            assert!(started.elapsed() < Duration::from_secs(4));
+            assert!(text(&out).ends_with("\n\nCommand timed out after 1 seconds"));
+        });
+    }
+
+    #[test]
+    fn a_timeout_out_of_range_names_the_range() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            for timeout in [json!(0), json!(-1), json!(2_147_484), json!(1e300)] {
+                let args = json!({ "command": "true", "timeout": timeout });
+                let out = call("bash", args, &scratch.context()).await;
+                assert!(out.is_error);
+                assert_eq!(
+                    text(&out),
+                    "Invalid timeout: must be more than 0 and at most 2147483 seconds"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn output_after_the_shell_exits_is_read_while_it_keeps_coming() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            // The shell exits at once; a background loop writes every 50 ms, past the 200 ms grace.
+            let command =
+                "echo head; (for i in 1 2 3 4 5 6 7 8; do sleep 0.05; echo tick$i; done) &";
+            let out = call("bash", json!({ "command": command }), &ctx).await;
+            assert!(!out.is_error, "{}", text(&out));
+            assert_eq!(
+                text(&out),
+                "head\ntick1\ntick2\ntick3\ntick4\ntick5\ntick6\ntick7\ntick8"
+            );
+
+            // The timeout still ends the reading, even while output keeps coming.
+            let started = Instant::now();
+            let command = "(for i in $(seq 60); do echo tick$i; sleep 0.05; done) &";
+            let out = call("bash", json!({ "command": command, "timeout": 1 }), &ctx).await;
+            assert!(started.elapsed() < Duration::from_millis(2500));
+            assert!(!out.is_error, "{}", text(&out));
+            assert!(text(&out).starts_with("tick1\n"));
+            assert!(!text(&out).contains("tick60"));
+        });
+    }
+
+    #[test]
+    fn a_result_keeps_the_last_2000_lines() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let out = call("bash", json!({ "command": "seq 3000" }), &ctx).await;
+            let path = ctx.output_dir.join("call_1.log");
+            assert!(text(&out).starts_with("1001\n1002\n"));
+            assert!(text(&out).ends_with(&format!(
+                "\n3000\n\n[Showing lines 1001-3000 of 3000. Full output: {}]",
+                path.display()
+            )));
+        });
+    }
+
+    #[test]
+    fn a_last_line_over_100_kb_shows_its_end() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let command = "head -c 204800 /dev/zero | tr '\\0' a; echo";
+            let out = call("bash", json!({ "command": command }), &ctx).await;
+            let path = ctx.output_dir.join("call_1.log");
+            let limit = crate::limits::TOOL_RESULT_MAX_BYTES;
+            assert_eq!(
+                text(&out),
+                format!(
+                    "{}\n\n[Showing last 50.0KB of line 1 (line is 200.0KB). Full output: {}]",
+                    "a".repeat(limit),
+                    path.display()
+                )
+            );
         });
     }
 

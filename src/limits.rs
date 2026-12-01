@@ -60,6 +60,13 @@ pub const GREP_DEFAULT_MATCHES: usize = 100;
 /// Characters of one line `grep` shows. Past it the line is cut and marked.
 pub const GREP_MAX_LINE_CHARS: usize = 500;
 
+/// Bytes of one line `grep` reads and matches. Past it the rest of the line is skipped, so a
+/// huge minified or generated file costs no more memory than this.
+pub const GREP_LINE_MAX_BYTES: usize = MIB;
+
+/// Most `context` lines `grep` shows around a match. A larger value is lowered to this.
+pub const GREP_MAX_CONTEXT_LINES: usize = 50;
+
 /// Default `limit` of the `find` tool, in paths.
 pub const FIND_DEFAULT_RESULTS: usize = 1000;
 
@@ -68,3 +75,7 @@ pub const LS_DEFAULT_ENTRIES: usize = 500;
 
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
+/// fails the call.
+pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);

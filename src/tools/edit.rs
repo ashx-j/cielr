@@ -1,13 +1,16 @@
 //! `edit`: exact text replacements in one file, all or none.
 //!
 //! Each `oldText` must occur exactly once in the original file and the matches must not
-//! overlap; otherwise nothing is written. The file keeps its BOM and its line endings: when the
-//! file uses CRLF, the edit texts are matched and written with CRLF, and every byte outside the
-//! replaced text stays as it was. lunR's fuzzy matching is left out (`PLAN.md` phase 1).
+//! overlap; otherwise nothing is written. As in lunR, matching ignores line endings: CRLF, CR and
+//! LF in the file and in `oldText` all count as LF, so a file with mixed endings still matches.
+//! Unlike lunR, which rewrites every line ending of the file to its first one, only the replaced
+//! text changes: `newText` gets the file's first line ending, and every byte outside the
+//! replaced text, BOM included, stays as it was. lunR's fuzzy matching is left out (`PLAN.md`
+//! phase 1).
 
 use serde::Deserialize;
 
-use super::{FileDiff, ToolContext, ToolOutput, blocking, resolve, text_output};
+use super::{FileDiff, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -49,6 +52,7 @@ pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
     blocking(move || {
         let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
+        refuse_special(&path, &args.path)?;
         let bytes = std::fs::read(&path).map_err(fail)?;
         let raw = String::from_utf8(bytes)
             .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
@@ -76,19 +80,12 @@ pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
 /// Applies every replacement to `content`, each matched against the original, or returns why
 /// none can apply. The messages are lunR's.
 fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String> {
-    let crlf = uses_crlf(content);
-    let in_file_endings = |text: &str| {
-        let text = text.replace("\r\n", "\n");
-        if crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
-        }
-    };
+    let file = Normalized::new(content);
+    let ending = if uses_crlf(content) { "\r\n" } else { "\n" };
     let one = edits.len() == 1;
     let mut matches = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
-        let old = in_file_endings(&edit.old_text);
+        let old = to_lf(&edit.old_text);
         if old.is_empty() {
             return Err(if one {
                 format!("oldText must not be empty in {path}.")
@@ -96,7 +93,7 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
                 format!("edits[{i}].oldText must not be empty in {path}.")
             });
         }
-        let Some(start) = content.find(&old) else {
+        let Some(start) = file.text.find(&old) else {
             return Err(if one {
                 format!(
                     "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines."
@@ -107,7 +104,7 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
                 )
             });
         };
-        let occurrences = content.matches(&old).count();
+        let occurrences = file.text.matches(&old).count();
         if occurrences > 1 {
             return Err(if one {
                 format!(
@@ -119,7 +116,13 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
                 )
             });
         }
-        matches.push((start, start + old.len(), in_file_endings(&edit.new_text), i));
+        let new = to_lf(&edit.new_text).replace('\n', ending);
+        matches.push((
+            file.original(start),
+            file.original(start + old.len()),
+            new,
+            i,
+        ));
     }
     matches.sort_by_key(|&(start, ..)| start);
     for pair in matches.windows(2) {
@@ -148,6 +151,45 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
         });
     }
     Ok(result)
+}
+
+/// `text` with CRLF and CR turned into LF, as lunR's `normalizeToLF`.
+fn to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// A file's text with its line endings turned into LF, and the way back to the original's byte
+/// offsets. Only a CRLF shortens the text; a lone CR becomes LF in place.
+struct Normalized {
+    text: String,
+    /// Offsets in `text` of each LF that was a CRLF, ascending.
+    shortened: Vec<usize>,
+}
+
+impl Normalized {
+    fn new(content: &str) -> Self {
+        let mut text = String::with_capacity(content.len());
+        let mut shortened = Vec::new();
+        let mut rest = content;
+        while let Some(cr) = rest.find('\r') {
+            text.push_str(&rest[..cr]);
+            if rest[cr + 1..].starts_with('\n') {
+                shortened.push(text.len());
+                rest = &rest[cr + 2..];
+            } else {
+                rest = &rest[cr + 1..];
+            }
+            text.push('\n');
+        }
+        text.push_str(rest);
+        Normalized { text, shortened }
+    }
+
+    /// The offset in the original of offset `at` in `text`. A match that starts or ends right
+    /// after a CRLF's LF maps to after the whole CRLF; one that starts on it maps to its CR.
+    fn original(&self, at: usize) -> usize {
+        at + self.shortened.partition_point(|&lf| lf < at)
+    }
 }
 
 /// Whether the file's first line ending is CRLF, as lunR decides a file's line ending.
@@ -232,6 +274,41 @@ mod tests {
                 std::fs::read_to_string(&path).unwrap(),
                 "\u{FEFF}1st\r\n2nd\r\nthird\r\n"
             );
+            // The diff leaves the BOM out of both sides.
+            let diff = out.diff.unwrap();
+            assert_eq!(
+                diff.old_text.as_deref(),
+                Some("first\r\nsecond\r\nthird\r\n")
+            );
+            assert_eq!(diff.new_text, "1st\r\n2nd\r\nthird\r\n");
+        });
+    }
+
+    #[test]
+    fn edit_matches_across_mixed_line_endings_and_keeps_the_rest() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let path = scratch.path("mixed.txt");
+            write_file(&path, "a\r\nb\nc\nd\re\r\n");
+            let edits = json!([{"oldText": "b\nc", "newText": "B\nC"}]);
+            let out = call("edit", json!({"path": "mixed.txt", "edits": edits}), &ctx).await;
+            assert!(!out.is_error, "{}", text(&out));
+            // The new text takes the first line ending (CRLF); the bytes around it stay.
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "a\r\nB\r\nC\nd\re\r\n"
+            );
+
+            // A match that ends after a CRLF takes the whole CRLF, and one that starts after a
+            // lone CR leaves it.
+            let edits = json!([
+                {"oldText": "a\n", "newText": "A\n"},
+                {"oldText": "e\n", "newText": "E"},
+            ]);
+            let out = call("edit", json!({"path": "mixed.txt", "edits": edits}), &ctx).await;
+            assert!(!out.is_error, "{}", text(&out));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "A\r\nB\r\nC\nd\rE");
         });
     }
 }
