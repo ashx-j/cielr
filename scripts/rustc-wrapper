@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# rustc wrapper set in .cargo/config.toml. For x86_64-pc-windows-gnu it adds
+# `-C dlltool=<this folder>/zig-dlltool` with an absolute path: a relative one in rustflags
+# breaks, because cargo runs rustc for registry crates from their own folder.
+# Every other call passes through unchanged.
+rustc="$1"
+shift
+if [[ " $* " == *" --target x86_64-pc-windows-gnu "* ]]; then
+  exec "$rustc" "$@" -C "dlltool=$(dirname "$(realpath "$0")")/zig-dlltool"
+fi
+exec "$rustc" "$@"
