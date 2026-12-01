@@ -38,6 +38,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::sse::SseDecoder;
 use super::{Credentials, ErrorClass, ModelError, Usage};
+use crate::identity;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -53,6 +54,9 @@ const USAGE_LIMIT_CODES: [&str; 4] = [
     PLAN_LIMIT_CODE,
 ];
 const PLAN_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
+
+/// The 403 code of an account the plan route does not serve. The engine asks Ash about it.
+const NOT_ELIGIBLE_CODE: &str = "subscription_sharing_user_not_eligible";
 
 /// Error codes the plan route sends when it is briefly unavailable. Retried.
 const UNAVAILABLE_CODES: [&str; 2] = [
@@ -407,8 +411,9 @@ impl BodyWriter {
                 self.write(b",\"name\":").await?;
                 self.write_json(&**name).await?;
                 self.write(b",\"output\":").await?;
-                // A text-only result is a plain string, as lunR sends it.
+                // A text-only or empty result is a plain string, as lunR sends it.
                 match output.as_slice() {
+                    [] => self.write(b"\"\"").await?,
                     [Content::Text(text)] => self.write_json(&**text).await?,
                     parts => self.write_content(parts).await?,
                 }
@@ -544,8 +549,13 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         #[serde(default, borrow)]
         refusal: Option<Cow<'a, str>>,
     }
-    let fields: Fields<'_> = serde_json::from_str(item.get())
-        .map_err(|error| internal(format!("A finished item is malformed: {error}.")))?;
+    let fields: Fields<'_> = serde_json::from_str(item.get()).map_err(|error| {
+        internal(sentence(
+            "A finished item is malformed",
+            [error.to_string()],
+            None,
+        ))
+    })?;
     Ok(match &*fields.kind {
         "message" => ItemView::Message {
             text: fields
@@ -642,8 +652,9 @@ struct Stream {
     items: Vec<Box<RawValue>>,
     /// An output event arrived, so the attempt can no longer be retried.
     output: bool,
-    /// Any event arrived, so the deadline is the one between events.
-    any_event: bool,
+    /// When the last event arrived. Once set, the deadline is the one between events. Comment
+    /// lines, which carry no event, do not move it.
+    last_event: Option<Instant>,
     request_id: Option<String>,
 }
 
@@ -655,8 +666,12 @@ impl Stream {
         on_event: &mut impl FnMut(StreamEvent<'_>),
         login: &str,
     ) -> Result<Option<Finished>, Failure> {
-        let event: WireEvent<'_> = serde_json::from_str(data)
-            .map_err(|error| self.fatal(format!("The provider sent a malformed event: {error}")))?;
+        let event: WireEvent<'_> = serde_json::from_str(data).map_err(|error| {
+            self.fatal(
+                "The provider sent a malformed event",
+                Some(error.to_string()),
+            )
+        })?;
         let delta = event.delta.as_deref().unwrap_or("");
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
@@ -678,7 +693,7 @@ impl Stream {
             "response.output_item.done" => {
                 let item = event
                     .item
-                    .ok_or_else(|| self.fatal("An output item ended without the item".into()))?;
+                    .ok_or_else(|| self.fatal("An output item ended without the item", None))?;
                 self.output = true;
                 self.items.push(item.to_owned());
                 on_event(StreamEvent::ItemDone(
@@ -688,7 +703,10 @@ impl Stream {
             "response.completed" | "response.done" | "response.incomplete" => {
                 let raw = event.response.map_or("{}", RawValue::get);
                 let response: WireResponse<'_> = serde_json::from_str(raw).map_err(|error| {
-                    self.fatal(format!("The provider sent a malformed response: {error}"))
+                    self.fatal(
+                        "The provider sent a malformed response",
+                        Some(error.to_string()),
+                    )
                 })?;
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
@@ -736,12 +754,12 @@ impl Stream {
     }
 
     /// The connection broke off or went silent. Retried only before any output.
-    fn broken(&self, what: String) -> Failure {
+    fn broken(&self, lead: &str, detail: Option<String>) -> Failure {
         Failure {
             error: ModelError::new(
                 ErrorClass::Internal,
                 true,
-                with_request_id(what, self.request_id.as_deref()),
+                sentence(lead, detail, self.request_id.as_deref()),
             ),
             next: if self.output {
                 Next::Stop
@@ -751,9 +769,9 @@ impl Stream {
         }
     }
 
-    fn fatal(&self, what: String) -> Failure {
+    fn fatal(&self, lead: &str, detail: Option<String>) -> Failure {
         Failure {
-            error: internal(with_request_id(what, self.request_id.as_deref())),
+            error: internal(sentence(lead, detail, self.request_id.as_deref())),
             next: Next::Stop,
         }
     }
@@ -781,11 +799,23 @@ fn internal(message: String) -> ModelError {
     ModelError::new(ErrorClass::Internal, false, message)
 }
 
-fn with_request_id(mut message: String, request_id: Option<&str>) -> String {
-    if let Some(id) = request_id {
-        message.push_str(&format!(" (request id {id})"));
+/// A `ModelError` message, one sentence as the contract asks: `lead`, then the details and the
+/// request id in parentheses, then a period. A provider's own words go in as a quoted detail, so
+/// their periods and line breaks do not end the sentence.
+fn sentence(
+    lead: &str,
+    details: impl IntoIterator<Item = String>,
+    request_id: Option<&str>,
+) -> String {
+    let details: Vec<String> = details
+        .into_iter()
+        .chain(request_id.map(|id| format!("request id {id}")))
+        .collect();
+    if details.is_empty() {
+        format!("{lead}.")
+    } else {
+        format!("{lead} ({}).", details.join(", "))
     }
-    message
 }
 
 /// Classifies a failure the provider reported: an HTTP error answer (`status` set) or a
@@ -803,62 +833,55 @@ fn classify(
     let said = field("message")
         .or_else(|| body.get("detail").and_then(Value::as_str))
         .or_else(|| body.as_str())
-        .unwrap_or("no message");
+        .filter(|said| !said.trim().is_empty());
     let named = |list: &[&str]| {
         code.is_some_and(|c| list.contains(&c)) || kind.is_some_and(|k| list.contains(&k))
     };
     let resets_at = find_key(body, "resets_at", 4);
-    let http = status.map_or(String::new(), |s| format!(" (HTTP {s})"));
+    let sign_in = || format!("so run `{login}`");
 
-    let (class, retryable, next, message) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
-        let message = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
-            format!("The ChatGPT plan's usage limit is reached, see {USAGE_URL}.")
+    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
+        let lead = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
+            format!("The ChatGPT plan's usage limit is reached, see {USAGE_URL}")
         } else {
-            format!("The usage limit is reached: {said}")
+            "The usage limit is reached".to_owned()
         };
-        (ErrorClass::UsageLimit, false, Next::Stop, message)
+        (ErrorClass::UsageLimit, Next::Stop, lead)
     } else if code == Some("context_length_exceeded") {
-        let message = format!("The request does not fit the model's context window: {said}");
-        (ErrorClass::ContextOverflow, false, Next::Stop, message)
+        let lead = "The request does not fit the model's context window".to_owned();
+        (ErrorClass::ContextOverflow, Next::Stop, lead)
     } else if status == Some(401) {
-        let message = format!("The provider refused the sign-in{http}: {said}. Run `{login}`.");
-        (ErrorClass::Auth, false, Next::Refresh, message)
-    } else if status == Some(403) || code.is_some_and(|c| c.starts_with("chatpass_v2_")) {
-        let message = format!("The provider refused access{http}: {said}. Run `{login}`.");
-        (ErrorClass::Auth, false, Next::Stop, message)
+        let lead = format!("The provider refused the sign-in, {}", sign_in());
+        (ErrorClass::Auth, Next::Refresh, lead)
+    } else if code.is_some_and(|c| c == NOT_ELIGIBLE_CODE || c.starts_with("chatpass_v2_")) {
+        let lead = format!("The provider refused access, {}", sign_in());
+        (ErrorClass::Auth, Next::Stop, lead)
+    } else if status == Some(403) {
+        // Signing in again does not help here, such as a region the provider does not serve.
+        let lead = "The provider refused access".to_owned();
+        (ErrorClass::Internal, Next::Stop, lead)
     } else if named(&UNAVAILABLE_CODES) {
-        let message = format!("The provider is unavailable{http}: {said}");
-        (
-            ErrorClass::Overloaded,
-            true,
-            Next::Retry(retry_after),
-            message,
-        )
+        let lead = "The provider is unavailable".to_owned();
+        (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else if status == Some(429) {
-        let message = format!("The provider's rate limit was hit{http}: {said}");
-        (
-            ErrorClass::RateLimit,
-            true,
-            Next::Retry(retry_after),
-            message,
-        )
+        let lead = "The provider's rate limit was hit".to_owned();
+        (ErrorClass::RateLimit, Next::Retry(retry_after), lead)
     } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) {
-        let message = format!("The provider failed{http}: {said}");
-        (
-            ErrorClass::Overloaded,
-            true,
-            Next::Retry(retry_after),
-            message,
-        )
+        let lead = "The provider failed".to_owned();
+        (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else {
-        let message = format!("The provider refused the request{http}: {said}");
-        (ErrorClass::Internal, false, Next::Stop, message)
+        let lead = "The provider refused the request".to_owned();
+        (ErrorClass::Internal, Next::Stop, lead)
     };
+    let details = status
+        .map(|status| format!("HTTP {status}"))
+        .into_iter()
+        .chain(said.map(|said| format!("{said:?}")));
     Failure {
         error: ModelError {
             class,
-            message: with_request_id(message, request_id),
-            retryable,
+            message: sentence(&lead, details, request_id),
+            retryable: matches!(next, Next::Retry(_)),
             reset_at: resets_at.and_then(reset_time),
             code: code.map(str::to_owned),
         },
@@ -866,10 +889,11 @@ fn classify(
     }
 }
 
-/// The value of `key` anywhere in `value`, at most `depth` objects down.
+/// The value of `key` anywhere in `value`, at most `depth` objects down. A `null` counts as
+/// missing.
 fn find_key<'a>(value: &'a Value, key: &str, depth: u8) -> Option<&'a Value> {
     match value {
-        Value::Object(map) => map.get(key).or_else(|| {
+        Value::Object(map) => map.get(key).filter(|v| !v.is_null()).or_else(|| {
             (depth > 0)
                 .then(|| map.values().find_map(|v| find_key(v, key, depth - 1)))
                 .flatten()
@@ -934,9 +958,13 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// The process's one HTTP client, for every model request and the model list. It is made at
 /// the first request and kept. It has no idle timer (`pool_idle_timeout(None)`), so an idle
-/// process never wakes, and the next request reuses the open connection. HTTP/1.1 only.
+/// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
+/// request carries `User-Agent: cielr/<version>`.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().pool_idle_timeout(None).build()
+    reqwest::Client::builder()
+        .pool_idle_timeout(None)
+        .user_agent(format!("{}/{}", identity::NAME, identity::VERSION))
+        .build()
 }
 
 /// Deadlines and retry pacing of a `Client`. Each deadline belongs to one attempt; the client
@@ -945,9 +973,10 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
 pub struct Timing {
     /// From the start of an attempt until the connection asks for the body.
     pub connect: Duration,
-    /// From the start of an attempt until its first event.
+    /// From the start of an attempt until its first event. It covers the answer's head, and
+    /// reading the body of an error answer.
     pub first_event: Duration,
-    /// Between 2 reads of the stream after the first event.
+    /// From one event until the next. Comment lines (keep-alives) do not count as events.
     pub between_events: Duration,
     /// The first retry waits this long, each later one twice the one before, plus up to this
     /// long at random.
@@ -1116,16 +1145,20 @@ impl<C: Credentials> Client<C> {
         let mut response = match answer {
             Ok(response) => response,
             Err(NoAnswer::Body(path, error)) => {
-                let message = format!("Could not read {}: {error}", path.display());
-                return Err(stream.fatal(message));
+                let lead = format!("Could not read {}", path.display());
+                return Err(stream.fatal(&lead, Some(error.to_string())));
+            }
+            // A bad URL or header: a retry would fail the same way.
+            Err(NoAnswer::Http(error)) if error.is_builder() => {
+                let lead = "The request to the provider could not be built";
+                return Err(stream.fatal(lead, Some(error.to_string())));
             }
             Err(NoAnswer::Http(error)) => {
-                return Err(
-                    stream.broken(format!("The connection to the provider failed: {error}"))
-                );
+                let lead = "The connection to the provider failed";
+                return Err(stream.broken(lead, Some(error.to_string())));
             }
             Err(NoAnswer::Deadline(what)) => {
-                return Err(stream.broken(format!("The provider did not {what} in time")));
+                return Err(stream.broken(&format!("The provider did not {what} in time"), None));
             }
         };
         stream.request_id = response
@@ -1138,17 +1171,16 @@ impl<C: Credentials> Client<C> {
         if !status.is_success() {
             let asked = retry_after(response.headers());
             let mut body = Vec::new();
-            while body.len() < ERROR_BODY_MAX {
-                match timeout_at(
-                    Instant::now() + self.timing.between_events,
-                    response.chunk(),
-                )
-                .await
-                {
-                    Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
-                    _ => break,
+            let read = async {
+                while body.len() < ERROR_BODY_MAX {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                        _ => break,
+                    }
                 }
-            }
+            };
+            // A body that stops coming is classified with what arrived.
+            let _ = timeout_at(first_event, read).await;
             let json = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
             let login = self.credentials.login_command();
@@ -1163,33 +1195,38 @@ impl<C: Credentials> Client<C> {
 
         let mut decoder = SseDecoder::default();
         loop {
-            let deadline = if stream.any_event {
-                Instant::now() + self.timing.between_events
-            } else {
-                first_event
-            };
+            let deadline = stream
+                .last_event
+                .map_or(first_event, |at| at + self.timing.between_events);
             let chunk = match timeout_at(deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
-                    return Err(
-                        stream.broken("The stream ended before the response finished".into())
-                    );
+                    let lead = "The stream ended before the response finished";
+                    return Err(stream.broken(lead, None));
                 }
                 Ok(Err(error)) => {
-                    return Err(stream.broken(format!("The stream broke off: {error}")));
+                    return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
-                Err(_) => return Err(stream.broken("The provider went silent".into())),
+                Err(_) if stream.last_event.is_some() => {
+                    return Err(stream.broken("The provider went silent mid-stream", None));
+                }
+                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
             };
             if decoder.push(&chunk).is_err() {
-                return Err(stream.fatal("The provider sent an event past the size limit".into()));
+                let lead = "The provider sent an event past the size limit";
+                return Err(stream.fatal(lead, None));
             }
+            let mut got_event = false;
             while let Some(data) = decoder.next_event() {
-                stream.any_event = true;
+                got_event = true;
                 let login = self.credentials.login_command();
                 if let Some(finished) = stream.handle(&data, on_event, login)? {
                     drain(response, self.timing.between_events);
                     return Ok(finished);
                 }
+            }
+            if got_event {
+                stream.last_event = Some(Instant::now());
             }
         }
     }
@@ -1358,7 +1395,10 @@ mod tests {
             );
 
             let seen = server.seen();
-            assert_eq!(seen[0].authorization.as_deref(), Some("Bearer old"));
+            assert_eq!(seen[0].path, "/v1/responses");
+            assert_eq!(seen[0].header("authorization"), Some("Bearer old"));
+            let agent = format!("cielr/{}", identity::VERSION);
+            assert_eq!(seen[0].header("user-agent"), Some(agent.as_str()));
             let body: Value = serde_json::from_slice(&seen[0].body).expect("the body is JSON");
             assert_eq!(body["store"], false);
             assert_eq!(body["stream"], true);
@@ -1402,10 +1442,11 @@ mod tests {
     #[test]
     fn a_plain_429_is_retried() {
         run(LIMIT, async {
+            // A `resets_at` of null is no reset time, so this is not a usage limit.
             let limited = Reply::status(
                 429,
                 &[("retry-after-ms", "10")],
-                r#"{"error":{"type":"rate_limit_exceeded","message":"slow down"}}"#,
+                r#"{"error":{"type":"rate_limit_exceeded","message":"slow down","resets_at":null}}"#,
             );
             let server = FakeServer::start(vec![limited, hello()]).await;
             let client = client(server.url(), fast());
@@ -1494,27 +1535,262 @@ mod tests {
         });
     }
 
+    /// Sends "hi" to a server that answers with `reply`, with no retries, and returns the error
+    /// and how long it took. `first_event` and `between_events` are set apart, so the time shows
+    /// which deadline fired.
+    async fn time_failure(
+        reply: Reply,
+        first_event: u64,
+        between_events: u64,
+    ) -> (ModelError, Duration) {
+        let server = FakeServer::start(vec![reply]).await;
+        let timing = Timing {
+            first_event: Duration::from_millis(first_event),
+            between_events: Duration::from_millis(between_events),
+            max_retries: 0,
+            ..fast()
+        };
+        let client = client(server.url(), timing);
+        let started = Instant::now();
+        let (result, _) = send_text(&client, &[user("hi")]).await;
+        (result.expect_err("the request fails"), started.elapsed())
+    }
+
+    fn within(elapsed: Duration, from_ms: u64, to_ms: u64) -> bool {
+        (Duration::from_millis(from_ms)..Duration::from_millis(to_ms)).contains(&elapsed)
+    }
+
     #[test]
-    fn a_silent_stream_fails_after_the_deadline() {
+    fn no_answer_head_fails_at_the_first_event_deadline() {
+        run(LIMIT, async {
+            let (error, elapsed) = time_failure(Reply::Hang, 500, 100).await;
+            assert!(
+                error.message.contains("did not answer"),
+                "{}",
+                error.message
+            );
+            assert!(within(elapsed, 500, 1500), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn no_first_event_fails_at_the_first_event_deadline() {
+        run(LIMIT, async {
+            // Keep-alive comments are no event, so they do not stop the deadline.
+            let ping = || Part::Bytes(b": ping\n\n".to_vec());
+            let quiet = Reply::Sse(vec![
+                ping(),
+                Part::Delay(Duration::from_millis(150)),
+                ping(),
+                Part::Hang,
+            ]);
+            let (error, elapsed) = time_failure(quiet, 500, 100).await;
+            assert!(error.message.contains("no event"), "{}", error.message);
+            assert!(within(elapsed, 500, 1500), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn a_silent_stream_fails_at_the_between_events_deadline() {
         run(LIMIT, async {
             let silent = Reply::Sse(vec![
                 Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED, &delta("Hel")])),
                 Part::Hang,
             ]);
-            let server = FakeServer::start(vec![silent, hello()]).await;
+            let (error, elapsed) = time_failure(silent, 3000, 200).await;
+            assert_eq!(error.class, ErrorClass::Internal);
+            assert!(error.message.contains("mid-stream"), "{}", error.message);
+            assert!(within(elapsed, 200, 1200), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn keep_alives_do_not_reset_the_between_events_deadline() {
+        run(LIMIT, async {
+            let mut parts = vec![Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED]))];
+            for _ in 0..15 {
+                parts.push(Part::Delay(Duration::from_millis(100)));
+                parts.push(Part::Bytes(b": ping\n\n".to_vec()));
+            }
+            parts.push(Part::Hang);
+            let (error, elapsed) = time_failure(Reply::Sse(parts), 5000, 400).await;
+            assert!(error.message.contains("mid-stream"), "{}", error.message);
+            // Were the pings events, the stream would last 1.5 s plus 0.4 s.
+            assert!(within(elapsed, 400, 1200), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn no_retry_once_output_began() {
+        let unavailable = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_unavailable","message":"busy"}}}"#;
+        let arguments =
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}"#;
+        let reasoning_done = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
+        let cut_after =
+            |event| Reply::Sse(vec![Part::Bytes(sse_body(&[CREATED, event])), Part::Cut]);
+        let cases = [
+            // The control: before any output the same failure is retried.
+            (
+                "a failure before output",
+                Reply::sse(&[CREATED, unavailable]),
+                2,
+            ),
+            (
+                "a failure after a text delta",
+                Reply::sse(&[CREATED, &delta("Hel"), unavailable]),
+                1,
+            ),
+            (
+                "a cut after function call arguments",
+                cut_after(arguments),
+                1,
+            ),
+            ("a cut after a finished item", cut_after(reasoning_done), 1),
+        ];
+        for (case, reply, requests) in cases {
+            run(LIMIT, async {
+                let server = FakeServer::start(vec![reply, hello()]).await;
+                let client = client(server.url(), fast());
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert_eq!(result.is_ok(), requests == 2, "{case}");
+                assert_eq!(server.seen().len(), requests, "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn retries_stop_at_the_cap() {
+        run(LIMIT, async {
+            let failed = || Reply::status(503, &[], r#"{"detail":"busy"}"#);
+            let server = FakeServer::start(vec![failed(), failed(), failed(), hello()]).await;
             let timing = Timing {
-                between_events: Duration::from_millis(200),
+                max_retries: 2,
+                ..fast()
+            };
+            let client = client(server.url(), timing);
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            let error = result.expect_err("the third 503 fails");
+            assert_eq!(error.class, ErrorClass::Overloaded);
+            assert!(error.retryable);
+            assert_eq!(server.seen().len(), 3, "1 request and 2 retries");
+        });
+    }
+
+    #[test]
+    fn retry_after_headers_set_the_wait() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                Reply::status(
+                    429,
+                    &[("retry-after-ms", "300")],
+                    r#"{"detail":"slow down"}"#,
+                ),
+                Reply::status(503, &[("retry-after", "1")], r#"{"detail":"busy"}"#),
+                hello(),
+            ])
+            .await;
+            // The backoff alone would wait at least 2 s, then 4 s.
+            let timing = Timing {
+                backoff: Duration::from_secs(2),
                 ..fast()
             };
             let client = client(server.url(), timing);
             let started = Instant::now();
-            let (result, text) = send_text(&client, &[user("hi")]).await;
-            let error = result.expect_err("a silent stream fails");
-            assert_eq!(error.class, ErrorClass::Internal);
-            assert_eq!(text, "Hel");
-            assert!(started.elapsed() >= Duration::from_millis(200));
-            assert_eq!(server.seen().len(), 1, "output began, so no retry");
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            result.expect("the second retry finished");
+            let elapsed = started.elapsed();
+            assert!(within(elapsed, 1300, 2000), "{elapsed:?}");
         });
+    }
+
+    #[test]
+    fn a_bad_url_fails_without_retries() {
+        run(LIMIT, async {
+            let timing = Timing {
+                backoff: Duration::from_secs(1),
+                ..fast()
+            };
+            let client = client("not a url".into(), timing);
+            let started = Instant::now();
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            let error = result.expect_err("a bad URL fails");
+            assert_eq!(error.class, ErrorClass::Internal);
+            assert!(!error.retryable);
+            assert!(started.elapsed() < Duration::from_millis(500));
+        });
+    }
+
+    #[test]
+    fn a_body_cut_short_is_never_sent_whole() {
+        run(LIMIT, async {
+            let (tx, rx) = mpsc::channel(2);
+            let mut body = pin!(ChannelBody {
+                rx,
+                polled: Arc::default(),
+            });
+            let piece = Piece::Data(Bytes::from_static(b"{\"model\""));
+            tx.send(piece).await.expect("the body is open");
+            // The writer stops without `Piece::End`, as when an image cannot be read.
+            drop(tx);
+            let first = poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
+            assert!(matches!(first, Some(Ok(_))), "the piece goes out");
+            let second = poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
+            assert!(
+                matches!(second, Some(Err(_))),
+                "the body fails, so the connection never ends it as whole"
+            );
+        });
+    }
+
+    #[test]
+    fn an_unreadable_image_fails_without_a_retry() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![hello()]).await;
+            let client = client(server.url(), fast());
+            let missing =
+                std::env::temp_dir().join(format!("cielr-missing-{}.png", std::process::id()));
+            let items = [InputItem::Message {
+                role: Role::User,
+                content: vec![Content::Image {
+                    path: missing,
+                    mime: "image/png",
+                }],
+            }];
+            let (result, _) = send_text(&client, &items).await;
+            let error = result.expect_err("an image that cannot be read fails");
+            assert_eq!(error.class, ErrorClass::Internal);
+            assert!(!error.retryable);
+            assert!(
+                server.seen().is_empty(),
+                "no whole request reached the server"
+            );
+        });
+    }
+
+    #[test]
+    fn only_sign_in_codes_name_the_login_command() {
+        let login = "cielr login chatgpt";
+        for (code, class, names_login) in [
+            ("chatpass_v2_scope_not_authorized", ErrorClass::Auth, true),
+            (NOT_ELIGIBLE_CODE, ErrorClass::Auth, true),
+            (
+                "unsupported_country_region_territory",
+                ErrorClass::Internal,
+                false,
+            ),
+        ] {
+            let body = serde_json::json!({"error": {"code": code, "message": "No. Not here."}});
+            let failure = classify(Some(403), &body, None, Some("req_1"), login);
+            let error = failure.error;
+            assert_eq!(error.class, class, "{code}");
+            assert_eq!(error.message.contains(login), names_login, "{code}");
+            assert_eq!(error.code.as_deref(), Some(code));
+            assert!(matches!(failure.next, Next::Stop), "{code}");
+            // One sentence: the provider's periods stay inside its quoted words.
+            let ours = error.message.replace(r#""No. Not here.""#, "");
+            assert_eq!(ours.matches('.').count(), 1, "{}", error.message);
+            assert!(ours.ends_with('.'), "{}", error.message);
+        }
     }
 
     #[test]
@@ -1527,8 +1803,8 @@ mod tests {
             result.expect("the retry finished");
             assert_eq!(client.credentials.refreshes(), 1);
             let seen = server.seen();
-            assert_eq!(seen[0].authorization.as_deref(), Some("Bearer old"));
-            assert_eq!(seen[1].authorization.as_deref(), Some("Bearer token-1"));
+            assert_eq!(seen[0].header("authorization"), Some("Bearer old"));
+            assert_eq!(seen[1].header("authorization"), Some("Bearer token-1"));
         });
     }
 
@@ -1561,18 +1837,15 @@ mod tests {
             a.expect("the first request finished");
             b.expect("the second request finished");
             assert_eq!(client.credentials.refreshes(), 1);
-            let tokens: Vec<_> = server
-                .seen()
-                .into_iter()
-                .map(|seen| seen.authorization)
+            let seen = server.seen();
+            let tokens: Vec<_> = seen
+                .iter()
+                .map(|seen| seen.header("authorization"))
                 .collect();
-            assert_eq!(
-                tokens[..2],
-                [Some("Bearer old".into()), Some("Bearer old".into())]
-            );
+            assert_eq!(tokens[..2], [Some("Bearer old"), Some("Bearer old")]);
             assert_eq!(
                 tokens[2..],
-                [Some("Bearer token-1".into()), Some("Bearer token-1".into())]
+                [Some("Bearer token-1"), Some("Bearer token-1")]
             );
         });
     }
@@ -1635,6 +1908,66 @@ mod tests {
             );
             let body: Value = serde_json::from_slice(&after).expect("the body is JSON");
             assert_eq!(body["reasoning"]["effort"], "medium");
+        });
+    }
+
+    #[test]
+    fn a_request_body_matches_its_golden_bytes() {
+        run(LIMIT, async {
+            let tools = [Function {
+                name: "read",
+                description: "Read a file.",
+                parameters: params(),
+            }];
+            let prefix = encode_prefix(&Prefix {
+                model: "gpt-5.5",
+                effort: Some("medium"),
+                prompt_cache_key: Some("ses_1"),
+                system_prompt: "You are cielR.",
+                tools: &[Namespace {
+                    name: "cielr",
+                    description: "cielR's tools.",
+                    tools: &tools,
+                }],
+            });
+            let found = [Namespace {
+                name: "ciel",
+                description: "Ciel's tools.",
+                tools: &tools,
+            }];
+            let items = [
+                user("hi"),
+                InputItem::Raw(additional_tools(&found)),
+                InputItem::ToolOutput {
+                    call_id: "call_1".into(),
+                    namespace: Some("ciel".into()),
+                    name: "read".into(),
+                    output: Vec::new(),
+                },
+            ];
+            let body = collect_body(&Request {
+                prefix: &prefix,
+                items: &items,
+            })
+            .await;
+            let expected = concat!(
+                r#"{"model":"gpt-5.5","store":false,"stream":true,"text":{"verbosity":"low"},"#,
+                r#""include":["reasoning.encrypted_content"],"tool_choice":"auto","#,
+                r#""parallel_tool_calls":true,"reasoning":{"effort":"medium","summary":"auto"},"#,
+                r#""prompt_cache_key":"ses_1","tools":[{"type":"namespace","name":"cielr","#,
+                r#""description":"cielR's tools.","tools":[{"type":"function","name":"read","#,
+                r#""description":"Read a file.","parameters":{"type":"object","properties":"#,
+                r#"{"path":{"type":"string"}}},"strict":false}]}],"input":["#,
+                r#"{"role":"developer","content":"You are cielR."},"#,
+                r#"{"role":"user","content":[{"type":"input_text","text":"hi"}]},"#,
+                r#"{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","#,
+                r#""name":"ciel","description":"Ciel's tools.","tools":[{"type":"function","#,
+                r#""name":"read","description":"Read a file.","parameters":{"type":"object","#,
+                r#""properties":{"path":{"type":"string"}}},"strict":false}]}]},"#,
+                r#"{"type":"function_call_output","call_id":"call_1","namespace":"ciel","#,
+                r#""name":"read","output":""}]}"#,
+            );
+            assert_eq!(String::from_utf8(body).expect("UTF-8"), expected);
         });
     }
 

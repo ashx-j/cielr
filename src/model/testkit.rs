@@ -8,7 +8,7 @@
 //!     let server = FakeServer::start(vec![Reply::sse(&[r#"{"type":"response.created"}"#, ...])]).await;
 //!     let client = responses::Client::new(http_client()?, server.url(), FakeCredentials::new("old"), timing);
 //!     // send requests, then check what the server read:
-//!     assert_eq!(server.seen()[0].authorization.as_deref(), Some("Bearer old"));
+//!     assert_eq!(server.seen()[0].header("authorization"), Some("Bearer old"));
 //! });
 //! ```
 //!
@@ -42,12 +42,16 @@ pub enum Reply {
     },
     /// Close the connection without answering, as a server that dropped an idle connection.
     Close,
+    /// Never answer, not even the head.
+    Hang,
 }
 
 /// A part of a `Reply::Sse` body.
 pub enum Part {
     /// Bytes sent as one chunk. The last part goes out in the same write as the body's end.
     Bytes(Vec<u8>),
+    /// Wait this long before the next part.
+    Delay(Duration),
     /// Never send anything more.
     Hang,
     /// Close the connection in the middle of the body.
@@ -85,8 +89,20 @@ pub fn sse_body(events: &[&str]) -> Vec<u8> {
 pub struct Seen {
     /// Which connection it came on, counted from 0 in the order they were accepted.
     pub connection: usize,
-    pub authorization: Option<String>,
+    pub path: String,
+    /// In the order sent, names in lowercase.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl Seen {
+    /// The first value of the header `name`, given in lowercase.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(seen, _)| seen == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 #[derive(Default)]
@@ -143,12 +159,13 @@ impl FakeServer {
 async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
-    while let Some((authorization, body)) = read_request(&mut read).await {
+    while let Some((path, headers, body)) = read_request(&mut read).await {
         let reply = {
             let mut shared = shared.lock().expect("no test panicked");
             shared.seen.push(Seen {
                 connection,
-                authorization,
+                path,
+                headers,
                 body,
             });
             shared.replies.pop_front()
@@ -157,6 +174,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
             reply.unwrap_or_else(|| Reply::status(599, &[], r#"{"detail":"the script ran out"}"#));
         match reply {
             Reply::Close => return,
+            Reply::Hang => std::future::pending::<()>().await,
             Reply::Status {
                 code,
                 headers,
@@ -184,6 +202,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                     return;
                 }
                 let count = parts.len();
+                let mut ended = false;
                 for (index, part) in parts.into_iter().enumerate() {
                     match part {
                         Part::Bytes(bytes) => {
@@ -192,27 +211,36 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                             chunk.extend_from_slice(b"\r\n");
                             if index + 1 == count {
                                 chunk.extend_from_slice(b"0\r\n\r\n");
+                                ended = true;
                             }
                             if write.write_all(&chunk).await.is_err() {
                                 return;
                             }
                         }
+                        Part::Delay(wait) => tokio::time::sleep(wait).await,
                         Part::Hang => std::future::pending::<()>().await,
                         Part::Cut => return,
                     }
+                }
+                if !ended && write.write_all(b"0\r\n\r\n").await.is_err() {
+                    return;
                 }
             }
         }
     }
 }
 
-/// Reads one request: its `authorization` header and its body, sent with a length or chunked.
+/// Reads one request: its path, its headers and its body, sent with a length or chunked.
 /// `None` when the connection closed.
 async fn read_request(
     read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Option<(Option<String>, Vec<u8>)> {
+) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
     let mut line = String::new();
-    let (mut authorization, mut length, mut chunked) = (None, 0, false);
+    if read.read_line(&mut line).await.ok()? == 0 {
+        return None;
+    }
+    let path = line.split(' ').nth(1)?.to_owned();
+    let (mut headers, mut length, mut chunked) = (Vec::new(), 0, false);
     loop {
         line.clear();
         if read.read_line(&mut line).await.ok()? == 0 {
@@ -223,13 +251,13 @@ async fn read_request(
             break;
         }
         if let Some((name, value)) = header.split_once(':') {
-            let value = value.trim();
-            match name.to_ascii_lowercase().as_str() {
-                "authorization" => authorization = Some(value.to_owned()),
+            let (name, value) = (name.to_ascii_lowercase(), value.trim());
+            match name.as_str() {
                 "content-length" => length = value.parse().ok()?,
                 "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
                 _ => {}
             }
+            headers.push((name, value.to_owned()));
         }
     }
     let mut body = Vec::new();
@@ -251,7 +279,7 @@ async fn read_request(
         body.resize(length, 0);
         read.read_exact(&mut body).await.ok()?;
     }
-    Some((authorization, body))
+    Some((path, headers, body))
 }
 
 /// Credentials that hand out a token and count refreshes. A refresh takes 50 ms, so requests

@@ -10,7 +10,8 @@ use crate::limits::SSE_EVENT_MAX_BYTES;
 /// It handles LF, CRLF and CR line ends (also split across chunks), a UTF-8 character split
 /// across chunks, several `data:` lines per event (joined with `\n`) and comment lines. The
 /// model APIs put each event's type inside its JSON, so `event:`, `id:` and `retry:` lines are
-/// skipped. An event still open when the body ends is dropped, as the SSE spec says.
+/// skipped. An event still open when the body ends is dropped, as the SSE spec says. An event
+/// whose data is empty is skipped too: the model APIs send JSON, so it carries nothing.
 #[derive(Default)]
 pub struct SseDecoder {
     /// Bytes received and not yet dropped. Lines before `start` are read, except the one
@@ -69,7 +70,7 @@ impl SseDecoder {
     }
 
     /// The data of the next complete event, or `None` until more bytes arrive. Events with no
-    /// `data` line are skipped.
+    /// `data` line, or a single empty one, are skipped.
     pub fn next_event(&mut self) -> Option<Cow<'_, str>> {
         if self.dispatched {
             self.dispatched = false;
@@ -95,8 +96,13 @@ impl SseDecoder {
             self.start = line_end + 1;
 
             if line_start == line_end {
-                if matches!(self.data, Data::None) {
-                    continue;
+                match self.data {
+                    Data::None => continue,
+                    Data::Line(from, to) if from == to => {
+                        self.data = Data::None;
+                        continue;
+                    }
+                    _ => {}
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
@@ -167,6 +173,17 @@ mod tests {
             events,
             ["{\"delta\":\"caf\u{e9}\"}", "first\nsecond", "last"]
         );
+    }
+
+    #[test]
+    fn an_event_with_empty_data_is_skipped() {
+        let mut decoder = SseDecoder::default();
+        decoder
+            .push(b"data:\n\ndata: \n\ndata: {}\n\n")
+            .expect("the body fits");
+        let mut events = Vec::new();
+        drain(&mut decoder, &mut events);
+        assert_eq!(events, ["{}"]);
     }
 
     #[test]
