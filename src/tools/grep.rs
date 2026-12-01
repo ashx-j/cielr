@@ -1,0 +1,265 @@
+//! `grep`: lines matching a regex, with optional context, over files `.gitignore` does not skip.
+//!
+//! Files are read line by line and a file with a NUL byte counts as binary and is skipped, as
+//! ripgrep does. Each match prints its own block of context lines, as lunR does.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use ignore::overrides::OverrideBuilder;
+use regex::bytes::{Regex, RegexBuilder};
+use serde::Deserialize;
+
+use super::truncate::{self, format_size};
+use super::{
+    CancelSignal, ToolContext, ToolOutput, blocking, count, relative, resolve, text_output, walk,
+    with_notices,
+};
+use crate::limits::{GREP_DEFAULT_MATCHES, GREP_MAX_LINE_CHARS, TOOL_RESULT_MAX_BYTES};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Args {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+    ignore_case: Option<bool>,
+    literal: Option<bool>,
+    context: Option<f64>,
+    limit: Option<f64>,
+}
+
+pub async fn run(
+    args: Args,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+    let cancel = cancel.clone();
+    blocking(move || grep(&root, &args, &cancel)).await
+}
+
+fn grep(root: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let is_dir = std::fs::metadata(root)
+        .map_err(|_| format!("Path not found: {}", root.display()))?
+        .is_dir();
+    let pattern = match args.literal {
+        Some(true) => regex::escape(&args.pattern),
+        _ => args.pattern.clone(),
+    };
+    let regex = RegexBuilder::new(&pattern)
+        .case_insensitive(args.ignore_case.unwrap_or(false))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let search = Search {
+        regex,
+        context: count(args.context).unwrap_or(0),
+        limit: count(args.limit).unwrap_or(GREP_DEFAULT_MATCHES).max(1),
+    };
+
+    let mut walker = walk(root);
+    walker.filter_entry(|entry| entry.file_name() != ".git");
+    if let Some(glob) = &args.glob {
+        let base = if is_dir {
+            root
+        } else {
+            root.parent().unwrap_or(root)
+        };
+        let mut filter = OverrideBuilder::new(base);
+        filter.add(glob).map_err(|e| e.to_string())?;
+        walker.overrides(filter.build().map_err(|e| e.to_string())?);
+    }
+
+    let mut found = Found::default();
+    for entry in walker.build() {
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let shown = if is_dir {
+            relative(root, entry.path())
+        } else {
+            entry.file_name().to_string_lossy().into_owned()
+        };
+        search.file(entry.path(), &shown, &mut found);
+        if found.matches >= search.limit {
+            break;
+        }
+    }
+    if found.matches == 0 {
+        return Ok(text_output("No matches found".into()));
+    }
+
+    let all = found.lines.join("\n");
+    let cut = truncate::head(&all, usize::MAX, TOOL_RESULT_MAX_BYTES);
+    let mut notices = Vec::new();
+    if found.matches >= search.limit {
+        let limit = search.limit;
+        notices.push(format!(
+            "{limit} matches limit reached. Use limit={} for more, or refine pattern",
+            limit * 2
+        ));
+    }
+    if cut.truncated {
+        notices.push(format!(
+            "{} limit reached",
+            format_size(TOOL_RESULT_MAX_BYTES)
+        ));
+    }
+    if found.long_lines {
+        notices.push(format!(
+            "Some lines truncated to {GREP_MAX_LINE_CHARS} chars. Use read tool to see full lines"
+        ));
+    }
+    Ok(text_output(with_notices(cut.text.to_owned(), &notices)))
+}
+
+struct Search {
+    regex: Regex,
+    context: usize,
+    limit: usize,
+}
+
+/// What a search found so far, over all files.
+#[derive(Default)]
+struct Found {
+    lines: Vec<String>,
+    matches: usize,
+    long_lines: bool,
+}
+
+impl Search {
+    /// Adds the matches of one file to `found`, up to the limit. A file that cannot be read or
+    /// holds a NUL byte adds nothing.
+    fn file(&self, path: &Path, shown: &str, found: &mut Found) {
+        let Ok(file) = File::open(path) else { return };
+        let mut reader = BufReader::new(file);
+        let mut before: VecDeque<(usize, String)> = VecDeque::with_capacity(self.context);
+        // Blocks still waiting for lines after their match, oldest first.
+        let mut waiting: VecDeque<(Vec<String>, usize)> = VecDeque::new();
+        let (mut lines, mut matches, mut long_lines) = (Vec::new(), 0, false);
+        let mut line = Vec::new();
+        let mut number = 0;
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if line.contains(&0) {
+                return;
+            }
+            number += 1;
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            let is_match = found.matches + matches < self.limit && self.regex.is_match(&line);
+            if !is_match && self.context == 0 {
+                continue;
+            }
+            let text = display(&line, &mut long_lines);
+            for (block, left) in waiting.iter_mut().filter(|(_, left)| *left > 0) {
+                block.push(format!("{shown}-{number}- {text}"));
+                *left -= 1;
+            }
+            while let Some((block, _)) = waiting.pop_front_if(|(_, left)| *left == 0) {
+                lines.extend(block);
+            }
+            if is_match {
+                matches += 1;
+                let mut block: Vec<String> = before
+                    .iter()
+                    .map(|(n, text)| format!("{shown}-{n}- {text}"))
+                    .collect();
+                block.push(format!("{shown}:{number}: {text}"));
+                if self.context == 0 {
+                    lines.extend(block);
+                } else {
+                    waiting.push_back((block, self.context));
+                }
+            }
+            if self.context > 0 {
+                if before.len() == self.context {
+                    before.pop_front();
+                }
+                before.push_back((number, text));
+            }
+            if found.matches + matches >= self.limit && waiting.is_empty() {
+                break;
+            }
+        }
+        lines.extend(waiting.into_iter().flat_map(|(block, _)| block));
+        found.lines.extend(lines);
+        found.matches += matches;
+        found.long_lines |= long_lines;
+    }
+}
+
+/// A line as grep prints it: non-UTF-8 bytes replaced, cut after `GREP_MAX_LINE_CHARS`.
+fn display(line: &[u8], long_lines: &mut bool) -> String {
+    let text = String::from_utf8_lossy(line);
+    match text.char_indices().nth(GREP_MAX_LINE_CHARS) {
+        Some((cut, _)) => {
+            *long_lines = true;
+            format!("{}... [truncated]", &text[..cut])
+        }
+        None => text.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+
+    #[test]
+    fn grep_find_and_ls_skip_what_gitignore_skips() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            std::fs::create_dir(scratch.path(".git")).unwrap();
+            std::fs::create_dir(scratch.path("src")).unwrap();
+            std::fs::create_dir(scratch.path("output.out")).unwrap();
+            write_file(
+                &scratch.path(".gitignore"),
+                "*.log\nsession.out/\noutput.out/\n",
+            );
+            write_file(&scratch.path("src/main.rs"), "fn main() { needle(); }\n");
+            write_file(&scratch.path("debug.log"), "needle\n");
+            write_file(&scratch.path("output.out/x.rs"), "needle\n");
+            write_file(&scratch.path(".git/config"), "needle\n");
+
+            let out = call("grep", json!({"pattern": "needle"}), &ctx).await;
+            assert_eq!(text(&out), "src/main.rs:1: fn main() { needle(); }");
+
+            let out = call("find", json!({"pattern": "*.rs"}), &ctx).await;
+            assert_eq!(text(&out), "src/main.rs");
+
+            let out = call("ls", json!({}), &ctx).await;
+            assert_eq!(text(&out), ".git/\n.gitignore\nsrc/");
+        });
+    }
+
+    #[test]
+    fn grep_shows_context_and_stops_at_the_limit() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            write_file(&scratch.path("a.txt"), "a\nhit 1\nb\nc\nhit 2\nd\nhit 3\n");
+            let args = json!({"pattern": "HIT", "ignoreCase": true, "context": 1, "limit": 2});
+            let out = call("grep", args, &scratch.context()).await;
+            assert_eq!(
+                text(&out),
+                "a.txt-1- a\na.txt:2: hit 1\na.txt-3- b\na.txt-4- c\na.txt:5: hit 2\na.txt-6- d\n\n\
+                 [2 matches limit reached. Use limit=4 for more, or refine pattern]"
+            );
+        });
+    }
+}

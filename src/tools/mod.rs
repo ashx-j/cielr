@@ -1,1 +1,325 @@
 //! The tool registry and cielR's own tools. The registry marks each tool read-only or not and lists tools in one fixed order.
+//!
+//! The engine uses this module in 4 steps:
+//!
+//! 1. [`TOOLS`] lists the tools in their fixed order, each with the name, description and JSON
+//!    schema the model sees. [`find`] looks a call's tool up by name.
+//! 2. [`Scheduler::run_in_order`] runs one model answer's calls: consecutive read-only calls at
+//!    once, every other call alone, results in the model's order.
+//! 3. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
+//!    [`CancelSignal::cancel`], which kills a running command's process group.
+//! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
+//!    plus the ACP `diff` and `rawOutput` for the tool card.
+//!
+//! Behavior is lunR's `packages/coding-agent/src/core/tools/` at `4b03013b`, with the changes in
+//! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
+#![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
+
+mod bash;
+mod edit;
+mod find;
+mod grep;
+mod ls;
+mod read;
+mod registry;
+mod truncate;
+mod write;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use tokio::sync::watch;
+
+#[expect(
+    unused_imports,
+    reason = "the engine uses the registry from phase 1 item 4"
+)]
+pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
+
+/// One content block of a tool result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    Text(String),
+    /// An image, base64 encoded. At most `limits::IMAGE_MAX_BYTES` before encoding.
+    Image {
+        mime_type: &'static str,
+        data: String,
+    },
+}
+
+/// The result of one tool call.
+#[derive(Debug, Default)]
+pub struct ToolOutput {
+    /// What the model gets back.
+    pub content: Vec<Content>,
+    /// Whether the call failed. The model sees a failed tool result, ACP status `failed`.
+    pub is_error: bool,
+    /// `write` and `edit`: the file's full old and new text, for the ACP `diff` content.
+    pub diff: Option<FileDiff>,
+    /// `bash`: the ACP `rawOutput`, `{"exitCode": <n or null>}` plus `"outputPath"` when cut.
+    pub raw_output: Option<serde_json::Value>,
+}
+
+/// A file change, as ACP's `diff` content shows it. `old_text` is `None` for a new file.
+#[derive(Debug, PartialEq)]
+pub struct FileDiff {
+    pub path: PathBuf,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// Where a call runs. One per thread; the session layer fills it.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// The thread's working folder. Relative paths in a call resolve against it.
+    pub cwd: PathBuf,
+    /// Where `bash` writes each command's full output: `<session id>.out/`. Created if missing.
+    pub output_dir: PathBuf,
+}
+
+/// Tells a running call to stop. Cloned into each call of a turn; the engine calls
+/// [`CancelSignal::cancel`] on an interrupt. Once cancelled it stays cancelled.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal(Arc<watch::Sender<bool>>);
+
+impl CancelSignal {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Completes once [`CancelSignal::cancel`] was called.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this waits.
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+/// Runs one call of `tool` with the model's `arguments` (a JSON object as text).
+///
+/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails, including
+/// one with arguments that do not parse, returns a [`ToolOutput`] with `is_error` set and the
+/// reason as text. On `cancel` a read-only call stops at once, `bash` kills its process group,
+/// and `write` and `edit` finish the change they started.
+pub async fn run(
+    tool: &Tool,
+    call_id: &str,
+    arguments: &str,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
+    if cancel.is_cancelled() {
+        return failure("Operation aborted".into());
+    }
+    let result = async {
+        match tool.id {
+            ToolId::Bash => bash::run(parse(tool, arguments)?, call_id, ctx, cancel).await,
+            ToolId::Write => write::run(parse(tool, arguments)?, ctx).await,
+            ToolId::Edit => edit::run(parse(tool, arguments)?, ctx).await,
+            ToolId::Read | ToolId::Grep | ToolId::Find | ToolId::Ls => {
+                let search = async {
+                    match tool.id {
+                        ToolId::Read => read::run(parse(tool, arguments)?, ctx).await,
+                        ToolId::Grep => grep::run(parse(tool, arguments)?, ctx, cancel).await,
+                        ToolId::Find => find::run(parse(tool, arguments)?, ctx, cancel).await,
+                        _ => ls::run(parse(tool, arguments)?, ctx, cancel).await,
+                    }
+                };
+                tokio::select! {
+                    result = search => result,
+                    () = cancel.cancelled() => Err("Operation aborted".into()),
+                }
+            }
+        }
+    };
+    result.await.unwrap_or_else(failure)
+}
+
+/// The absolute path a call works on, for the ACP tool call's `locations`: the file for `read`,
+/// `write` and `edit`, the folder searched for `grep`, `find` and `ls`, none for `bash`.
+pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct PathArg {
+        path: Option<String>,
+    }
+    let path = serde_json::from_str::<PathArg>(arguments).ok()?.path;
+    match tool.id {
+        ToolId::Bash => None,
+        ToolId::Read | ToolId::Write | ToolId::Edit => Some(resolve(cwd, &path?)),
+        ToolId::Grep | ToolId::Find | ToolId::Ls => {
+            Some(resolve(cwd, path.as_deref().unwrap_or(".")))
+        }
+    }
+}
+
+/// A failed result with `message` as its only content.
+fn failure(message: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(message)],
+        is_error: true,
+        ..ToolOutput::default()
+    }
+}
+
+/// A successful result with `text` as its only content.
+fn text_output(text: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(text)],
+        ..ToolOutput::default()
+    }
+}
+
+fn parse<T: DeserializeOwned>(tool: &Tool, arguments: &str) -> Result<T, String> {
+    serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments for {}: {e}", tool.name))
+}
+
+/// Resolves a path from the model against `cwd`, as lunR does: a leading `@` is dropped, `~`
+/// is the home folder, and Unicode spaces become plain spaces.
+fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    let path: String = path
+        .strip_prefix('@')
+        .unwrap_or(path)
+        .chars()
+        .map(|c| match c {
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            c => c,
+        })
+        .collect();
+    let home = || std::env::home_dir().unwrap_or_default();
+    if path == "~" {
+        return home();
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    // `components` drops `.` parts, so "." resolves to the cwd itself.
+    cwd.join(path).components().collect()
+}
+
+/// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
+/// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
+/// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
+fn walk(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(false).sort_by_file_name(|a, b| a.cmp(b));
+    builder
+}
+
+/// A path under `root` as the search tools print it: relative, with `/` between parts.
+fn relative(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
+}
+
+/// Ends a search tool's text with lunR's notice line, `[first. second]`, when there are notices.
+fn with_notices(mut text: String, notices: &[String]) -> String {
+    if !notices.is_empty() {
+        text.push_str("\n\n[");
+        text.push_str(&notices.join(". "));
+        text.push(']');
+    }
+    text
+}
+
+/// Runs file work on tokio's blocking pool, off the reactor.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Tool task failed: {e}"))?
+}
+
+/// A number argument the model may send as an integer or a float. Negative and fractional
+/// values are clamped to the whole number below, at least 0.
+fn count(value: Option<f64>) -> Option<usize> {
+    value.map(|v| {
+        if v.is_finite() && v > 0.0 {
+            v as usize
+        } else {
+            0
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{CancelSignal, ToolContext, ToolOutput};
+
+    /// Runs `test` on a runtime built like cielR's, and fails it after `limit`.
+    pub fn run_test<F: Future>(limit: Duration, test: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(crate::limits::BLOCKING_THREADS)
+            .build()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(limit, test).await })
+            .expect("the test ran past its time limit")
+    }
+
+    /// A scratch folder that is removed when dropped.
+    pub struct Scratch(pub PathBuf);
+
+    impl Scratch {
+        pub fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("cielr-test-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        pub fn context(&self) -> ToolContext {
+            ToolContext {
+                cwd: self.0.clone(),
+                output_dir: self.0.join("session.out"),
+            }
+        }
+
+        pub fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the tool named `name` in `ctx` with `arguments`.
+    pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        let tool = super::find(name).unwrap();
+        super::run(
+            tool,
+            "call_1",
+            &arguments.to_string(),
+            ctx,
+            &CancelSignal::default(),
+        )
+        .await
+    }
+
+    /// The text of a result's first content block.
+    pub fn text(output: &ToolOutput) -> &str {
+        match &output.content[0] {
+            super::Content::Text(text) => text,
+            super::Content::Image { .. } => panic!("expected text, got an image"),
+        }
+    }
+
+    pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
+        std::fs::write(path, bytes).unwrap();
+    }
+}

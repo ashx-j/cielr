@@ -45,3 +45,26 @@ pub const WARM_CLAUDE_CODE_IDLE: Duration = Duration::from_secs(120);
 
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Threads tokio may use for blocking work: shell, file, DNS and lock work ("Dependencies" in
+/// `PLAN.md`). The runtime is built with this as its `max_blocking_threads`.
+pub const BLOCKING_THREADS: usize = 4;
+
+/// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
+/// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
+pub const TOOL_RESULT_MAX_LINES: usize = 2000;
+
+/// Default `limit` of the `grep` tool, in matches.
+pub const GREP_DEFAULT_MATCHES: usize = 100;
+
+/// Characters of one line `grep` shows. Past it the line is cut and marked.
+pub const GREP_MAX_LINE_CHARS: usize = 500;
+
+/// Default `limit` of the `find` tool, in paths.
+pub const FIND_DEFAULT_RESULTS: usize = 1000;
+
+/// Default `limit` of the `ls` tool, in entries.
+pub const LS_DEFAULT_ENTRIES: usize = 500;
+
+/// Default `timeout` of the `bash` tool, counted from the start of the command.
+pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);

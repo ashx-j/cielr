@@ -1,0 +1,321 @@
+//! `read`: a text file from a line on, or an image as image content.
+//!
+//! Text is read in one pass that keeps only the lines it shows, so a large file costs no more
+//! memory than the result.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek};
+use std::path::Path;
+
+use base64::Engine;
+use serde::Deserialize;
+
+use super::truncate::format_size;
+use super::{Content, ToolContext, ToolOutput, blocking, count, resolve, text_output};
+use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
+
+#[derive(Deserialize)]
+pub struct Args {
+    path: String,
+    offset: Option<f64>,
+    limit: Option<f64>,
+}
+
+pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+    let path = resolve(&ctx.cwd, &args.path);
+    blocking(move || read(&path, &args)).await
+}
+
+fn read(path: &Path, args: &Args) -> Result<ToolOutput, String> {
+    let mut file = File::open(path).map_err(|e| format!("Could not read {}: {e}", args.path))?;
+    let mut magic = Vec::with_capacity(12);
+    (&mut file)
+        .take(12)
+        .read_to_end(&mut magic)
+        .map_err(|e| format!("Could not read {}: {e}", args.path))?;
+    if let Some(mime_type) = image_type(&magic) {
+        return read_image(file, mime_type, &args.path);
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    read_text(file, args)
+}
+
+fn image_type(magic: &[u8]) -> Option<&'static str> {
+    match magic {
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn read_image(
+    mut file: File,
+    mime_type: &'static str,
+    shown_path: &str,
+) -> Result<ToolOutput, String> {
+    let size = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    if size > IMAGE_MAX_BYTES {
+        return Err(format!(
+            "Image {shown_path} is {size} bytes, over the limit of {IMAGE_MAX_BYTES} bytes for one image."
+        ));
+    }
+    let mut bytes = Vec::with_capacity(size);
+    file.rewind().map_err(|e| e.to_string())?;
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(ToolOutput {
+        content: vec![
+            Content::Text(format!("Read image file [{mime_type}]")),
+            Content::Image {
+                mime_type,
+                data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            },
+        ],
+        ..ToolOutput::default()
+    })
+}
+
+/// Why `read_text` stopped collecting lines.
+#[derive(PartialEq)]
+enum Stop {
+    End,
+    UserLimit,
+    Lines,
+    Bytes,
+}
+
+fn read_text(file: File, args: &Args) -> Result<ToolOutput, String> {
+    let start = count(args.offset).unwrap_or(1).max(1);
+    let user_limit = count(args.limit).unwrap_or(usize::MAX);
+    let mut lines = Lines::new(file);
+    while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
+
+    let mut shown_text = Vec::new();
+    let mut line = Vec::new();
+    let (mut shown, mut stop, mut long_line) = (0, Stop::End, 0);
+    loop {
+        if shown == user_limit {
+            stop = Stop::UserLimit;
+            break;
+        }
+        if shown == TOOL_RESULT_MAX_LINES {
+            stop = Stop::Lines;
+            break;
+        }
+        line.clear();
+        let Some(length) = lines.next(Some(&mut line)).map_err(|e| e.to_string())? else {
+            break;
+        };
+        let separator = usize::from(shown > 0);
+        if shown_text.len() + separator + length > TOOL_RESULT_MAX_BYTES {
+            (stop, long_line) = (Stop::Bytes, length);
+            break;
+        }
+        if separator == 1 {
+            shown_text.push(b'\n');
+        }
+        shown_text.extend_from_slice(&line);
+        shown += 1;
+    }
+    while lines.next(None).map_err(|e| e.to_string())?.is_some() {}
+    let total = lines.total();
+    if start > total.max(1) {
+        return Err(format!(
+            "Offset {start} is beyond end of file ({total} lines total)"
+        ));
+    }
+
+    let end = start + shown - 1;
+    let mut text = String::from_utf8_lossy(&shown_text).into_owned();
+    if end < total {
+        let next = end + 1;
+        let limit = format_size(TOOL_RESULT_MAX_BYTES);
+        let notice = match stop {
+            Stop::Bytes if shown == 0 => {
+                return Ok(text_output(format!(
+                    "[Line {start} is {}, exceeds {limit} limit. Use bash: sed -n '{start}p' {} | head -c {TOOL_RESULT_MAX_BYTES}]",
+                    format_size(long_line),
+                    args.path
+                )));
+            }
+            Stop::Bytes => {
+                format!(
+                    "[Showing lines {start}-{end} of {total} ({limit} limit). Use offset={next} to continue.]"
+                )
+            }
+            Stop::UserLimit => {
+                format!(
+                    "[{} more lines in file. Use offset={next} to continue.]",
+                    total - end
+                )
+            }
+            Stop::Lines | Stop::End => {
+                format!("[Showing lines {start}-{end} of {total}. Use offset={next} to continue.]")
+            }
+        };
+        text.push_str("\n\n");
+        text.push_str(&notice);
+    }
+    Ok(text_output(text))
+}
+
+/// Reads a file line by line and counts every line, kept or not.
+struct Lines {
+    reader: BufReader<File>,
+    /// The number of the line the next call to `next` reads, from 1.
+    at: usize,
+    /// Whether the last byte read was a newline, or nothing was read yet.
+    ended_line: bool,
+}
+
+impl Lines {
+    fn new(file: File) -> Self {
+        Lines {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            at: 1,
+            ended_line: true,
+        }
+    }
+
+    /// Reads one line and returns its length without the newline, or `None` at the end of the
+    /// file. Keeps up to `TOOL_RESULT_MAX_BYTES + 1` bytes of it in `keep`.
+    fn next(&mut self, mut keep: Option<&mut Vec<u8>>) -> std::io::Result<Option<usize>> {
+        let mut length = 0;
+        loop {
+            let buffer = self.reader.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok((length > 0).then_some(length));
+            }
+            let newline = buffer.iter().position(|&b| b == b'\n');
+            let piece = &buffer[..newline.unwrap_or(buffer.len())];
+            if let Some(keep) = keep.as_deref_mut() {
+                let room = (TOOL_RESULT_MAX_BYTES + 1).saturating_sub(keep.len());
+                keep.extend_from_slice(&piece[..piece.len().min(room)]);
+            }
+            length += piece.len();
+            let used = piece.len() + usize::from(newline.is_some());
+            self.ended_line = newline.is_some();
+            self.reader.consume(used);
+            if newline.is_some() {
+                self.at += 1;
+                return Ok(Some(length));
+            }
+        }
+    }
+
+    /// Lines in the file, once it was read to the end.
+    fn total(&self) -> usize {
+        self.at - usize::from(self.ended_line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::tools::Content;
+    use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+
+    #[test]
+    fn read_honors_offset_and_limit_and_says_where_it_stopped() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let lines: String = (1..=3000).map(|n| format!("line {n}\n")).collect();
+            write_file(&scratch.path("a.txt"), lines);
+
+            let out = call(
+                "read",
+                json!({"path": "a.txt", "offset": 10, "limit": 2}),
+                &ctx,
+            )
+            .await;
+            assert_eq!(
+                text(&out),
+                "line 10\nline 11\n\n[2989 more lines in file. Use offset=12 to continue.]"
+            );
+
+            let out = call("read", json!({"path": "a.txt"}), &ctx).await;
+            assert!(text(&out).starts_with("line 1\n"));
+            assert!(text(&out).ends_with(
+                "line 2000\n\n[Showing lines 1-2000 of 3000. Use offset=2001 to continue.]"
+            ));
+
+            let out = call("read", json!({"path": "a.txt", "offset": 2999}), &ctx).await;
+            assert_eq!(text(&out), "line 2999\nline 3000");
+
+            let out = call("read", json!({"path": "a.txt", "offset": 3001}), &ctx).await;
+            assert!(out.is_error);
+            assert_eq!(
+                text(&out),
+                "Offset 3001 is beyond end of file (3000 lines total)"
+            );
+        });
+    }
+
+    #[test]
+    fn read_stops_at_50_kb() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let line = "x".repeat(99);
+            write_file(&scratch.path("wide.txt"), format!("{line}\n").repeat(1000));
+            let out = call("read", json!({"path": "wide.txt"}), &scratch.context()).await;
+            // 512 lines of 100 bytes fit in 51,200 bytes; the 513th does not.
+            assert!(text(&out).ends_with(
+                "\n\n[Showing lines 1-512 of 1000 (50.0KB limit). Use offset=513 to continue.]"
+            ));
+            assert!(text(&out).len() < crate::limits::TOOL_RESULT_MAX_BYTES + 100);
+        });
+    }
+
+    #[test]
+    fn read_returns_an_image_as_image_content() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+            write_file(&scratch.path("a.png"), png);
+            let out = call("read", json!({"path": "a.png"}), &scratch.context()).await;
+            assert!(!out.is_error);
+            assert_eq!(
+                out.content[1],
+                Content::Image {
+                    mime_type: "image/png",
+                    data: "iVBORw0KGgoBAgM=".into()
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn read_refuses_an_image_over_5_mib() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let mut jpeg = vec![0xFF, 0xD8, 0xFF];
+            jpeg.resize(crate::limits::IMAGE_MAX_BYTES + 1, 0);
+            write_file(&scratch.path("big.jpg"), jpeg);
+            let out = call("read", json!({"path": "big.jpg"}), &scratch.context()).await;
+            assert!(out.is_error);
+            assert_eq!(
+                text(&out),
+                "Image big.jpg is 5242881 bytes, over the limit of 5242880 bytes for one image."
+            );
+        });
+    }
+}

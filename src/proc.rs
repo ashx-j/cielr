@@ -1,1 +1,269 @@
 //! Starting, containing and stopping child processes, for every caller. See "Architecture" in `PLAN.md`.
+//!
+//! Every child cielR starts (shell commands, Claude Code, stdio MCP servers) goes through
+//! [`spawn`], which is the one place children are made:
+//!
+//! - On Linux the child leads its own process group and gets the parent-death signal. The
+//!   signal fires when the thread that spawned the child exits, so call [`spawn`] from the
+//!   runtime's thread, which is the main thread in `cielr`. [`Child::kill_group`] kills the group.
+//! - On Windows the child is created suspended, put in a kill-on-close job object, then resumed.
+//!   [`Child::kill_group`] ends the job, and dropping the [`Child`] closes it, which ends every
+//!   process in it.
+//! - Provider keys and sign-in tokens never reach a child's environment (`reference/contract.md`,
+//!   "Environment").
+//!
+//! A command that daemonizes out of its group (or job) is outside every guarantee.
+#![expect(
+    dead_code,
+    reason = "the engine starts its children through this from phase 1 item 4"
+)]
+
+use std::io;
+use std::process::ExitStatus;
+
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+
+/// Environment variables removed from every child: provider keys and sign-in tokens.
+pub const SECRET_ENV: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_ACCESS_TOKEN",
+];
+
+/// A running child started by [`spawn`]. Its pipes are taken from the public fields.
+///
+/// Dropping a child that was never reaped by [`Child::wait`] kills its group, so a caller that
+/// gives up on a command (a cancelled future, a failed turn) never leaves it running.
+pub struct Child {
+    inner: tokio::process::Child,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    reaped: bool,
+    #[cfg(windows)]
+    job: windows::Job,
+}
+
+/// Starts `command` as a contained child. See the module comment for what that means per
+/// platform. On Linux, call it from the main thread.
+pub fn spawn(mut command: Command) -> io::Result<Child> {
+    for name in SECRET_ENV {
+        command.env_remove(name);
+    }
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id();
+            // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
+            // functions (prctl, getppid, raise).
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // The parent died before prctl ran: the signal would never come.
+                    if libc::getppid() as u32 != parent {
+                        libc::raise(libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+    }
+
+    #[cfg(windows)]
+    let job = windows::Job::new()?;
+    let mut inner = command.spawn()?;
+    #[cfg(windows)]
+    {
+        if let Err(error) = windows::adopt(&job, &inner) {
+            let _ = inner.start_kill();
+            return Err(error);
+        }
+    }
+    Ok(Child {
+        stdin: inner.stdin.take(),
+        stdout: inner.stdout.take(),
+        stderr: inner.stderr.take(),
+        inner,
+        reaped: false,
+        #[cfg(windows)]
+        job,
+    })
+}
+
+impl Child {
+    /// The child's process id, which on Unix is also its process group id.
+    pub fn id(&self) -> Option<u32> {
+        self.inner.id()
+    }
+
+    /// Waits for the child itself to exit and reaps it. Cancel-safe. Processes it started may
+    /// still run in its group afterwards; a reaped child's group is never killed, because its
+    /// id may then belong to an unrelated group.
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.inner.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    /// Kills the child and every process in its group (on Windows, its job) with no grace
+    /// period. Does nothing once [`Child::wait`] has reaped the child.
+    pub fn kill_group(&mut self) {
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.inner.id() {
+            // SAFETY: killpg only sends a signal.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        self.job.terminate();
+        let _ = self.inner.start_kill();
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    /// A kill-on-close job object that holds one child and everything it starts.
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job handle may be used and closed from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        pub fn new() -> io::Result<Job> {
+            // SAFETY: plain Win32 calls on a handle this function owns.
+            unsafe {
+                let handle = CreateJobObjectW(null(), null());
+                if handle.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let job = Job(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the handle is open until drop.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closing the last handle ends every process in the job.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Puts a child created suspended into `job`, then resumes its threads.
+    pub fn adopt(job: &Job, child: &tokio::process::Child) -> io::Result<()> {
+        let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
+            return Err(io::Error::other("the child exited before it was contained"));
+        };
+        // SAFETY: plain Win32 calls; every handle opened here is closed here.
+        unsafe {
+            if AssignProcessToJobObject(job.0, process as HANDLE) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry: THREADENTRY32 = zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        ResumeThread(thread);
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    use crate::tools::test_support::run_test;
+
+    #[test]
+    fn provider_keys_do_not_reach_a_child() {
+        run_test(Duration::from_secs(10), async {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "echo ${OPENAI_API_KEY-unset} ${CIEL_THREAD_ID-unset}"])
+                .env("OPENAI_API_KEY", "leaked")
+                .env("CIEL_THREAD_ID", "thread")
+                .stdout(Stdio::piped());
+            let mut child = super::spawn(command).unwrap();
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .await
+                .unwrap();
+            child.wait().await.unwrap();
+            assert_eq!(out.trim(), "unset thread");
+        });
+    }
+}
