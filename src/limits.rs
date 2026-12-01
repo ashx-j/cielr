@@ -10,6 +10,10 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// One server-sent event from a model provider, while it arrives. Past it the model request
+/// fails with class `internal`.
+pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
+
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
 pub const IMAGE_MAX_BYTES: usize = 5 * MIB;
 

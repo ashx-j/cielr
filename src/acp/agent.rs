@@ -237,8 +237,8 @@ pub struct ErrorData {
     pub reset_at: Option<String>,
 }
 
-/// The error classes of "ACP: errors".
-#[derive(Serialize)]
+/// The error classes of "ACP: errors". Model clients fail with them too (`model::ModelError`).
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
