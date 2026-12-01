@@ -58,3 +58,19 @@ pub enum ContentBlock<'a> {
 pub struct CielrMeta<T> {
     pub cielr: T,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ContentBlock;
+
+    /// No fixture carries a resource link, because Ciel's cielR flavor sends none. Antigravity's
+    /// shape adds `mimeType` and `size`, which reading ignores.
+    #[test]
+    fn resource_link_reads_with_extra_fields() {
+        let line = r#"{"type":"resource_link","uri":"file:///a.pdf","name":"a.pdf","mimeType":"application/pdf","size":3}"#;
+        let ContentBlock::ResourceLink { uri, name } = serde_json::from_str(line).unwrap() else {
+            panic!("not a resource link");
+        };
+        assert_eq!((uri.as_ref(), name.as_ref()), ("file:///a.pdf", "a.pdf"));
+    }
+}

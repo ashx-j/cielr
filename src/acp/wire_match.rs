@@ -182,7 +182,7 @@ fn segments(pattern: &str) -> Vec<Segment<'_>> {
 }
 
 /// `("session", "main")` for `"<session:main>"`: a whole value that is a named placeholder.
-fn named(text: &str) -> Option<(&str, &str)> {
+pub(super) fn named(text: &str) -> Option<(&str, &str)> {
     let (kind, label) = text.strip_prefix('<')?.strip_suffix('>')?.split_once(':')?;
     let word = |s: &str| {
         !s.is_empty()

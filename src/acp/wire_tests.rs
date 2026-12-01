@@ -27,7 +27,7 @@ use super::common::Empty;
 use super::jsonrpc::{
     Envelope, ErrorResponse, Notification, Request, RequestId, Response, Version,
 };
-use super::wire_match::Bindings;
+use super::wire_match::{self, Bindings};
 
 type Check<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -263,6 +263,7 @@ impl Exchange {
 
     /// Takes one line in, in file order, and fails if it breaks a rule of the contract.
     fn track(&mut self, from: Side, message: &Value) -> Check {
+        check_id_placeholders(message)?;
         let text = |pointer: &str| message.pointer(pointer).and_then(Value::as_str);
         let method = text("/method");
         let session = text("/params/sessionId").map(str::to_owned);
@@ -395,5 +396,33 @@ impl Exchange {
             .into_iter()
             .map(|(session, turn)| format!("turn {turn} of {session} never ends"));
         requests.chain(turns)
+    }
+}
+
+/// Id fields whose values vary per run, and the placeholder kind each must use.
+const ID_KINDS: [(&str, &str); 5] = [
+    ("sessionId", "session"),
+    ("toolCallId", "tool"),
+    ("turnId", "turn"),
+    ("taskId", "task"),
+    ("compactionId", "compaction"),
+];
+
+/// Checks that every id field anywhere in a fixture line is a placeholder: `<any>`, or a named
+/// one of the field's kind. A literal id would make the replay compare run-specific values.
+fn check_id_placeholders(value: &Value) -> Check {
+    match value {
+        Value::Object(map) => map.iter().try_for_each(|(key, value)| {
+            if let (Some((_, kind)), Value::String(text)) =
+                (ID_KINDS.iter().find(|(field, _)| field == key), value)
+                && text != "<any>"
+                && wire_match::named(text).map(|(k, _)| k) != Some(*kind)
+            {
+                return Err(format!("{key} {text:?} is not a <{kind}:label> placeholder").into());
+            }
+            check_id_placeholders(value)
+        }),
+        Value::Array(items) => items.iter().try_for_each(check_id_placeholders),
+        _ => Ok(()),
     }
 }
