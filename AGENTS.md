@@ -4,7 +4,7 @@ cielR (command `cielr`) is a small Rust coding-agent harness. It runs threads on
 
 ## Build
 
-This server has no C compiler. `.cargo/config.toml` sends every link and C compile through `scripts/zig-cc` (a wrapper around `zig cc`), and `scripts/rustc-wrapper` adds `zig dlltool` for Windows. Put `~/.cargo/bin` on `PATH`; `rust-toolchain.toml` pins the toolchain and targets. Run heavy commands through `agent-build`:
+This server has no C compiler. `.cargo/config.toml` sends every link and C compile through `scripts/zig-cc` (a wrapper around `zig cc`), and `scripts/rustc-wrapper` adds `zig dlltool` for Windows. Put `~/.cargo/bin` on `PATH`; `rust-toolchain.toml` pins the toolchain and targets. The build needs zig 0.17.0 (`~/.local/bin/zig`, or `ZIG=<path>`) and binutils' `ar`. A `RUSTC_WRAPPER` in the environment replaces `scripts/rustc-wrapper` and breaks the Windows build. Run heavy commands through `agent-build`:
 
 - `agent-build cargo build --release` builds for this server.
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
@@ -18,6 +18,8 @@ When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
 
 - The name lives in `src/identity.rs`, every limit in `src/limits.rs`.
 - Pin dependencies with `=` and commit `Cargo.lock`.
+- Never run a `t3` command. Ash's live T3 Code and its data stay untouched.
+- cielR never reads `~/.claude/.credentials.json` or `~/.codex/auth.json`.
 
 ## Reference files
 

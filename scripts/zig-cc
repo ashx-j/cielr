@@ -5,8 +5,13 @@
 # The wrapper maps that triple to zig's name and drops the arguments zig cannot handle.
 # With no target argument it builds for the host.
 set -euo pipefail
-zig="${ZIG:-zig}"
-command -v "$zig" >/dev/null || zig="$HOME/.local/bin/zig"
+if [[ -n "${ZIG:-}" ]]; then
+  command -v "$ZIG" >/dev/null || { echo "${0##*/}: ZIG=$ZIG is not an executable" >&2; exit 1; }
+  zig="$ZIG"
+else
+  zig=zig
+  command -v zig >/dev/null || zig="$HOME/.local/bin/zig"
+fi
 
 target=""
 args=()
@@ -15,6 +20,8 @@ for arg in "$@"; do
   if (( skip_next )); then target="$arg"; skip_next=0; continue; fi
   case "$arg" in
     --target=*) target="${arg#--target=}" ;;
+    # rustc moves a long link command into a response file, which this wrapper cannot read.
+    @*) echo "zig-cc: response file $arg is not supported" >&2; exit 1 ;;
     -target) skip_next=1 ;;
     # zig ships LLVM's libunwind in place of libgcc's unwinder, and links the rest on its own.
     -lgcc_s | -lgcc_eh) args+=(-lunwind) ;;

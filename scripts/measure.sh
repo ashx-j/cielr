@@ -14,9 +14,15 @@ private_mib() {
   awk '/^Private_(Clean|Dirty):/ { kb += $2 } END { printf "%.2f", kb / 1024 }' "/proc/$1/smaps_rollup"
 }
 
-# Voluntary context switches summed over every thread of a process.
+# Voluntary context switches summed over every thread of a process. A thread that exits
+# between the glob and the read is skipped.
 switches() {
-  cat /proc/"$1"/task/*/status 2>/dev/null | awk '/^voluntary_ctxt_switches:/ { n += $2 } END { print n + 0 }'
+  local n=0 status v
+  for status in /proc/"$1"/task/*/status; do
+    v=$(awk '/^voluntary_ctxt_switches:/ { print $2 }' "$status" 2>/dev/null) || continue
+    n=$((n + ${v:-0}))
+  done
+  echo "$n"
 }
 
 # Every descendant of a process, one pid per line.
@@ -62,6 +68,7 @@ echo
 echo "CPU"
 before=$(switches "$pid")
 sleep 30
+[[ -d "/proc/$pid" ]] || { echo "measure: process $pid exited during the 30 s window" >&2; exit 1; }
 after=$(switches "$pid")
 echo "  voluntary context switches in 30 s: $((after - before))"
 

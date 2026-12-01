@@ -11,6 +11,13 @@ phase="${1:?usage: scripts/release.sh <phase>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
+# Binaries are copied from target/ below, so cargo must build there.
+unset CARGO_TARGET_DIR
+
+# The manifest names the commit, so the binaries must be built from exactly that commit.
+[[ -z "$(git status --porcelain)" ]] || { echo "release: commit or stash your changes first" >&2; exit 1; }
+wire_version="$(tr -d "[:space:]" <reference/wire/VERSION)"
+[[ "$wire_version" =~ ^[0-9]+$ ]] || { echo "release: reference/wire/VERSION must hold a whole number" >&2; exit 1; }
 
 # Rust target, Ciel's platform name, file name.
 targets=(
@@ -31,9 +38,7 @@ done
 cp "$tmp/release/linux-x64/cielr" "$tmp/cielr"
 
 version="$("$tmp/cielr" --version | awk '{ print $2 }')"
-wire_version="$(tr -d "[:space:]" 2>/dev/null <reference/wire/VERSION || echo 1)"
 commit="$(git rev-parse HEAD)"
-[[ -z "$(git status --porcelain)" ]] || echo "release: the working tree has changes that commit $commit does not hold" >&2
 
 files=""
 for entry in "${targets[@]}"; do
@@ -56,7 +61,8 @@ JSON
 if [[ -d dist/release ]]; then
   mv --exchange --no-target-directory "$tmp/release" dist/release
 else
-  mv "$tmp/release" dist/release
+  # -T fails instead of nesting when another run created dist/release meanwhile.
+  mv -T "$tmp/release" dist/release
 fi
 mv -f "$tmp/cielr" dist/cielr
 echo "release: dist/ holds cielr $version, phase $phase, commit $commit"

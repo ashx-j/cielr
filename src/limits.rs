@@ -1,6 +1,6 @@
 //! Every limit of the "Limits" table in `PLAN.md`. Code that enforces a limit reads it from
 //! here, and each limit gets a test when its behavior is built.
-#![allow(dead_code, reason = "each limit is used once its behavior is built")]
+#![expect(dead_code, reason = "each limit is used once its behavior is built")]
 
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ pub const WARM_CLAUDE_CODE_PER_MACHINE: usize = 2;
 
 /// How long after its turn a Claude Code process that found no warm slot stops.
 pub const COLD_CLAUDE_CODE_STOP_AFTER: Duration = Duration::from_secs(5);
+
+/// How long an idle Claude Code process stays warm before it stops ("Decisions" in `PLAN.md`).
+pub const WARM_CLAUDE_CODE_IDLE: Duration = Duration::from_secs(120);
 
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);

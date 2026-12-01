@@ -22,8 +22,9 @@ use identity::NAME;
 const SUBCOMMANDS: [&str; 6] = ["acp", "run", "login", "status", "skills", "sessions"];
 
 fn main() -> ExitCode {
-    // reqwest and tokio-tungstenite are built without a crypto provider, so rustls uses
-    // ring through this default. Without it reqwest would pull in aws-lc, which needs cmake.
+    // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
+    // build. rustls then has no crypto provider until this installs ring as the default, and
+    // building the first HTTP client would panic without it.
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("no crypto provider is installed before main");

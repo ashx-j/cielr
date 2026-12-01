@@ -1,6 +1,6 @@
 //! The harness's name, in one place. Everything that prints the name, finds cielR's
 //! folder or reads its environment variables takes it from here.
-#![allow(
+#![expect(
     dead_code,
     reason = "the home folder and environment are used once the subcommands exist"
 )]
