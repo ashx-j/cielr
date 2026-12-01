@@ -1,0 +1,31 @@
+# cielR
+
+cielR (command `cielr`) is a small Rust coding-agent harness. It runs threads on a Claude subscription (through the installed Claude Code) and a ChatGPT subscription (direct), and Ciel drives it over ACP on stdio. One process serves one route. Its goal is the lowest RAM and CPU the two subscriptions allow. `PLAN.md` is the build plan, worked through phase by phase.
+
+## Build
+
+This server has no C compiler. `.cargo/config.toml` sends every link and C compile through `scripts/zig-cc` (a wrapper around `zig cc`), and `scripts/rustc-wrapper` adds `zig dlltool` for Windows. Put `~/.cargo/bin` on `PATH`; `rust-toolchain.toml` pins the toolchain and targets. The build needs zig 0.17.0 (`~/.local/bin/zig`, or `ZIG=<path>`) and binutils' `ar`. A `RUSTC_WRAPPER` in the environment replaces `scripts/rustc-wrapper` and breaks the Windows build. Run heavy commands through `agent-build`:
+
+- `agent-build cargo build --release` builds for this server.
+- `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
+- `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
+- `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
+- `scripts/measure.sh <pid>` prints the "Budgets" numbers of a running cielR.
+
+When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
+
+## Rules
+
+- The name lives in `src/identity.rs`, every limit in `src/limits.rs`.
+- Pin dependencies with `=` and commit `Cargo.lock`.
+- Never run a `t3` command. Ash's live T3 Code and its data stay untouched.
+- cielR never reads `~/.claude/.credentials.json` or `~/.codex/auth.json`.
+
+## Reference files
+
+- `reference/contract.md`: read before deciding how any command or ACP method behaves.
+- `reference/wire/`: read when writing or testing anything on the ACP wire.
+- `reference/ciel-requests.md`: read at the start of every phase.
+- `reference/claude-route.md`: read when working on `engine/claude_code.rs` or `mcp/sdk_server.rs`.
+- `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
+- `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.
