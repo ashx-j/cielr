@@ -1,1 +1,238 @@
-//! The sign-in store: registrations per route, and its lock.
+//! The sign-in store: `<cielR home>/auth.json` with each route's registrations, and the
+//! separate `auth.lock` that every writer takes.
+//!
+//! `Store::read` reads without the lock, for a request that only needs the current token.
+//! Every change goes through `Store::lock`: the caller reads the file again inside the lock,
+//! acts only if what it saw is still stale, and writes through `Locked::write`. A lock on
+//! `auth.json` itself would protect nothing, because the write replaces the file by a rename.
+//!
+//! Every function here does blocking file work, and `Store::lock` waits for other processes.
+//! Callers on the runtime run them with `spawn_blocking`.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::limits;
+use crate::session::{private_dir, private_file, sync_dir};
+
+/// `auth.json` as cielR reads and writes it.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+pub struct AuthFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt: Option<ChatGptRoute>,
+    /// Routes this version does not handle (the key routes of phase 5), kept as they were.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+/// The ChatGPT route: this machine's host id and every account signed in on it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ChatGptRoute {
+    /// `urn:uuid:<uuid v4>`, made and saved before the first sign-in, one per machine. An
+    /// identifier, not a secret.
+    pub host_id: String,
+    /// The `id` of the registration new threads use.
+    #[serde(default)]
+    pub current: Option<u32>,
+    #[serde(default)]
+    pub registrations: Vec<Registration>,
+}
+
+impl ChatGptRoute {
+    pub fn registration(&self, id: u32) -> Option<&Registration> {
+        self.registrations.iter().find(|r| r.id == id)
+    }
+
+    pub fn registration_mut(&mut self, id: u32) -> Option<&mut Registration> {
+        self.registrations.iter_mut().find(|r| r.id == id)
+    }
+}
+
+/// One account signed in on this machine. A thread records the `id` it was made under and
+/// keeps using that registration while it is signed in.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Registration {
+    /// cielR's own number for it, shown by `cielr login chatgpt --list` and never reused.
+    pub id: u32,
+    /// The client id OpenAI issued at this registration's first sign-in on this machine,
+    /// bound to one user and one workspace. Sign-ins find their registration by it.
+    pub client_id: String,
+    /// The ID token's `sub`.
+    pub subject: String,
+    /// The ID token's `email`, which names the account in messages.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// The last validated ID token, sent as `id_token_hint` when this account signs in again.
+    /// A sign-out clears it, a refresh that finds the sign-in gone keeps it.
+    #[serde(default)]
+    pub id_token: Option<Secret>,
+    /// `None` once the account is signed out.
+    #[serde(default)]
+    pub tokens: Option<Tokens>,
+    /// The scopes OpenAI granted, from the last token answer.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl Registration {
+    /// The account's name for messages: its email, else its number.
+    pub fn account(&self) -> String {
+        match &self.email {
+            Some(email) => email.clone(),
+            None => format!("account {}", self.id),
+        }
+    }
+}
+
+/// A registration's tokens. Times are Unix seconds.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Tokens {
+    pub access_token: Secret,
+    #[serde(default)]
+    pub refresh_token: Option<Secret>,
+    pub expires_at: u64,
+    /// No refresh before this time, from the token answer's `earliest_refresh_at`.
+    #[serde(default)]
+    pub earliest_refresh_at: Option<u64>,
+}
+
+/// A token or other secret. Its `Debug` prints nothing of it, so a token never reaches a log
+/// line or a test failure through a struct that holds it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// Where the sign-ins of one cielR home live.
+#[derive(Clone, Debug)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    /// The store in `home`, normally `identity::home()`.
+    pub fn new(home: &Path) -> Self {
+        Self {
+            dir: home.to_owned(),
+        }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.join("auth.json")
+    }
+
+    /// Reads `auth.json` without the lock. A missing file is an empty store.
+    pub fn read(&self) -> io::Result<AuthFile> {
+        let path = self.path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(AuthFile::default()),
+            Err(error) => return Err(error),
+        };
+        // Only the place: serde_json's message can quote a value it read, such as a token.
+        serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is not a valid sign-in file (line {}, column {})",
+                    path.display(),
+                    error.line(),
+                    error.column()
+                ),
+            )
+        })
+    }
+
+    /// Takes `auth.lock`, waiting for any other process that holds it. The lock ends when
+    /// the returned `Locked` drops. Makes the folder, and sets mode 0700 on one that exists.
+    pub fn lock(&self) -> io::Result<Locked> {
+        private_dir(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(&self.dir)?.permissions().mode() & 0o777 != 0o700 {
+                fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let file = private_file()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("auth.lock"))?;
+        file.lock()?;
+        Ok(Locked {
+            store: self.clone(),
+            _lock: file,
+        })
+    }
+}
+
+/// The store while this handle holds its lock.
+pub struct Locked {
+    store: Store,
+    _lock: File,
+}
+
+impl Locked {
+    /// Reads `auth.json` again, now that no other writer can change it.
+    pub fn read(&self) -> io::Result<AuthFile> {
+        self.store.read()
+    }
+
+    /// Replaces `auth.json`: a new temp file with mode 0600, flushed to disk, then renamed
+    /// into place. The fixed temp name is safe because only the lock holder writes. A temp
+    /// file a crash left behind is removed first, so its mode never reaches `auth.json`.
+    pub fn write(&self, file: &AuthFile) -> io::Result<()> {
+        let path = self.store.path();
+        let temp = self.store.dir.join("auth.json.tmp");
+        let json = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
+        match fs::remove_file(&temp) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut out = private_file().write(true).create_new(true).open(&temp)?;
+        out.write_all(&json)?;
+        out.sync_all()?;
+        drop(out);
+        rename_retrying(&temp, &path)?;
+        sync_dir(&self.store.dir)
+    }
+}
+
+/// Renames `from` over `to`. On Windows the rename fails while another process has `to`
+/// open, so a refused rename is tried again for up to `AUTH_RENAME_RETRY`.
+fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    let give_up = Instant::now() + limits::AUTH_RENAME_RETRY;
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && Instant::now() < give_up =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}

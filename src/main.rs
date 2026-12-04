@@ -40,6 +40,7 @@ fn main() -> ExitCode {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
+        ["login", rest @ ..] => auth::login::main(rest),
         ["sessions", "delete", id] => delete_session(id),
         ["sessions", "delete", ..] => {
             eprintln!("usage: {NAME} sessions delete <id>");

@@ -155,12 +155,12 @@ pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
 /// Syncs a folder, so a file just made, linked or renamed in it is still there after a crash.
 /// Windows cannot open a folder for this, and its file systems need no such sync.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 

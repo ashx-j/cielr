@@ -91,6 +91,29 @@ pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// A ChatGPT token is refreshed when it expires within this long, but never before the
+/// `earliest_refresh_at` OpenAI gave with it.
+pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// One request to OpenAI's sign-in server (token, discovery, keys, revocation), from send to
+/// the end of its answer. Past it the request fails as a connection error.
+pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One answer from OpenAI's sign-in server. Past it the answer counts as malformed.
+pub const OAUTH_ANSWER_MAX_BYTES: usize = MIB;
+
+/// Revocation attempts at `cielr login chatgpt --sign-out` when the server fails or cannot be
+/// reached. After the last one the tokens are cleared and the user is told revocation was
+/// not confirmed.
+pub const REVOKE_ATTEMPTS: u32 = 3;
+
+/// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
+pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a write of `auth.json` retries its rename while Windows refuses it because
+/// another process has the file open.
+pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
+
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
 /// cut, and the prompt says so and names the file.
 pub const INSTRUCTION_FILE_MAX_BYTES: usize = 64 * KIB;
