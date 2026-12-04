@@ -12,17 +12,27 @@
 //! before its first prompt. A failed `initialize` leaves it unconnected, and the next call
 //! tries again. Between calls it holds no open stream, only an idle keep-alive connection.
 //!
-//! A request is sent again in 2 cases only, each at most once per request:
+//! A request is sent again in these cases only:
 //!
 //! - The server cannot have received it: the connection failed, or never asked for the
 //!   request's body before it failed. It goes again at once.
-//! - The server answered 404 to a request that carried a session id. Per the MCP spec the
-//!   server forgot the session and did not run the request. The client starts a new session
-//!   and sends it again.
+//! - An `initialize` or `tools/list` lost its answer. Neither changes anything on the server,
+//!   so it goes again at once, with a new id. A `tools/call` never does.
+//! - The server answered 404 to a request that carried a session id, which means the session
+//!   ended. The client starts a new session and sends the request again. Ciel's server answers
+//!   404 for an unknown or ended session before it runs anything. The MCP spec allows that but
+//!   does not promise it.
 //!
-//! Everything else fails the call. A `tools/call` whose connection dropped, whose time ran
-//! out, or whose answer could not be read after the request went out fails with
-//! `Error::OutcomeUnknown`, because the tool may have run.
+//! The first 2 cases send a request again at most once between them, and the third at most
+//! once. Everything else fails the request. A `tools/call` whose connection dropped, whose
+//! time ran out, or whose answer could not be read after the request went out fails with
+//! `Error::OutcomeUnknown`, because the tool may have run. A failed `tools/list` is
+//! `Error::Failed`.
+//!
+//! When a request's outcome is unknown, or its future is dropped after it went out, the client
+//! sends `notifications/cancelled` for it in the background. In an event-stream answer it
+//! answers the server's own requests the way Ciel's ACP bridge does: `ping` with `{}`, any
+//! other method with error -32601.
 
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -40,6 +50,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
@@ -47,17 +58,25 @@ use tokio::time::{Instant, timeout_at};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_CALL_TIMEOUT, MCP_LIST_MAX_PAGES,
-    MCP_REQUEST_TIMEOUT, PROVIDER_WORDS_MAX_CHARS,
+    MCP_REQUEST_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
 };
 use crate::model::sse::SseDecoder;
 
-/// The MCP version cielR asks for. A server may answer with another, which cielR then sends
-/// in `MCP-Protocol-Version`: the 4 methods it uses are the same in every version with
-/// Streamable HTTP.
+/// The MCP version cielR asks for.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// The versions cielR accepts from a server, which it then sends in `MCP-Protocol-Version`.
+/// Both have Streamable HTTP, and the 4 methods cielR uses are the same in each. A server
+/// that chooses another fails the handshake.
+pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", PROTOCOL_VERSION];
 
 const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const PROTOCOL_VERSION_HEADER: HeaderName = HeaderName::from_static("mcp-protocol-version");
+
+/// Headers the client sets itself. An activation's header with one of these names is dropped,
+/// so each goes out once, with the client's value.
+const PROTOCOL_HEADERS: [HeaderName; 4] =
+    [ACCEPT, CONTENT_TYPE, SESSION_ID, PROTOCOL_VERSION_HEADER];
 
 /// A tool a server listed.
 #[derive(Debug, Deserialize, Serialize)]
@@ -134,9 +153,10 @@ impl<'de> Deserialize<'de> for Content {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The request did not run: the server could not be reached, refused it, or answered
-    /// with an error. A failed connect or `initialize` before a call is this too.
+    /// with an error. A failed connect or `initialize` before a call is this too, and so is
+    /// a `tools/list` whose answer was lost, since it changes nothing.
     Failed(String),
-    /// The request was sent and no readable answer came back. A tool may have run. The
+    /// A `tools/call` was sent and no readable answer came back. The tool may have run. The
     /// client never sends it again.
     OutcomeUnknown(String),
 }
@@ -184,8 +204,8 @@ pub struct Client {
 
 impl Client {
     /// A client of the HTTP server at `url`, which sends `headers` unchanged with every
-    /// request. `http` is the process's client (`model::responses::http_client`). Fails when
-    /// the URL or a header cannot be used.
+    /// request, except those named in `PROTOCOL_HEADERS`. `http` is the process's client
+    /// (`model::responses::http_client`). Fails when the URL or a header cannot be used.
     pub fn http<'a>(
         http: reqwest::Client,
         name: &str,
@@ -199,6 +219,9 @@ impl Client {
         for (header, value) in headers {
             let header = HeaderName::from_bytes(header.as_bytes())
                 .map_err(|_| failed(format!("has a bad header name {header:?}")))?;
+            if PROTOCOL_HEADERS.contains(&header) {
+                continue;
+            }
             let value = HeaderValue::from_str(value)
                 .map_err(|_| failed(format!("has a bad value for header {header}")))?;
             map.append(header, value);
@@ -210,7 +233,7 @@ impl Client {
                 url,
                 headers: map,
                 session_id: RefCell::new(None),
-                protocol_version: RefCell::new(None),
+                protocol_version: Cell::new(None),
             }),
             timing,
             session: Mutex::new(None),
@@ -242,7 +265,7 @@ impl Client {
                 cursor: cursor.as_deref(),
             };
             let page: Page = self
-                .request("tools/list", &params, self.timing.request)
+                .request(Kind::List, "tools/list", &params, self.timing.request)
                 .await?;
             for tool in &page.tools {
                 (&tool.name, &tool.description, tool.input_schema.get()).hash(&mut hasher);
@@ -268,7 +291,8 @@ impl Client {
             name: &'a str,
             arguments: &'a RawValue,
         }
-        self.request("tools/call", &Params { name, arguments }, self.timing.call)
+        let params = Params { name, arguments };
+        self.request(Kind::Call, "tools/call", &params, self.timing.call)
             .await
     }
 
@@ -276,6 +300,7 @@ impl Client {
     /// reads its `result` as `T`.
     async fn request<T: DeserializeOwned>(
         &self,
+        kind: Kind,
         method: &str,
         params: &impl Serialize,
         limit: Duration,
@@ -283,13 +308,16 @@ impl Client {
         let mut renewed = false;
         loop {
             let session = self.session().await?;
-            match self.exchange(Kind::Request, method, params, limit).await {
+            match self.exchange(kind, method, params, limit).await {
                 Ok(result) => {
                     let result = result.expect("a request has an answer");
                     return serde_json::from_str(result.get()).map_err(|error| {
-                        self.error(Failure::Unknown(format!(
-                            "sent a {method} answer cielR cannot read: {error}"
-                        )))
+                        self.error(
+                            kind,
+                            Failure::Unknown(format!(
+                                "sent a {method} answer cielR cannot read: {error}"
+                            )),
+                        )
                     });
                 }
                 Err(Failure::SessionExpired) if !renewed => {
@@ -299,7 +327,7 @@ impl Client {
                         *current = None;
                     }
                 }
-                Err(failure) => return Err(self.error(failure)),
+                Err(failure) => return Err(self.error(kind, failure)),
             }
         }
     }
@@ -363,16 +391,26 @@ impl Client {
                 "sent an initialize answer cielR cannot read: {error}"
             ))
         })?;
-        self.transport
-            .set_protocol_version(&answer.protocol_version)?;
+        let Some(version) = PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|known| *known == answer.protocol_version)
+        else {
+            return Err(Failure::Refused(format!(
+                "chose protocol version {:?}, and cielR knows only {}",
+                words(&answer.protocol_version),
+                PROTOCOL_VERSIONS.join(" and ")
+            )));
+        };
+        self.transport.set_protocol_version(version);
         let method = "notifications/initialized";
         self.exchange(Kind::Notification, method, &Empty {}, limit)
             .await?;
         Ok(())
     }
 
-    /// Sends one message with a fresh id, and once more when the server cannot have
-    /// received it and time is left. `None` for a notification.
+    /// Sends one message with a fresh id, and once more while time is left when the server
+    /// cannot have received it, or when a request that `Kind::can_resend` lost its answer.
+    /// `None` for a notification.
     async fn exchange(
         &self,
         kind: Kind,
@@ -389,30 +427,43 @@ impl Client {
             params: &'a P,
         }
 
-        let id = (kind != Kind::Notification).then(|| {
-            let id = self.next_id.get();
-            self.next_id.set(id + 1);
-            id
-        });
-        let message = Message {
-            jsonrpc: "2.0",
-            id,
-            method,
-            params,
+        let encode = || {
+            let id = (kind != Kind::Notification).then(|| {
+                let id = self.next_id.get();
+                self.next_id.set(id + 1);
+                id
+            });
+            let message = Message {
+                jsonrpc: "2.0",
+                id,
+                method,
+                params,
+            };
+            let body = serde_json::to_vec(&message).expect("params always serialize");
+            (id, Bytes::from(body))
         };
-        let body = Bytes::from(serde_json::to_vec(&message).expect("params always serialize"));
         let deadline = Instant::now() + limit;
-        match self.transport.send(&body, id, kind, deadline).await {
-            Err(Failure::NotSent(_)) if Instant::now() < deadline => {
-                self.transport.send(&body, id, kind, deadline).await
+        let (mut id, mut body) = encode();
+        let mut resent = false;
+        loop {
+            let result = self.transport.send(&body, id, kind, deadline).await;
+            if resent || Instant::now() >= deadline {
+                return result;
             }
-            other => other,
+            match result {
+                Err(Failure::NotSent(_)) => {}
+                Err(Failure::Unknown(_)) if kind.can_resend() => (id, body) = encode(),
+                other => return other,
+            }
+            resent = true;
         }
     }
 
-    fn error(&self, failure: Failure) -> Error {
+    /// The error of a failed request. Only a `tools/call` can have an unknown outcome: the
+    /// other requests change nothing on the server.
+    fn error(&self, kind: Kind, failure: Failure) -> Error {
         match failure {
-            Failure::Unknown(_) => Error::OutcomeUnknown(format!(
+            Failure::Unknown(_) if kind == Kind::Call => Error::OutcomeUnknown(format!(
                 "{}. The request was sent, so its outcome is unknown",
                 self.describe(failure)
             )),
@@ -440,19 +491,31 @@ struct Empty {}
 /// Which message an exchange sends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Sent without a session id, and its answer may set one.
+    /// Sent without a session id, and its answer may set one. Never cancelled, as the spec
+    /// says.
     Initialize,
-    Request,
+    /// `tools/list`.
+    List,
+    /// `tools/call`, which may run a tool.
+    Call,
     /// Gets no JSON-RPC answer.
     Notification,
+}
+
+impl Kind {
+    /// The request changes nothing on the server, so it can go again after its answer was
+    /// lost.
+    fn can_resend(self) -> bool {
+        matches!(self, Self::Initialize | Self::List)
+    }
 }
 
 /// Why one send failed, which decides whether it is sent again.
 enum Failure {
     /// The server cannot have received the request.
     NotSent(String),
-    /// A 404 to a request with a session id: the server forgot the session and did not run
-    /// the request.
+    /// A 404 to a request with a session id: the session ended. Ciel's server answers so
+    /// before it runs the request, which the spec allows without promising it.
     SessionExpired,
     /// The server answered with an HTTP or JSON-RPC error, so it did not run the request.
     Refused(String),
@@ -491,16 +554,10 @@ impl Transport {
         }
     }
 
-    /// After an `initialize`: the version the server chose.
-    fn set_protocol_version(&self, version: &str) -> Result<(), Failure> {
+    /// After an `initialize`: the version the server chose, one of `PROTOCOL_VERSIONS`.
+    fn set_protocol_version(&self, version: &'static str) {
         match self {
-            Self::Http(http) => {
-                let value = HeaderValue::from_str(version).map_err(|_| {
-                    Failure::Refused(format!("chose protocol version {version:?}, not a header"))
-                })?;
-                http.protocol_version.replace(Some(value));
-                Ok(())
-            }
+            Self::Http(http) => http.protocol_version.set(Some(version)),
         }
     }
 }
@@ -513,10 +570,13 @@ struct Http {
     headers: HeaderMap,
     /// `Mcp-Session-Id` from the `initialize` answer, sent with every later request.
     session_id: RefCell<Option<HeaderValue>>,
-    protocol_version: RefCell<Option<HeaderValue>>,
+    protocol_version: Cell<Option<&'static str>>,
 }
 
 impl Http {
+    /// Sends one message with `round_trip`. A request other than `initialize` that the server
+    /// may have received is followed by `notifications/cancelled` when its outcome is unknown
+    /// or its future is dropped first.
     async fn send(
         &self,
         body: &Bytes,
@@ -525,23 +585,68 @@ impl Http {
         deadline: Instant,
     ) -> Result<Option<Box<RawValue>>, Failure> {
         let asked = Arc::new(AtomicBool::new(false));
+        let mut cancel = id.filter(|_| kind != Kind::Initialize).map(|id| Cancel {
+            http: self,
+            id,
+            asked: asked.clone(),
+            armed: true,
+        });
+        let result = self.round_trip(body, id, kind, deadline, &asked).await;
+        if let Some(cancel) = &mut cancel {
+            cancel.armed = matches!(result, Err(Failure::Unknown(_)));
+        }
+        result
+    }
+
+    /// A POST with the activation's headers and the protocol headers, and the session's
+    /// unless it is an `initialize`.
+    fn post(&self, kind: Kind) -> reqwest::RequestBuilder {
         let mut request = self
             .http
             .post(self.url.clone())
             .headers(self.headers.clone())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream");
-        let session = self.session_id.borrow().clone();
-        let in_session = kind != Kind::Initialize && session.is_some();
         if kind != Kind::Initialize {
-            if let Some(session) = session {
+            if let Some(session) = self.session_id.borrow().clone() {
                 request = request.header(SESSION_ID, session);
             }
-            if let Some(version) = self.protocol_version.borrow().clone() {
+            if let Some(version) = self.protocol_version.get() {
                 request = request.header(PROTOCOL_VERSION_HEADER, version);
             }
         }
-        let request = request.body(reqwest::Body::wrap(WatchedBody {
+        request
+    }
+
+    /// Posts `message` without waiting for its answer, for messages whose answer changes
+    /// nothing: `notifications/cancelled` and answers to the server's requests. Does nothing
+    /// outside a Tokio runtime, as when the runtime shuts down.
+    fn post_in_background(&self, message: &serde_json::Value) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let body = serde_json::to_vec(message).expect("a JSON value serializes");
+        let request = self
+            .post(Kind::Notification)
+            .timeout(MCP_REQUEST_TIMEOUT)
+            .body(body);
+        runtime.spawn(async move {
+            let _ = request.send().await;
+        });
+    }
+
+    /// One POST of `body`, and its answer when the message has an `id`. `asked` turns true
+    /// once the connection asks for the body.
+    async fn round_trip(
+        &self,
+        body: &Bytes,
+        id: Option<u64>,
+        kind: Kind,
+        deadline: Instant,
+        asked: &Arc<AtomicBool>,
+    ) -> Result<Option<Box<RawValue>>, Failure> {
+        let in_session = kind != Kind::Initialize && self.session_id.borrow().is_some();
+        let request = self.post(kind).body(reqwest::Body::wrap(WatchedBody {
             bytes: Some(body.clone()),
             asked: asked.clone(),
         }));
@@ -592,57 +697,101 @@ impl Http {
             .and_then(|value| value.split(';').next())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         if stream {
-            read_stream(response, id, deadline).await.map(Some)
+            self.read_stream(response, id, deadline).await.map(Some)
         } else {
             read_json(response, id, deadline).await.map(Some)
         }
     }
+
+    /// An event-stream answer: JSON-RPC messages, one per event, until the answer to `id`.
+    /// The server's own requests before it are answered, and other messages (progress, logs)
+    /// are skipped. The decoder holds at most one event of `SSE_EVENT_MAX_BYTES`, so the
+    /// events before the answer do not count toward its size.
+    async fn read_stream(
+        &self,
+        mut response: reqwest::Response,
+        id: u64,
+        deadline: Instant,
+    ) -> Result<Box<RawValue>, Failure> {
+        let mut decoder = SseDecoder::default();
+        while let Some(chunk) = next_chunk(&mut response, deadline).await? {
+            if decoder.push(&chunk).is_err() {
+                return Err(Failure::Unknown(format!(
+                    "an event grew past {SSE_EVENT_MAX_BYTES} bytes"
+                )));
+            }
+            while let Some(event) = decoder.next_event() {
+                match incoming(&event, id) {
+                    Incoming::Answer(answer) => return answer,
+                    Incoming::Request { id, method } => self.answer_server(id, &method),
+                    Incoming::Other => {}
+                }
+            }
+        }
+        Err(Failure::Unknown(
+            "the event stream ended before the answer".to_owned(),
+        ))
+    }
+
+    /// Answers the server's request as Ciel's ACP bridge does. cielR declares no
+    /// capabilities, so a server has nothing else to ask of it.
+    fn answer_server(&self, id: serde_json::Value, method: &str) {
+        let answer = if method == "ping" {
+            json!({"jsonrpc": "2.0", "id": id, "result": {}})
+        } else {
+            let error = json!({"code": -32601, "message": "Method not found"});
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
+        };
+        self.post_in_background(&answer);
+    }
 }
 
-/// A JSON answer: one JSON-RPC message, the answer to `id`.
+/// Sends `notifications/cancelled` for request `id` when dropped while `armed`, if the
+/// connection asked for the request's body. `Http::send` disarms it when the request ended
+/// with a known outcome.
+struct Cancel<'a> {
+    http: &'a Http,
+    id: u64,
+    asked: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.asked.load(Ordering::Relaxed) {
+            let params = json!({"requestId": self.id, "reason": "cielR stopped waiting"});
+            let message =
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
+            self.http.post_in_background(&message);
+        }
+    }
+}
+
+/// A JSON answer: one JSON-RPC message, the answer to `id`. Its buffer starts at the
+/// `content-length` the server gave, up to `MCP_ANSWER_MAX_BYTES`.
 async fn read_json(
     mut response: reqwest::Response,
     id: u64,
     deadline: Instant,
 ) -> Result<Box<RawValue>, Failure> {
-    let mut body = Vec::new();
+    let length = response.content_length().unwrap_or(0);
+    let mut body = Vec::with_capacity(length.min(MCP_ANSWER_MAX_BYTES as u64) as usize);
     while let Some(chunk) = next_chunk(&mut response, deadline).await? {
         if body.len() + chunk.len() > MCP_ANSWER_MAX_BYTES {
-            return Err(too_large());
+            return Err(Failure::Unknown(format!(
+                "the answer grew past {MCP_ANSWER_MAX_BYTES} bytes"
+            )));
         }
         body.extend_from_slice(&chunk);
     }
     let text = std::str::from_utf8(&body)
         .map_err(|_| Failure::Unknown("the answer is not UTF-8".to_owned()))?;
-    answer_in(text, id).unwrap_or_else(|| {
-        Err(Failure::Unknown(
+    match incoming(text, id) {
+        Incoming::Answer(answer) => answer,
+        _ => Err(Failure::Unknown(
             "the answer is not this request's".to_owned(),
-        ))
-    })
-}
-
-/// An event-stream answer: JSON-RPC messages, one per event, until the answer to `id`. The
-/// messages before it (progress, logs, the server's own requests) are skipped.
-async fn read_stream(
-    mut response: reqwest::Response,
-    id: u64,
-    deadline: Instant,
-) -> Result<Box<RawValue>, Failure> {
-    let (mut decoder, mut read) = (SseDecoder::default(), 0);
-    while let Some(chunk) = next_chunk(&mut response, deadline).await? {
-        read += chunk.len();
-        if read > MCP_ANSWER_MAX_BYTES || decoder.push(&chunk).is_err() {
-            return Err(too_large());
-        }
-        while let Some(event) = decoder.next_event() {
-            if let Some(answer) = answer_in(&event, id) {
-                return answer;
-            }
-        }
+        )),
     }
-    Err(Failure::Unknown(
-        "the event stream ended before the answer".to_owned(),
-    ))
 }
 
 async fn next_chunk(
@@ -661,17 +810,26 @@ async fn next_chunk(
     }
 }
 
-fn too_large() -> Failure {
-    Failure::Unknown(format!("the answer grew past {MCP_ANSWER_MAX_BYTES} bytes"))
+/// One JSON-RPC message from the server, as `incoming` reads it.
+enum Incoming {
+    /// The answer to the request: its `result`, or its `error` as `Failure::Refused`.
+    Answer(Result<Box<RawValue>, Failure>),
+    /// A request of the server's own, which needs an answer.
+    Request {
+        id: serde_json::Value,
+        method: String,
+    },
+    /// Anything else: a notification, another request's answer, or not JSON-RPC.
+    Other,
 }
 
-/// The answer to request `id` in one JSON-RPC message: its `result`, or its `error` as
-/// `Failure::Refused`. `None` when the message is something else or not JSON-RPC.
-fn answer_in(message: &str, id: u64) -> Option<Result<Box<RawValue>, Failure>> {
+/// Reads one JSON-RPC message, given the id of the request waiting for its answer.
+fn incoming(message: &str, id: u64) -> Incoming {
     #[derive(Deserialize)]
-    struct Incoming {
+    struct Message {
         #[serde(default)]
         id: Option<serde_json::Value>,
+        method: Option<String>,
         result: Option<Box<RawValue>>,
         error: Option<RpcError>,
     }
@@ -681,18 +839,29 @@ fn answer_in(message: &str, id: u64) -> Option<Result<Box<RawValue>, Failure>> {
         message: String,
     }
 
-    let incoming: Incoming = serde_json::from_str(message).ok()?;
-    if incoming.id?.as_u64() != Some(id) {
-        return None;
+    let Ok(message) = serde_json::from_str::<Message>(message) else {
+        return Incoming::Other;
+    };
+    let Some(message_id) = message.id else {
+        return Incoming::Other;
+    };
+    if let Some(method) = message.method {
+        return Incoming::Request {
+            id: message_id,
+            method,
+        };
     }
-    match (incoming.result, incoming.error) {
-        (_, Some(error)) => Some(Err(Failure::Refused(format!(
+    if message_id.as_u64() != Some(id) {
+        return Incoming::Other;
+    }
+    match (message.result, message.error) {
+        (_, Some(error)) => Incoming::Answer(Err(Failure::Refused(format!(
             "answered with error {}: {}",
             error.code,
             words(&error.message)
         )))),
-        (Some(result), None) => Some(Ok(result)),
-        (None, None) => None,
+        (Some(result), None) => Incoming::Answer(Ok(result)),
+        (None, None) => Incoming::Other,
     }
 }
 
