@@ -106,6 +106,18 @@ pub const MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// One model list answer. Past it the list counts as unreadable.
 pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 
+/// A whole `cielr status --refresh`, from its start to its cache write, including the wait for
+/// another refresh's lock, a token refresh and the model list. Past it the refresh fails and
+/// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
+pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
+
+/// How often a refresh that waits for another one's lock tries it again.
+pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// A route's status cache file. A larger one, or one that is not a regular file, counts as no
+/// cache, so `cielr status` never reads more than this.
+pub const STATUS_CACHE_MAX_BYTES: u64 = MIB as u64;
+
 /// One answer from OpenAI's sign-in server. Past it the answer counts as malformed.
 pub const OAUTH_ANSWER_MAX_BYTES: usize = MIB;
 

@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use super::{ClaudeEnv, Route, Sources, document, refresh};
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
+use crate::limits;
 use crate::model::testkit::{FakeServer, Part, Reply, run};
 use crate::tools::test_support::Scratch;
 
@@ -22,11 +23,11 @@ fn models_answer(rows: Vec<Value>) -> Reply {
     Reply::status(200, &[], &json!({ "models": rows }).to_string())
 }
 
-/// Sources that read the model list from `server` and reach no sign-in server.
-fn sources(server: &FakeServer) -> Sources {
+/// Sources that reach no server: a request to one fails at once.
+pub(crate) fn offline_sources() -> Sources {
     let closed = "http://127.0.0.1:0/".to_owned();
     Sources {
-        chatgpt_models: server.url().replace("/v1/responses", "/v1/models"),
+        chatgpt_models: closed.clone(),
         oauth: Endpoints {
             authorize: closed.clone(),
             token: closed.clone(),
@@ -35,8 +36,16 @@ fn sources(server: &FakeServer) -> Sources {
     }
 }
 
+/// Sources that read the model list from `server` and reach no sign-in server.
+fn sources(server: &FakeServer) -> Sources {
+    Sources {
+        chatgpt_models: server.url().replace("/v1/responses", "/v1/models"),
+        ..offline_sources()
+    }
+}
+
 /// Saves registration 1 as current, signed in with `scopes` and the token `token-1`.
-fn sign_in(home: &Path, scopes: &[&str]) {
+pub(crate) fn sign_in(home: &Path, scopes: &[&str]) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -66,7 +75,7 @@ fn sign_in(home: &Path, scopes: &[&str]) {
     Store::new(home).lock().unwrap().write(&file).unwrap();
 }
 
-const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
+pub(crate) const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
 
 /// Refreshes `route` off the test's runtime, which keeps serving the fake server meanwhile.
 async fn refresh_route(home: &Path, route: Route, claude: ClaudeEnv, sources: Sources) -> Value {
@@ -85,6 +94,7 @@ fn status(home: &Path, route: Route, claude: &ClaudeEnv) -> Value {
 
 #[test]
 fn no_cache_is_uninitialized_within_50_ms_and_starts_nothing() {
+    // A route with no builder yet is `unavailable` without a cache, so Ciel never refreshes it.
     let scratch = Scratch::new();
     let home = scratch.path("home");
     // A `claude` that leaves a mark when anything starts it.
@@ -110,7 +120,12 @@ fn no_cache_is_uninitialized_within_50_ms_and_starts_nothing() {
         let took = started.elapsed();
         assert!(took < Duration::from_millis(50), "{route:?} took {took:?}");
         let doc: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(doc["state"], "uninitialized", "{route:?}");
+        let (state, detail) = match route {
+            Route::ChatGpt => ("uninitialized", "--refresh"),
+            _ => ("unavailable", "not built yet"),
+        };
+        assert_eq!(doc["state"], state, "{route:?}");
+        assert!(doc["detail"].as_str().unwrap().contains(detail), "{doc}");
         assert_eq!(doc["models"], json!([]), "{route:?}");
         assert!(doc.get("checkedAt").is_none(), "{route:?}");
     }
@@ -416,19 +431,33 @@ fn two_refreshes_at_once_make_one_request() {
 }
 
 #[test]
-fn a_cache_built_with_other_claude_settings_is_uninitialized() {
+fn a_refresh_of_a_route_with_no_builder_fails_and_writes_nothing() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    for route in [Route::Claude, Route::Anthropic, Route::OpenAi] {
+        let error = refresh(&home, route, &ClaudeEnv::default(), &offline_sources()).unwrap_err();
+        assert!(error.contains("not built yet"), "{route:?}: {error}");
+    }
+    assert!(!home.exists(), "the refresh wrote to the cielR home");
+}
+
+#[test]
+fn a_cache_built_with_other_claude_settings_counts_as_none() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
     let built_with = ClaudeEnv {
         claude_path: Some("/opt/claude".to_owned()),
         config_dir: Some("/tmp/claude-config".to_owned()),
     };
-    let unused = Sources::default();
-    refresh(&home, Route::Claude, &built_with, &unused).unwrap();
-    refresh(&home, Route::OpenAi, &built_with, &unused).unwrap();
+    // Phase 3 builds the Claude route's cache. Until then the test writes one.
+    for route in [Route::Claude, Route::OpenAi] {
+        std::fs::create_dir_all(home.join("status")).unwrap();
+        let cache = cache_of(route, &built_with);
+        super::write(&home, route, &cache).unwrap();
+    }
 
-    let state = |route, claude: &ClaudeEnv| status(&home, route, claude)["state"].clone();
-    assert_eq!(state(Route::Claude, &built_with), "unavailable");
+    let found = |route, claude: &ClaudeEnv| super::read(&home, route, claude).is_some();
+    assert!(found(Route::Claude, &built_with));
     let other_path = ClaudeEnv {
         claude_path: Some("/usr/bin/claude".to_owned()),
         ..built_with.clone()
@@ -437,10 +466,10 @@ fn a_cache_built_with_other_claude_settings_is_uninitialized() {
         config_dir: None,
         ..built_with.clone()
     };
-    assert_eq!(state(Route::Claude, &other_path), "uninitialized");
-    assert_eq!(state(Route::Claude, &other_dir), "uninitialized");
+    assert!(!found(Route::Claude, &other_path));
+    assert!(!found(Route::Claude, &other_dir));
     // Only the Claude route reads the 2 settings.
-    assert_eq!(state(Route::OpenAi, &ClaudeEnv::default()), "unavailable");
+    assert!(found(Route::OpenAi, &ClaudeEnv::default()));
 
     // An empty value counts as unset.
     let empty = ClaudeEnv::from_lookup(|_| Some(Default::default()));
@@ -454,6 +483,161 @@ fn a_cache_built_with_other_claude_settings_is_uninitialized() {
         set.config_dir.as_deref(),
         Some("value of CIELR_CLAUDE_CONFIG_DIR")
     );
+}
+
+/// A `ready` cache of `route` with one model, as this cielR version builds it.
+fn cache_of(route: Route, claude: &ClaudeEnv) -> super::Cache {
+    super::Cache {
+        format: super::FORMAT,
+        version: crate::identity::VERSION.to_owned(),
+        route: route.id().to_owned(),
+        claude: claude.clone(),
+        built_at_ms: 0,
+        state: super::State::Ready,
+        detail: String::new(),
+        checked_at: "2026-12-01T12:00:00Z".to_owned(),
+        models: Vec::new(),
+        usage_limits: None,
+    }
+}
+
+#[test]
+fn a_cache_another_version_format_or_route_built_is_uninitialized() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    let path = home.join("status").join("chatgpt.json");
+    std::fs::create_dir_all(home.join("status")).unwrap();
+    let good = cache_of(Route::ChatGpt, &ClaudeEnv::default());
+    super::write(&home, Route::ChatGpt, &good).unwrap();
+    let state = || status(&home, Route::ChatGpt, &ClaudeEnv::default())["state"].clone();
+    assert_eq!(state(), "ready");
+
+    for (field, other) in [
+        ("version", json!("0.0.0")),
+        ("format", json!(2)),
+        ("route", json!("openai")),
+    ] {
+        let mut cache = serde_json::to_value(&good).unwrap();
+        cache[field] = other;
+        std::fs::write(&path, cache.to_string()).unwrap();
+        assert_eq!(state(), "uninitialized", "{field}");
+    }
+}
+
+#[test]
+fn a_cache_file_past_the_size_cap_or_not_a_file_counts_as_none() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    let path = home.join("status").join("chatgpt.json");
+    std::fs::create_dir_all(home.join("status")).unwrap();
+    let good = cache_of(Route::ChatGpt, &ClaudeEnv::default());
+    let mut text = serde_json::to_string(&good).unwrap();
+    // Trailing spaces keep it valid JSON, so only the size makes it unusable.
+    text.extend(std::iter::repeat_n(
+        ' ',
+        limits::STATUS_CACHE_MAX_BYTES as usize,
+    ));
+    std::fs::write(&path, &text).unwrap();
+    let state = || status(&home, Route::ChatGpt, &ClaudeEnv::default())["state"].clone();
+    assert_eq!(state(), "uninitialized");
+
+    // A FIFO at the path would block a read until a writer comes.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (send, answer) = std::sync::mpsc::channel();
+        let home = home.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(status(&home, Route::ChatGpt, &ClaudeEnv::default()));
+        });
+        let doc = answer
+            .recv_timeout(Duration::from_secs(2))
+            .expect("status returned with a FIFO at the cache path");
+        assert_eq!(doc["state"], "uninitialized");
+    }
+}
+
+#[test]
+fn a_refresh_that_cannot_read_the_models_keeps_the_old_cache() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            models_answer(vec![listed("gpt-6-luna")]),
+            Reply::status(500, &[], r#"{"error":{"message":"down"}}"#),
+        ])
+        .await;
+        let ready = refresh_route(
+            &home,
+            Route::ChatGpt,
+            ClaudeEnv::default(),
+            sources(&server),
+        )
+        .await;
+
+        let failing = sources(&server);
+        let home_for_refresh = home.clone();
+        let failed = tokio::task::spawn_blocking(move || {
+            refresh(
+                &home_for_refresh,
+                Route::ChatGpt,
+                &ClaudeEnv::default(),
+                &failing,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(server.seen().len(), 2);
+        let doc = status(&home, Route::ChatGpt, &ClaudeEnv::default());
+        assert_eq!(doc, ready, "the old cache stays, with its models");
+        assert_eq!(doc["models"][0]["id"], "gpt-6-luna");
+    });
+}
+
+#[test]
+fn a_refresh_ends_at_its_deadline() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    let soon = || std::time::Instant::now() + Duration::from_millis(300);
+    let refresh_by = |sources: Sources| {
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let result = super::refresh_by(
+                &home,
+                Route::ChatGpt,
+                &ClaudeEnv::default(),
+                &sources,
+                soon(),
+            );
+            (result, started.elapsed())
+        })
+    };
+    run(LIMIT, async {
+        // A server that never answers.
+        let server = FakeServer::start(vec![Reply::Hang]).await;
+        let (result, took) = refresh_by(sources(&server)).await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+
+        // Another refresh that holds the lock past the deadline.
+        let lock = std::fs::File::create(home.join("status").join("chatgpt.lock")).unwrap();
+        lock.lock().unwrap();
+        let (result, took) = refresh_by(offline_sources()).await.unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    });
+    assert!(!home.join("status").join("chatgpt.json").exists());
 }
 
 #[test]

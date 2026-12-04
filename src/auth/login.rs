@@ -6,6 +6,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -46,7 +47,10 @@ pub fn main(args: &[&str]) -> ExitCode {
         }
         _ => return usage(),
     };
-    match run(action) {
+    let ran = identity::home()
+        .map_err(|e| e.to_string())
+        .and_then(|home| run(action, &home, &status::Sources::default()));
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -66,30 +70,31 @@ fn parse(flags: &[&str]) -> Option<Action> {
     }
 }
 
-/// Runs `action`. A change to the saved accounts then refreshes the route's status cache, which
-/// the contract has `cielr login` fill ("Who fills the cache").
-fn run(action: Action) -> Result<(), String> {
-    let home = identity::home().map_err(|e| e.to_string())?;
+/// Runs `action` on the sign-ins in cielR's home `home`, reaching OpenAI at `sources`. A change
+/// to the saved accounts then refreshes the route's status cache, which the contract has
+/// `cielr login` fill ("Who fills the cache").
+fn run(action: Action, home: &Path, sources: &status::Sources) -> Result<(), String> {
     let changes_accounts = action != Action::List;
-    act(action, &home)?;
+    act(action, home, sources.oauth.clone())?;
     if changes_accounts {
         let route = status::Route::ChatGpt;
         let claude = status::ClaudeEnv::from_process();
-        if let Err(message) = status::refresh(&home, route, &claude, &status::Sources::default()) {
+        if let Err(message) = status::refresh(home, route, &claude, sources) {
             eprintln!("{NAME} could not update its ChatGPT status: {message}");
         }
     }
     Ok(())
 }
 
-/// Does `action` on the sign-ins in cielR's home `home`.
-fn act(action: Action, home: &std::path::Path) -> Result<(), String> {
+/// Does `action` on the sign-ins in cielR's home `home`, with OpenAI's sign-in server at
+/// `endpoints`.
+fn act(action: Action, home: &Path, endpoints: Endpoints) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let http = http_client().map_err(|e| e.to_string())?;
-    let chatgpt = ChatGpt::new(Store::new(home), http, Endpoints::default());
+    let chatgpt = ChatGpt::new(Store::new(home), http, endpoints);
     match action {
         Action::SignIn { add } => sign_in(&chatgpt, &runtime, add),
         Action::List => list(chatgpt.store()),
@@ -341,6 +346,26 @@ mod tests {
             .1
             .into_owned();
         (sign_in, state)
+    }
+
+    #[test]
+    fn a_change_to_the_accounts_refreshes_the_chatgpt_status() {
+        // `main` installs it in cielR; the HTTP client needs it.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let home = TempHome::new();
+        status::tests::sign_in(&home.0, status::tests::PLAN_USE);
+        // The account has no refresh token to revoke, and a signed-out route asks for nothing,
+        // so no request leaves the test.
+        let sources = status::tests::offline_sources();
+        let state = || {
+            let doc = status::document(&home.0, status::Route::ChatGpt, &Default::default());
+            serde_json::from_str::<serde_json::Value>(&doc).unwrap()["state"].clone()
+        };
+
+        super::run(Action::List, &home.0, &sources).unwrap();
+        assert_eq!(state(), "uninitialized", "--list changes no account");
+        super::run(Action::SignOut, &home.0, &sources).unwrap();
+        assert_eq!(state(), "signed_out");
     }
 
     #[test]

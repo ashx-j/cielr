@@ -32,6 +32,7 @@ pub struct ModelInfo {
     /// The `reasoning.effort` values the model takes, in the provider's order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<String>>,
+    /// Always one of `efforts`. A provider default that is not one of them is left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
     /// Whether the model reads images.
@@ -174,13 +175,21 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
             continue;
         }
         let known = KNOWN.iter().find(|known| known.slug == slug);
-        let efforts = row["supported_reasoning_levels"].as_array().map(|levels| {
-            levels
-                .iter()
-                .filter_map(|level| level["effort"].as_str().or(level.as_str()))
-                .map(str::to_owned)
-                .collect()
-        });
+        let efforts: Option<Vec<String>> = row["supported_reasoning_levels"]
+            .as_array()
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|level| level["effort"].as_str().or(level.as_str()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .or_else(|| known.map(|known| known.efforts.iter().map(|&e| e.to_owned()).collect()));
+        // A default the model's own levels lack is one Ciel could not offer.
+        let default_effort = row["default_reasoning_level"]
+            .as_str()
+            .filter(|level| efforts.iter().flatten().any(|effort| effort == level))
+            .map(str::to_owned);
         models.push(ModelInfo {
             id: slug.to_owned(),
             label: row["display_name"]
@@ -193,10 +202,8 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
                 .as_u64()
                 .filter(|&window| window > 0)
                 .or(known.map(|known| known.context_window)),
-            efforts: efforts.or_else(|| {
-                known.map(|known| known.efforts.iter().map(|&e| e.to_owned()).collect())
-            }),
-            default_effort: row["default_reasoning_level"].as_str().map(str::to_owned),
+            efforts,
+            default_effort,
             images: row["input_modalities"]
                 .as_array()
                 .map(|kinds| kinds.iter().any(|kind| kind == "image"))
@@ -216,4 +223,66 @@ fn internal(lead: &str, cause: Option<reqwest::Error>) -> ModelError {
         None => format!("{lead}."),
     };
     ModelError::new(ErrorClass::Internal, true, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::{fetch, parse};
+    use crate::model::responses::http_client;
+    use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
+
+    #[test]
+    fn a_401_refreshes_the_token_once_and_asks_again() {
+        run(Duration::from_secs(10), async {
+            let unauthorized = r#"{"error":{"message":"expired"}}"#;
+            let rows = json!({"models": [{"slug": "gpt-6-luna", "visibility": "list"}]});
+            let server = FakeServer::start(vec![
+                Reply::status(401, &[], unauthorized),
+                Reply::status(200, &[], &rows.to_string()),
+            ])
+            .await;
+            let credentials = FakeCredentials::new("old");
+            let models = fetch(&http_client().unwrap(), &server.url(), &credentials)
+                .await
+                .unwrap();
+            assert_eq!(models[0].id, "gpt-6-luna");
+            assert_eq!(credentials.refreshes(), 1);
+            let seen = server.seen();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].header("authorization"), Some("Bearer old"));
+            assert_eq!(seen[1].header("authorization"), Some("Bearer token-1"));
+        });
+    }
+
+    #[test]
+    fn a_list_with_no_listed_model_is_an_error() {
+        assert!(parse(&json!({"models": []})).is_err());
+        let hidden = json!({"models": [{"slug": "gpt-6-luna", "visibility": "hide"}]});
+        assert!(parse(&hidden).is_err());
+    }
+
+    #[test]
+    fn a_default_effort_must_be_one_of_the_models_efforts() {
+        let rows = json!({"models": [
+            {
+                "slug": "gpt-unknown",
+                "visibility": "list",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                "default_reasoning_level": "medium"
+            },
+            // The table's levels count too.
+            {"slug": "gpt-6-luna", "visibility": "list", "default_reasoning_level": "medium"},
+            {"slug": "gpt-other", "visibility": "list", "default_reasoning_level": "medium"},
+        ]});
+        let models = parse(&rows).unwrap();
+        let defaults: Vec<Option<&str>> = models
+            .iter()
+            .map(|model| model.default_effort.as_deref())
+            .collect();
+        assert_eq!(defaults, [None, Some("medium"), None]);
+    }
 }

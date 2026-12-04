@@ -110,3 +110,30 @@ fn status_prints_uninitialized_with_no_cache() {
     assert_eq!(no_json.status.code(), Some(2));
     assert!(!home.exists(), "status wrote to the cielR home");
 }
+
+#[test]
+fn a_failed_status_refresh_exits_1_with_nothing_on_stdout() {
+    let home = std::env::temp_dir().join(format!("cielr-cli-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let status = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("status")
+            .args(args)
+            .env("CIELR_HOME", &home)
+            .output()
+            .unwrap()
+    };
+
+    // The Claude route has no builder yet, so its refresh fails without the network.
+    let refreshed = status(&["--json", "--route", "claude", "--refresh"]);
+    let after = status(&["--json", "--route", "claude"]);
+
+    assert_eq!(refreshed.status.code(), Some(1));
+    assert!(refreshed.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&refreshed.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(after.status.success());
+    let printed: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(printed["state"], "unavailable");
+    assert!(!home.exists(), "the refresh wrote to the cielR home");
+}
