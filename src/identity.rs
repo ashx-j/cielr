@@ -11,6 +11,9 @@ use std::path::PathBuf;
 /// Binary name. Also the `name` field of the status document, which Ciel checks.
 pub const NAME: &str = "cielr";
 
+/// The name as people read it, sent to OpenAI as `agent_name_hint` at a first sign-in.
+pub const DISPLAY_NAME: &str = "cielR";
+
 /// Crate version, printed by `cielr --version` and reported in the status document.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
