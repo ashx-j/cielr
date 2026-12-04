@@ -616,7 +616,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     }
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
-    /// instruction files and writes the prefix. A changed model is logged here: it takes
+    /// instruction files, unless the thread is offered no tools, and writes the prefix. A changed model is logged here: it takes
     /// effect at the next turn.
     async fn front(&self) -> Result<Front, Failure> {
         let thread = self.thread;
@@ -627,7 +627,12 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
                 thread.context.cwd.clone(),
                 thread.shared.config.homes.clone(),
             );
-            let prompt = blocking(move || Ok(SystemPrompt::read(&cwd, &homes))).await?;
+            let prompt = match want.tools {
+                ToolSet::None => SystemPrompt::plain(),
+                ToolSet::All | ToolSet::ReadOnly => {
+                    blocking(move || Ok(SystemPrompt::read(&cwd, &homes))).await?
+                }
+            };
             let cache_key = thread.paths.id();
             let prefix = prefix_body(&want, prompt.as_str(), cache_key);
             self.append(vec![Record::Prefix(prefix)], false).await?;

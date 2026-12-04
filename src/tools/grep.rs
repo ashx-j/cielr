@@ -21,8 +21,8 @@ use serde::Deserialize;
 
 use super::truncate::{self, format_size};
 use super::{
-    CancelSignal, ToolContext, ToolOutput, blocking, count, relative, resolve, text_output, walk,
-    with_notices,
+    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
+    text_output, walk, with_notices,
 };
 use crate::limits::{
     GREP_DEFAULT_MATCHES, GREP_LINE_MAX_BYTES, GREP_MAX_CONTEXT_LINES, GREP_MAX_LINE_CHARS,
@@ -47,11 +47,18 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+    let private = Private::of(ctx);
     let cancel = cancel.clone();
-    blocking(move || grep(&root, &args, &cancel)).await
+    blocking(move || grep(&root, private, &args, &cancel)).await
 }
 
-fn grep(root: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+fn grep(
+    root: &Path,
+    private: Private,
+    args: &Args,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    private.check(root, args.path.as_deref().unwrap_or("."))?;
     let is_dir = std::fs::metadata(root)
         .map_err(|_| format!("Path not found: {}", root.display()))?
         .is_dir();
@@ -69,8 +76,7 @@ fn grep(root: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, S
         limit: count(args.limit).unwrap_or(GREP_DEFAULT_MATCHES).max(1),
     };
 
-    let mut walker = walk(root);
-    walker.filter_entry(|entry| entry.file_name() != ".git");
+    let mut walker = walk(root, private, true);
     if let Some(glob) = &args.glob {
         let base = if is_dir {
             root

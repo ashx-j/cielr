@@ -7,9 +7,11 @@
 //! ```
 //!
 //! `--print` is what Ciel calls for titles, commit messages, PR descriptions and review guides.
-//! It prints only the final answer on stdout. Without `--read-only` the model gets no tools,
-//! with it the read-only ones. The engine keeps every thread in a session log, so `--print`
-//! deletes its session when the turn ends. A killed run leaves it to the 30-day prune.
+//! It prints only the final answer on stdout. Without `--read-only` the model gets no tools and
+//! a short system prompt with no instruction files, with it the read-only ones. The engine keeps
+//! every thread in a session log, so `--print` keeps its own in a folder of its own
+//! (`print::PrintHome`) and deletes it when the turn ends. A killed run's folder goes at the next
+//! `--print` start.
 //!
 //! Without `--print`, the turn gets every tool (or the read-only ones), keeps its session
 //! under `CIELR_HOME` so `--resume <id>` can continue it, and prints its events on stdout,
@@ -28,14 +30,22 @@
 //! end end_turn|cancelled|max_tokens|refusal
 //! ```
 //!
-//! `--model` names the model of a new thread. A resumed thread keeps its own, and takes
-//! `--model` only when it never had a prompt.
+//! A resumed thread keeps the model, thinking level, tools and folder its first prompt fixed.
+//! It takes `--model` and `--effort` only when it never had a prompt, and `--resume` with
+//! `--read-only` or `--cwd` is a usage error.
+//!
+//! SIGTERM and SIGINT (Ctrl-C on Windows) interrupt the turn. The run then ends as it would
+//! after a failed turn: it waits for token refreshes, deletes a `--print` folder and exits 1.
 //!
 //! A failure prints one line on stderr, `cielr run: <message>`, and exits with one of the
 //! codes below. A turn that ends for any reason other than `end_turn` is a failure too.
 
+mod print;
+
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::ExitCode;
 
 use crate::acp::ErrorClass;
@@ -43,15 +53,15 @@ use crate::auth::chatgpt::{ChatGpt, Endpoints, ThreadCredentials};
 use crate::auth::store::Store;
 use crate::engine::native::{Config, Native};
 use crate::engine::{
-    Engine, Event, Failure, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet,
+    Ended, Engine, Event, Failure, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet,
 };
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::responses::{Timing, http_client};
 use crate::model::{Credentials, ModelError};
 use crate::prompt::instructions::Homes;
-use crate::session;
 use crate::tools::Content;
+use print::PrintHome;
 
 /// The provider, the network or cielR failed, or the turn did not end with `end_turn`.
 const EXIT_FAILED: u8 = 1;
@@ -126,16 +136,22 @@ fn exit_code(args: &[&str]) -> u8 {
     match result {
         Ok(()) => 0,
         Err(exit) => {
-            // One line, also when a provider's words held a line break. The usage text is the
-            // exception, as in every other command.
+            // One line, also when a path or a provider's words held a line break. The usage
+            // text is the exception, as in every other command.
             let message = match exit.code {
                 EXIT_USAGE => exit.message,
                 _ => exit.message.replace(['\r', '\n'], " "),
             };
-            eprintln!("{NAME} run: {message}");
+            let _ = writeln!(io::stderr(), "{NAME} run: {message}");
             exit.code
         }
     }
+}
+
+/// Writes `text` to stdout. A closed stdout is not an error: nobody reads it any more, and the
+/// turn still ends the same way.
+fn say(text: &str) {
+    let _ = io::stdout().write_all(text.as_bytes());
 }
 
 fn parse(args: &[&str]) -> Result<Options, String> {
@@ -167,6 +183,9 @@ fn parse(args: &[&str]) -> Result<Options, String> {
     if options.print && options.resume.is_some() {
         return Err("--print keeps no session, so it cannot --resume one".to_owned());
     }
+    if options.resume.is_some() && (options.read_only || options.cwd.is_some()) {
+        return Err("a resumed thread keeps its own tools and folder, so --resume takes no --read-only or --cwd".to_owned());
+    }
     Ok(options)
 }
 
@@ -189,20 +208,45 @@ fn run(options: Options) -> Result<(), Exit> {
             format!("{} is not a folder", cwd.display()),
         ));
     }
+    let home = identity::home().map_err(internal)?;
+    let print_home = match options.print {
+        true => Some(PrintHome::take(&home).map_err(internal)?),
+        false => None,
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
         .build()
         .map_err(internal)?;
-    runtime.block_on(run_turn(options, cwd, prompt))
+    let thread_home = print_home
+        .as_ref()
+        .map_or(home.as_path(), |print| print.dir())
+        .to_owned();
+    let result = runtime.block_on(run_turn(options, home, thread_home, cwd, prompt));
+    // A blocking task can outlive the turn, such as a token refresh that waits for another
+    // process's lock. Dropping the runtime would wait for it without end.
+    runtime.shutdown_timeout(limits::RUN_SHUTDOWN_WAIT);
+    if let Some(print_home) = print_home {
+        print_home.remove();
+    }
+    result
 }
 
-/// Stdin until it closes. Bytes that are not UTF-8 become U+FFFD.
+/// Stdin until it closes, at most `limits::RUN_PROMPT_MAX_BYTES`. Bytes that are not UTF-8
+/// become U+FFFD.
 fn read_prompt() -> Result<String, Exit> {
+    let max = limits::RUN_PROMPT_MAX_BYTES;
     let mut bytes = Vec::new();
     io::stdin()
+        .take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| Exit::new(EXIT_FAILED, format!("reading stdin failed: {error}")))?;
+    if bytes.len() > max {
+        return Err(Exit::new(
+            EXIT_FAILED,
+            format!("the prompt on stdin is longer than {max} bytes"),
+        ));
+    }
     let prompt = String::from_utf8_lossy(&bytes).into_owned();
     if prompt.trim().is_empty() {
         return Err(Exit::new(EXIT_USAGE, "stdin held no prompt"));
@@ -210,14 +254,21 @@ fn read_prompt() -> Result<String, Exit> {
     Ok(prompt)
 }
 
-/// Makes or resumes the thread, runs its turn, closes it, and waits for token refreshes.
-async fn run_turn(options: Options, cwd: PathBuf, prompt: String) -> Result<(), Exit> {
+/// Makes or resumes the thread in `thread_home`, runs its turn, closes it, and waits for token
+/// refreshes. `home` holds the sign-ins.
+async fn run_turn(
+    options: Options,
+    home: PathBuf,
+    thread_home: PathBuf,
+    cwd: PathBuf,
+    prompt: String,
+) -> Result<(), Exit> {
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
-    let home = identity::home().map_err(internal)?;
+    let mut stop = pin!(stop_signal().map_err(internal)?);
     let http = http_client().map_err(|error| Exit::new(EXIT_FAILED, error.to_string()))?;
     let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), oauth_endpoints());
     let config = Config {
-        home: home.clone(),
+        home: thread_home,
         homes: Homes::detect().map_err(internal)?,
         route: options.route.clone(),
         url: responses_url()?,
@@ -256,36 +307,34 @@ async fn run_turn(options: Options, cwd: PathBuf, prompt: String) -> Result<(), 
         parts: vec![Part::Text(prompt)],
     };
 
-    let result = if options.print {
+    let (stopped, result) = if options.print {
         let mut answer = Answer::default();
-        let ended = thread.turn(prompt, |event| answer.hear(&event)).await;
-        ended.result.map(|stop| (stop, answer.text))
+        let (stopped, ended) =
+            turn_until(&thread, prompt, |event| answer.hear(&event), stop.as_mut()).await;
+        (stopped, ended.result.map(|stop| (stop, answer.text)))
     } else {
-        println!("session {id}");
+        say(&format!("session {id}\n"));
         let mut printer = Printer::default();
-        let ended = thread.turn(prompt, |event| printer.hear(&event)).await;
+        let (stopped, ended) =
+            turn_until(&thread, prompt, |event| printer.hear(&event), stop.as_mut()).await;
         printer.flush_text();
-        ended.result.map(|stop| (stop, String::new()))
+        (stopped, ended.result.map(|stop| (stop, String::new())))
     };
     let closed = thread.close().await;
-    if options.print {
-        // `--print` keeps no session. The lock went with `close`.
-        let deleted = tokio::task::spawn_blocking(move || session::prune::delete(&home, &id)).await;
-        if let Ok(Err(error)) = deleted {
-            eprintln!("{NAME} run: the session was not deleted: {error}");
-        }
-    }
     chatgpt.finish_refreshes().await;
 
     let (stop, answer) = result?;
     closed?;
     if !options.print {
-        println!("end {}", stop_name(stop));
+        say(&format!("end {}\n", stop_name(stop)));
+    }
+    if stopped {
+        return Err(Exit::new(EXIT_FAILED, "stopped by a signal"));
     }
     match stop {
         Stop::EndTurn => {
             if options.print {
-                print!("{answer}");
+                say(&answer);
             }
             Ok(())
         }
@@ -296,6 +345,50 @@ async fn run_turn(options: Options, cwd: PathBuf, prompt: String) -> Result<(), 
         Stop::Refusal => Err(Exit::new(EXIT_FAILED, "the model refused to answer")),
         Stop::Cancelled => Err(Exit::new(EXIT_FAILED, "the turn was cancelled")),
     }
+}
+
+/// Runs the thread's turn, and interrupts it when `stop` completes first. Returns whether it did.
+async fn turn_until<T: Thread>(
+    thread: &T,
+    prompt: Prompt,
+    on_event: impl FnMut(Event<'_>),
+    stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> (bool, Ended) {
+    let mut turn = pin!(thread.turn(prompt, on_event));
+    tokio::select! {
+        // The turn goes first, so it has started when a signal that came early interrupts it.
+        biased;
+        ended = &mut turn => (false, ended),
+        () = stop => {
+            thread.interrupt();
+            (true, turn.await)
+        }
+    }
+}
+
+/// Completes at the first SIGTERM or SIGINT. Registered when called, so a signal that comes
+/// before the turn starts still interrupts it.
+#[cfg(unix)]
+fn stop_signal() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Completes at the first Ctrl-C. Registered when called, so one that comes before the turn
+/// starts still interrupts it.
+#[cfg(windows)]
+fn stop_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        ctrl_c.recv().await;
+    })
 }
 
 /// The ChatGPT credentials of a thread, from the registration its header names. The engine and
@@ -386,7 +479,7 @@ impl Printer {
             _ => {
                 self.flush_text();
                 if let Some(line) = line_of(event) {
-                    println!("{line}");
+                    say(&format!("{line}\n"));
                 }
                 return;
             }
@@ -402,7 +495,10 @@ impl Printer {
 
     fn flush_text(&mut self) {
         if let Some((word, text)) = self.pending.take() {
-            println!("{word} {}", text.trim_end().replace('\n', "\n  "));
+            say(&format!(
+                "{word} {}\n",
+                text.trim_end().replace('\n', "\n  ")
+            ));
         }
     }
 }
@@ -411,7 +507,12 @@ impl Printer {
 fn line_of(event: &Event<'_>) -> Option<String> {
     Some(match event {
         Event::TurnStarted { turn_id } => format!("turn {turn_id}"),
-        Event::ToolCall(call) => format!("call {} {} {}", call.call_id, call.name, call.arguments),
+        Event::ToolCall(call) => format!(
+            "call {} {} {}",
+            call.call_id,
+            call.name,
+            compact(call.arguments)
+        ),
         Event::ToolRunning { call_id } => format!("running {call_id}"),
         Event::ToolDone { call_id, output } => {
             let text: String = output
@@ -441,6 +542,14 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         ),
         Event::Kept { .. } | Event::Text(_) | Event::Thinking(_) => return None,
     })
+}
+
+/// A call's arguments as JSON on one line. Arguments that are not JSON become a JSON string.
+fn compact(arguments: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Ok(value) => value.to_string(),
+        Err(_) => serde_json::Value::from(arguments).to_string(),
+    }
 }
 
 fn stop_name(stop: Stop) -> &'static str {

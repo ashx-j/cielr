@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 
-use super::{FileDiff, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output};
+use super::{
+    FileDiff, Private, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output,
+};
 
 #[derive(Deserialize)]
 pub struct Args {
@@ -12,8 +14,10 @@ pub struct Args {
 
 pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
+    let private = Private::of(ctx);
     blocking(move || {
         let fail = |e: std::io::Error| format!("Could not write {}: {e}", args.path);
+        private.check(&path, &args.path)?;
         refuse_special(&path, &args.path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(fail)?;

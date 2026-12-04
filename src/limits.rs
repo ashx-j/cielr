@@ -95,6 +95,13 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
+/// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
+pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
+
+/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
+/// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
+pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+
 /// One request to OpenAI's sign-in server (token, discovery, keys, revocation), from send to
 /// the end of its answer. Past it the request fails as a connection error.
 pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

@@ -10,7 +10,9 @@
 
 use serde::Deserialize;
 
-use super::{FileDiff, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output};
+use super::{
+    FileDiff, Private, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output,
+};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -50,8 +52,10 @@ pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         );
     }
     let path = resolve(&ctx.cwd, &args.path);
+    let private = Private::of(ctx);
     blocking(move || {
         let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
+        private.check(&path, &args.path)?;
         refuse_special(&path, &args.path)?;
         let bytes = std::fs::read(&path).map_err(fail)?;
         let raw = String::from_utf8(bytes)

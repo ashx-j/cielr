@@ -36,7 +36,7 @@ What a Ciel user gets on an cielR thread, and where the contract defines it.
 
 Not offered, with the reason:
 
-- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode.
+- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output), `~/.claude/.credentials.json` and `~/.codex/auth.json`, after resolving symlinks. `bash` is not confined.
 - **Native goals.** Ciel routes them to 2 hard-coded drivers (`apps/server/src/orchestration-v2/Orchestrator.ts:1705-1716`), and cielR has no goal feature.
 - **Idle compaction on return.** Only Ciel's Claude adapter has it, through a dialog of its own (`ClaudeAdapterV2.ts:13386`).
 - **Native subagents.** cielR delegates through Ciel's `delegate_task`, so a subagent is a Ciel thread with its own cielR process.
@@ -64,7 +64,7 @@ Every command except `--version` and `login` takes `--route <id>`.
 | `cielr status --json --route <id>` | Prints the status document from cielR's cache. It never starts a process and never calls the network. It answers within 50 ms. |
 | `cielr status --json --route <id> --refresh` | Rebuilds the cache first. May start Claude Code and call the network, and may take seconds. Two refreshes at once do the work once. |
 | `cielr skills --json --route <id> --cwd <dir>` | Lists the skills and commands a thread in that folder would have. Reads files only. |
-| `cielr run --print --route <id> --model <id> [--effort <level>] [--read-only --cwd <dir>]` | Reads the prompt from stdin until it closes. No session and no MCP. Without `--read-only` it makes one model request with no tools. With it, the model may use the read-only tools in that folder. Prints only the final answer text on stdout and exits 0. On failure it prints one line on stderr and exits non-zero: 3 when the route or the thread's account is signed out (class `auth`), 2 for a wrong command line or an empty stdin, 1 for anything else. For titles, commit messages and PR descriptions, whose prompts reach 92,000 characters, and for review guides, which need to read the checkout. |
+| `cielr run --print --route <id> --model <id> [--effort <level>] [--read-only --cwd <dir>]` | Reads the prompt from stdin until it closes, at most 8 MiB. No MCP. The thread's log lives in a folder of the run's own under `<cielR home>/print/`, which the run deletes when it ends. Each start also deletes the folders of runs that were killed, so no `--print` thread can be resumed or listed. Without `--read-only` it makes one model request with no tools and a short system prompt with no instruction files. With it, the model may use the read-only tools in that folder. SIGTERM and SIGINT (Ctrl-C on Windows) stop the turn, and the run exits 1. Prints only the final answer text on stdout and exits 0. On failure it prints one line on stderr and exits non-zero: 3 when the route or the thread's account is signed out (class `auth`), 2 for a wrong command line or an empty stdin, 1 for anything else. For titles, commit messages and PR descriptions, whose prompts reach 92,000 characters, and for review guides, which need to read the checkout. |
 | `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. |
 
 **Who fills the cache.** `cielr login`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
