@@ -217,3 +217,27 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// One skill or command file that a prompt loads with `/<name>` or `$<name>`: a skill's text
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
+
+/// The user's latest messages the Auto reviewer sees. Older ones are left out.
+pub const REVIEW_USER_MESSAGES: usize = 8;
+
+/// Characters of one user message the Auto reviewer sees. A longer one keeps its start and end.
+pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
+
+/// The turn's earlier actions the Auto reviewer sees, the latest ones. Older ones are left out.
+pub const REVIEW_EARLIER_ACTIONS: usize = 20;
+
+/// Characters of one earlier action the Auto reviewer sees. A longer one keeps its start and end.
+pub const REVIEW_EARLIER_ACTION_MAX_CHARS: usize = 500;
+
+/// Characters of the pending action the Auto reviewer sees, its `path`, `command` or `url`
+/// first. A longer one keeps its start and end.
+pub const REVIEW_ACTION_MAX_CHARS: usize = 6000;
+
+/// Characters of the project's instruction files the Auto reviewer sees. Longer text keeps its
+/// start and end.
+pub const REVIEW_INSTRUCTIONS_MAX_CHARS: usize = 4000;
+
+/// One Auto review, from send to the end of the answer, retries included. Past it the call
+/// counts as not approved.
+pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
