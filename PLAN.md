@@ -201,7 +201,7 @@ lunR is the reference for behavior. Port the behavior, not the TypeScript struct
 - **Sign-ins.** Claude Code is signed in on this server. The ChatGPT route needs Ash to sign in once. When phase 1's offline checks pass, ask Ash with the question tool, and go on with phase 2's offline work while you wait.
 - **cielR never reads `~/.claude/.credentials.json` or `~/.codex/auth.json`**, and never sets `ANTHROPIC_BASE_URL` outside a test.
 - **Tests are focused.** One test per behavior that can break. Each test in a phase's list is its own test, with its own time limit.
-- **A test that needs the `claude` binary fails when the binary is missing**, unless `CIELR_SKIP_CLAUDE_TESTS=1` is set. Such a test runs Claude Code with a scratch `claude_config_dir`, never against Ash's sign-in or transcripts.
+- **A test that needs the `claude` binary fails when the binary is missing**, unless `CIELR_SKIP_CLAUDE_TESTS=1` is set. Such a test runs Claude Code with a scratch `CIELR_CLAUDE_CONFIG_DIR`, never against Ash's sign-in or transcripts.
 - **Comments** say how a function or type is used, above its definition, and stay current.
 - **Heavy commands** go through `agent-build <command>` when it exists on the host.
 - **Ash's live T3 Code and its data stay untouched.** Never run a `t3` command.
@@ -335,13 +335,14 @@ Read `reference/claude-route.md`. Run the spike once.
 
 1. `mcp/sdk_server.rs`, with cielR's tools always loaded and Ciel's tools deferred.
 2. `engine/claude_code.rs`, following "Rules that follow" in the reference.
-3. Sign-in state, model discovery, `cielr login claude`, the tested-versions constant.
+3. Sign-in state, model discovery, `cielr login claude`, the tested-versions constant, and `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR`, whose names live in `src/identity.rs`.
 4. `cielr run --print --route claude`.
 
-Done when these tests pass with the real `claude` binary against a fake upstream and a scratch `claude_config_dir`, each its own test:
+Done when these tests pass with the real `claude` binary against a fake upstream and a scratch `CIELR_CLAUDE_CONFIG_DIR`, each its own test:
 
 - A tool turn with a granted permission.
 - 2 read-only calls overlap.
+- `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` pick the binary and config folder, an empty value counts as unset, and a status cache built with other values reports `uninitialized`.
 - A steer during a tool call, a steer during the final answer, and 2 steers in one turn. Each ACP prompt is answered exactly once, and every update carries the turn's one id.
 - 2 identical prompts in a row are told apart.
 - A cancel before Claude Code took the prompt up, and an interrupt during a held tool call, which stops the command.

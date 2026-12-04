@@ -70,7 +70,7 @@ Flavor fields:
 | Commands and skills | `onAvailableCommandsUpdate` (line 483), the workspace snapshot | The composer reads `slashCommands` and `skills` from the provider's workspace snapshot. Grok fills skills from a probe (`packages/provider-grok/src/server/skills.ts:88-142`). cielR's probe is `cielr skills --json --cwd <dir>`. |
 | Failures | `promptFailure`, `requiresSignIn` (line 452) | See the mapping below. |
 | Usage | `replyEndsWithUsageUpdate: true`, `reportsPerTurnPromptUsage: true` (line 736) | The adapter reads `used`, `size` and `cost` from `usage_update` (`runtimeModel.ts:1651-1668`), and treats size 0 as unknown. The per-turn counts come from the prompt's answer. |
-| Plan usage | the driver's status | `usageLimits` on the provider status (`packages/contracts/src/server.ts:285`, `providerUsageLimits.ts:47-53`), copied from the status document. Grok's driver shows where it goes (`packages/provider-grok/src/server/driver.ts:211-226`). |
+| Plan usage | the driver's status | `usageLimits` on the provider status (`packages/contracts/src/server.ts:285`, `providerUsageLimits.ts:47-66`), copied from the status document. Grok's driver shows where it goes (`packages/provider-grok/src/server/driver.ts:211-226`). |
 | Images | `supportsImagePrompts` | Ciel sends `{type: "image", data, mimeType}` blocks (`adapter.ts:9283-9288`). |
 | Background commands | Grok's set, see "Background commands" below | |
 
@@ -155,7 +155,7 @@ New, in `packages/provider-cielr/`:
 - `src/server/status.ts`: runs `cielr status --json --route <id>` and nothing else on the timer. It checks that `name` is `cielr` and that `wireVersion` matches, with a 5 s limit.
 - `src/server/skills.ts`: runs `cielr skills --json --cwd <dir>`.
 - `src/server/textGeneration.ts`: `ProviderTextGeneration` is required (`packages/provider-core/src/server/textGeneration.ts:121`). Build it with `fromRunner` over `cielr run --print`, with the prompt on stdin and the selected effort as `--effort`. A request that needs to look at a checkout adds `--read-only --cwd <dir>` (`packages/provider-core/src/server/textGenerationOperations.ts:24-49`). `fromRunner` decodes structured output from the text, so test a commit message, a PR description, a branch name and a review guide, not only a title. Pi's is `packages/provider-pi/src/server/textGeneration.ts`.
-- `src/settings.ts`: `makeProviderSettingsSchema` with `enabled` defaulting to true, `binaryPath`, `launchArgs`, `customModels`, and for the Claude route `claudePath` and `claudeConfigDir`. Pi's schema defaults `enabled` to false.
+- `src/settings.ts`: `makeProviderSettingsSchema` with `enabled` defaulting to true, `binaryPath`, `launchArgs`, `customModels`, and for the Claude route `claudePath` and `claudeConfigDir`, passed to every cielR command as `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` (`reference/contract.md`, "Environment"). Pi's schema defaults `enabled` to false.
 - `src/client.ts`: `defineProviderClient` with kind, label and icon.
 
 Existing files that name each driver. This list came from 3 reads. Search the repo for how `codex`, `claudeAgent` and Grok's driver kind are registered to find any it missed.

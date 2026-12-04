@@ -15,7 +15,6 @@ One entry per request:
 - **Why**: Ciel's provider settings have `claudePath` and `claudeConfigDir` for the Claude route (`reference/ciel-adapter.md`, "Files of a new driver", `src/settings.ts`), and Ciel's native Claude provider takes the same 2 settings. The contract names no flag or variable for them, and `reference/claude-route.md` reads them only from cielR's settings. Ciel starts `acp`, `status`, `skills` and `run` with the same environment, so 2 variables reach all 4 commands without new flags. The signed-out check of `CIEL-PLAN.md` phase D runs Claude Code in a scratch `claudeConfigDir`.
 - **Blocks**: phase D's signed-out check. Phase A sets the variables already.
 - **Date**: 2026-12-01.
-- **Answer**: done. `reference/contract.md` ("Environment") and `reference/claude-route.md` name both variables. cielR builds them in phase 3.
 
 ## The status document's `manageUrl` as Ciel's `externalUsage`
 
@@ -23,4 +22,3 @@ One entry per request:
 - **Why**: the contract says `usageLimits` follows `packages/contracts/src/providerUsageLimits.ts:46-53`, but Ciel's type has `externalUsage: {label, url}` and no `manageUrl`. Ciel's flavor maps `manageUrl` to `externalUsage` with the label "Manage usage" for now.
 - **Blocks**: nothing.
 - **Date**: 2026-12-01.
-- **Answer**: done. The status document sends `externalUsage: {"label", "url"}` in place of `manageUrl`.
