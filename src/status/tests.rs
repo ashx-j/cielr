@@ -75,7 +75,7 @@ pub(crate) fn sign_in(home: &Path, scopes: &[&str]) {
     Store::new(home).lock().unwrap().write(&file).unwrap();
 }
 
-pub(crate) const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
+const PLAN_USE: &[&str] = &["openid", "chatgpt.tokens.use.direct"];
 
 /// Refreshes `route` off the test's runtime, which keeps serving the fake server meanwhile.
 async fn refresh_route(home: &Path, route: Route, claude: ClaudeEnv, sources: Sources) -> Value {

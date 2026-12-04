@@ -353,9 +353,10 @@ mod tests {
         // `main` installs it in cielR; the HTTP client needs it.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let home = TempHome::new();
-        status::tests::sign_in(&home.0, status::tests::PLAN_USE);
-        // The account has no refresh token to revoke, and a signed-out route asks for nothing,
-        // so no request leaves the test.
+        status::tests::sign_in(&home.0, &["openid"]);
+        // Without plan use a refresh writes `unavailable` and asks for nothing, so one after
+        // `--list` would show. The account has no refresh token to revoke, and a signed-out
+        // route asks for nothing either, so no request leaves the test.
         let sources = status::tests::offline_sources();
         let state = || {
             let doc = status::document(&home.0, status::Route::ChatGpt, &Default::default());
