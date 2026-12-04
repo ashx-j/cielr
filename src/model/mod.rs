@@ -15,7 +15,7 @@ use crate::acp::ErrorClass;
 mod anthropic;
 pub mod responses;
 mod responses_ws;
-mod sse;
+pub mod sse;
 #[cfg(test)]
 pub mod testkit;
 

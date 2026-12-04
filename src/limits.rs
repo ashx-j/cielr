@@ -148,8 +148,25 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
-/// Bytes of a provider's error answer that are read. The rest is ignored.
+/// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
 pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
 
-/// Characters of a provider's own words kept in an error message. Longer words are cut.
+/// Characters of a provider's or MCP server's own words kept in an error message. Longer words
+/// are cut.
 pub const PROVIDER_WORDS_MAX_CHARS: usize = 200;
+
+/// One request to an MCP server other than `tools/call` (`initialize`, its notification, one
+/// page of `tools/list`), from send to its answer. Past it the request fails.
+pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One `tools/call` to an MCP server, from send to its answer. Ciel's tools can wait on other
+/// threads, so it is long. Past it the call's outcome is unknown.
+pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
+/// cannot hold a turn.
+pub const MCP_LIST_MAX_PAGES: usize = 100;
+
+/// One answer from an MCP server, JSON or event stream, with the events before the answer.
+/// Past it the request fails, and a `tools/call` reports its outcome as unknown.
+pub const MCP_ANSWER_MAX_BYTES: usize = 16 * MIB;

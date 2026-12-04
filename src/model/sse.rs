@@ -1,4 +1,4 @@
-//! Server-sent events decoder shared by the HTTP model clients.
+//! Server-sent events decoder shared by the HTTP model clients and the MCP client.
 
 use std::borrow::Cow;
 
@@ -9,9 +9,9 @@ use crate::limits::SSE_EVENT_MAX_BYTES;
 ///
 /// It handles LF, CRLF and CR line ends (also split across chunks), a UTF-8 character split
 /// across chunks, several `data:` lines per event (joined with `\n`) and comment lines. The
-/// model APIs put each event's type inside its JSON, so `event:`, `id:` and `retry:` lines are
-/// skipped. An event still open when the body ends is dropped, as the SSE spec says. An event
-/// whose data is empty is skipped too: the model APIs send JSON, so it carries nothing.
+/// model APIs and MCP put each event's type inside its JSON, so `event:`, `id:` and `retry:`
+/// lines are skipped. An event still open when the body ends is dropped, as the SSE spec says.
+/// An event whose data is empty is skipped too: both send JSON, so it carries nothing.
 #[derive(Default)]
 pub struct SseDecoder {
     /// Bytes received and not yet dropped. Lines before `start` are read, except the one

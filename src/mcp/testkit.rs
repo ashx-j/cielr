@@ -1,0 +1,235 @@
+//! A fake MCP server for the client's tests. Each request it reads goes to the test's
+//! handler, whose `Reply` it sends:
+//!
+//! ```ignore
+//! let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+//! let client = Client::http(http_client()?, "t3-code", &server.url(), [], timing)?;
+//! client.list_tools().await?;
+//! assert_eq!(server.methods(), ["initialize", "notifications/initialized", "tools/list"]);
+//! ```
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
+
+use crate::model::testkit::read_request;
+
+/// The protocol version `standard` answers with, which differs from the one cielR asks for.
+pub const SERVER_VERSION: &str = "2025-03-26";
+
+/// A request the server read.
+#[derive(Clone, Debug)]
+pub struct Seen {
+    /// In the order sent, names in lowercase.
+    pub headers: Vec<(String, String)>,
+    /// The JSON-RPC message.
+    pub message: Value,
+}
+
+impl Seen {
+    pub fn method(&self) -> &str {
+        self.message["method"].as_str().unwrap_or_default()
+    }
+
+    /// The first value of the header `name`, given in lowercase.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(seen, _)| seen == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// What the server answers to one request.
+pub enum Reply {
+    /// An answer with this status, extra headers and JSON body.
+    Json {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
+    /// 200 with an event stream of these JSON texts, one per event. With `cut` the connection
+    /// closes after them, before the stream's end.
+    Sse { events: Vec<String>, cut: bool },
+    /// 202 with no body, the answer to a notification.
+    Accepted,
+    /// Close the connection without answering.
+    Close,
+    /// Never answer.
+    Hang,
+}
+
+impl Reply {
+    /// 200 with the JSON-RPC answer to `seen`, whose `result` is `result`.
+    pub fn result(seen: &Seen, result: &str) -> Self {
+        Self::status(200, &answer(seen, result))
+    }
+
+    /// An answer with this status and JSON body.
+    pub fn status(status: u16, body: &str) -> Self {
+        Self::Json {
+            status,
+            headers: Vec::new(),
+            body: body.to_owned(),
+        }
+    }
+
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        if let Self::Json { headers, .. } = &mut self {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+        self
+    }
+}
+
+/// The JSON-RPC answer to `seen` whose `result` is `result`.
+pub fn answer(seen: &Seen, result: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+        seen.message["id"]
+    )
+}
+
+/// The answers of a working server in session `session`: `tools`, a JSON array, as one page,
+/// and every call answered with the text `ran <name>`.
+pub fn standard(seen: &Seen, session: &str, tools: &str) -> Reply {
+    match seen.method() {
+        "initialize" => {
+            let result = format!(
+                r#"{{"protocolVersion":"{SERVER_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake","version":"1"}}}}"#
+            );
+            Reply::result(seen, &result).with_header("mcp-session-id", session)
+        }
+        "notifications/initialized" => Reply::Accepted,
+        "tools/list" => Reply::result(seen, &format!(r#"{{"tools":{tools}}}"#)),
+        "tools/call" => {
+            let name = seen.message["params"]["name"].as_str().unwrap_or_default();
+            let result = format!(r#"{{"content":[{{"type":"text","text":"ran {name}"}}]}}"#);
+            Reply::result(seen, &result)
+        }
+        _ => Reply::status(400, r#"{"error":"unknown method"}"#),
+    }
+}
+
+type Handler = Box<dyn FnMut(&Seen) -> Reply + Send>;
+
+struct Shared {
+    handler: Handler,
+    seen: Vec<Seen>,
+    tasks: Vec<AbortHandle>,
+}
+
+/// The fake server. It runs on the test's runtime until `stop` or the runtime's end.
+pub struct FakeMcp {
+    addr: SocketAddr,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl FakeMcp {
+    /// Listens on a free local port and answers each request with `handler`.
+    pub async fn start(handler: impl FnMut(&Seen) -> Reply + Send + 'static) -> Self {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a local port is free");
+        let addr = listener
+            .local_addr()
+            .expect("a bound listener has an address");
+        let shared = Arc::new(Mutex::new(Shared {
+            handler: Box::new(handler),
+            seen: Vec::new(),
+            tasks: Vec::new(),
+        }));
+        let accepting = shared.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let task = tokio::spawn(serve(stream, accepting.clone()));
+                accepting.lock().unwrap().tasks.push(task.abort_handle());
+            }
+        });
+        shared.lock().unwrap().tasks.push(task.abort_handle());
+        Self { addr, shared }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    /// Every request read so far, in order.
+    pub fn seen(&self) -> Vec<Seen> {
+        self.shared.lock().unwrap().seen.clone()
+    }
+
+    /// The method of every request read so far, in order.
+    pub fn methods(&self) -> Vec<String> {
+        self.seen()
+            .iter()
+            .map(|seen| seen.method().to_owned())
+            .collect()
+    }
+
+    /// Stops listening and closes every connection, as a server that went away.
+    pub fn stop(&self) {
+        for task in self.shared.lock().unwrap().tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    while let Some((_, headers, body)) = read_request(&mut read).await {
+        let seen = Seen {
+            headers,
+            message: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        };
+        let reply = {
+            let mut shared = shared.lock().unwrap();
+            let reply = (shared.handler)(&seen);
+            shared.seen.push(seen);
+            reply
+        };
+        let bytes = match reply {
+            Reply::Close => return,
+            Reply::Hang => std::future::pending().await,
+            Reply::Accepted => b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_vec(),
+            Reply::Json {
+                status,
+                headers,
+                body,
+            } => {
+                let mut head = format!(
+                    "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
+                    body.len()
+                );
+                for (name, value) in headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                format!("{head}\r\n{body}").into_bytes()
+            }
+            Reply::Sse { events, cut } => {
+                let mut bytes = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+                for event in events {
+                    let event = format!("event: message\ndata: {event}\n\n");
+                    bytes.extend(format!("{:x}\r\n{event}\r\n", event.len()).into_bytes());
+                }
+                if cut {
+                    let _ = write.write_all(&bytes).await;
+                    return;
+                }
+                bytes.extend_from_slice(b"0\r\n\r\n");
+                bytes
+            }
+        };
+        if write.write_all(&bytes).await.is_err() {
+            return;
+        }
+    }
+}
