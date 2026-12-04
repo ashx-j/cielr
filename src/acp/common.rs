@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct SessionId<'a>(pub Cow<'a, str>);
 
-/// A turn id: a UUID on every update of a turn, and the point a `session/fork` can start from.
+/// A turn id: a UUID on every update of a turn and on the answer to each of its prompts, and
+/// the point a `session/fork` can start from.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct TurnId<'a>(pub Cow<'a, str>);
@@ -52,7 +53,7 @@ pub enum ContentBlock<'a> {
 }
 
 /// cielR's `_meta`, `{"cielr": {...}}`. `T` is what cielR puts there: `TurnMark` on a
-/// `session/update`, `Kept` on a prompt's answer, and `ForkFrom` on
+/// `session/update`, `PromptMark` on a prompt's answer, and `ForkFrom` on
 /// the client's `session/fork`.
 #[derive(Serialize, Deserialize)]
 pub struct CielrMeta<T> {
