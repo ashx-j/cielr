@@ -93,6 +93,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
+ "form_urlencoded",
  "globset",
  "http-body",
  "ignore",
