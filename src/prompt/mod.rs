@@ -71,6 +71,12 @@ impl SystemPrompt {
         SystemPrompt(text)
     }
 
+    /// The prompt of a thread offered no tools, such as a `cielr run --print` that writes a
+    /// title or a commit message. It gives no tool advice and reads no instruction file.
+    pub fn plain() -> SystemPrompt {
+        SystemPrompt(include_str!("plain.md").trim_end().to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

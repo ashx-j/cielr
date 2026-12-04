@@ -1038,8 +1038,8 @@ impl Timing {
     }
 }
 
-/// Sends Responses requests. The engine makes one per process, from `http_client()`, the
-/// route's URL and its `Credentials`, and sends every request of every thread through it.
+/// Sends Responses requests. The engine makes one per thread, from the process's one
+/// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
     http: reqwest::Client,
     url: String,

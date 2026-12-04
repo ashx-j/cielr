@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::truncate::{self, format_size};
 use super::{
-    CancelSignal, ToolContext, ToolOutput, blocking, count, resolve, text_output, walk,
+    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, resolve, text_output, walk,
     with_notices,
 };
 use crate::limits::{LS_DEFAULT_ENTRIES, TOOL_RESULT_MAX_BYTES};
@@ -24,11 +24,18 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let dir = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+    let private = Private::of(ctx);
     let cancel = cancel.clone();
-    blocking(move || ls(&dir, &args, &cancel)).await
+    blocking(move || ls(&dir, private, &args, &cancel)).await
 }
 
-fn ls(dir: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+fn ls(
+    dir: &Path,
+    private: Private,
+    args: &Args,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    private.check(dir, args.path.as_deref().unwrap_or("."))?;
     let metadata =
         std::fs::metadata(dir).map_err(|_| format!("Path not found: {}", dir.display()))?;
     if !metadata.is_dir() {
@@ -37,7 +44,7 @@ fn ls(dir: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, Stri
     std::fs::read_dir(dir).map_err(|e| format!("Cannot read directory: {e}"))?;
     let limit = count(args.limit).unwrap_or(LS_DEFAULT_ENTRIES).max(1);
 
-    let mut walker = walk(dir);
+    let mut walker = walk(dir, private, false);
     walker.max_depth(Some(1));
     let mut entries: Vec<_> = walker
         .build()

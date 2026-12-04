@@ -95,9 +95,29 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
+/// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
+pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
+
+/// How old a `cielr run --print` lock file with no run folder must be before a `--print` start
+/// deletes it. A younger one may belong to a run between creating the file and locking it.
+pub const PRINT_ORPHAN_LOCK_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Symlinks the file tools' deny check follows through dangling links before it stops, as
+/// Linux stops opening a path after 40.
+pub const SYMLINK_HOPS: usize = 40;
+
+/// How long `cielr run` waits at exit for blocking work still running after its turn, such as
+/// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
+pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+
 /// One request to OpenAI's sign-in server (token, discovery, keys, revocation), from send to
 /// the end of its answer. Past it the request fails as a connection error.
 pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a process that is about to exit waits for its token refreshes to finish. A
+/// refresh may wait for another process's refresh to release the lock, then makes its own
+/// request: 2 sign-in requests.
+pub const REFRESH_WAIT_AT_EXIT: Duration = Duration::from_secs(2 * OAUTH_REQUEST_TIMEOUT.as_secs());
 
 /// One request for a route's model list, from send to the end of its answer. Past it
 /// `cielr status --refresh` fails and keeps the cache it had.

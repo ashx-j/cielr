@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use super::truncate::{self, format_size};
 use super::{
-    CancelSignal, ToolContext, ToolOutput, blocking, count, relative, resolve, text_output, walk,
-    with_notices,
+    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
+    text_output, walk, with_notices,
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
@@ -29,11 +29,18 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+    let private = Private::of(ctx);
     let cancel = cancel.clone();
-    blocking(move || find(&root, &args, &cancel)).await
+    blocking(move || find(&root, private, &args, &cancel)).await
 }
 
-fn find(root: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+fn find(
+    root: &Path,
+    private: Private,
+    args: &Args,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    private.check(root, args.path.as_deref().unwrap_or("."))?;
     if !root.exists() {
         return Err(format!("Path not found: {}", root.display()));
     }
@@ -54,8 +61,7 @@ fn find(root: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, S
         .map_err(|e| e.to_string())?
         .compile_matcher();
 
-    let mut walker = walk(root);
-    walker.filter_entry(|entry| entry.file_name() != ".git");
+    let walker = walk(root, private, true);
     let mut found = Vec::new();
     for entry in walker.build() {
         if cancel.is_cancelled() {

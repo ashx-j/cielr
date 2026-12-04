@@ -33,6 +33,11 @@ pub const CLAUDE_PATH_ENV: &str = "CIELR_CLAUDE_PATH";
 /// The Claude route's Claude config folder. An empty value counts as unset.
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 
+/// Test builds only: the Responses endpoint of `cielr run`, a test's fake server. Release
+/// builds never read it.
+#[cfg(test)]
+pub const TEST_RESPONSES_URL_ENV: &str = "CIELR_TEST_RESPONSES_URL";
+
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.
 pub fn home() -> io::Result<PathBuf> {

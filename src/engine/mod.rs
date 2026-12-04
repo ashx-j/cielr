@@ -27,7 +27,7 @@
 //! the last `used` it saw.
 #![expect(
     dead_code,
-    reason = "`cielr run` (the next PR) and the ACP layer (phase 2) drive the engines"
+    reason = "the ACP layer (phase 2) drives steering, forks, compaction and prewarm"
 )]
 
 mod claude_code;

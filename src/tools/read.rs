@@ -13,8 +13,8 @@ use serde::Deserialize;
 
 use super::truncate::format_size;
 use super::{
-    CancelSignal, Content, ToolContext, ToolOutput, blocking, count, refuse_special, resolve,
-    text_output,
+    CancelSignal, Content, Private, ToolContext, ToolOutput, blocking, count, refuse_special,
+    resolve, text_output,
 };
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
@@ -31,8 +31,13 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
+    let private = Private::of(ctx);
     let cancel = cancel.clone();
-    blocking(move || read(&path, &args, &cancel)).await
+    blocking(move || {
+        private.check(&path, &args.path)?;
+        read(&path, &args, &cancel)
+    })
+    .await
 }
 
 fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {

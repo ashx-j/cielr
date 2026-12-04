@@ -11,6 +11,7 @@ mod mcp;
 mod model;
 mod proc;
 mod prompt;
+mod run;
 mod session;
 mod status;
 mod tools;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["login", rest @ ..] => auth::login::main(rest),
+        ["run", rest @ ..] => run::main(rest),
         ["skills", rest @ ..] => prompt::catalog::main(rest),
         ["status", rest @ ..] => status::main(rest),
         ["sessions", "delete", id] => delete_session(id),

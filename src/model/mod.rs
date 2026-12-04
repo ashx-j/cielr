@@ -5,7 +5,7 @@
 //! without the client knowing where tokens live.
 #![expect(
     dead_code,
-    reason = "the native engine that drives these clients is built later in phase 1"
+    reason = "the ACP layer (phase 2) and the routes of phase 5 use the rest"
 )]
 
 use std::fmt;

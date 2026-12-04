@@ -13,6 +13,8 @@
 //!
 //! Behavior is lunR's `packages/coding-agent/src/core/tools/` at `4b03013b`, with the changes in
 //! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
+//! Every file tool checks its path against [`private`], and the walks of `grep`, `find` and
+//! `ls` leave private paths out.
 #![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
 
 mod bash;
@@ -20,6 +22,7 @@ mod edit;
 mod find;
 mod grep;
 mod ls;
+mod private;
 mod read;
 mod registry;
 mod truncate;
@@ -34,6 +37,8 @@ use tokio::sync::watch;
 pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
+
+use private::Private;
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -202,9 +207,15 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
 /// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
 /// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
 /// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
-fn walk(root: &Path) -> ignore::WalkBuilder {
+/// It leaves out the `private` paths, and `.git` folders when `skip_git` is set.
+fn walk(root: &Path, private: Private, skip_git: bool) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
-    builder.hidden(false).sort_by_file_name(|a, b| a.cmp(b));
+    builder
+        .hidden(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            !(skip_git && entry.file_name() == ".git") && !private.hides(entry.path())
+        });
     builder
 }
 
