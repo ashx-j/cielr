@@ -122,6 +122,7 @@ Identity on this route: send `originator: cielr` and `User-Agent: cielr/<version
 - **Lock a separate file, `~/.cielr/auth.lock`**, with `std::fs::File::lock`. A lock on `auth.json` itself protects nothing, because the rename replaces the file. Every writer takes the lock: refresh, sign-in, sign-out, key changes. Inside the lock, read the file again and act only if it is still stale.
 - Refresh when the token expires within 60 s. Two cielR processes that refresh at once lose the sign-in, because the refresh token rotates.
 - If cielR dies between the provider's answer and the write, the new refresh token is lost and the old one is spent. No lock closes that gap. The next request then fails with class `auth` and names `cielr login chatgpt`.
+- A refresh runs on a task of its own, so a cancelled prompt does not stop it. Before a cielR process exits, it waits up to 60 s (`REFRESH_WAIT_AT_EXIT`) for its running refreshes to finish (`ChatGpt::finish_refreshes`).
 - cielR keeps its own sign-in. It never reads or writes `~/.codex/auth.json`.
 - Never log a token, an authorization code or a raw OAuth error body.
 - A key comes from `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or from `cielr login anthropic` and `cielr login openai`.

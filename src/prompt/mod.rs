@@ -11,9 +11,12 @@
 //!
 //! `SystemPrompt::read`, `environment::environment` and `environment::git_head` read files and
 //! block. The engine runs them with `spawn_blocking`.
-#![expect(
-    dead_code,
-    reason = "the native engine builds its requests from these in phase 1 item 4"
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "forks (`SystemPrompt::frozen`) and the repeat check join in phase 2"
+    )
 )]
 
 pub mod environment;

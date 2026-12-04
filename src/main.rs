@@ -11,6 +11,7 @@ mod mcp;
 mod model;
 mod proc;
 mod prompt;
+mod run;
 mod session;
 mod tools;
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["login", rest @ ..] => auth::login::main(rest),
+        ["run", rest @ ..] => run::main(rest),
         ["sessions", "delete", id] => delete_session(id),
         ["sessions", "delete", ..] => {
             eprintln!("usage: {NAME} sessions delete <id>");

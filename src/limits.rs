@@ -99,6 +99,11 @@ pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// the end of its answer. Past it the request fails as a connection error.
 pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a process that is about to exit waits for its token refreshes to finish. A
+/// refresh may wait for another process's refresh to release the lock, then makes its own
+/// request: 2 sign-in requests.
+pub const REFRESH_WAIT_AT_EXIT: Duration = Duration::from_secs(2 * OAUTH_REQUEST_TIMEOUT.as_secs());
+
 /// One answer from OpenAI's sign-in server. Past it the answer counts as malformed.
 pub const OAUTH_ANSWER_MAX_BYTES: usize = MIB;
 

@@ -263,6 +263,22 @@ fn a_refresh_whose_caller_is_dropped_still_saves_the_new_tokens() {
 }
 
 #[test]
+fn finish_refreshes_waits_for_a_refresh_whose_caller_is_dropped() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "old", now() + 10)], 1);
+    fake.set_token_delay(Duration::from_millis(300));
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        let thread = chatgpt.credentials(1);
+        let cut = tokio::time::timeout(Duration::from_millis(100), thread.token()).await;
+        assert!(cut.is_err());
+        chatgpt.finish_refreshes().await;
+    });
+    let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
+    assert_eq!(tokens.access_token.expose(), "access-1");
+}
+
+#[test]
 fn a_renewal_that_signs_in_another_subject_saves_nothing() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);

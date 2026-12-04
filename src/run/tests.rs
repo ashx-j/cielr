@@ -1,0 +1,378 @@
+//! `cielr run` as a process. Each test starts this test binary again as `cielr run`
+//! (`run_child`), with its own `CIELR_HOME`, `HOME` and working folder, against
+//! `model::testkit`'s fake Responses server on the parent's runtime.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncWriteExt;
+
+use super::{EXIT_FAILED, EXIT_SIGNED_OUT};
+use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
+use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::model::testkit::{FakeServer, Reply, run};
+
+const LIMIT: Duration = Duration::from_secs(30);
+/// The child's arguments after `run`, as a JSON array.
+const ARGS_ENV: &str = "CIELR_TEST_RUN_ARGS";
+/// The child prints this before it runs, so the parent can tell the test harness's own lines
+/// from `cielr run`'s output.
+const STDOUT_MARK: &str = "\u{1}cielr run starts\u{1}\n";
+
+const CREATED: &str =
+    r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#;
+const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":105}}}"#;
+
+#[test]
+#[ignore = "the tests below run it as `cielr run`"]
+fn run_child() {
+    let Ok(args) = std::env::var(ARGS_ENV) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // What `main` does before it reads its arguments.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    print!("{STDOUT_MARK}");
+    let code = super::exit_code(&args);
+    std::process::exit(code.into());
+}
+
+/// A cielR home, a user home and a working folder of their own, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cielr-run-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in ["home", "user", "work"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        Scratch(dir)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.join("home")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join("work").join(name)
+    }
+
+    /// Saves registration 1 as current, signed in with plan use and the token `token-1`.
+    fn sign_in(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let registration = Registration {
+            id: 1,
+            client_id: "oaiapp_1".to_owned(),
+            subject: "user1".to_owned(),
+            email: Some("user1@test".to_owned()),
+            id_token: None,
+            tokens: Some(Tokens {
+                access_token: Secret::new("token-1"),
+                refresh_token: None,
+                expires_at: now + 24 * 60 * 60,
+                earliest_refresh_at: None,
+            }),
+            scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
+        };
+        let file = AuthFile {
+            chatgpt: Some(ChatGptRoute {
+                host_id: "urn:uuid:00000000-0000-4000-8000-000000000000".to_owned(),
+                current: Some(1),
+                registrations: vec![registration],
+            }),
+            other: Map::new(),
+        };
+        Store::new(&self.home())
+            .lock()
+            .unwrap()
+            .write(&file)
+            .unwrap();
+    }
+
+    /// The session ids under the cielR home.
+    fn sessions(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.home().join("sessions")) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.strip_suffix(".jsonl").map(str::to_owned)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a `cielr run` child did.
+#[derive(Debug)]
+struct Ran {
+    code: i32,
+    /// Only `cielr run`'s output, without the test harness's.
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `cielr run <args>` in the scratch working folder with `prompt` on stdin.
+async fn cielr_run(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &str) -> Ran {
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "run::tests::run_child",
+            "--exact",
+            "--ignored",
+            "--quiet",
+            "--nocapture",
+        ])
+        .env(ARGS_ENV, json!(args).to_string())
+        .env(HOME_ENV, scratch.home())
+        .env("HOME", scratch.0.join("user"))
+        .env(TEST_RESPONSES_URL_ENV, server.url())
+        .current_dir(scratch.0.join("work"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(prompt.as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let (_, stdout) = stdout
+        .split_once(STDOUT_MARK)
+        .unwrap_or_else(|| panic!("the child never ran: {stdout}"));
+    Ran {
+        code: output.status.code().unwrap(),
+        stdout: stdout.to_owned(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+fn done(item: &Value) -> String {
+    json!({"type": "response.output_item.done", "output_index": 0, "item": item}).to_string()
+}
+
+fn message(text: &str) -> Value {
+    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn call(call_id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "namespace": "cielr", "name": name, "arguments": arguments.to_string(),
+        "status": "completed"})
+}
+
+/// A response whose output is `items`, with `text` streamed first when it is not empty.
+fn answer(text: &str, items: &[Value]) -> Reply {
+    let mut events = vec![CREATED.to_owned()];
+    if !text.is_empty() {
+        events.push(
+            json!({"type": "response.output_text.delta", "output_index": 0,
+                "content_index": 0, "delta": text})
+            .to_string(),
+        );
+    }
+    events.extend(items.iter().map(done));
+    events.push(COMPLETED.to_owned());
+    Reply::sse(&events.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn text_answer(text: &str) -> Reply {
+    answer(text, &[message(text)])
+}
+
+fn request(server: &FakeServer, index: usize) -> Value {
+    serde_json::from_slice(&server.seen()[index].body).unwrap()
+}
+
+/// The result text of `call_id` in a request's input.
+fn output_of(request: &Value, call_id: &str) -> String {
+    let item = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no result for {call_id}"));
+    item["output"].to_string()
+}
+
+/// The names of the cielR tools a request offers.
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|namespace| namespace["tools"].as_array().unwrap())
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn print_with_a_100000_character_prompt_prints_only_the_answer() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    let prompt = "Name this thread. ".repeat(6000)[..100_000].to_owned();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("Fix the login bug")]).await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, &prompt).await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(ran.stdout, "Fix the login bug");
+        assert_eq!(ran.stderr, "");
+
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(
+            server.seen()[0].header("authorization"),
+            Some("Bearer token-1")
+        );
+        let request = request(&server, 0);
+        assert!(request["input"].to_string().contains(&prompt));
+        assert_eq!(offered(&request), Vec::<String>::new());
+    });
+    assert_eq!(scratch.sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn print_read_only_reads_a_file_and_cannot_write_one() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    fs::write(scratch.file("notes.txt"), "the plan is to ship\n").unwrap();
+    run(LIMIT, async {
+        let read = call("call_1", "read", json!({"path": "notes.txt"}));
+        let write = call(
+            "call_2",
+            "write",
+            json!({"path": "new.txt", "content": "x"}),
+        );
+        let server = FakeServer::start(vec![
+            answer("Let me look.", &[message("Let me look."), read, write]),
+            text_answer("It says to ship."),
+        ])
+        .await;
+        let work = scratch.0.join("work");
+        let args = [
+            "--print",
+            "--route",
+            "chatgpt",
+            "--model",
+            "gpt-6.2",
+            "--read-only",
+            "--cwd",
+            work.to_str().unwrap(),
+        ];
+        let ran = cielr_run(&scratch, &server, &args, "What does notes.txt say?").await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(ran.stdout, "It says to ship.");
+
+        let first = request(&server, 0);
+        assert!(offered(&first).contains(&"read".to_owned()));
+        assert!(!offered(&first).contains(&"write".to_owned()));
+        let second = request(&server, 1);
+        assert!(output_of(&second, "call_1").contains("the plan is to ship"));
+        assert!(output_of(&second, "call_2").contains("does not exist"));
+    });
+    assert!(!scratch.file("new.txt").exists());
+}
+
+#[test]
+fn a_provider_failure_prints_nothing_on_stdout_and_exits_non_zero() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    run(LIMIT, async {
+        let limit = r#"{"error":{"type":"usage_limit_reached","code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}"#;
+        let server = FakeServer::start(vec![Reply::status(429, &[], limit)]).await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Write a title.").await;
+        assert_eq!(ran.code, i32::from(EXIT_FAILED));
+        assert_eq!(ran.stdout, "");
+        assert_eq!(ran.stderr.lines().count(), 1, "{ran:?}");
+        assert!(ran.stderr.starts_with("cielr run: "));
+    });
+    assert_eq!(scratch.sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn signed_out_exits_3_and_sends_nothing() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Write a title.").await;
+        assert_eq!(ran.code, i32::from(EXIT_SIGNED_OUT));
+        assert!(ran.stderr.contains("cielr login chatgpt"), "{ran:?}");
+        assert!(server.seen().is_empty());
+    });
+    assert_eq!(scratch.sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn a_run_prints_its_events_and_a_resume_continues_its_session() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    run(LIMIT, async {
+        let write = call(
+            "call_1",
+            "write",
+            json!({"path": "a.txt", "content": "one\n"}),
+        );
+        let server = FakeServer::start(vec![
+            answer("", &[write]),
+            text_answer("Wrote it.\nDone."),
+            text_answer("Still there."),
+        ])
+        .await;
+        let args = ["--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Write a.txt").await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(fs::read_to_string(scratch.file("a.txt")).unwrap(), "one\n");
+        let words: Vec<&str> = ran
+            .stdout
+            .lines()
+            .filter(|line| !line.starts_with("  "))
+            .map(|line| line.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "session", "turn", "usage", "call", "running", "done", "text", "usage", "end"
+            ]
+        );
+        assert!(ran.stdout.contains("\ntext Wrote it.\n  Done.\n"));
+        assert!(ran.stdout.contains("\ndone call_1 ok "));
+        assert!(ran.stdout.ends_with("end end_turn\n"));
+
+        let id = ran.stdout.lines().next().unwrap()["session ".len()..].to_owned();
+        assert_eq!(scratch.sessions(), [id.as_str()]);
+        let args = ["--route", "chatgpt", "--model", "gpt-6.2", "--resume", &id];
+        let ran = cielr_run(&scratch, &server, &args, "Is it there?").await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(
+            server.seen()[2].header("authorization"),
+            Some("Bearer token-1")
+        );
+        let input = request(&server, 2)["input"].to_string();
+        assert!(input.contains("Write a.txt") && input.contains("Is it there?"));
+    });
+}

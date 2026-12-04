@@ -3,13 +3,15 @@
 //!
 //! The engine uses 2 calls: `ChatGpt::current_registration` when it makes a thread, which the
 //! session log records, and `ChatGpt::credentials` with that id, whose `ThreadCredentials`
-//! hands the Responses client its tokens.
+//! hands the Responses client its tokens. Before the process exits it awaits
+//! `ChatGpt::finish_refreshes`.
 //!
 //! `cielr login chatgpt` (`auth::login`) signs in with `begin`, `SignIn::callback`, `finish`
 //! and `save`. Only `save` takes the store's lock, so a sign-in that waits minutes for the
 //! browser never holds up a refresh in another process.
 
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -78,6 +80,8 @@ pub struct ChatGpt {
     store: Store,
     http: reqwest::Client,
     endpoints: Endpoints,
+    /// Each running refresh holds a read guard, so `finish_refreshes` can wait for them all.
+    refreshes: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl ChatGpt {
@@ -87,20 +91,22 @@ impl ChatGpt {
             store,
             http,
             endpoints,
+            refreshes: Arc::default(),
         }
+    }
+
+    /// Waits until no token refresh runs, at most `limits::REFRESH_WAIT_AT_EXIT`. A process
+    /// awaits it before it exits, because a refresh stopped between OpenAI's rotation of the
+    /// refresh token and the write would lose the new token after spending the old one.
+    pub async fn finish_refreshes(&self) {
+        let all_done = self.refreshes.write();
+        let _ = tokio::time::timeout(limits::REFRESH_WAIT_AT_EXIT, all_done).await;
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the native engine calls it when it makes a thread"
-        )
-    )]
     /// The registration a new thread is made under. Fails with class `auth` when no account
     /// is current.
     pub async fn current_registration(&self) -> Result<u32, ModelError> {
@@ -113,10 +119,6 @@ impl ChatGpt {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the native engine calls it for each thread")
-    )]
     /// The credentials of a thread made under `registration`. They keep that account also
     /// after another one was made current.
     pub fn credentials(&self, registration: u32) -> ThreadCredentials {
@@ -138,18 +140,23 @@ impl ChatGpt {
     ///
     /// The refresh runs on a task of its own, so it finishes and saves even when the caller is
     /// dropped (Ciel cancels a prompt). Dropped between OpenAI's rotation of the refresh token
-    /// and the write, it would lose the new token after spending the old one.
+    /// and the write, it would lose the new token after spending the old one. The task holds a
+    /// guard of `refreshes` until it ends, which `finish_refreshes` waits for.
     async fn refresh(&self, id: u32, seen: &str, after_401: bool) -> Result<String, ModelError> {
         let (chatgpt, seen) = (self.clone(), seen.to_owned());
-        tokio::spawn(async move { chatgpt.refresh_now(id, &seen, after_401).await })
-            .await
-            .map_err(|error| {
-                ModelError::new(
-                    ErrorClass::Internal,
-                    false,
-                    format!("Refreshing the ChatGPT sign-in stopped: {error}"),
-                )
-            })?
+        let running = self.refreshes.clone().read_owned().await;
+        tokio::spawn(async move {
+            let _running = running;
+            chatgpt.refresh_now(id, &seen, after_401).await
+        })
+        .await
+        .map_err(|error| {
+            ModelError::new(
+                ErrorClass::Internal,
+                false,
+                format!("Refreshing the ChatGPT sign-in stopped: {error}"),
+            )
+        })?
     }
 
     /// `refresh` on the caller's task.
