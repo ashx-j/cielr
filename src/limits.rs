@@ -49,3 +49,10 @@ pub const WARM_CLAUDE_CODE_IDLE: Duration = Duration::from_secs(120);
 
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a prompt waits for a session lock another process holds before it fails with
+/// class `session_busy`.
+pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How often `cielr acp` prunes old sessions when it starts.
+pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
