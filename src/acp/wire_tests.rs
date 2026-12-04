@@ -369,6 +369,10 @@ impl Exchange {
                     // A turn that started after the prompt and already ended was its own, so
                     // the answer must name it. One still running is a wake turn.
                     (PromptTurn::After(before), None) => {
+                        // A prompt answered early by a steer names its turn. A failed steer may not.
+                        if other_prompt && !failed {
+                            return Err("a prompt answered early by a steer names no turn".into());
+                        }
                         let ended = self.turns.iter().find(|(turn, (s, index))| {
                             *s == session
                                 && *index >= before
@@ -381,10 +385,17 @@ impl Exchange {
                             .into());
                         }
                     }
+                    // Its turn is the session's first one that started after it arrived.
                     (PromptTurn::After(before), Some(named)) => match self.turns.get(named) {
-                        Some((s, index)) if *s == session && *index >= before => {}
                         Some(_) => {
-                            return Err(format!("the answer names {named}, not its turn").into());
+                            let own = (self.turns.iter())
+                                .filter(|(_, (s, index))| *s == session && *index >= before)
+                                .min_by_key(|(_, (_, index))| *index);
+                            if own.is_none_or(|(turn, _)| turn != named) {
+                                return Err(
+                                    format!("the answer names {named}, not its turn").into()
+                                );
+                            }
                         }
                         // Answered early by a steer before the turn's first update.
                         None if other_prompt => {

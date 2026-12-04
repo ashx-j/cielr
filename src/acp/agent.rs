@@ -188,8 +188,9 @@ pub struct PromptResponse {
 
 /// cielR's `_meta` on a prompt's answer. `kept` says whether the prompt's message is now in
 /// the model's history: Ciel records its instructions as delivered exactly when it is true.
-/// `turn_id` names the turn the prompt started or joined, and is unset when that turn sent
-/// no update. Ciel tells its prompt's turn from a wake turn by it.
+/// `turn_id` names the turn the prompt started or joined. It is unset when the prompt failed
+/// or was cancelled before its turn sent any update and no earlier answer named the turn.
+/// Ciel tells its prompt's turn from a wake turn by it.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
