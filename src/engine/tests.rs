@@ -1,0 +1,719 @@
+//! The native engine's tests of `PLAN.md` phase 1, against `model::testkit`'s fake Responses
+//! server and a scratch cielR home. Each runs under its own time limit.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::native::{Config, Native, NativeThread};
+use super::{Engine, Event, Failure, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet};
+use crate::acp::ErrorClass;
+use crate::model::responses::{Timing, http_client};
+use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
+use crate::model::{Credentials, ModelError};
+use crate::prompt::instructions::Homes;
+use crate::session::history::History;
+use crate::session::record::{INTERRUPTED, Record, ToolCall};
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+const CREATED: &str =
+    r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#;
+const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":105}}}"#;
+
+/// A cielR home and a working folder of their own, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cielr-engine-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        Scratch(dir)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.0.join("home")
+    }
+
+    fn cwd(&self) -> PathBuf {
+        self.0.join("work")
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.cwd().join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Sign-ins by registration: its token, or none once it is signed out.
+type Accounts = Rc<RefCell<HashMap<String, String>>>;
+
+/// The credentials of one registration, read from `Accounts` at each request.
+struct Account {
+    accounts: Accounts,
+    registration: String,
+}
+
+impl Credentials for Account {
+    async fn token(&self) -> Result<String, ModelError> {
+        let token = self.accounts.borrow().get(&self.registration).cloned();
+        token.ok_or_else(|| {
+            let message = format!(
+                "{} is signed out. Run cielr login chatgpt.",
+                self.registration
+            );
+            ModelError::new(ErrorClass::Auth, false, message)
+        })
+    }
+
+    async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
+        self.token().await
+    }
+
+    fn login_command(&self) -> &str {
+        "cielr login chatgpt"
+    }
+}
+
+fn fast() -> Timing {
+    Timing {
+        connect: Duration::from_secs(2),
+        first_event: Duration::from_secs(2),
+        between_events: Duration::from_secs(2),
+        backoff: Duration::from_millis(20),
+        max_retries: 1,
+    }
+}
+
+/// An engine on `scratch` whose registrations are `accounts`. A thread with no registration
+/// uses `default`.
+fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Account> {
+    let config = Config {
+        home: scratch.home(),
+        homes: Homes {
+            cielr: scratch.home(),
+            user: None,
+        },
+        route: "chatgpt".to_owned(),
+        url,
+        timing: fast(),
+    };
+    Native::new(config, http_client().unwrap(), move |registration| {
+        Account {
+            accounts: accounts.clone(),
+            registration: registration.unwrap_or("default").to_owned(),
+        }
+    })
+}
+
+fn engine(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
+    let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+    engine_with(scratch, server.url(), Rc::new(RefCell::new(accounts)))
+}
+
+fn settings(effort: Option<&str>) -> Settings {
+    Settings {
+        model: "gpt-6.2".to_owned(),
+        effort: effort.map(str::to_owned),
+        tools: ToolSet::All,
+    }
+}
+
+async fn new_thread(
+    engine: &Native<Account>,
+    scratch: &Scratch,
+    registration: Option<&str>,
+) -> NativeThread<Account> {
+    let thread = NewThread {
+        id: super::new_id(),
+        cwd: scratch.cwd().to_string_lossy().into_owned(),
+        registration: registration.map(str::to_owned),
+        settings: settings(Some("medium")),
+    };
+    engine.create(thread).await.unwrap()
+}
+
+fn prompt(id: u64, text: &str) -> Prompt {
+    Prompt {
+        id,
+        parts: vec![Part::Text(text.to_owned())],
+    }
+}
+
+/// An event, owned, as a test compares it.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Started,
+    Text(String),
+    Kept(u64),
+    Call(String),
+    Running(String),
+    Done(String),
+    Usage { turn_end: bool },
+}
+
+fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
+    let seen_event = match event {
+        Event::TurnStarted { .. } => Seen::Started,
+        Event::Text(text) => Seen::Text((*text).to_owned()),
+        Event::Thinking(_) => return,
+        Event::Kept { prompt } => Seen::Kept(*prompt),
+        Event::ToolCall(call) => Seen::Call(call.call_id.to_owned()),
+        Event::ToolRunning { call_id } => Seen::Running((*call_id).to_owned()),
+        Event::ToolDone { call_id, .. } => Seen::Done((*call_id).to_owned()),
+        Event::Usage { turn_end, .. } => Seen::Usage {
+            turn_end: *turn_end,
+        },
+    };
+    seen.borrow_mut().push(seen_event);
+}
+
+/// Runs one turn for `text` and returns its result and events.
+async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failure>, Vec<Seen>) {
+    let seen = RefCell::new(Vec::new());
+    let result = thread
+        .turn(prompt(1, text), |event| record(&seen, &event))
+        .await;
+    (result, seen.into_inner())
+}
+
+fn done(item: &str) -> String {
+    format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{item}}}"#)
+}
+
+fn message(text: &str) -> String {
+    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}]})
+    .to_string()
+}
+
+fn call_in(namespace: &str, call_id: &str, name: &str, arguments: Value) -> String {
+    json!({"type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "namespace": namespace, "name": name, "arguments": arguments.to_string(),
+        "status": "completed"})
+    .to_string()
+}
+
+fn call(call_id: &str, name: &str, arguments: Value) -> String {
+    call_in("cielr", call_id, name, arguments)
+}
+
+/// A response whose output is `items`.
+fn answer(items: &[String]) -> Reply {
+    let mut events = vec![CREATED.to_owned()];
+    events.extend(items.iter().map(|item| done(item)));
+    events.push(COMPLETED.to_owned());
+    Reply::sse(&events.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// A text answer, streamed in 2 deltas.
+fn text_answer(first: &str, second: &str) -> Reply {
+    let delta = |text: &str| {
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+            "delta": text})
+        .to_string()
+    };
+    let item = done(&message(&format!("{first}{second}")));
+    Reply::sse(&[CREATED, &delta(first), &delta(second), &item, COMPLETED])
+}
+
+fn body(server: &FakeServer, index: usize) -> Vec<u8> {
+    server.seen()[index].body.clone()
+}
+
+fn input(server: &FakeServer, index: usize) -> Vec<Value> {
+    let body: Value = serde_json::from_slice(&body(server, index)).unwrap();
+    body["input"].as_array().unwrap().clone()
+}
+
+/// The result item of `call_id` in a request's input.
+fn output_of(input: &[Value], call_id: &str) -> Value {
+    input
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no result for {call_id}"))
+        .clone()
+}
+
+/// The open front of a request body: every byte before its closing `]}`.
+fn open(body: &[u8]) -> &[u8] {
+    body.strip_suffix(b"]}")
+        .expect("the body ends its input list")
+}
+
+/// The kind of each record of a thread's history, read from its log.
+fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
+    let history = History::load(&scratch.home(), thread, |call: &ToolCall| {
+        panic!("call {} has no result", call.call_id)
+    })
+    .unwrap();
+    history
+        .entries()
+        .iter()
+        .map(|entry| match &entry.record {
+            Record::Prefix(_) => "prefix",
+            Record::User(_) => "user",
+            Record::Assistant(_) => "assistant",
+            Record::Thinking(_) => "thinking",
+            Record::ToolCall(_) => "tool_call",
+            Record::ToolResult(_) => "tool_result",
+            Record::Config(_) => "config",
+            Record::TurnEnd(_) => "turn_end",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn a_text_answer() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("Hel", "lo")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, seen) = turn(&thread, "hi").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        assert_eq!(
+            seen,
+            [
+                Seen::Started,
+                Seen::Text("Hel".into()),
+                Seen::Text("lo".into()),
+                Seen::Kept(1),
+                Seen::Usage { turn_end: true },
+            ]
+        );
+
+        let input = input(&server, 0);
+        assert_eq!(
+            input[0]["role"], "developer",
+            "the system prompt comes first"
+        );
+        assert_eq!(
+            input[1],
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]})
+        );
+        assert_eq!(input[2]["role"], "developer");
+        let environment = input[2]["content"][0]["text"].as_str().unwrap();
+        assert!(environment.starts_with("<environment>\ncwd: "));
+        assert_eq!(input.len(), 3);
+
+        assert_eq!(
+            kinds(&scratch, thread.id()),
+            ["prefix", "user", "user", "assistant", "turn_end"]
+        );
+    });
+}
+
+#[test]
+fn a_loop_of_3_requests_with_2_tool_rounds() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("a.txt"), "alpha\n").unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "read", json!({"path": "a.txt"}))]),
+            answer(&[
+                call("call_2", "ls", json!({})),
+                // The same name in another namespace is not cielR's tool.
+                call_in("other", "call_3", "read", json!({"path": "a.txt"})),
+            ]),
+            text_answer("do", "ne"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, _) = turn(&thread, "look").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        assert_eq!(server.seen().len(), 3);
+
+        let second = input(&server, 1);
+        assert_eq!(second[second.len() - 2]["call_id"], "call_1");
+        let read = output_of(&second, "call_1");
+        assert_eq!(read["namespace"], "cielr");
+        assert_eq!(read["name"], "read");
+        assert!(read["output"].as_str().unwrap().contains("alpha"));
+
+        let third = input(&server, 2);
+        let ls = output_of(&third, "call_2");
+        assert!(ls["output"].as_str().unwrap().contains("a.txt"));
+        let other = output_of(&third, "call_3");
+        assert_eq!(other["namespace"], "other");
+        assert_eq!(other["output"], "Tool other.read does not exist.");
+    });
+}
+
+#[test]
+fn a_reasoning_item_is_replayed() {
+    // Odd spacing, key order and escapes, which a parse and re-serialize would change.
+    let reasoning = r#"{"id":"rs_1", "type":"reasoning","summary":[{"type":"summary_text","text":"Plan é"}],"encrypted_content":"gAAAA\/x=="}"#;
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[reasoning.to_owned(), call("call_1", "ls", json!({}))]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, _) = turn(&thread, "look").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let second = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(second.contains(&format!(",{reasoning},")));
+    });
+}
+
+#[test]
+fn two_read_only_calls_overlap() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("a.txt"), "a").unwrap();
+    fs::write(scratch.file("b.txt"), "b").unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[
+                call("call_1", "read", json!({"path": "a.txt"})),
+                call("call_2", "read", json!({"path": "b.txt"})),
+            ]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, seen) = turn(&thread, "read both").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let tools: Vec<&Seen> = seen
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Running(_) | Seen::Done(_)))
+            .collect();
+        assert!(
+            matches!(tools[..2], [Seen::Running(_), Seen::Running(_)]),
+            "both started before either ended: {tools:?}"
+        );
+    });
+}
+
+#[test]
+fn a_write_then_a_read_of_the_same_file_run_in_order() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("a.txt"), "old").unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[
+                call(
+                    "call_1",
+                    "write",
+                    json!({"path": "a.txt", "content": "new"}),
+                ),
+                call("call_2", "read", json!({"path": "a.txt"})),
+            ]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, _) = turn(&thread, "rewrite").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let read = output_of(&input(&server, 1), "call_2");
+        assert_eq!(read["output"], "new");
+    });
+}
+
+#[test]
+fn a_stream_cut_mid_tool_call_runs_no_tool() {
+    let scratch = Scratch::new();
+    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"write","arguments":""}}"#;
+    let arguments = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x.txt\""}"#;
+    run(LIMIT, async {
+        let cut = Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, added, arguments])),
+            Chunk::Cut,
+        ]);
+        let server = FakeServer::start(vec![cut]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (result, seen) = turn(&thread, "write it").await;
+        let failure = result.expect_err("a cut stream fails the turn");
+        assert_eq!(failure.class, ErrorClass::Internal);
+        assert!(!scratch.file("x.txt").exists());
+        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
+        // Output began, so the model got the prompt.
+        assert!(seen.contains(&Seen::Kept(1)));
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(
+            kinds(&scratch, thread.id()),
+            ["prefix", "user", "user", "turn_end"]
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_kills_the_tool_process_group() {
+    let scratch = Scratch::new();
+    let pid_file = scratch.file("grandchild.pid");
+    let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[call(
+            "call_1",
+            "bash",
+            json!({"command": command}),
+        )])])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let interrupt = async {
+            while fs::read_to_string(&pid_file).map_or(true, |pid| !pid.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            thread.interrupt();
+        };
+        let ((result, _), ()) = join2(turn(&thread, "run it"), interrupt).await;
+        assert_eq!(result, Ok(Stop::Cancelled));
+        assert_eq!(server.seen().len(), 1, "no request after the interrupt");
+
+        let grandchild: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        while !crate::tools::test_support::dead(grandchild) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            kinds(&scratch, thread.id()),
+            [
+                "prefix",
+                "user",
+                "user",
+                "tool_call",
+                "tool_result",
+                "turn_end"
+            ]
+        );
+    });
+}
+
+/// The environment of `killed_after_a_write_child`: the scratch folder and the session id.
+const KILL_DIR: &str = "CIELR_TEST_KILL_DIR";
+const KILL_SESSION: &str = "CIELR_TEST_KILL_SESSION";
+
+/// Run by `cielr_killed_right_after_a_write_ran` in a process of its own: a turn whose `write`
+/// runs, and the process exits the moment the tool ends, before the result line is written.
+#[test]
+#[ignore = "run only as the child of cielr_killed_right_after_a_write_ran"]
+fn killed_after_a_write_child() {
+    let (Ok(dir), Ok(id)) = (std::env::var(KILL_DIR), std::env::var(KILL_SESSION)) else {
+        return;
+    };
+    let scratch = Scratch(PathBuf::from(dir));
+    run(LIMIT, async {
+        let write = call(
+            "call_1",
+            "write",
+            json!({"path": "a.txt", "content": "written"}),
+        );
+        let server = FakeServer::start(vec![answer(&[write])]).await;
+        let engine = engine(&scratch, &server);
+        let thread = NewThread {
+            id,
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(Some("medium")),
+        };
+        let thread = engine.create(thread).await.unwrap();
+        let _ = thread
+            .turn(prompt(1, "write it"), |event| {
+                if let Event::ToolDone { .. } = event {
+                    std::process::exit(0);
+                }
+            })
+            .await;
+        panic!("the write never ended");
+    });
+}
+
+#[test]
+fn cielr_killed_right_after_a_write_ran() {
+    let scratch = Scratch::new();
+    let id = super::new_id();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "engine::tests::killed_after_a_write_child",
+            "--exact",
+            "--ignored",
+            "--quiet",
+        ])
+        .env(KILL_DIR, &scratch.0)
+        .env(KILL_SESSION, &id)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "the child failed: {child:?}");
+    assert_eq!(
+        fs::read_to_string(scratch.file("a.txt")).unwrap(),
+        "written"
+    );
+    // A rerun of the write would undo this.
+    fs::write(scratch.file("a.txt"), "changed since").unwrap();
+
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        let (result, seen) = turn(&thread, "go on").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Running(_))));
+        assert_eq!(
+            fs::read_to_string(scratch.file("a.txt")).unwrap(),
+            "changed since"
+        );
+        let result = output_of(&input(&server, 0), "call_1");
+        assert_eq!(result["output"], INTERRUPTED);
+        assert_eq!(result["namespace"], "cielr");
+    });
+}
+
+#[test]
+fn a_resume_sends_the_same_prefix_after_agents_md_changed() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("AGENTS.md"), "Rule one.\n").unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+
+        fs::write(scratch.file("AGENTS.md"), "Rule two.\n").unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+
+        let (first, second) = (body(&server, 0), body(&server, 1));
+        let first_text = String::from_utf8(first.clone()).unwrap();
+        assert!(first_text.contains("Rule one."));
+        assert!(second.starts_with(open(&first)));
+        assert!(!String::from_utf8(second).unwrap().contains("Rule two."));
+    });
+}
+
+#[test]
+fn a_thinking_level_change_appends_a_configuration_update() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("high"));
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+
+        let (first, second) = (body(&server, 0), body(&server, 1));
+        assert!(second.starts_with(open(&first)));
+        let body: Value = serde_json::from_slice(&second).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        let input = body["input"].as_array().unwrap();
+        let tail: Vec<&Value> = input[input.len() - 3..].iter().collect();
+        assert_eq!(tail[0]["type"], "message");
+        assert_eq!(tail[0]["role"], "assistant");
+        assert_eq!(
+            *tail[1],
+            json!({"type": "configuration_update", "reasoning": {"effort": "high"}})
+        );
+        assert_eq!(tail[2]["content"][0]["text"], "second");
+    });
+}
+
+#[test]
+fn a_thread_keeps_its_registration() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let accounts: Accounts = Rc::new(RefCell::new(HashMap::from([
+            ("reg-a".to_owned(), "token-a".to_owned()),
+            ("reg-b".to_owned(), "token-b".to_owned()),
+        ])));
+        let engine = engine_with(&scratch, server.url(), accounts.clone());
+        let first = new_thread(&engine, &scratch, Some("reg-a")).await;
+        let id = first.id().to_owned();
+        first.close().await.unwrap();
+        // A thread made after another registration became current.
+        let second = new_thread(&engine, &scratch, Some("reg-b")).await;
+        assert_eq!(turn(&second, "hi").await.0, Ok(Stop::EndTurn));
+
+        let first = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&first, "hi").await.0, Ok(Stop::EndTurn));
+        let seen = server.seen();
+        assert_eq!(seen[0].header("authorization"), Some("Bearer token-b"));
+        assert_eq!(seen[1].header("authorization"), Some("Bearer token-a"));
+
+        accounts.borrow_mut().remove("reg-a");
+        let (result, events) = turn(&first, "again").await;
+        let failure = result.expect_err("a signed-out registration fails the prompt");
+        assert_eq!(failure.class, ErrorClass::Auth);
+        assert!(failure.message.contains("reg-a"));
+        assert!(!events.iter().any(|seen| matches!(seen, Seen::Kept(_))));
+        assert_eq!(server.seen().len(), 2);
+    });
+}
+
+#[test]
+fn a_steering_message_joins_the_next_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "ls", json!({}))]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let result = thread
+            .turn(prompt(1, "list"), |event| {
+                if let Event::ToolRunning { .. } = event {
+                    thread.steer(prompt(2, "and then stop")).unwrap();
+                }
+                record(&seen, &event);
+            })
+            .await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let seen = seen.into_inner();
+        let kept: Vec<&Seen> = seen
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Kept(_) | Seen::Usage { .. }))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                &Seen::Kept(1),
+                &Seen::Usage { turn_end: false },
+                &Seen::Kept(2),
+                &Seen::Usage { turn_end: true },
+            ]
+        );
+        let second = input(&server, 1);
+        assert_eq!(second[second.len() - 2]["type"], "function_call_output");
+        assert_eq!(
+            second[second.len() - 1]["content"][0]["text"],
+            "and then stop"
+        );
+        // The turn ended, so a steer now starts a new turn.
+        assert!(thread.steer(prompt(3, "late")).is_err());
+    });
+}

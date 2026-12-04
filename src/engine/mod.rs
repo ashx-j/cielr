@@ -1,5 +1,310 @@
-//! The Engine trait: start a turn, steer, interrupt, compact, fork, prewarm, close.
-//! `--route` picks the engine; tools, approvals, MCP, prompt, session log and ACP are shared.
+//! The engines that run a thread's turns. `--route` picks one: `native::Native` on the routes
+//! where cielR runs the model loop itself, and (phase 3) `claude_code` where Claude Code runs it.
+//! Tools, approvals, MCP, the prompt builder, the session log and ACP are shared.
+//!
+//! The ACP layer and `cielr run` drive an engine the same way:
+//!
+//! 1. `Engine::create` for `session/new`, `Engine::resume` for `session/resume` and
+//!    `Engine::fork` for `session/fork` give a `Thread`. None of them takes the session lock or
+//!    checks the sign-in, so they fail only with class `session_missing` (or `internal` on a
+//!    write error), as the contract wants of an activation.
+//! 2. `Thread::turn` runs one turn to its end and reports it through its `on_event` callback:
+//!    `Event::TurnStarted` first, then text, thinking, tool calls and one `Event::Usage` per
+//!    model request. It returns the stop reason, or a `Failure` in the contract's error classes.
+//! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
+//!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
+//!    current-thread runtime, so these take `&self`.
+//! 4. `Thread::close` ends the session and releases its lock.
+//!
+//! Kept prompts: `Event::Kept` names each prompt once its message is in the model's history.
+//! A prompt that never gets one is not kept. The ACP layer answers a steered prompt on it.
+//!
+//! Turn end: the last `Event::Usage` of a turn that ended after a model request has
+//! `turn_end: true`. A turn that ended any other way (a cancel, a failure) sends none, and the
+//! ACP layer sends the marker itself with the last `used` it saw.
+#![expect(
+    dead_code,
+    reason = "`cielr run` (the next PR) and the ACP layer (phase 2) drive the engines"
+)]
 
 mod claude_code;
-mod native;
+pub mod native;
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+
+use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::acp::ErrorClass;
+use crate::model::{ModelError, Usage};
+use crate::session;
+use crate::tools::{Tool, ToolOutput};
+
+/// Starts, resumes and forks threads on one route.
+pub trait Engine {
+    type Thread: Thread;
+
+    /// A new thread with only its header written (`session/new`). Its system prompt is read
+    /// at its first prompt.
+    async fn create(&self, thread: NewThread) -> Result<Self::Thread, Failure>;
+
+    /// A released thread read back from its log (`session/resume`). It keeps its frozen system
+    /// prompt, model and thinking level, and the sign-in registration it was made under.
+    /// `fallback` gives the settings of a thread that never had a prompt, whose log holds none.
+    async fn resume(&self, id: &str, fallback: Settings) -> Result<Self::Thread, Failure>;
+
+    /// A new thread holding `source`'s history up to the end of `turn`, or of its last finished
+    /// turn (`session/fork`). `thread` names the new id and cwd.
+    async fn fork(
+        &self,
+        source: &str,
+        turn: Option<&str>,
+        thread: NewThread,
+    ) -> Result<Self::Thread, Failure>;
+}
+
+/// One thread. Every method takes `&self`, so `steer` and `interrupt` can reach a running
+/// `turn`.
+pub trait Thread {
+    fn id(&self) -> &str;
+
+    /// Runs one turn for `prompt` until the model answers with no tool call and no steering
+    /// message waits, the user interrupts, or a request fails. At most one turn runs at a time:
+    /// a second call while one runs fails with class `internal`.
+    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Result<Stop, Failure>;
+
+    /// Adds `prompt` to the running turn: it reaches the model with the turn's next request.
+    /// Gives the prompt back when no turn takes it any more, so the caller starts a turn with
+    /// it.
+    fn steer(&self, prompt: Prompt) -> Result<(), Steer>;
+
+    /// Stops the running turn: aborts its model request, and kills the commands its tools run.
+    /// The turn's `turn` call then returns `Stop::Cancelled`. Does nothing when no turn runs.
+    fn interrupt(&self);
+
+    /// Sets the model from the next turn on.
+    fn set_model(&self, model: &str);
+
+    /// Sets the thinking level from the next model request on. `None` for a model without
+    /// levels.
+    fn set_effort(&self, effort: Option<&str>);
+
+    /// Compacts the history, with the user's instructions for the summary (`/compact`).
+    async fn compact(
+        &self,
+        instructions: Option<&str>,
+        on_event: impl FnMut(Event<'_>),
+    ) -> Result<(), Failure>;
+
+    /// A prompt is likely soon (`_cielr/prewarm`): open the provider connection, or start
+    /// Claude Code.
+    fn prewarm(&self);
+
+    /// Ends the session (`session/close`): syncs its log and releases its lock.
+    async fn close(self) -> Result<(), Failure>;
+}
+
+/// What `Engine::create` and `Engine::fork` make a thread from.
+#[derive(Clone, Debug)]
+pub struct NewThread {
+    /// A UUID, from `new_id`.
+    pub id: String,
+    /// As Ciel sent it.
+    pub cwd: String,
+    /// The sign-in registration that was current when the thread was made, on routes that
+    /// have one. The thread uses it for as long as it lives.
+    pub registration: Option<String>,
+    pub settings: Settings,
+}
+
+/// The model settings a thread starts with.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub model: String,
+    /// `None` for a model without thinking levels.
+    pub effort: Option<String>,
+    pub tools: ToolSet,
+}
+
+/// Which of cielR's tools a thread offers. Fixed when its system prompt is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSet {
+    All,
+    /// `cielr run --read-only`: the tools that change nothing.
+    ReadOnly,
+    /// `cielr run --print` without `--read-only`: one model request, no tools.
+    None,
+}
+
+/// A user's prompt or steering message.
+#[derive(Debug)]
+pub struct Prompt {
+    /// The caller's name for it, reported back in `Event::Kept`.
+    pub id: u64,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug)]
+pub enum Part {
+    Text(String),
+    /// An image as its file bytes. `mime` is `image/png`, `image/jpeg`, `image/gif` or
+    /// `image/webp`.
+    Image {
+        data: Vec<u8>,
+        mime: &'static str,
+    },
+}
+
+impl Prompt {
+    /// Bytes the prompt holds, for the steering queue's limit.
+    fn size(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.len(),
+                Part::Image { data, .. } => data.len(),
+            })
+            .sum()
+    }
+}
+
+/// Why `Thread::steer` did not take a prompt.
+#[derive(Debug)]
+pub enum Steer {
+    /// No turn runs, or the running one already decided to end. Start a turn with it.
+    NoTurn(Prompt),
+    /// The queue holds `limits::STEERING_QUEUE_MAX_MESSAGES` messages or
+    /// `limits::STEERING_QUEUE_MAX_BYTES`. The prompt fails with class `internal`.
+    QueueFull(Failure),
+}
+
+/// What a turn reports while it runs, borrowed: copy what you keep.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// The first event of every turn, with the contract's turn id.
+    TurnStarted {
+        turn_id: &'a str,
+    },
+    Text(&'a str),
+    Thinking(&'a str),
+    /// The prompt is now in the model's history: on the native routes, its line is in the
+    /// session log and the model's answer to the request it went in began.
+    Kept {
+        prompt: u64,
+    },
+    /// A tool call the model made, before it runs. `tool` is `None` for a tool cielR does not
+    /// offer, whose call fails.
+    ToolCall(ToolCall<'a>),
+    /// The call started running (ACP `in_progress`).
+    ToolRunning {
+        call_id: &'a str,
+    },
+    /// The call ended. `output.is_error` makes it `failed`.
+    ToolDone {
+        call_id: &'a str,
+        output: &'a ToolOutput,
+    },
+    /// A model request's stream ended. `used` is the tokens in the context window after it.
+    /// `turn_end` marks the turn's last update.
+    Usage {
+        usage: Usage,
+        used: u64,
+        turn_end: bool,
+    },
+}
+
+#[derive(Debug)]
+pub struct ToolCall<'a> {
+    pub call_id: &'a str,
+    pub namespace: Option<&'a str>,
+    pub name: &'a str,
+    /// The model's arguments, a JSON object as text.
+    pub arguments: &'a str,
+    pub tool: Option<&'static Tool>,
+    /// The absolute path the call works on, for ACP `locations`.
+    pub location: Option<&'a Path>,
+}
+
+/// How a turn ended, the contract's stop reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    Refusal,
+}
+
+/// A failed engine call, in the shape of the contract's error data ("ACP: errors"). Whether a
+/// failed prompt was kept is told by `Event::Kept`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub class: ErrorClass,
+    /// One sentence.
+    pub message: String,
+    pub retryable: bool,
+    /// ISO 8601, for `usage_limit` when the provider gave one.
+    pub reset_at: Option<String>,
+}
+
+impl Failure {
+    fn internal(message: impl Into<String>) -> Failure {
+        Failure {
+            class: ErrorClass::Internal,
+            message: message.into(),
+            retryable: false,
+            reset_at: None,
+        }
+    }
+
+    /// A stub for a method a later phase builds.
+    fn not_built(what: &str) -> Failure {
+        Failure::internal(format!("{what} is not built yet"))
+    }
+}
+
+impl From<ModelError> for Failure {
+    fn from(error: ModelError) -> Failure {
+        Failure {
+            class: error.class,
+            message: error.message,
+            retryable: error.retryable,
+            reset_at: error.reset_at,
+        }
+    }
+}
+
+impl From<session::Error> for Failure {
+    fn from(error: session::Error) -> Failure {
+        let class = match error {
+            session::Error::Missing(_) => ErrorClass::SessionMissing,
+            session::Error::Busy => ErrorClass::SessionBusy,
+            session::Error::Io(_) => ErrorClass::Internal,
+        };
+        Failure {
+            class,
+            retryable: class == ErrorClass::SessionBusy,
+            message: error.to_string(),
+            reset_at: None,
+        }
+    }
+}
+
+/// A random UUID (version 4), for session and turn ids.
+pub fn new_id() -> String {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("the system has a random source");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}

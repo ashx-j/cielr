@@ -146,6 +146,12 @@ impl History {
         &self.entries
     }
 
+    /// The entries, for the engine to lend their raw bodies to a model request. It puts every
+    /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
+    pub fn entries_mut(&mut self) -> &mut [Entry] {
+        &mut self.entries
+    }
+
     /// The latest `prefix`: the exact system prompt and tool list to send.
     pub fn prefix(&self) -> Option<&RawValue> {
         self.entries
