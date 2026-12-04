@@ -132,19 +132,19 @@ pub fn sessions_dir(home: &Path) -> PathBuf {
 /// Options for every file a session writes: mode 0600 on Unix. On Windows the file takes the
 /// access rules of the user's own folder it is in.
 #[cfg(unix)]
-fn private_file() -> OpenOptions {
+pub(crate) fn private_file() -> OpenOptions {
     let mut options = OpenOptions::new();
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options
 }
 
 #[cfg(not(unix))]
-fn private_file() -> OpenOptions {
+pub(crate) fn private_file() -> OpenOptions {
     OpenOptions::new()
 }
 
 /// Makes `dir` and its parents, mode 0700 on Unix.
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
