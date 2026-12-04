@@ -47,8 +47,9 @@ use crate::limits::{
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
-/// Where a ChatGPT plan's usage is shown. Named in its usage-limit message.
-const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+/// Where a ChatGPT plan's usage is shown. Named in its usage-limit message, and the status
+/// document's `externalUsage` link.
+pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
 /// Error codes and types that mean the plan's limit is reached. Never retried.
 const USAGE_LIMIT_CODES: [&str; 4] = [
@@ -59,8 +60,9 @@ const USAGE_LIMIT_CODES: [&str; 4] = [
 ];
 const PLAN_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
-/// The 403 code of an account the plan route does not serve. The engine asks Ash about it.
-const NOT_ELIGIBLE_CODE: &str = "subscription_sharing_user_not_eligible";
+/// The 403 code of an account the plan route does not serve. The engine asks Ash about it, and
+/// `cielr status` reports the route `unavailable`.
+pub(crate) const NOT_ELIGIBLE_CODE: &str = "subscription_sharing_user_not_eligible";
 
 /// Error codes the plan route sends when it is briefly unavailable. Retried.
 const UNAVAILABLE_CODES: [&str; 2] = [
@@ -794,8 +796,8 @@ enum Next {
     Stop,
 }
 
-struct Failure {
-    error: ModelError,
+pub(super) struct Failure {
+    pub(super) error: ModelError,
     next: Next,
 }
 
@@ -824,8 +826,9 @@ fn sentence(
 
 /// Classifies a failure the provider reported: an HTTP error answer (`status` set) or a
 /// `response.failed` or `error` event. `body` is the answer's JSON, or the failed response, or
-/// `Null` when the answer was not JSON.
-fn classify(
+/// `Null` when the answer was not JSON. `model::catalog` classifies the model list's answers
+/// with it too.
+pub(super) fn classify(
     status: Option<u16>,
     body: &Value,
     retry_after: Option<Duration>,
@@ -929,7 +932,7 @@ fn reset_time(value: &Value) -> Option<String> {
 }
 
 /// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's `civil_from_days`).
-fn iso_8601(unix: i64) -> String {
+pub(crate) fn iso_8601(unix: i64) -> String {
     let (days, secs) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

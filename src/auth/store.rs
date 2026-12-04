@@ -223,7 +223,7 @@ impl Locked {
 
 /// Renames `from` over `to`. On Windows the rename fails while another process has `to`
 /// open, so a refused rename is tried again for up to `AUTH_RENAME_RETRY`.
-fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
     let give_up = Instant::now() + limits::AUTH_RENAME_RETRY;
     loop {
         match fs::rename(from, to) {

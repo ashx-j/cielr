@@ -119,6 +119,25 @@ pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// request: 2 sign-in requests.
 pub const REFRESH_WAIT_AT_EXIT: Duration = Duration::from_secs(2 * OAUTH_REQUEST_TIMEOUT.as_secs());
 
+/// One request for a route's model list, from send to the end of its answer. Past it
+/// `cielr status --refresh` fails and keeps the cache it had.
+pub const MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One model list answer. Past it the list counts as unreadable.
+pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
+
+/// A whole `cielr status --refresh`, from its start to its cache write, including the wait for
+/// another refresh's lock, a token refresh and the model list. Past it the refresh fails and
+/// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
+pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
+
+/// How often a refresh that waits for another one's lock tries it again.
+pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// A route's status cache file. A larger one, or one that is not a regular file, counts as no
+/// cache, so `cielr status` never reads more than this.
+pub const STATUS_CACHE_MAX_BYTES: u64 = MIB as u64;
+
 /// One answer from OpenAI's sign-in server. Past it the answer counts as malformed.
 pub const OAUTH_ANSWER_MAX_BYTES: usize = MIB;
 
@@ -130,8 +149,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` retries its rename while Windows refuses it because
-/// another process has the file open.
+/// How long a write of `auth.json` or of a status cache retries its rename while Windows
+/// refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is

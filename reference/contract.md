@@ -105,11 +105,14 @@ Status document:
 - `wireVersion` is the number in `reference/wire/VERSION`. Ciel knows which one it was built against, and reports the provider as unavailable when the binary it found has another, which can only happen with an override or a development checkout.
 - `state`:
   - `ready`.
-  - `uninitialized`: no cache yet. Ciel calls `--refresh` once.
+  - `uninitialized`: no cache yet, or one that another cielR version built. Ciel calls `--refresh` once, and again at most every 5 minutes while the refresh fails and the state stays `uninitialized`.
   - `signed_out`: the user must run `cielr login <route>`. `detail` says so. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
   - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
+  - A route this cielR version has no code for yet is `unavailable` with a "not built yet" `detail`, from no cache. Its `--refresh` fails as below and writes nothing, so Ciel does not refresh it, and the first cielR version that serves the route reports `uninitialized`.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
-- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`.
+- `--refresh` that cannot learn the route's state, such as a model list it cannot reach or read, prints one line on stderr, prints nothing on stdout, exits 1, and keeps the cache it had. A refresh ends within 50 s, waits for another refresh included, so it fails before Ciel's 60 s limit. `cielr login` refreshes the cache of its route after it changes the saved accounts.
+- The cache is `<CIELR_HOME>/status/<route>.json`, mode 0600, and `status` reads only that file. A path that is not a regular file, or a file over 1 MiB, counts as no cache. `checkedAt` is left out while the state is `uninitialized`.
+- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
 - `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
@@ -121,7 +124,7 @@ Status document:
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
-- The status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`.
+- The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize
 

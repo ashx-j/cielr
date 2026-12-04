@@ -58,7 +58,7 @@ Take the default until Ash answers.
 - **New code stays out of copied files**, except the 1 hook above and the closed lists that must name cielR. `packages/provider-cielr/` is Ciel's own code and is not covered by T3 Code's MIT notice. Orchestrator behavior does not change for any other harness.
 - **Ash's live T3 Code and live Ciel stay untouched.** Never run a `t3` command. Test servers use a scratch data folder and a free port, as `docs/building.md` says.
 - **Live turns spend Ash's plans.** Use the cheapest model of each route and short prompts.
-- **The status check on the timer runs 1 command**, `cielr status --json --route <id>`, which only reads cielR's cache, with a 5 s limit. Call it with `--refresh` and a 60 s limit in 3 cases only: once when the state is `uninitialized`, at most every 30 minutes while it is `signed_out`, and from the `refreshModels` hook.
+- **The status check on the timer runs 1 command**, `cielr status --json --route <id>`, which only reads cielR's cache, with a 5 s limit. Call it with `--refresh` and a 60 s limit in 3 cases only: when the state is `uninitialized`, once and then at most every 5 minutes while the refresh fails, at most every 30 minutes while it is `signed_out`, and from the `refreshModels` hook.
 - Heavy commands go through `agent-build`. Node runs as `vp env exec --node 26.13.1`.
 
 ## Phase A: the package
