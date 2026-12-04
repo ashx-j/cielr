@@ -1,22 +1,26 @@
 //! The system prompt of the native routes (base prompt, then the global instruction file, then
-//! the project's), the environment item, and the repeat check for Ciel's instruction blocks.
-//! Skills and user commands join in phase 2.
+//! the project's, then the list of skills), the environment item, the repeat check for Ciel's
+//! instruction blocks, and skills and user commands (`catalog`).
 //!
-//! Instructions are read at a thread's first prompt and at each compaction, never otherwise
-//! ("Architecture" in `PLAN.md`). `SystemPrompt::read` is the only function that reads them. The
+//! Instructions and the skill list are read at a thread's first prompt and at each compaction,
+//! never otherwise ("Architecture" in `PLAN.md`). `SystemPrompt::read` is the only function
+//! that reads them for the prompt. The
 //! engine calls it at those moments, and for a fork into another cwd, and writes the text into
 //! the session log's `prefix`. A resume and a fork into the same cwd take the text back from the
 //! log with `SystemPrompt::frozen`, so a changed `AGENTS.md` never changes a running thread's
 //! bytes.
 //!
-//! `SystemPrompt::read`, `environment::environment` and `environment::git_head` read files and
-//! block. The engine runs them with `spawn_blocking`.
+//! `SystemPrompt::read`, `catalog::Catalog::read`, `catalog::Catalog::expand`,
+//! `environment::environment` and `environment::git_head` read files and block. Their callers
+//! run them with `spawn_blocking`.
 #![expect(
     dead_code,
-    reason = "the native engine builds its requests from these in phase 1 item 4"
+    reason = "the ACP layer of phase 2 calls the catalog and the repeat check"
 )]
 
+pub mod catalog;
 pub mod environment;
+mod frontmatter;
 pub mod instructions;
 pub mod repeats;
 #[cfg(test)]
@@ -24,9 +28,12 @@ mod tests;
 
 use std::path::Path;
 
+use catalog::Skills;
 use instructions::{Cut, Homes, InstructionFile};
 
-use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES};
+use crate::limits::{
+    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, SKILLS_LIST_MAX_BYTES,
+};
 
 /// The base prompt every native-route thread starts with.
 const BASE: &str = include_str!("base.md");
@@ -36,7 +43,7 @@ const BASE: &str = include_str!("base.md");
 pub struct SystemPrompt(String);
 
 impl SystemPrompt {
-    /// Reads the instruction files for a thread in `cwd` and builds the prompt. Call it only at
+    /// Reads the instruction files and skills for a thread in `cwd` and builds the prompt. Call it only at
     /// a thread's first prompt, at a compaction, and for a fork into another cwd. The same
     /// files give the same bytes.
     pub fn read(cwd: &Path, homes: &Homes) -> SystemPrompt {
@@ -56,7 +63,7 @@ impl SystemPrompt {
             )
             .collect();
         instructions::cap_total(files.iter_mut().map(|(_, file)| file));
-        SystemPrompt(render(&files))
+        SystemPrompt(render(&files, &catalog::skills(cwd, homes)))
     }
 
     /// The prompt a thread's log holds, for a resume or a fork into the same cwd. Reads no file.
@@ -70,8 +77,9 @@ impl SystemPrompt {
 }
 
 /// The base prompt, then each file in its own tag with its path, with a note when its text was
-/// cut. The user's file is `user_instructions` and a project file `project_instructions`.
-fn render(files: &[(&str, InstructionFile)]) -> String {
+/// cut, then the skills. The user's file is `user_instructions` and a project file
+/// `project_instructions`.
+fn render(files: &[(&str, InstructionFile)], skills: &Skills) -> String {
     let mut prompt = BASE.trim_end().to_owned();
     for (tag, file) in files {
         let path = file.path.display();
@@ -91,5 +99,36 @@ fn render(files: &[(&str, InstructionFile)]) -> String {
         }
         prompt.push_str(&format!("</{tag}>"));
     }
+    render_skills(&mut prompt, skills);
     prompt
+}
+
+/// The `<skills>` block: one line per skill with its description and file, in name order, until
+/// the lines pass `SKILLS_LIST_MAX_BYTES`. None without skills.
+fn render_skills(prompt: &mut String, skills: &Skills) {
+    if skills.list.is_empty() {
+        return;
+    }
+    prompt.push_str(
+        "\n\n<skills>\nA skill holds instructions for one kind of task. When a task matches a skill's description, read its file before you start and follow it.\n",
+    );
+    let mut left = SKILLS_LIST_MAX_BYTES;
+    let mut more = skills.more;
+    for skill in &skills.list {
+        let path = skill.path.display();
+        let line = match skill.description.as_str() {
+            "" => format!("- {} ({path})\n", skill.name),
+            description => format!("- {}: {description} ({path})\n", skill.name),
+        };
+        if line.len() > left {
+            more = true;
+            break;
+        }
+        left -= line.len();
+        prompt.push_str(&line);
+    }
+    if more {
+        prompt.push_str("[More skills exist. Only these are listed.]\n");
+    }
+    prompt.push_str("</skills>");
 }

@@ -170,3 +170,29 @@ pub const MCP_LIST_MAX_PAGES: usize = 100;
 /// One answer from an MCP server, JSON or event stream, with the events before the answer.
 /// Past it the request fails, and a `tools/call` reports its outcome as unknown.
 pub const MCP_ANSWER_MAX_BYTES: usize = 16 * MIB;
+
+/// The start of a skill's `SKILL.md` or a user command's file that is read to list it. Its
+/// frontmatter must end within it, or the file is listed as having none.
+pub const FRONTMATTER_MAX_BYTES: usize = 8 * KIB;
+
+/// Characters of one skill's or command's description that are listed. Longer ones are cut.
+pub const DESCRIPTION_MAX_CHARS: usize = 1024;
+
+/// Skills listed in a thread's system prompt and commands. Past it the rest are left out, and
+/// the system prompt says so.
+pub const SKILLS_MAX: usize = 100;
+
+/// Bytes of the skill lines in a thread's system prompt. Past it the rest of the skills are left
+/// out of the prompt, which says so. They stay in the commands.
+pub const SKILLS_LIST_MAX_BYTES: usize = 16 * KIB;
+
+/// User command files a thread offers. Past it the rest are left out.
+pub const COMMANDS_MAX: usize = 200;
+
+/// Entries of one skill or command folder that are read. Past it the rest of the folder is left
+/// out, and which entries are read depends on the order the system lists them.
+pub const FOLDER_ENTRIES_MAX: usize = 1000;
+
+/// One skill or command file that a prompt loads with `/<name>` or `$<name>`: a skill's text
+/// or a command's template. Past it the text is cut, and the prompt says so and names the file.
+pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
