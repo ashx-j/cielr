@@ -20,14 +20,14 @@ serde_json = { version = "=1.0.154", features = ["raw_value"] }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "process", "sync", "time", "io-util", "fs"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["net"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
-
-[dev-dependencies]
-tokio = { version = "=1.54.1", features = ["io-util", "net"] }
 
 [profile.release]
 lto = true

@@ -96,8 +96,7 @@ Status document:
     "checkedAt": "2026-12-01T11:58:00Z",
     "windows": [
       { "id": "session", "kind": "session", "label": "5 hour limit", "usedPercent": 41, "resetsAt": "2026-12-01T15:00:00Z" }
-    ],
-    "manageUrl": "https://chatgpt.com/settings/usage"
+    ]
   }
 }
 ```
@@ -107,12 +106,12 @@ Status document:
 - `state`:
   - `ready`.
   - `uninitialized`: no cache yet. Ciel calls `--refresh` once.
-  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
+  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
   - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
-- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:46-53`. `windows` is empty when cielR knows none. `manageUrl` is set on the ChatGPT route.
+- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
 `cielr skills` prints `{"skills": [{"name", "description", "path"}], "commands": [{"name", "description"}]}`. Commands are `compact` and the user's own command files.
 
@@ -121,6 +120,8 @@ Status document:
 - Ciel sets `CIEL_THREAD_ID` and `T3_ACP_MCP_*` on the cielR process. cielR passes them to every command its `bash` tool runs, so a script can reach its own thread. That is Ciel's intent for an ACP agent's shell (`packages/provider-acp/src/server/adapter.ts:1146-1158`). cielR does not pass them to Claude Code or to a model provider, and removes provider keys and sign-in tokens from every child's environment.
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
+- `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
+- The status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`.
 
 ## ACP: initialize
 
@@ -371,5 +372,9 @@ The harness agent answers each entry of `reference/ciel-requests.md` here, with 
 **2026-12-01: kept prompts.** Not a request from Ciel, but Ciel needs to act on it. Ciel records its instructions as delivered only when a prompt ends without `cancelled`, `refusal` or an error (`adapter.ts:9524-9531`). On cielR that is wrong both ways. A cancelled prompt the model already got holds the instructions, so after a cancelled Plan prompt, Ciel's state still says Default, the next Default prompt carries no block, and the model keeps the Plan instructions. On the Claude route a prompt Claude Code accepted is in its history whatever the stop reason. And a prompt that failed on its own content left nothing, so the instructions it carried must be sent again. Every answer to `session/prompt` now says `kept` ("A turn"). Ciel's cielR flavor must record its instructions and runtime instructions as delivered exactly when `kept` is `true`, whatever the stop reason.
 
 **2026-12-01: turn end marker.** Not a request from Ciel, but Ciel needs to act on it. A wake run has no prompt answer to settle it. The last update of every turn is a `usage_update` with `"turnEnd": true` in `_meta.cielr` ("A turn"). Ciel's cielR flavor settles a wake run on it.
+
+**2026-12-04: Claude Code's path and config folder.** Done. cielR reads `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` ("Environment"). They are its only source for both, and an empty value counts as unset. A status cache built with other values reports `uninitialized`. cielR builds them in phase 3.
+
+**2026-12-04: `externalUsage`.** Done. `usageLimits` carries `externalUsage: {"label", "url"}` in place of `manageUrl`. Ciel's flavor reads it as is and drops its `manageUrl` mapping (`packages/provider-cielr/src/server/status.ts`).
 
 **2026-12-01: recommended, the mode text in its own tag.** Ciel sends the mode text and its tool notes in one `<t3_code_instructions>` block (`orchestrationInstructions.ts:90-104`). A switch between Plan and Default changes that block, so cielR keeps all of it and the model reads the unchanged tool notes again. If Ciel put the mode text in a leading tagged block of its own, next to `<t3_code_instructions>` and not nested inside it, a switch would resend only the mode text: cielR compares top-level leading blocks only.
