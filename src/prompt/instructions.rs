@@ -2,11 +2,11 @@
 //! down to the cwd. Every function here reads files and blocks.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::identity;
-use crate::limits::INSTRUCTION_FILE_MAX_BYTES;
+use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES};
 
 /// A folder's instruction file names, the winner first.
 const FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -31,59 +31,124 @@ impl Homes {
     }
 }
 
-/// One instruction file as read. `cut` is set when it was longer than
-/// `INSTRUCTION_FILE_MAX_BYTES` and `text` holds only its start.
+/// One instruction file as read. `cut` says why `text` holds only the file's start.
 #[derive(Debug)]
 pub struct InstructionFile {
     pub path: PathBuf,
     pub text: String,
-    pub cut: bool,
+    pub cut: Option<Cut>,
+}
+
+/// Why an instruction file's text was cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// The file is longer than `INSTRUCTION_FILE_MAX_BYTES`.
+    File,
+    /// The files before it and its own text pass `INSTRUCTION_FILES_MAX_BYTES`. Its text may
+    /// be empty.
+    Total,
 }
 
 /// The global file: `<cielR home>/AGENTS.md`, or `~/.claude/CLAUDE.md` when that one is missing.
 pub fn global(homes: &Homes) -> Option<InstructionFile> {
-    read(&homes.cielr.join("AGENTS.md")).or_else(|| {
-        let user = homes.user.as_ref()?;
-        read(&user.join(".claude").join("CLAUDE.md"))
-    })
+    let mut candidates = vec![real(&homes.cielr).join("AGENTS.md")];
+    if let Some(user) = &homes.user {
+        candidates.push(real(user).join(".claude").join("CLAUDE.md"));
+    }
+    first_present(candidates)
 }
 
 /// The project's files, outermost first: one per folder from the repository root down to
 /// `cwd`, `AGENTS.md` before `CLAUDE.md` in the same folder. Outside a repository only `cwd`
 /// itself is read, so a thread in a loose folder never picks up files from the folders above.
+/// The walk follows `cwd` with its symlinks resolved, so the paths are the real ones.
 pub fn project(cwd: &Path) -> Vec<InstructionFile> {
-    let folders: Vec<&Path> = match repo_root(cwd) {
+    let cwd = real(cwd);
+    let folders: Vec<&Path> = match repo_root(&cwd) {
         Some(root) => {
             let below_root = cwd.ancestors().take_while(|folder| *folder != root);
             below_root.chain([root]).collect()
         }
-        None => vec![cwd],
+        None => vec![&cwd],
     };
     folders
         .into_iter()
         .rev()
-        .filter_map(|folder| FILE_NAMES.iter().find_map(|name| read(&folder.join(name))))
+        .filter_map(|folder| first_present(FILE_NAMES.map(|name| folder.join(name))))
         .collect()
 }
 
+/// Cuts the files, in prompt order, so their texts together stay within
+/// `INSTRUCTION_FILES_MAX_BYTES`. A file past the total keeps its tag and path with no text, so
+/// the model can still read it.
+pub fn cap_total<'f>(files: impl IntoIterator<Item = &'f mut InstructionFile>) {
+    let mut left = INSTRUCTION_FILES_MAX_BYTES;
+    for file in files {
+        if file.text.len() > left {
+            file.text.truncate(file.text.floor_char_boundary(left));
+            file.cut = Some(Cut::Total);
+        }
+        left -= file.text.len();
+    }
+}
+
 /// The nearest folder at or above `cwd` that holds a `.git` folder or file. A worktree or a
-/// submodule has a `.git` file, so it is its own root.
+/// submodule has a `.git` file, so it is its own root. Pass a path from `real`.
 pub(super) fn repo_root(cwd: &Path) -> Option<&Path> {
     cwd.ancestors()
         .find(|folder| folder.join(".git").symlink_metadata().is_ok())
 }
 
+/// `path` with its symlinks resolved, so a walk up from it sees the real folders above. A path
+/// that cannot be resolved comes back as given.
+pub(super) fn real(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(real) if cfg!(windows) => without_verbatim_prefix(real),
+        Ok(real) => real,
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// Windows writes a resolved path as `\\?\C:\x` or `\\?\UNC\host\share\x`. The prompt shows
+/// `C:\x` and `\\host\share\x`, as the user writes them. Any other path comes back unchanged.
+pub(super) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
+        _ => path,
+    }
+}
+
+/// The first of `candidates` that exists. Only a missing file lets the next one be tried. A
+/// file that exists wins even when it is empty or cannot be read, and then gives `None`, so an
+/// empty `AGENTS.md` hides its folder's `CLAUDE.md`.
+fn first_present(candidates: impl IntoIterator<Item = PathBuf>) -> Option<InstructionFile> {
+    for path in candidates {
+        match read(&path) {
+            Ok(file) if file.text.is_empty() => return None,
+            Ok(file) => return Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Reads one instruction file, at most `INSTRUCTION_FILE_MAX_BYTES` of it, without a leading
-/// BOM and trailing whitespace. A path that is missing, not a file or unreadable gives `None`,
-/// so the next candidate is tried.
-fn read(path: &Path) -> Option<InstructionFile> {
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+/// BOM and trailing whitespace. A path that is not a file is an error other than `NotFound`.
+fn read(path: &Path) -> io::Result<InstructionFile> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
     }
     let mut bytes = Vec::new();
     let limit = INSTRUCTION_FILE_MAX_BYTES as u64;
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     let cut = bytes.len() as u64 > limit;
     if cut {
         bytes.truncate(INSTRUCTION_FILE_MAX_BYTES);
@@ -96,9 +161,9 @@ fn read(path: &Path) -> Option<InstructionFile> {
     }
     let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();
-    Some(InstructionFile {
+    Ok(InstructionFile {
         path: path.to_owned(),
         text: text.to_owned(),
-        cut,
+        cut: cut.then_some(Cut::File),
     })
 }

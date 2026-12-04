@@ -24,9 +24,9 @@ mod tests;
 
 use std::path::Path;
 
-use instructions::{Homes, InstructionFile};
+use instructions::{Cut, Homes, InstructionFile};
 
-use crate::limits::INSTRUCTION_FILE_MAX_BYTES;
+use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES};
 
 /// The base prompt every native-route thread starts with.
 const BASE: &str = include_str!("base.md");
@@ -46,7 +46,17 @@ impl SystemPrompt {
         if let Some(global) = &global {
             project.retain(|file| file.path != global.path);
         }
-        SystemPrompt(render(global.as_ref(), &project))
+        let mut files: Vec<_> = global
+            .map(|file| ("user_instructions", file))
+            .into_iter()
+            .chain(
+                project
+                    .into_iter()
+                    .map(|file| ("project_instructions", file)),
+            )
+            .collect();
+        instructions::cap_total(files.iter_mut().map(|(_, file)| file));
+        SystemPrompt(render(&files))
     }
 
     /// The prompt a thread's log holds, for a resume or a fork into the same cwd. Reads no file.
@@ -59,21 +69,25 @@ impl SystemPrompt {
     }
 }
 
-/// The base prompt, then each file in its own tag with its path. The user's file is
-/// `user_instructions` and a project file `project_instructions`.
-fn render(global: Option<&InstructionFile>, project: &[InstructionFile]) -> String {
+/// The base prompt, then each file in its own tag with its path, with a note when its text was
+/// cut. The user's file is `user_instructions` and a project file `project_instructions`.
+fn render(files: &[(&str, InstructionFile)]) -> String {
     let mut prompt = BASE.trim_end().to_owned();
-    let tagged = global
-        .map(|file| ("user_instructions", file))
-        .into_iter()
-        .chain(project.iter().map(|file| ("project_instructions", file)));
-    for (tag, file) in tagged {
+    for (tag, file) in files {
         let path = file.path.display();
-        prompt.push_str(&format!("\n\n<{tag} path=\"{path}\">\n{}\n", file.text));
-        if file.cut {
-            prompt.push_str(&format!(
+        prompt.push_str(&format!("\n\n<{tag} path=\"{path}\">\n"));
+        if !file.text.is_empty() {
+            prompt.push_str(&file.text);
+            prompt.push('\n');
+        }
+        match file.cut {
+            Some(Cut::File) => prompt.push_str(&format!(
                 "[The file is longer than {INSTRUCTION_FILE_MAX_BYTES} bytes and was cut here. Read it for the rest.]\n"
-            ));
+            )),
+            Some(Cut::Total) => prompt.push_str(&format!(
+                "[The instruction files together are longer than {INSTRUCTION_FILES_MAX_BYTES} bytes, so this one was cut here. Read it for the rest.]\n"
+            )),
+            None => {}
         }
         prompt.push_str(&format!("</{tag}>"));
     }

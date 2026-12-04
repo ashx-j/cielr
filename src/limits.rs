@@ -57,6 +57,11 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// cut, and the prompt says so and names the file.
 pub const INSTRUCTION_FILE_MAX_BYTES: usize = 64 * KIB;
 
+/// All instruction files of a system prompt together, about 32,000 tokens. Past it the file
+/// that crosses it is cut and the files after it keep only their paths. The prompt says so in
+/// each of them.
+pub const INSTRUCTION_FILES_MAX_BYTES: usize = 128 * KIB;
+
 /// The shortest of Ciel's instruction blocks the repeat check compares, tags included. A
 /// shorter tagged text, such as one a user types, always reaches the model.
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;

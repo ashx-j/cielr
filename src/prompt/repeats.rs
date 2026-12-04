@@ -1,10 +1,12 @@
 //! The repeat check for Ciel's instruction blocks ("Ciel's instructions, once" in
-//! `reference/contract.md`). The engine keeps, per tag name, the hash of the latest block the
-//! thread holds, from the `Held` records since the last compaction. For each text content
-//! block of a prompt it calls `drop_repeats`, sends the returned text, and once the message is
-//! kept writes the returned `held` blocks as a `Held` record.
+//! `reference/contract.md`). The engine keeps a `Latest` map built from the `Held` records
+//! since the last compaction. For a prompt it copies the map, calls `drop_repeats` on each text
+//! content block in order with that copy, and sends the returned texts. Once the message is
+//! kept, the copy becomes the thread's map and the returned `held` blocks are written as a
+//! `Held` record. A prompt that is not kept leaves the thread's map as it was.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::limits::REPEAT_BLOCK_MIN_BYTES;
 use crate::session::record::HeldBlock;
@@ -22,9 +24,12 @@ pub struct Block<'a> {
 pub struct Checked<'a> {
     /// The text to send, without the dropped blocks.
     pub text: Cow<'a, str>,
-    /// The blocks the text still holds that a later prompt may repeat, for the `Held` record.
+    /// Every leading block the text still holds, for the `Held` record.
     pub held: Vec<HeldBlock>,
 }
+
+/// Per tag name, the hash of the latest block the thread holds.
+pub type Latest = HashMap<String, String>;
 
 /// The leading tagged blocks of one text content block, in order. Each block ends at the first
 /// `</name>` after its start, and only whitespace may come before and between blocks. Parsing
@@ -69,29 +74,26 @@ pub fn hash(block: &str) -> String {
 }
 
 /// Drops each leading block that is a candidate and equals the latest held block of its name,
-/// together with the whitespace after it. `latest(name)` gives the hash of that held block. A
-/// candidate is at least `REPEAT_BLOCK_MIN_BYTES` long and is not the text's last leading
-/// block, which is Ciel's request or runtime instructions and always reaches the model.
-pub fn drop_repeats<'t, 'h>(
-    text: &'t str,
-    latest: impl Fn(&str) -> Option<&'h str>,
-) -> Checked<'t> {
+/// together with the whitespace after it. A candidate is at least `REPEAT_BLOCK_MIN_BYTES`
+/// long and is not the text's last leading block, which is Ciel's request or runtime
+/// instructions and always reaches the model. Every block that stays is held, whatever its
+/// size, and becomes the latest of its name in `latest`, so a later block of this prompt is
+/// compared with it.
+pub fn drop_repeats<'t>(text: &'t str, latest: &mut Latest) -> Checked<'t> {
     let blocks = leading_blocks(text);
     let mut kept = String::new();
     let mut copied_to = 0;
     let mut held = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let whole = &text[block.start..block.end];
-        if whole.len() < REPEAT_BLOCK_MIN_BYTES {
-            continue;
-        }
         let hash = hash(whole);
-        let last = index + 1 == blocks.len();
-        if !last && latest(block.name) == Some(hash.as_str()) {
+        let candidate = whole.len() >= REPEAT_BLOCK_MIN_BYTES && index + 1 < blocks.len();
+        if candidate && latest.get(block.name) == Some(&hash) {
             kept.push_str(&text[copied_to..block.start]);
             let after = &text[block.end..];
             copied_to = block.end + (after.len() - after.trim_start().len());
         } else {
+            latest.insert(block.name.to_owned(), hash.clone());
             held.push(HeldBlock {
                 name: block.name.to_owned(),
                 hash,

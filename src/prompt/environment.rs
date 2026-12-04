@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::instructions::repo_root;
+use super::instructions::{real, repo_root};
 
 /// Where a repository's HEAD points.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub enum Head {
 }
 
 /// The environment item's text. `shell` is the shell the `bash` tool runs. `now` gives the
-/// date, in UTC. Reads `.git` files and blocks.
+/// date, in UTC. The item shows `cwd` as given, symlinks and all. Reads `.git` files and blocks.
 pub fn environment(cwd: &Path, shell: &str, now: SystemTime) -> String {
     let git = match git_head(cwd) {
         None => "git: not a repository".to_owned(),
@@ -41,9 +41,11 @@ pub fn environment(cwd: &Path, shell: &str, now: SystemTime) -> String {
 
 /// The HEAD of the repository `cwd` is in, read from its files without running `git`. A
 /// worktree's or submodule's `.git` file names its own git folder in a `gitdir:` line, which
-/// holds its HEAD. `None` outside a repository.
+/// holds its HEAD. `None` outside a repository. The repository is looked up from `cwd` with
+/// its symlinks resolved.
 pub fn git_head(cwd: &Path) -> Option<Head> {
-    let dot_git = repo_root(cwd)?.join(".git");
+    let cwd = real(cwd);
+    let dot_git = repo_root(&cwd)?.join(".git");
     let Some(git_dir) = git_dir(&dot_git) else {
         return Some(Head::Unknown);
     };

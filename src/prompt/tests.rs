@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::environment::{Head, environment, git_head};
-use super::repeats::{drop_repeats, hash, leading_blocks};
+use super::instructions::without_verbatim_prefix;
+use super::repeats::{Latest, drop_repeats, hash, leading_blocks};
 use super::*;
-use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES};
+use crate::limits::{
+    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES,
+};
 
 /// A temp folder of its own, removed when dropped.
 struct TempDir(PathBuf);
@@ -134,6 +137,85 @@ fn the_global_file_falls_back_to_claude_md_and_comes_first() {
 }
 
 #[test]
+fn a_global_file_inside_the_repository_goes_in_once() {
+    let tmp = TempDir::new();
+    tmp.dir("repo/.git");
+    tmp.write("repo/AGENTS.md", "shared");
+    let cwd = tmp.dir("repo");
+    let homes = Homes {
+        cielr: cwd.clone(),
+        user: None,
+    };
+
+    let prompt = SystemPrompt::read(&cwd, &homes);
+
+    assert_eq!(texts(&prompt), ["shared"]);
+    assert!(prompt.as_str().contains("<user_instructions path="));
+}
+
+#[test]
+fn only_a_missing_file_lets_the_next_one_in() {
+    let tmp = TempDir::new();
+    // An empty file still wins over the next one, and adds nothing to the prompt.
+    tmp.write("home/.cielr/AGENTS.md", "\n");
+    tmp.write("home/.claude/CLAUDE.md", "claude global");
+    tmp.dir("repo/.git");
+    tmp.write("repo/AGENTS.md", "");
+    tmp.write("repo/CLAUDE.md", "root claude");
+    tmp.write("repo/a/CLAUDE.md", "a claude");
+    let cwd = tmp.dir("repo/a");
+
+    let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+    assert_eq!(texts(&prompt), ["a claude"]);
+
+    // A file that cannot be read wins too. Skipped where the test user reads it anyway.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = tmp.write("repo/a/AGENTS.md", "locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_err() {
+            assert!(texts(&SystemPrompt::read(&cwd, &tmp.homes())).is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_cwd_is_walked_through_its_real_folders() {
+    let tmp = TempDir::new();
+    tmp.dir("repo/.git");
+    tmp.write("repo/.git/HEAD", "ref: refs/heads/main\n");
+    tmp.write("repo/AGENTS.md", "root");
+    tmp.write("repo/sub/AGENTS.md", "sub");
+    let link = tmp.0.join("link");
+    std::os::unix::fs::symlink(tmp.0.join("repo/sub"), &link).unwrap();
+
+    assert_eq!(
+        texts(&SystemPrompt::read(&link, &tmp.homes())),
+        ["root", "sub"]
+    );
+    let text = environment(&link, "sh", UNIX_EPOCH);
+    assert!(text.contains(&format!("cwd: {}\n", link.display())));
+    assert!(text.contains("git branch: main\n"));
+}
+
+#[test]
+fn windows_verbatim_prefixes_are_left_out() {
+    let plain = |path: &str| without_verbatim_prefix(PathBuf::from(path));
+    assert_eq!(plain(r"\\?\C:\repo"), PathBuf::from(r"C:\repo"));
+    assert_eq!(
+        plain(r"\\?\UNC\host\share\repo"),
+        PathBuf::from(r"\\host\share\repo")
+    );
+    // A verbatim path with no drive letter has no shorter form.
+    assert_eq!(
+        plain(r"\\?\Volume{x}\repo"),
+        PathBuf::from(r"\\?\Volume{x}\repo")
+    );
+}
+
+#[test]
 fn the_same_files_give_the_same_bytes() {
     let tmp = TempDir::new();
     tmp.dir("repo/.git");
@@ -146,6 +228,17 @@ fn the_same_files_give_the_same_bytes() {
     let second = SystemPrompt::read(&cwd, &tmp.homes());
 
     assert_eq!(first.as_str().as_bytes(), second.as_str().as_bytes());
+    // The BOM and trailing whitespace are left out. Line endings stay as written.
+    assert!(
+        first
+            .as_str()
+            .contains(">\nglobal\r\nwith CRLF\n</user_instructions>")
+    );
+    assert!(
+        first
+            .as_str()
+            .contains(">\nroot ünïcödé\n</project_instructions>")
+    );
     assert_eq!(
         SystemPrompt::frozen(first.as_str().to_owned()).as_str(),
         first.as_str()
@@ -173,6 +266,59 @@ fn an_instruction_file_past_the_limit_is_cut() {
             .contains(&format!("{kept}\n[The file is longer"))
     );
     assert!(!prompt.as_str().contains('é'));
+}
+
+#[test]
+fn an_instruction_file_of_exactly_the_limit_is_whole() {
+    let tmp = TempDir::new();
+    let text = "a".repeat(INSTRUCTION_FILE_MAX_BYTES);
+    let path = tmp.write("loose/AGENTS.md", &text);
+
+    let prompt = SystemPrompt::read(path.parent().unwrap(), &tmp.homes());
+
+    assert!(
+        prompt
+            .as_str()
+            .contains(&format!("{text}\n</project_instructions>"))
+    );
+}
+
+#[test]
+fn the_instruction_files_together_are_cut_at_the_total_limit() {
+    let tmp = TempDir::new();
+    let part = INSTRUCTION_FILES_MAX_BYTES / 2 - 10;
+    tmp.write("home/.cielr/AGENTS.md", &"g".repeat(part));
+    tmp.dir("repo/.git");
+    tmp.write("repo/AGENTS.md", &"r".repeat(part));
+    tmp.write("repo/s/AGENTS.md", &"s".repeat(part));
+    let deep = tmp.write("repo/s/d/AGENTS.md", &"d".repeat(part));
+
+    let prompt = SystemPrompt::read(deep.parent().unwrap(), &tmp.homes());
+
+    let note = format!(
+        "[The instruction files together are longer than {INSTRUCTION_FILES_MAX_BYTES} bytes, so this one was cut here. Read it for the rest.]\n"
+    );
+    assert!(
+        prompt
+            .as_str()
+            .contains(&format!("{}\n</user", "g".repeat(part)))
+    );
+    assert!(
+        prompt
+            .as_str()
+            .contains(&format!("{}\n</project", "r".repeat(part)))
+    );
+    assert!(
+        prompt
+            .as_str()
+            .contains(&format!(">\n{}\n{note}</project", "s".repeat(20)))
+    );
+    // A file wholly past the limit keeps its path, so the model can read it.
+    assert!(
+        prompt
+            .as_str()
+            .contains(&format!("path=\"{}\">\n{note}</project", deep.display()))
+    );
 }
 
 #[test]
@@ -272,17 +418,27 @@ fn leading_blocks_stop_at_the_first_other_text() {
     // The first `</b-1>` after `<b-1>` ends it, and `<1x>` is not a tag name.
     assert_eq!(&text[leading_blocks(text)[1].start..][..5], "<b-1>");
     assert!(leading_blocks("<1x>a</1x>").is_empty());
+    assert!(leading_blocks("<a x=\"1\">y</a>").is_empty());
     assert!(leading_blocks("<a>never closed").is_empty());
+}
+
+/// A `Latest` map that holds each of `blocks` under its own name.
+fn holding(blocks: &[(&str, &str)]) -> Latest {
+    blocks
+        .iter()
+        .map(|(name, block)| (name.to_string(), hash(block)))
+        .collect()
 }
 
 #[test]
 fn a_held_block_is_dropped_and_a_changed_one_kept() {
     let mode = block("mode", 'p', REPEAT_BLOCK_MIN_BYTES);
+    let tools = block("tools", 't', REPEAT_BLOCK_MIN_BYTES);
     let request = block("user_request", 'r', REPEAT_BLOCK_MIN_BYTES);
-    let held = hash(&mode);
-    let text = format!("{mode}\n\n{request}");
+    let mut latest = holding(&[("mode", &mode), ("tools", &tools)]);
+    let text = format!("{mode}\n\n{tools}\n{request}");
 
-    let checked = drop_repeats(&text, |name| (name == "mode").then_some(held.as_str()));
+    let checked = drop_repeats(&text, &mut latest);
     assert_eq!(checked.text, request);
     // Only the request is new to the thread.
     let names: Vec<_> = checked.held.iter().map(|b| b.name.as_str()).collect();
@@ -290,7 +446,7 @@ fn a_held_block_is_dropped_and_a_changed_one_kept() {
 
     let changed = block("mode", 'd', REPEAT_BLOCK_MIN_BYTES);
     let text = format!("{changed}\n{request}");
-    let checked = drop_repeats(&text, |name| (name == "mode").then_some(held.as_str()));
+    let checked = drop_repeats(&text, &mut latest);
     assert_eq!(checked.text, text);
     assert_eq!(checked.held[0].hash, hash(&changed));
 }
@@ -300,21 +456,40 @@ fn the_last_block_and_short_blocks_are_never_dropped() {
     let request = block("user_request", 'r', REPEAT_BLOCK_MIN_BYTES);
     let short = block("mode", 's', REPEAT_BLOCK_MIN_BYTES - 1);
     let text = format!("{short}{request}");
-    let hashes = [hash(&short), hash(&request)];
-    let latest = |name: &str| {
-        Some(
-            if name == "mode" {
-                &hashes[0]
-            } else {
-                &hashes[1]
-            }
-            .as_str(),
-        )
-    };
+    let mut latest = holding(&[("mode", &short), ("user_request", &request)]);
 
-    let checked = drop_repeats(&text, latest);
+    let checked = drop_repeats(&text, &mut latest);
 
     assert_eq!(checked.text, text);
-    // A short block is never compared, so it is not held either.
-    assert_eq!(checked.held.len(), 1);
+    // A short block is never dropped, but the thread holds it like any other.
+    assert_eq!(checked.held.len(), 2);
+}
+
+#[test]
+fn a_short_plan_block_makes_the_default_block_new_again() {
+    let default = block("mode", 'd', REPEAT_BLOCK_MIN_BYTES);
+    let plan = block("mode", 'p', REPEAT_BLOCK_MIN_BYTES - 1);
+    let request = block("user_request", 'r', 40);
+    let mut latest = holding(&[("mode", &default)]);
+
+    drop_repeats(&format!("{plan}{request}"), &mut latest);
+    let back = format!("{default}{request}");
+    let checked = drop_repeats(&back, &mut latest);
+
+    assert_eq!(checked.text, back);
+}
+
+#[test]
+fn a_block_is_compared_with_the_latest_of_its_name_in_the_same_prompt() {
+    let a = block("m", 'a', REPEAT_BLOCK_MIN_BYTES);
+    let b = block("m", 'b', REPEAT_BLOCK_MIN_BYTES);
+    let request = block("user_request", 'r', 40);
+    let mut latest = holding(&[("m", &a)]);
+
+    let text = format!("{a}{b}{a}{request}");
+    let checked = drop_repeats(&text, &mut latest);
+
+    // The first A repeats the held one. The second follows B, so the model needs it again.
+    assert_eq!(checked.text, format!("{b}{a}{request}"));
+    assert_eq!(latest["m"], hash(&a));
 }
