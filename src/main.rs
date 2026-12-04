@@ -29,13 +29,23 @@ fn main() -> ExitCode {
         .install_default()
         .expect("no crypto provider is installed before main");
 
-    let first = std::env::args().nth(1);
-    match first.as_deref() {
-        Some("--version") => {
+    // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["--version", ..] => {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
-        Some(command) if SUBCOMMANDS.contains(&command) => {
+        ["sessions", "delete", id] => delete_session(id),
+        ["sessions", "delete", ..] => {
+            eprintln!("usage: {NAME} sessions delete <id>");
+            ExitCode::from(2)
+        }
+        [command, ..] if SUBCOMMANDS.contains(command) => {
             eprintln!("{NAME} {command}: not implemented yet");
             ExitCode::FAILURE
         }
@@ -45,6 +55,20 @@ fn main() -> ExitCode {
                 SUBCOMMANDS.join("|")
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `cielr sessions delete <id>`: deletes one session's files now.
+fn delete_session(id: &str) -> ExitCode {
+    let deleted = identity::home()
+        .map_err(session::Error::Io)
+        .and_then(|home| session::prune::delete(&home, id));
+    match deleted {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{NAME} sessions delete: {error}");
+            ExitCode::FAILURE
         }
     }
 }
