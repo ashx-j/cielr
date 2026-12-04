@@ -94,13 +94,6 @@ impl ChatGpt {
         &self.store
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the native engine calls it when it makes a thread"
-        )
-    )]
     /// The registration a new thread is made under. Fails with class `auth` when no account
     /// is current.
     pub async fn current_registration(&self) -> Result<u32, ModelError> {
@@ -113,10 +106,6 @@ impl ChatGpt {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the native engine calls it for each thread")
-    )]
     /// The credentials of a thread made under `registration`. They keep that account also
     /// after another one was made current.
     pub fn credentials(&self, registration: u32) -> ThreadCredentials {

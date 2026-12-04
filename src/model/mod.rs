@@ -13,6 +13,7 @@ use std::fmt;
 use crate::acp::ErrorClass;
 
 mod anthropic;
+pub mod catalog;
 pub mod responses;
 mod responses_ws;
 mod sse;

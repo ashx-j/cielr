@@ -26,6 +26,13 @@ pub const ENV_PREFIX: &str = "CIELR_";
 /// Environment variable that replaces `~/.cielr`.
 pub const HOME_ENV: &str = "CIELR_HOME";
 
+/// The Claude route's `claude` binary. An empty value counts as unset ("Environment" in
+/// `reference/contract.md`).
+pub const CLAUDE_PATH_ENV: &str = "CIELR_CLAUDE_PATH";
+
+/// The Claude route's Claude config folder. An empty value counts as unset.
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
+
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.
 pub fn home() -> io::Result<PathBuf> {

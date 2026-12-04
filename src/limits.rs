@@ -99,6 +99,13 @@ pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// the end of its answer. Past it the request fails as a connection error.
 pub const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// One request for a route's model list, from send to the end of its answer. Past it
+/// `cielr status --refresh` fails and keeps the cache it had.
+pub const MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One model list answer. Past it the list counts as unreadable.
+pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
+
 /// One answer from OpenAI's sign-in server. Past it the answer counts as malformed.
 pub const OAUTH_ANSWER_MAX_BYTES: usize = MIB;
 
@@ -110,8 +117,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` retries its rename while Windows refuses it because
-/// another process has the file open.
+/// How long a write of `auth.json` or of a status cache retries its rename while Windows
+/// refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is

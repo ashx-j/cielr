@@ -18,6 +18,7 @@ use super::store::Store;
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::responses::http_client;
+use crate::status;
 
 /// What `cielr login chatgpt` was asked to do.
 #[derive(Debug, PartialEq)]
@@ -65,14 +66,30 @@ fn parse(flags: &[&str]) -> Option<Action> {
     }
 }
 
+/// Runs `action`. A change to the saved accounts then refreshes the route's status cache, which
+/// the contract has `cielr login` fill ("Who fills the cache").
 fn run(action: Action) -> Result<(), String> {
     let home = identity::home().map_err(|e| e.to_string())?;
+    let changes_accounts = action != Action::List;
+    act(action, &home)?;
+    if changes_accounts {
+        let route = status::Route::ChatGpt;
+        let claude = status::ClaudeEnv::from_process();
+        if let Err(message) = status::refresh(&home, route, &claude, &status::Sources::default()) {
+            eprintln!("{NAME} could not update its ChatGPT status: {message}");
+        }
+    }
+    Ok(())
+}
+
+/// Does `action` on the sign-ins in cielR's home `home`.
+fn act(action: Action, home: &std::path::Path) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let http = http_client().map_err(|e| e.to_string())?;
-    let chatgpt = ChatGpt::new(Store::new(&home), http, Endpoints::default());
+    let chatgpt = ChatGpt::new(Store::new(home), http, Endpoints::default());
     match action {
         Action::SignIn { add } => sign_in(&chatgpt, &runtime, add),
         Action::List => list(chatgpt.store()),
