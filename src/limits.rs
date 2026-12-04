@@ -98,6 +98,14 @@ pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
 pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
 
+/// How old a `cielr run --print` lock file with no run folder must be before a `--print` start
+/// deletes it. A younger one may belong to a run between creating the file and locking it.
+pub const PRINT_ORPHAN_LOCK_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Symlinks the file tools' deny check follows through dangling links before it stops, as
+/// Linux stops opening a path after 40.
+pub const SYMLINK_HOPS: usize = 40;
+
 /// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);

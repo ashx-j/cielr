@@ -1,5 +1,6 @@
 //! `cielr run` as a process. Each test starts this test binary again as `cielr run`
-//! (`run_child`), with its own `CIELR_HOME`, `HOME` and working folder, against
+//! (`run_child`), with its own `CIELR_HOME`, `HOME`, `CIELR_CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
+//! working folder, against
 //! `model::testkit`'s fake Responses server on the parent's runtime.
 
 use std::fs;
@@ -14,7 +15,7 @@ use tokio::process::Child;
 
 use super::{EXIT_FAILED, EXIT_SIGNED_OUT, EXIT_USAGE};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
-use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::identity::{CLAUDE_CONFIG_DIR_ENV, HOME_ENV, TEST_RESPONSES_URL_ENV};
 use crate::model::testkit::{FakeServer, Reply, run};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -43,7 +44,8 @@ fn run_child() {
     std::process::exit(code.into());
 }
 
-/// A cielR home, a user home and a working folder of their own, removed when dropped.
+/// A cielR home, a user home, a Claude config folder, a Codex home and a working folder of their
+/// own, removed when dropped.
 struct Scratch {
     dir: PathBuf,
     /// The cielR home's folder name.
@@ -63,7 +65,7 @@ impl Scratch {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        for folder in [home, "user", "work"] {
+        for folder in [home, "user", "claude-config", "codex-home", "work"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
         }
         Scratch { dir, home }
@@ -83,10 +85,11 @@ impl Scratch {
 
     /// Saves registration 1 as current, signed in with plan use and the token `token-1`.
     fn sign_in(&self) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        self.sign_in_until(now() + 24 * 60 * 60);
+    }
+
+    /// `sign_in`, with the token expiring at `expires_at`, in Unix seconds.
+    fn sign_in_until(&self, expires_at: u64) {
         let registration = Registration {
             id: 1,
             client_id: "oaiapp_1".to_owned(),
@@ -96,7 +99,7 @@ impl Scratch {
             tokens: Some(Tokens {
                 access_token: Secret::new("token-1"),
                 refresh_token: None,
-                expires_at: now + 24 * 60 * 60,
+                expires_at,
                 earliest_refresh_at: None,
             }),
             scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
@@ -178,6 +181,8 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env(ARGS_ENV, json!(args).to_string())
         .env(HOME_ENV, scratch.home())
         .env("HOME", scratch.dir.join("user"))
+        .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude-config"))
+        .env("CODEX_HOME", scratch.dir.join("codex-home"))
         .env(TEST_RESPONSES_URL_ENV, server.url())
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
@@ -203,6 +208,13 @@ async fn ran(child: Child) -> Ran {
         stdout: stdout.to_owned(),
         stderr: String::from_utf8(output.stderr).unwrap(),
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 fn done(item: &Value) -> String {
@@ -560,13 +572,22 @@ fn print_deletes_the_folders_of_killed_runs_and_keeps_running_ones() {
     fs::create_dir_all(print.join("running/sessions")).unwrap();
     let running = fs::File::create(print.join("running.lock")).unwrap();
     running.try_lock().unwrap();
+    // Lock files whose run died with no folder: one old enough to delete and one too young.
+    let orphan = fs::File::create(print.join("orphan.lock")).unwrap();
+    let old = SystemTime::now() - crate::limits::PRINT_ORPHAN_LOCK_AGE * 2;
+    orphan.set_modified(old).unwrap();
+    drop(orphan);
+    fs::File::create(print.join("young.lock")).unwrap();
     run(LIMIT, async {
         let server = FakeServer::start(vec![text_answer("A title")]).await;
         let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
         let ran = cielr_run(&scratch, &server, &args, "Write a title.").await;
         assert_eq!(ran.code, 0, "{ran:?}");
     });
-    assert_eq!(scratch.print_folder(), ["running", "running.lock"]);
+    assert_eq!(
+        scratch.print_folder(),
+        ["running", "running.lock", "young.lock"]
+    );
 }
 
 #[cfg(unix)]
@@ -593,32 +614,88 @@ fn sigterm_interrupts_the_turn_and_deletes_the_print_folder() {
     assert_eq!(scratch.print_folder(), Vec::<String>::new());
 }
 
+/// A second SIGTERM exits at once while the run waits for a token refresh, here one stuck on
+/// the sign-in lock this test holds. Linux only, because it reads `/proc/locks`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_signal_exits_without_waiting_for_the_refresh() {
+    let scratch = Scratch::new();
+    scratch.sign_in_until(now());
+    let held = Store::new(&scratch.home()).lock().unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("unused")]).await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let child = start(&scratch, &server, &args, "Write a title.").await;
+        let pid = child.id().unwrap();
+        while !waits_for_a_lock(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..2 {
+            // SAFETY: `pid` is this test's own child, which has not been waited for yet, so
+            // the pid is not reused even after the child exits.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let ran = ran(child).await;
+        assert_eq!(ran.code, i32::from(EXIT_FAILED), "{ran:?}");
+        assert_eq!(ran.stderr, "cielr run: stopped by a second signal\n");
+        assert!(server.seen().is_empty());
+    });
+    drop(held);
+}
+
+/// Whether process `pid` waits for a file lock. `/proc/locks` lists each waiter on a line with
+/// `->`, its pid in the 6th field.
+#[cfg(target_os = "linux")]
+fn waits_for_a_lock(pid: u32) -> bool {
+    let pid = pid.to_string();
+    fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&"->") && fields.get(5) == Some(&pid.as_str())
+        })
+}
+
+/// The cielR home is a symlink here, so a walk meets its folder under its real name.
 #[cfg(unix)]
 #[test]
 fn the_file_tools_never_open_private_data() {
     let scratch = Scratch::new();
+    let real_home = scratch.dir.join("home-real");
+    fs::rename(scratch.home(), &real_home).unwrap();
+    std::os::unix::fs::symlink(&real_home, scratch.home()).unwrap();
     scratch.sign_in();
+    fs::create_dir_all(real_home.join("sessions")).unwrap();
+    fs::write(real_home.join("sessions/other.jsonl"), "session-secret").unwrap();
     let user = scratch.dir.join("user");
     fs::create_dir_all(user.join(".codex")).unwrap();
     fs::write(user.join(".codex/auth.json"), "codex-secret").unwrap();
     fs::create_dir_all(user.join(".claude")).unwrap();
     fs::write(user.join(".claude/.credentials.json"), "claude-secret").unwrap();
+    let claude_env = scratch.dir.join("claude-config/.credentials.json");
+    fs::write(&claude_env, "claude-env-secret").unwrap();
+    let codex_env = scratch.dir.join("codex-home/auth.json");
+    fs::write(&codex_env, "codex-env-secret").unwrap();
     std::os::unix::fs::symlink(scratch.home(), scratch.file("link")).unwrap();
+    let planted = real_home.join("planted.json");
+    std::os::unix::fs::symlink(&planted, scratch.file("dangling.txt")).unwrap();
     fs::write(scratch.file("ok.txt"), "fine\n").unwrap();
     let auth = scratch.home().join("auth.json");
     run(LIMIT, async {
         let read = |id: &str, path: &str| call(id, "read", json!({ "path": path }));
+        let write = |id: &str, path: &str| call(id, "write", json!({"path": path, "content": "x"}));
         let calls = [
             read("direct", auth.to_str().unwrap()),
             read("codex", "~/.codex/auth.json"),
             read("claude", "~/.claude/.credentials.json"),
+            read("claude-env", claude_env.to_str().unwrap()),
+            read("codex-env", codex_env.to_str().unwrap()),
             read("up", "../home/auth.json"),
             read("link", "link/auth.json"),
-            call(
-                "write",
-                "write",
-                json!({"path": "link/new/../planted.txt", "content": "x"}),
-            ),
+            write("write", "link/new/../planted.txt"),
+            write("dangling", "dangling.txt"),
             call(
                 "grep",
                 "grep",
@@ -632,7 +709,18 @@ fn the_file_tools_never_open_private_data() {
         assert_eq!(ran.code, 0, "{ran:?}");
 
         let second = request(&server, 1);
-        for id in ["direct", "codex", "claude", "up", "link", "write"] {
+        let denied = [
+            "direct",
+            "claude",
+            "codex",
+            "claude-env",
+            "codex-env",
+            "up",
+            "link",
+            "write",
+            "dangling",
+        ];
+        for id in denied {
             assert!(output_of(&second, id).contains("Access denied"), "{id}");
         }
         let grep = output_of(&second, "grep");
@@ -643,5 +731,6 @@ fn the_file_tools_never_open_private_data() {
         );
         assert!(output_of(&second, "allowed").contains("fine"));
     });
-    assert!(!scratch.home().join("planted.txt").exists());
+    assert!(!real_home.join("planted.txt").exists());
+    assert!(!planted.exists());
 }

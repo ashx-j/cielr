@@ -26,6 +26,10 @@ pub const ENV_PREFIX: &str = "CIELR_";
 /// Environment variable that replaces `~/.cielr`.
 pub const HOME_ENV: &str = "CIELR_HOME";
 
+/// Environment variable that sets the Claude route's Claude config folder, which holds
+/// Claude Code's `.credentials.json`.
+pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
+
 /// Test builds only: the Responses endpoint of `cielr run`, a test's fake server. Release
 /// builds never read it.
 #[cfg(test)]

@@ -36,6 +36,7 @@
 //!
 //! SIGTERM and SIGINT (Ctrl-C on Windows) interrupt the turn. The run then ends as it would
 //! after a failed turn: it waits for token refreshes, deletes a `--print` folder and exits 1.
+//! A second signal while it waits exits 1 at once.
 //!
 //! A failure prints one line on stderr, `cielr run: <message>`, and exits with one of the
 //! codes below. A turn that ends for any reason other than `end_turn` is a failure too.
@@ -366,7 +367,8 @@ async fn turn_until<T: Thread>(
     }
 }
 
-/// Completes at the first SIGTERM or SIGINT. Registered when called, so a signal that comes
+/// Completes at the first SIGTERM or SIGINT, and from then on, while the runtime runs, the
+/// next one calls `exit_at_second_signal`. Registered when called, so a signal that comes
 /// before the turn starts still interrupts it.
 #[cfg(unix)]
 fn stop_signal() -> io::Result<impl Future<Output = ()>> {
@@ -378,17 +380,36 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            exit_at_second_signal();
+        });
     })
 }
 
-/// Completes at the first Ctrl-C. Registered when called, so one that comes before the turn
+/// Completes at the first Ctrl-C, and from then on, while the runtime runs, the next one
+/// calls `exit_at_second_signal`. Registered when called, so one that comes before the turn
 /// starts still interrupts it.
 #[cfg(windows)]
 fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
     Ok(async move {
         ctrl_c.recv().await;
+        tokio::spawn(async move {
+            ctrl_c.recv().await;
+            exit_at_second_signal();
+        });
     })
+}
+
+/// Exits 1 at once, without waiting for token refreshes or the interrupted turn. A `--print`
+/// folder stays for the next `--print` start to delete.
+fn exit_at_second_signal() -> ! {
+    let _ = writeln!(io::stderr(), "{NAME} run: stopped by a second signal");
+    std::process::exit(EXIT_FAILED.into());
 }
 
 /// The ChatGPT credentials of a thread, from the registration its header names. The engine and
