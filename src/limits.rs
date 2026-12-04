@@ -91,6 +91,19 @@ pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
+/// cut, and the prompt says so and names the file.
+pub const INSTRUCTION_FILE_MAX_BYTES: usize = 64 * KIB;
+
+/// All instruction files of a system prompt together, about 32,000 tokens. Past it the file
+/// that crosses it is cut and the files after it keep only their paths. The prompt says so in
+/// each of them.
+pub const INSTRUCTION_FILES_MAX_BYTES: usize = 128 * KIB;
+
+/// The shortest of Ciel's instruction blocks the repeat check compares, tags included. A
+/// shorter tagged text, such as one a user types, always reaches the model.
+pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
+
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
 /// connection, which is retried.
 pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
