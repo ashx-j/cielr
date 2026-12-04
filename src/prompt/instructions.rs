@@ -142,16 +142,27 @@ fn first_present(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Instru
 /// Reads one instruction file, at most `INSTRUCTION_FILE_MAX_BYTES` of it, without a leading
 /// BOM and trailing whitespace. A path that is not a file is an error other than `NotFound`.
 fn read(path: &Path) -> io::Result<InstructionFile> {
+    let (text, cut) = read_start(path, INSTRUCTION_FILE_MAX_BYTES)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();
+    Ok(InstructionFile {
+        path: path.to_owned(),
+        text: text.to_owned(),
+        cut: cut.then_some(Cut::File),
+    })
+}
+
+/// Reads at most `limit` bytes from the start of the file at `path`, as text, and whether the
+/// file is longer. A path that is not a file is an error other than `NotFound`.
+pub(super) fn read_start(path: &Path, limit: usize) -> io::Result<(String, bool)> {
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a file"));
     }
     let mut bytes = Vec::new();
-    let limit = INSTRUCTION_FILE_MAX_BYTES as u64;
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    let cut = bytes.len() as u64 > limit;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let cut = bytes.len() > limit;
     if cut {
-        bytes.truncate(INSTRUCTION_FILE_MAX_BYTES);
+        bytes.truncate(limit);
         // Drop a character the cut split, rather than show a replacement character.
         if let Err(error) = std::str::from_utf8(&bytes)
             && error.error_len().is_none()
@@ -159,11 +170,5 @@ fn read(path: &Path) -> io::Result<InstructionFile> {
             bytes.truncate(error.valid_up_to());
         }
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();
-    Ok(InstructionFile {
-        path: path.to_owned(),
-        text: text.to_owned(),
-        cut: cut.then_some(Cut::File),
-    })
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }

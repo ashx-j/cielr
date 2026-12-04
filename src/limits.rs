@@ -153,3 +153,21 @@ pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
 
 /// Characters of a provider's own words kept in an error message. Longer words are cut.
 pub const PROVIDER_WORDS_MAX_CHARS: usize = 200;
+
+/// The start of a skill's `SKILL.md` or a user command's file that is read to list it. Its
+/// frontmatter must end within it, or the file is listed as having none.
+pub const FRONTMATTER_MAX_BYTES: usize = 8 * KIB;
+
+/// Characters of one skill's or command's description that are listed. Longer ones are cut.
+pub const DESCRIPTION_MAX_CHARS: usize = 1024;
+
+/// Skills listed in a thread's system prompt and commands. Past it the rest are left out, and
+/// the system prompt says so.
+pub const SKILLS_MAX: usize = 100;
+
+/// User command files a thread offers. Past it the rest are left out.
+pub const COMMANDS_MAX: usize = 200;
+
+/// One skill or command file that a prompt loads with `/<name>` or `$<name>`: a skill's text
+/// or a command's template. Past it the text is cut, and the prompt says so and names the file.
+pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;

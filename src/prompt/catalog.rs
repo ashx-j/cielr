@@ -1,0 +1,387 @@
+//! Skills and user commands: where they are found, how a prompt runs one, and the lists Ciel
+//! sees ("Commands" and "ACP: a turn" in `reference/contract.md`).
+//!
+//! The ACP layer reads a `Catalog` at each activation of a thread (with `spawn_blocking`, since
+//! it reads files), sends `available_commands` in `available_commands_update`, and passes the
+//! command text of each prompt to `expand`. `SystemPrompt::read` lists the skills with
+//! `skills`, so the list freezes with the thread's prompt. `cielr skills` prints `to_json`.
+//!
+//! A skill is a folder with a `SKILL.md`, a user command a `<name>.md` file whose text is a
+//! prompt template. When 2 share a name, the one from the earlier folder wins, and within a
+//! folder the entries are read in file name order, so the same files give the same lists.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+
+use super::frontmatter::{self, Frontmatter};
+use super::instructions::{Homes, read_start, real};
+use crate::acp::{AvailableCommand, CommandInput};
+use crate::identity::NAME;
+use crate::limits::{
+    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FRONTMATTER_MAX_BYTES, LOADED_FILE_MAX_BYTES, SKILLS_MAX,
+};
+
+/// The built-in command that compacts the thread. It wins over a user command of that name.
+const COMPACT: &str = "compact";
+const COMPACT_DESCRIPTION: &str =
+    "Compact the conversation, with optional instructions for the summary";
+const COMPACT_HINT: &str = "instructions for the summary";
+
+/// The placeholder in a command's template that takes the text after the command's name.
+const ARGUMENTS: &str = "$ARGUMENTS";
+
+/// A skill: a folder with a `SKILL.md` that the model reads when a task matches its description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    /// The skill's `SKILL.md`.
+    pub path: PathBuf,
+}
+
+/// A user command: a file whose text replaces the prompt that names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    /// The frontmatter's `argument-hint`, sent as the command's input hint.
+    pub argument_hint: Option<String>,
+    pub path: PathBuf,
+}
+
+/// A thread's skills, sorted by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skills {
+    pub list: Vec<Skill>,
+    /// More than `SKILLS_MAX` skills were found, and the rest were left out.
+    pub more: bool,
+}
+
+/// The skills and user commands a thread in one folder has.
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub skills: Skills,
+    /// The user's commands, sorted by name. None is named `compact`.
+    pub commands: Vec<Command>,
+}
+
+/// What `Catalog::expand` made of a prompt's command text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Expanded<'a> {
+    /// The text names no skill or command, or its file can no longer be read. It reaches the
+    /// model as it is.
+    Plain,
+    /// `/compact`, with the instructions for the summary, empty when there are none. The caller
+    /// treats a prompt with attachments as plain text instead.
+    Compact(&'a str),
+    /// The text that replaces the prompt's: a command's filled template, or a loaded skill.
+    Text(String),
+}
+
+impl Catalog {
+    /// Reads the skills and commands of a thread in `cwd`. Reads files and blocks.
+    pub fn read(cwd: &Path, homes: &Homes) -> Catalog {
+        Catalog {
+            skills: skills(cwd, homes),
+            commands: commands(cwd, homes),
+        }
+    }
+
+    /// What a prompt's command text asks for. `/compact` compacts. `/<name>` and `$<name>` run
+    /// the user command of that name, or else load the skill of that name. Reads the named
+    /// file and blocks.
+    ///
+    /// A command's template replaces the text, with every `$ARGUMENTS` replaced by the text
+    /// after the name. A template without `$ARGUMENTS` gets that text appended after
+    /// `ARGUMENTS: `, as Claude Code does. A skill becomes its `SKILL.md` without the
+    /// frontmatter, in a `<skill name=".." path="..">` tag, followed by the text after the name.
+    /// The tag has attributes, so the repeat check of Ciel's blocks never takes it for one.
+    pub fn expand<'t>(&self, text: &'t str) -> Expanded<'t> {
+        let text = text.trim();
+        let Some(rest) = text.strip_prefix(['/', '$']) else {
+            return Expanded::Plain;
+        };
+        let (name, args) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(name, args)| (name, args.trim_start()));
+        if name == COMPACT && text.starts_with('/') {
+            return Expanded::Compact(args);
+        }
+        let expanded = if let Some(command) = self.commands.iter().find(|c| c.name == name) {
+            loaded_body(&command.path).map(|body| fill(&body, args))
+        } else if let Some(skill) = self.skills.list.iter().find(|s| s.name == name) {
+            loaded_body(&skill.path).map(|body| {
+                let path = skill.path.display();
+                let mut text = format!("<skill name=\"{name}\" path=\"{path}\">\n{body}\n</skill>");
+                if !args.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(args);
+                }
+                text
+            })
+        } else {
+            None
+        };
+        expanded.map_or(Expanded::Plain, Expanded::Text)
+    }
+
+    /// The `availableCommands` of `available_commands_update`: `compact`, the user's commands,
+    /// then the skills, each name once.
+    pub fn available_commands(&self) -> Vec<AvailableCommand> {
+        let mut list = vec![AvailableCommand {
+            name: COMPACT.to_owned(),
+            description: COMPACT_DESCRIPTION.to_owned(),
+            input: Some(CommandInput {
+                hint: COMPACT_HINT.to_owned(),
+            }),
+        }];
+        let commands = self.commands.iter().map(|command| AvailableCommand {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            input: command
+                .argument_hint
+                .clone()
+                .map(|hint| CommandInput { hint }),
+        });
+        let skills = self.skills.list.iter().map(|skill| AvailableCommand {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            input: None,
+        });
+        for entry in commands.chain(skills) {
+            if !list.iter().any(|listed| listed.name == entry.name) {
+                list.push(entry);
+            }
+        }
+        list
+    }
+
+    /// The document `cielr skills --json` prints: every skill, then `compact` and the user's
+    /// commands.
+    pub fn to_json(&self) -> Value {
+        let skills: Vec<Value> = self
+            .skills
+            .list
+            .iter()
+            .map(|skill| {
+                json!({
+                    "name": skill.name,
+                    "description": skill.description,
+                    "path": skill.path.display().to_string(),
+                })
+            })
+            .collect();
+        let compact = json!({"name": COMPACT, "description": COMPACT_DESCRIPTION});
+        let commands: Vec<Value> =
+            [compact]
+                .into_iter()
+                .chain(self.commands.iter().map(
+                    |command| json!({"name": command.name, "description": command.description}),
+                ))
+                .collect();
+        json!({"skills": skills, "commands": commands})
+    }
+}
+
+/// The skills of a thread in `cwd`, from `<cielR home>/skills`, `~/.claude/skills`,
+/// `~/.agents/skills`, `<cwd>/.claude/skills` and `<cwd>/.agents/skills`, in that order.
+/// Reads files and blocks.
+pub fn skills(cwd: &Path, homes: &Homes) -> Skills {
+    let cwd = real(cwd);
+    let mut roots = vec![real(&homes.cielr).join("skills")];
+    if let Some(user) = &homes.user {
+        let user = real(user);
+        roots.extend([
+            user.join(".claude").join("skills"),
+            user.join(".agents").join("skills"),
+        ]);
+    }
+    roots.extend([
+        cwd.join(".claude").join("skills"),
+        cwd.join(".agents").join("skills"),
+    ]);
+    let (mut list, more) = collect(&roots, SKILLS_MAX, read_skill, |skill| &skill.name);
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    Skills { list, more }
+}
+
+/// The user commands of a thread in `cwd`, from `<cielR home>/commands`, `~/.claude/commands`,
+/// `<cwd>/.cielr/commands` and `<cwd>/.claude/commands`, in that order. Reads files and blocks.
+fn commands(cwd: &Path, homes: &Homes) -> Vec<Command> {
+    let cwd = real(cwd);
+    let mut roots = vec![real(&homes.cielr).join("commands")];
+    if let Some(user) = &homes.user {
+        roots.push(real(user).join(".claude").join("commands"));
+    }
+    roots.extend([
+        cwd.join(".cielr").join("commands"),
+        cwd.join(".claude").join("commands"),
+    ]);
+    let (mut list, _) = collect(&roots, COMMANDS_MAX, read_command, |command| &command.name);
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list
+}
+
+/// The items of the entries in `roots`, at most `max` of them, each root's entries in file
+/// name order. An item whose name an earlier one has is skipped. The flag says whether an
+/// item was left out for `max`. A missing root is skipped.
+fn collect<T>(
+    roots: &[PathBuf],
+    max: usize,
+    read: impl Fn(&Path) -> Option<T>,
+    name: impl Fn(&T) -> &str,
+) -> (Vec<T>, bool) {
+    let mut found: Vec<T> = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Some(item) = read(&path) else {
+                continue;
+            };
+            if found.iter().any(|seen| name(seen) == name(&item)) {
+                continue;
+            }
+            if found.len() == max {
+                return (found, true);
+            }
+            found.push(item);
+        }
+    }
+    (found, false)
+}
+
+/// The skill in `folder`, if it has a `SKILL.md`. Its name is the frontmatter's, or the
+/// folder's when the frontmatter has none.
+fn read_skill(folder: &Path) -> Option<Skill> {
+    let path = folder.join("SKILL.md");
+    let (start, _) = read_start(&path, FRONTMATTER_MAX_BYTES).ok()?;
+    let (fields, body) = frontmatter::split(&start);
+    let name = match fields.name {
+        Some(name) => name,
+        None => folder.file_name()?.to_str()?.to_owned(),
+    };
+    valid_name(&name).then(|| Skill {
+        name,
+        description: description(fields.description, body),
+        path,
+    })
+}
+
+/// The command in `file`, if it is a `.md` file. Its name is the file's name without `.md`.
+fn read_command(file: &Path) -> Option<Command> {
+    if file.extension()? != "md" {
+        return None;
+    }
+    let name = file.file_stem()?.to_str()?.to_owned();
+    if !valid_name(&name) || name == COMPACT {
+        return None;
+    }
+    let (start, _) = read_start(file, FRONTMATTER_MAX_BYTES).ok()?;
+    let (
+        Frontmatter {
+            description: found,
+            argument_hint,
+            ..
+        },
+        body,
+    ) = frontmatter::split(&start);
+    Some(Command {
+        name,
+        description: description(found, body),
+        argument_hint,
+        path: file.to_owned(),
+    })
+}
+
+/// A name a prompt can type after `/` or `$`: not empty, with no whitespace and no slash.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+}
+
+/// The frontmatter's description, or else the body's first line that has text, without the
+/// `#`s of a heading or the `-` of a list item. Cut to `DESCRIPTION_MAX_CHARS`.
+fn description(found: Option<String>, body: &str) -> String {
+    let mut text = found.unwrap_or_else(|| {
+        body.lines()
+            .map(|line| line.trim_start_matches(['#', '-']).trim())
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_owned()
+    });
+    if let Some((end, _)) = text.char_indices().nth(DESCRIPTION_MAX_CHARS) {
+        text.truncate(end);
+    }
+    text
+}
+
+/// A skill's or command's file without its frontmatter, trimmed, with a note at the end when
+/// the file is longer than `LOADED_FILE_MAX_BYTES`. `None` when it cannot be read.
+fn loaded_body(path: &Path) -> Option<String> {
+    let (text, cut) = read_start(path, LOADED_FILE_MAX_BYTES).ok()?;
+    let mut body = frontmatter::split(&text).1.trim().to_owned();
+    if cut {
+        body.push_str(&format!(
+            "\n[{} is longer than {LOADED_FILE_MAX_BYTES} bytes and was cut here. Read it for the rest.]",
+            path.display()
+        ));
+    }
+    Some(body)
+}
+
+/// A command's template with `$ARGUMENTS` filled in.
+fn fill(template: &str, args: &str) -> String {
+    if template.contains(ARGUMENTS) {
+        template.replace(ARGUMENTS, args)
+    } else if args.is_empty() {
+        template.to_owned()
+    } else {
+        format!("{template}\n\nARGUMENTS: {args}")
+    }
+}
+
+/// `cielr skills --json --route <id> --cwd <dir>`, with the arguments after `skills`, in any
+/// order. Prints the skills and commands a thread in `<dir>` would have.
+pub fn main(args: &[&str]) -> ExitCode {
+    let usage = || {
+        eprintln!("usage: {NAME} skills --json --route <id> --cwd <dir>");
+        ExitCode::from(2)
+    };
+    let (mut json, mut route, mut cwd) = (false, None, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "--json" => json = true,
+            "--route" => route = args.next(),
+            "--cwd" => cwd = args.next(),
+            _ => return usage(),
+        }
+    }
+    let (true, Some(route), Some(cwd)) = (json, route, cwd) else {
+        return usage();
+    };
+    if !["claude", "chatgpt", "anthropic", "openai"].contains(route) {
+        eprintln!("{NAME} skills: unknown route {route}");
+        return ExitCode::from(2);
+    }
+    let cwd = Path::new(cwd);
+    if !cwd.is_dir() {
+        eprintln!("{NAME} skills: {} is not a folder", cwd.display());
+        return ExitCode::FAILURE;
+    }
+    let homes = match Homes::detect() {
+        Ok(homes) => homes,
+        Err(error) => {
+            eprintln!("{NAME} skills: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}", Catalog::read(cwd, &homes).to_json());
+    ExitCode::SUCCESS
+}
