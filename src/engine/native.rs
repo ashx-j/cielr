@@ -843,7 +843,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         }
         let sync = calls
             .iter()
-            .any(|call| !resolve(call, &[]).is_some_and(|tool| tool.read_only));
+            .any(|call| !named(call).is_some_and(|tool| tool.read_only));
         self.commit(records, sync).await?;
         Ok(calls)
     }
@@ -977,14 +977,18 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     }
 }
 
-/// The cielR tool a call names, by namespace and name. With `offered` empty, any of cielR's
-/// tools; otherwise only one the thread's prefix offers.
+/// The cielR tool a call names, by namespace and name, if the thread's prefix offers it. A
+/// thread offered no tools runs none.
 fn resolve(call: &Call, offered: &[&'static Tool]) -> Option<&'static Tool> {
+    named(call).filter(|tool| offered.iter().any(|t| t.id == tool.id))
+}
+
+/// The cielR tool a call names, by namespace and name, whether or not it was offered.
+fn named(call: &Call) -> Option<&'static Tool> {
     if call.namespace.as_deref() != Some(NAMESPACE) {
         return None;
     }
-    let tool = tools::find(&call.name)?;
-    (offered.is_empty() || offered.iter().any(|t| t.id == tool.id)).then_some(tool)
+    tools::find(&call.name)
 }
 
 fn error_output(text: String) -> ToolOutput {

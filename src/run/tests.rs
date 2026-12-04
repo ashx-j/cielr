@@ -297,6 +297,30 @@ fn print_read_only_reads_a_file_and_cannot_write_one() {
 }
 
 #[test]
+fn print_without_read_only_offers_no_tools_and_runs_none() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    run(LIMIT, async {
+        let write = call(
+            "call_1",
+            "write",
+            json!({"path": "new.txt", "content": "x"}),
+        );
+        let server = FakeServer::start(vec![
+            answer("Writing.", &[message("Writing."), write]),
+            text_answer("Done."),
+        ])
+        .await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Write new.txt.").await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert!(offered(&request(&server, 0)).is_empty());
+        assert!(output_of(&request(&server, 1), "call_1").contains("does not exist"));
+    });
+    assert!(!scratch.file("new.txt").exists());
+}
+
+#[test]
 fn a_provider_failure_prints_nothing_on_stdout_and_exits_non_zero() {
     let scratch = Scratch::new();
     scratch.sign_in();
