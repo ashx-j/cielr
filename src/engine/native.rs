@@ -19,9 +19,13 @@
 //!   is not kept.
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
-//! them, are appended before any tool runs, and synced when a call is not read-only. The
-//! results are appended when the round's tools have all ended, before the next request. The
-//! log is synced again at each turn's end.
+//! them, are appended before any tool runs, and synced when a call is not read-only. Results
+//! are appended in the model's order: a call that is not read-only appends its own and every
+//! earlier one as soon as it ends, so a kill right after it ran loses no finished change. The
+//! rest are appended when the round's tools have all ended, before the next request. The log
+//! is synced again at each turn's end. Each turn starts by giving any call the history holds
+//! without a result the result "interrupted", as loading does: a turn dropped midway, or one
+//! that failed to write its results, leaves such calls behind.
 //!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them.
@@ -41,8 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{
-    Engine, Event, Failure, NewThread, Part, Prompt, Settings, Steer, Stop, Thread, ToolCall,
-    ToolSet, new_id,
+    Ended, Engine, Event, Failure, NewThread, Part, Prompt, Settings, Steer, Stop, Thread,
+    ToolCall, ToolSet, new_id,
 };
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::Credentials;
@@ -235,10 +239,13 @@ struct State {
 
 /// The running turn, as `steer` and `interrupt` reach it.
 struct Running {
+    /// The contract's turn id.
+    id: String,
     cancel: CancelSignal,
     queue: VecDeque<Prompt>,
     queued_bytes: usize,
-    /// Cleared at the moment the turn decides to end. A steer after that starts a new turn.
+    /// Cleared at the moment the turn decides to end, is interrupted, or fails. A steer after
+    /// that starts a new turn.
     open: bool,
 }
 
@@ -313,16 +320,21 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.paths.id()
     }
 
-    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Result<Stop, Failure> {
+    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Ended {
+        let id = new_id();
         let cancel = {
             let mut state = self.state.borrow_mut();
             if state.turn.is_some() {
-                return Err(Failure::internal(
-                    "a turn is already running on this thread",
-                ));
+                return Ended {
+                    turn_id: None,
+                    result: Err(Failure::internal(
+                        "a turn is already running on this thread",
+                    )),
+                };
             }
             let cancel = CancelSignal::default();
             state.turn = Some(Running {
+                id: id.clone(),
                 cancel: cancel.clone(),
                 queue: VecDeque::new(),
                 queued_bytes: 0,
@@ -333,7 +345,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         let _running = TurnSlot(&self.state);
         let turn = Turn {
             thread: self,
-            id: new_id(),
+            id,
             cancel,
             events: RefCell::new(on_event),
             pending: RefCell::new(Vec::new()),
@@ -341,11 +353,18 @@ impl<C: Credentials> Thread for NativeThread<C> {
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
+        // Ended or failed: a steer from here on starts a new turn.
+        if let Some(running) = &mut self.state.borrow_mut().turn {
+            running.open = false;
+        }
         let ended = turn.end().await;
-        stop.and_then(|stop| ended.map(|()| stop))
+        Ended {
+            result: stop.and_then(|stop| ended.map(|()| stop)),
+            turn_id: Some(turn.id),
+        }
     }
 
-    fn steer(&self, prompt: Prompt) -> Result<(), Steer> {
+    fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.turn.as_mut().filter(|turn| turn.open) else {
             return Err(Steer::NoTurn(prompt));
@@ -360,12 +379,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
-        Ok(())
+        Ok(turn.id.clone())
     }
 
     fn interrupt(&self) {
-        if let Some(turn) = &self.state.borrow().turn {
+        if let Some(turn) = &mut self.state.borrow_mut().turn {
             turn.cancel.cancel();
+            turn.open = false;
         }
     }
 
@@ -427,11 +447,20 @@ struct Pending {
 }
 
 /// A function call of a finished response, copied out of its item.
+#[derive(Clone)]
 struct Call {
     call_id: String,
     namespace: Option<String>,
     name: String,
     arguments: String,
+}
+
+/// One answer's calls while they run. `outputs` holds each ended call's output until it is
+/// appended; `appended` counts the calls whose results are in the log.
+struct Round {
+    calls: Vec<Call>,
+    outputs: RefCell<Vec<Option<ToolOutput>>>,
+    appended: Cell<usize>,
 }
 
 /// The front of a turn's requests and the cielR tools its prefix offers.
@@ -449,6 +478,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     async fn run(&self, prompt: Prompt) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
+        self.answer_open_calls().await?;
         let front = self.front().await?;
         let first = !lock(&thread.log)
             .history
@@ -488,24 +518,24 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
                 used: usage.uncached_input + usage.cached_input + usage.output,
                 turn_end: ends,
             });
-            if let Status::Incomplete { reason } = &status {
-                self.fail_calls(calls).await?;
-                if ends {
-                    return Ok(match reason.as_deref() {
-                        Some("content_filter") => Stop::Refusal,
-                        _ => Stop::MaxTokens,
-                    });
-                }
-                continue;
+            if !complete {
+                self.fail_calls(&calls).await?;
             }
             if ends {
-                return Ok(Stop::EndTurn);
+                return Ok(match &status {
+                    _ if self.cancel.is_cancelled() => Stop::Cancelled,
+                    Status::Incomplete { reason }
+                        if reason.as_deref() == Some("content_filter") =>
+                    {
+                        Stop::Refusal
+                    }
+                    Status::Incomplete { .. } => Stop::MaxTokens,
+                    Status::Completed => Stop::EndTurn,
+                });
             }
-            if !calls.is_empty() {
+            if complete && !calls.is_empty() {
+                // The loop's top ends the turn when the user interrupted the tools.
                 self.run_tools(calls, &front.offered).await?;
-                if self.cancel.is_cancelled() {
-                    return Ok(Stop::Cancelled);
-                }
             }
         }
     }
@@ -632,13 +662,41 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         Ok(())
     }
 
-    /// Ends the turn's steering when no message waits, so a later steer starts a new turn.
-    /// Returns whether it did.
+    /// Ends the turn's steering when no message waits or the user interrupted, so a later
+    /// steer starts a new turn. Returns whether it did.
     fn close_if_no_steering(&self) -> bool {
         let mut state = self.thread.state.borrow_mut();
         let turn = state.turn.as_mut().expect("a running turn has its slot");
-        turn.open = !turn.queue.is_empty();
+        turn.open &= !turn.queue.is_empty();
         !turn.open
+    }
+
+    /// Gives each call the history holds without a result the result "interrupted", in memory
+    /// and in the log, so no request sends a call without its output.
+    async fn answer_open_calls(&self) -> Result<(), Failure> {
+        let results = {
+            let log = lock(&self.thread.log);
+            let mut open: Vec<&record::ToolCall> = Vec::new();
+            for entry in log.history.entries() {
+                match &entry.record {
+                    Record::ToolCall(call) => open.push(call),
+                    Record::ToolResult(result) => {
+                        open.retain(|call| call.call_id != result.call_id)
+                    }
+                    _ => {}
+                }
+            }
+            open.into_iter()
+                .map(|call| {
+                    Record::ToolResult(ToolResult {
+                        call_id: call.call_id.clone(),
+                        item: interrupted_result(call),
+                        interrupted: true,
+                    })
+                })
+                .collect()
+        };
+        self.append(results, false).await
     }
 
     /// Sends one request and streams its answer. `None` when the user interrupted it. Writes
@@ -743,7 +801,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     }
 
     /// Answers each call of a cut-off answer with a failure, without running it.
-    async fn fail_calls(&self, calls: Vec<Call>) -> Result<(), Failure> {
+    async fn fail_calls(&self, calls: &[Call]) -> Result<(), Failure> {
         let results = calls
             .iter()
             .map(|call| {
@@ -758,7 +816,8 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
 
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's
     /// order. An interrupt reaches each through the turn's `CancelSignal`. The results are
-    /// appended in the model's order once all have ended.
+    /// appended in the model's order: up to a call that is not read-only as soon as it ends,
+    /// the rest once all have ended.
     async fn run_tools(&self, calls: Vec<Call>, offered: &[&'static Tool]) -> Result<(), Failure> {
         let context = &self.thread.context;
         let resolved: Vec<(Option<&'static Tool>, Option<PathBuf>)> = calls
@@ -780,21 +839,55 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
                 location: location.as_deref(),
             }));
         }
-        let runs = calls
+        let round = Round {
+            calls,
+            outputs: RefCell::new(resolved.iter().map(|_| None).collect()),
+            appended: Cell::new(0),
+        };
+        let failed = RefCell::new(None);
+        let runs = round
+            .calls
             .iter()
             .zip(&resolved)
-            .map(|(call, (tool, _))| {
+            .enumerate()
+            .map(|(index, (call, (tool, _)))| {
                 let read_only = tool.is_none_or(|tool| tool.read_only);
-                (read_only, self.run_call(call, *tool))
+                let (round, failed) = (&round, &failed);
+                let run = async move {
+                    let output = self.run_call(call, *tool).await;
+                    round.outputs.borrow_mut()[index] = Some(output);
+                    // The scheduler ran this call alone, after every earlier one ended.
+                    if !read_only && let Err(failure) = self.append_results(round).await {
+                        failed.borrow_mut().get_or_insert(failure);
+                    }
+                };
+                (read_only, run)
             })
             .collect();
-        let outputs = self.thread.shared.scheduler.run_in_order(runs).await;
-        let calls: Vec<(Call, ToolOutput)> = calls.into_iter().zip(outputs).collect();
+        self.thread.shared.scheduler.run_in_order(runs).await;
+        let rest = self.append_results(&round).await;
+        failed.into_inner().map_or(rest, Err)
+    }
+
+    /// Appends the results of the round's ended calls after the last appended one, in the
+    /// model's order, up to the first call still running.
+    async fn append_results(&self, round: &Round) -> Result<(), Failure> {
+        let start = round.appended.get();
+        let ended: Vec<(Call, ToolOutput)> = round.outputs.borrow_mut()[start..]
+            .iter_mut()
+            .map_while(Option::take)
+            .zip(&round.calls[start..])
+            .map(|(output, call)| (call.clone(), output))
+            .collect();
+        if ended.is_empty() {
+            return Ok(());
+        }
+        round.appended.set(start + ended.len());
         self.thread
             .with_log(move |log| {
                 let writer = log.writer()?;
-                let mut records = Vec::with_capacity(calls.len());
-                for (call, output) in &calls {
+                let mut records = Vec::with_capacity(ended.len());
+                for (call, output) in &ended {
                     records.push(output_record(call, output, writer)?);
                 }
                 log.append(records, false)
@@ -806,32 +899,25 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     }
 
     async fn run_call(&self, call: &Call, tool: Option<&'static Tool>) -> ToolOutput {
-        let Some(tool) = tool else {
-            let output = ToolOutput {
-                content: vec![tools::Content::Text(format!(
-                    "Tool {} does not exist.",
-                    shown_name(call)
-                ))],
-                is_error: true,
-                ..ToolOutput::default()
-            };
-            self.emit(Event::ToolDone {
-                call_id: &call.call_id,
-                output: &output,
-            });
-            return output;
+        let output = match tool {
+            None => error_output(format!("Tool {} does not exist.", shown_name(call))),
+            // A call the user interrupted before it started never runs, and so is never
+            // `in_progress`.
+            Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
+            Some(tool) => {
+                self.emit(Event::ToolRunning {
+                    call_id: &call.call_id,
+                });
+                tools::run(
+                    tool,
+                    &call.call_id,
+                    &call.arguments,
+                    &self.thread.context,
+                    &self.cancel,
+                )
+                .await
+            }
         };
-        self.emit(Event::ToolRunning {
-            call_id: &call.call_id,
-        });
-        let output = tools::run(
-            tool,
-            &call.call_id,
-            &call.arguments,
-            &self.thread.context,
-            &self.cancel,
-        )
-        .await;
         self.emit(Event::ToolDone {
             call_id: &call.call_id,
             output: &output,
@@ -848,6 +934,14 @@ fn resolve(call: &Call, offered: &[&'static Tool]) -> Option<&'static Tool> {
     }
     let tool = tools::find(&call.name)?;
     (offered.is_empty() || offered.iter().any(|t| t.id == tool.id)).then_some(tool)
+}
+
+fn error_output(text: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![tools::Content::Text(text)],
+        is_error: true,
+        ..ToolOutput::default()
+    }
 }
 
 fn shown_name(call: &Call) -> String {
@@ -929,11 +1023,12 @@ impl Drop for Lent<'_> {
     }
 }
 
-/// Puts each lent body back into the record it came from.
+/// Puts each lent body back into the record it came from. It goes by the record's kind only:
+/// the lent slot holds `null` now, which `request_body` cannot tell from a model change.
 fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>]) {
     for (item, from) in items.into_iter().zip(from) {
         if let (InputItem::Raw(body), Some(index)) = (item, from)
-            && let Some(slot) = request_body(&mut entries[*index].record)
+            && let Some(slot) = item_body(&mut entries[*index].record)
         {
             *slot = body;
         }
@@ -945,6 +1040,13 @@ fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>
 fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
     match record {
         Record::Config(body) if !is_provider_item(body) => None,
+        record => item_body(record),
+    }
+}
+
+/// The body of a record of a kind that can be a request item.
+fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
+    match record {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
@@ -1042,7 +1144,8 @@ fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
 struct PrefixBody<'a> {
     #[serde(borrow)]
     model: Cow<'a, str>,
-    /// The thread's first thinking level. The request's top-level level stays at it.
+    /// The thread's first thinking level. The request's top-level level stays at it while the
+    /// thread keeps its first model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<Cow<'a, str>>,
     /// The session id the thread was made under. A fork keeps its parent's until its first
@@ -1261,8 +1364,10 @@ fn prefix_body(settings: &Settings, system_prompt: &str, cache_key: &str) -> Box
 }
 
 /// Encodes the front of a turn's requests from the thread's `prefix` record and its current
-/// model. The top-level thinking level stays the prefix's first one; a model without levels
-/// sends none.
+/// model. While the thread keeps its first model, the top-level thinking level stays the
+/// prefix's first one, so a level change keeps the cached front. Another model changes the
+/// front anyway, and sends the current level, which the new model may need. A model without
+/// levels sends none.
 fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
     let body: PrefixBody = serde_json::from_str(prefix.get())
         .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
@@ -1300,7 +1405,10 @@ fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
         .collect();
     let bytes = responses::encode_prefix(&responses::Prefix {
         model: &want.model,
-        effort: want.effort.as_ref().and(body.effort.as_deref()),
+        effort: match want.model == body.model {
+            true => want.effort.as_ref().and(body.effort.as_deref()),
+            false => want.effort.as_deref(),
+        },
         prompt_cache_key: body
             .prompt_cache_key
             .as_deref()

@@ -10,18 +10,21 @@
 //!    write error), as the contract wants of an activation.
 //! 2. `Thread::turn` runs one turn to its end and reports it through its `on_event` callback:
 //!    `Event::TurnStarted` first, then text, thinking, tool calls and one `Event::Usage` per
-//!    model request. It returns the stop reason, or a `Failure` in the contract's error classes.
+//!    model request. It returns the turn id and the stop reason, or a `Failure` in the
+//!    contract's error classes.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
-//!    current-thread runtime, so these take `&self`.
+//!    current-thread runtime, so these take `&self`. A `steer` that takes its prompt returns
+//!    the running turn's id. The ACP layer puts the id of each prompt's turn on its answer.
 //! 4. `Thread::close` ends the session and releases its lock.
 //!
 //! Kept prompts: `Event::Kept` names each prompt once its message is in the model's history.
 //! A prompt that never gets one is not kept. The ACP layer answers a steered prompt on it.
 //!
-//! Turn end: the last `Event::Usage` of a turn that ended after a model request has
-//! `turn_end: true`. A turn that ended any other way (a cancel, a failure) sends none, and the
-//! ACP layer sends the marker itself with the last `used` it saw.
+//! Turn end: when a turn's last step was a model request that finished, that request's
+//! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
+//! request or a tool, a failure) sends none, and the ACP layer sends the marker itself with
+//! the last `used` it saw.
 #![expect(
     dead_code,
     reason = "`cielr run` (the next PR) and the ACP layer (phase 2) drive the engines"
@@ -71,16 +74,22 @@ pub trait Thread {
 
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
     /// message waits, the user interrupts, or a request fails. At most one turn runs at a time:
-    /// a second call while one runs fails with class `internal`.
-    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Result<Stop, Failure>;
+    /// a second call while one runs fails with class `internal` and starts no turn.
+    ///
+    /// Phase 2 changes this signature: permission requests, questions and MCP calls need an
+    /// event sink the turn can wait on, which a sync `FnMut` cannot be.
+    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Ended;
 
     /// Adds `prompt` to the running turn: it reaches the model with the turn's next request.
-    /// Gives the prompt back when no turn takes it any more, so the caller starts a turn with
-    /// it.
-    fn steer(&self, prompt: Prompt) -> Result<(), Steer>;
+    /// Returns the turn's id. Gives the prompt back when no turn takes it any more, so the
+    /// caller starts a turn with it. A prompt taken into a turn that then fails or is
+    /// interrupted before the model's answer to it began is not kept: it gets no `Event::Kept`,
+    /// and the turn's end answers it.
+    fn steer(&self, prompt: Prompt) -> Result<String, Steer>;
 
     /// Stops the running turn: aborts its model request, and kills the commands its tools run.
-    /// The turn's `turn` call then returns `Stop::Cancelled`. Does nothing when no turn runs.
+    /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on starts
+    /// a new turn. Does nothing when no turn runs.
     fn interrupt(&self);
 
     /// Sets the model from the next turn on.
@@ -167,6 +176,15 @@ impl Prompt {
             })
             .sum()
     }
+}
+
+/// How `Thread::turn` ended.
+#[derive(Debug)]
+pub struct Ended {
+    /// The turn the prompt started, for `_meta.cielr.turnId` on its answer. `None` when the
+    /// prompt never reached a turn.
+    pub turn_id: Option<String>,
+    pub result: Result<Stop, Failure>,
 }
 
 /// Why `Thread::steer` did not take a prompt.
