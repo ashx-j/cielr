@@ -86,6 +86,17 @@ fn query(url: &str) -> HashMap<String, String> {
 /// Plays the browser for `subject`: scripts the code exchange's answer with an ID token for
 /// this sign-in's nonce, and returns the callback address.
 fn browse(fake: &FakeOAuth, sign_in: &SignIn, subject: &str, client_id: &str) -> String {
+    browse_granting(fake, sign_in, subject, client_id, SCOPES)
+}
+
+/// `browse`, with OpenAI granting `scope`.
+fn browse_granting(
+    fake: &FakeOAuth,
+    sign_in: &SignIn,
+    subject: &str,
+    client_id: &str,
+    scope: &str,
+) -> String {
     let asked = query(sign_in.url());
     let id_token = fake.signer.sign(&json!({
         "iss": fake.issuer(), "aud": client_id, "exp": now() + 3600,
@@ -97,7 +108,7 @@ fn browse(fake: &FakeOAuth, sign_in: &SignIn, subject: &str, client_id: &str) ->
         json!({
             "access_token": format!("access-of-{subject}"),
             "refresh_token": format!("refresh-of-{subject}"),
-            "id_token": id_token, "expires_in": 3600, "scope": SCOPES,
+            "id_token": id_token, "expires_in": 3600, "scope": scope,
         }),
     );
     format!(
@@ -195,9 +206,17 @@ fn two_401s_at_once_make_one_refresh() {
 }
 
 #[test]
-fn a_sign_in_during_a_refresh_loses_nothing() {
+fn a_sign_in_saved_during_a_refresh_waits_for_it_and_loses_nothing() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "old", now() + 10)], 1);
+    let (sign_in, granted) = run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        let sign_in = chatgpt.begin(1455, true).unwrap();
+        let address = browse(&fake, &sign_in, "user2", "oaiapp_2");
+        let callback = sign_in.callback(&address).unwrap();
+        let granted = chatgpt.finish(&sign_in, callback).await.unwrap();
+        (sign_in, granted)
+    });
     fake.set_token_delay(Duration::from_millis(400));
     std::thread::scope(|scope| {
         let refreshing = scope.spawn(|| {
@@ -205,16 +224,12 @@ fn a_sign_in_during_a_refresh_loses_nothing() {
                 chatgpt(&home, &fake).credentials(1).token().await.unwrap()
             })
         });
-        std::thread::sleep(Duration::from_millis(100));
-        run(LIMIT, async {
-            let chatgpt = chatgpt(&home, &fake);
-            let sign_in = chatgpt.begin(1455, true).unwrap();
-            let address = browse(&fake, &sign_in, "user2", "oaiapp_2");
-            let callback = sign_in.callback(&address).unwrap();
-            let granted = chatgpt.finish(&sign_in, callback).await.unwrap();
-            assert!(chatgpt.is_new_account(&sign_in, &granted).unwrap());
-            chatgpt.save(&sign_in, granted).unwrap();
-        });
+        // The refresh holds the lock from before its request until its write, so the save
+        // starts while it is held.
+        while fake.token_forms().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        chatgpt(&home, &fake).save(&sign_in, granted).unwrap();
         assert_eq!(refreshing.join().unwrap(), "access-1");
     });
     let route = saved(&home);
@@ -228,6 +243,125 @@ fn a_sign_in_during_a_refresh_loses_nothing() {
         second.tokens.as_ref().unwrap().access_token.expose(),
         "access-of-user2"
     );
+}
+
+#[test]
+fn a_refresh_whose_caller_is_dropped_still_saves_the_new_tokens() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "old", now() + 10)], 1);
+    fake.set_token_delay(Duration::from_millis(300));
+    run(LIMIT, async {
+        let thread = chatgpt(&home, &fake).credentials(1);
+        // Dropped during the request, as when Ciel cancels the prompt.
+        let cut = tokio::time::timeout(Duration::from_millis(100), thread.token()).await;
+        assert!(cut.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+    let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
+    assert_eq!(tokens.access_token.expose(), "access-1");
+    assert_eq!(tokens.refresh_token.unwrap().expose(), "refresh-1");
+}
+
+#[test]
+fn a_renewal_that_signs_in_another_subject_saves_nothing() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    let before = std::fs::read(Store::new(&home.0).path()).unwrap();
+    let error = run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        let sign_in = chatgpt.begin(1455, false).unwrap();
+        let address = browse(&fake, &sign_in, "user2", "oaiapp_1");
+        let callback = sign_in.callback(&address).unwrap();
+        let granted = chatgpt.finish(&sign_in, callback).await.unwrap();
+        chatgpt.save(&sign_in, granted).unwrap_err()
+    });
+    assert!(
+        error.contains("user2@test") && error.contains("--add"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(Store::new(&home.0).path()).unwrap(), before);
+}
+
+#[test]
+fn registrations_match_on_the_issued_client_id_not_the_subject() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        // The same user in another workspace gets another client id: a new registration.
+        let sign_in = chatgpt.begin(1455, true).unwrap();
+        let address = browse(&fake, &sign_in, "user1", "oaiapp_9");
+        let granted = chatgpt
+            .finish(&sign_in, sign_in.callback(&address).unwrap())
+            .await
+            .unwrap();
+        assert!(chatgpt.is_new_account(&sign_in, &granted).unwrap());
+        let done = chatgpt.save(&sign_in, granted).unwrap();
+        assert_eq!((done.id, done.renewed), (2, false));
+
+        // A saved client id renews its registration.
+        let sign_in = chatgpt.begin(1455, true).unwrap();
+        let address = browse(&fake, &sign_in, "user1", "oaiapp_1");
+        let granted = chatgpt
+            .finish(&sign_in, sign_in.callback(&address).unwrap())
+            .await
+            .unwrap();
+        assert!(!chatgpt.is_new_account(&sign_in, &granted).unwrap());
+        let done = chatgpt.save(&sign_in, granted).unwrap();
+        assert_eq!((done.id, done.renewed), (1, true));
+    });
+    let route = saved(&home);
+    assert_eq!(route.current, Some(1));
+    let clients: Vec<_> = route.registrations.iter().map(|r| &r.client_id).collect();
+    assert_eq!(clients, ["oaiapp_1", "oaiapp_9"]);
+    assert!(route.registrations.iter().all(|r| r.subject == "user1"));
+}
+
+#[test]
+fn a_grant_without_plan_use_is_saved_but_cannot_send_prompts() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    let without = "openid profile email offline_access resource.invoke";
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        let sign_in = chatgpt.begin(1455, false).unwrap();
+        let address = browse_granting(&fake, &sign_in, "user1", "oaiapp_1", without);
+        let granted = chatgpt
+            .finish(&sign_in, sign_in.callback(&address).unwrap())
+            .await
+            .unwrap();
+        assert!(!chatgpt.save(&sign_in, granted).unwrap().plan_use);
+
+        let thread = chatgpt.credentials(1);
+        let error = thread.token().await.unwrap_err();
+        assert_eq!(error.class, ErrorClass::Auth);
+        assert!(error.message.contains("plan use"), "{}", error.message);
+        let refreshed = json!({"access_token": "a2", "expires_in": 3600, "scope": without});
+        fake.reply_token("refresh_token", 200, refreshed);
+        let error = thread.refresh("access-of-user1").await.unwrap_err();
+        assert_eq!(error.class, ErrorClass::Auth);
+
+        // The next sign-in asks for plan use again.
+        let again = chatgpt.begin(1455, false).unwrap();
+        assert_eq!(query(again.url())["prompt"], "consent");
+    });
+}
+
+#[test]
+fn a_refresh_answer_without_a_refresh_token_keeps_the_old_one() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    let answer = json!({"access_token": "a2", "expires_in": 3600, "scope": SCOPES});
+    fake.reply_token("refresh_token", 200, answer);
+    let token = run(LIMIT, async {
+        chatgpt(&home, &fake)
+            .credentials(1)
+            .refresh("a1")
+            .await
+            .unwrap()
+    });
+    assert_eq!(token, "a2");
+    let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
+    assert_eq!(tokens.refresh_token.unwrap().expose(), "refresh-of-a1");
 }
 
 #[test]
@@ -404,6 +538,85 @@ fn a_pasted_redirect_is_checked_for_origin_path_and_state() {
         let pasted = format!("  http://127.0.0.1:1455/auth/callback?{tail}\n");
         assert!(sign_in.callback(&pasted).is_ok());
     });
+}
+
+#[test]
+fn sign_out_retries_a_failed_revocation_and_stops_at_a_refusal() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    fake.reply_revoke(503);
+    fake.reply_revoke(500);
+    run(LIMIT, async {
+        assert!(chatgpt(&home, &fake).sign_out().await.unwrap().revoked);
+    });
+    assert_eq!(fake.revoke_forms().len(), 3);
+
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    fake.reply_revoke(400);
+    run(LIMIT, async {
+        assert!(!chatgpt(&home, &fake).sign_out().await.unwrap().revoked);
+    });
+    assert_eq!(fake.revoke_forms().len(), 4);
+    assert!(saved(&home).registrations[0].tokens.is_none());
+}
+
+#[test]
+fn a_callback_must_carry_an_issued_client_id_and_a_renewal_keeps_its_own() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        let address = |sign_in: &SignIn, client: &str| {
+            let state = &query(sign_in.url())["state"];
+            format!("http://127.0.0.1:1455/auth/callback?code=c&state={state}{client}")
+        };
+        let new = chatgpt.begin(1455, true).unwrap();
+        let dynamic = address(&new, "&client_id=dynamic_agent_client");
+        assert!(matches!(
+            new.callback(&dynamic),
+            Err(CallbackError::Failed(_))
+        ));
+
+        let renewal = chatgpt.begin(1455, false).unwrap();
+        let changed = address(&renewal, "&client_id=oaiapp_2");
+        assert!(matches!(
+            renewal.callback(&changed),
+            Err(CallbackError::Failed(_))
+        ));
+        let left_out = renewal.callback(&address(&renewal, "")).unwrap();
+        assert!(format!("{left_out:?}").contains("oaiapp_1"));
+    });
+}
+
+#[test]
+fn a_damaged_file_is_reported_by_place_not_content() {
+    let home = TempHome::new();
+    std::fs::create_dir_all(&home.0).unwrap();
+    let store = Store::new(&home.0);
+    std::fs::write(store.path(), r#"{"chatgpt": "eyJSECRETTOKEN"}"#).unwrap();
+    let error = store.read().unwrap_err().to_string();
+    assert!(!error.contains("eyJSECRET"), "{error}");
+    assert!(error.contains("line 1"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_existing_folder_and_a_leftover_temp_file_become_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempHome::new();
+    let set = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    std::fs::create_dir_all(&home.0).unwrap();
+    set(&home.0, 0o755);
+    let temp = home.0.join("auth.json.tmp");
+    std::fs::write(&temp, "left by a crash").unwrap();
+    set(&temp, 0o644);
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&home.0), 0o700);
+    assert_eq!(mode(&home.0.join("auth.json")), 0o600);
 }
 
 #[test]

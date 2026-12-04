@@ -74,6 +74,8 @@ struct State {
     /// JSON body.
     token_replies: VecDeque<(String, u16, Value)>,
     token_forms: Vec<Form>,
+    /// Statuses for the revocation endpoint, in order, before the default 200.
+    revoke_replies: VecDeque<u16>,
     revoke_forms: Vec<Form>,
     /// How long the token endpoint takes, so requests that would race overlap.
     token_delay: Duration,
@@ -94,6 +96,7 @@ impl FakeOAuth {
         let state = Arc::new(Mutex::new(State {
             token_replies: VecDeque::new(),
             token_forms: Vec::new(),
+            revoke_replies: VecDeque::new(),
             revoke_forms: Vec::new(),
             token_delay: Duration::ZERO,
             refreshes: 0,
@@ -132,6 +135,11 @@ impl FakeOAuth {
         self.lock()
             .token_replies
             .push_back((grant.to_owned(), status, body));
+    }
+
+    /// The status of the next revocation, before the default 200.
+    pub fn reply_revoke(&self, status: u16) {
+        self.lock().revoke_replies.push_back(status);
     }
 
     pub fn set_token_delay(&self, delay: Duration) {
@@ -215,7 +223,7 @@ fn serve(stream: TcpStream, addr: SocketAddr, state: &Mutex<State>, signer: &Sig
         ("POST", "/revoke") => {
             let mut state = state.lock().unwrap();
             state.revoke_forms.push(form);
-            (200, Value::Null)
+            (state.revoke_replies.pop_front().unwrap_or(200), Value::Null)
         }
         _ => (404, Value::Null),
     };

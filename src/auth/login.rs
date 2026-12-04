@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::chatgpt::{CALLBACK_PORT, Callback, CallbackError, ChatGpt, Endpoints, SignIn};
+use super::chatgpt::{
+    CALLBACK_PORT, Callback, CallbackError, ChatGpt, Endpoints, SignIn, has_plan_use,
+};
 use super::store::Store;
 use crate::identity::{self, NAME};
 use crate::limits;
@@ -110,14 +112,7 @@ fn list(store: &Store) -> Result<(), String> {
         };
         let state = match &registration.tokens {
             None => "signed out",
-            Some(_)
-                if !registration
-                    .scopes
-                    .iter()
-                    .any(|s| s == "chatgpt.tokens.use.direct") =>
-            {
-                "signed in, plan use off"
-            }
+            Some(_) if !has_plan_use(registration) => "signed in, plan use off",
             Some(_) => "signed in",
         };
         println!(
@@ -170,21 +165,7 @@ fn sign_in(chatgpt: &ChatGpt, runtime: &tokio::runtime::Runtime, add: bool) -> R
     );
 
     let deadline = Instant::now() + limits::SIGN_IN_WAIT;
-    let callback = loop {
-        match next(&events, deadline)? {
-            Event::Callback(result) => break result?,
-            Event::Line(line) if line.trim().is_empty() => {}
-            Event::Line(line) => match sign_in.callback(&line) {
-                Ok(callback) => break callback,
-                Err(CallbackError::NotOurs(why)) => {
-                    eprintln!(
-                        "{why}. Paste the full address of the page the browser failed to load."
-                    );
-                }
-                Err(CallbackError::Failed(message)) => return Err(message),
-            },
-        }
-    };
+    let callback = wait_for_callback(&sign_in, &events, deadline)?;
 
     let granted = runtime.block_on(chatgpt.finish(&sign_in, callback))?;
     if chatgpt
@@ -217,6 +198,30 @@ fn sign_in(chatgpt: &ChatGpt, runtime: &tokio::runtime::Runtime, add: bool) -> R
         );
     }
     Ok(())
+}
+
+/// Waits for the listener's callback or a pasted address. A pasted address that is not this
+/// sign-in's callback is explained and the wait goes on.
+fn wait_for_callback(
+    sign_in: &SignIn,
+    events: &Receiver<Event>,
+    deadline: Instant,
+) -> Result<Callback, String> {
+    loop {
+        match next(events, deadline)? {
+            Event::Callback(result) => return result,
+            Event::Line(line) if line.trim().is_empty() => {}
+            Event::Line(line) => match sign_in.callback(&line) {
+                Ok(callback) => return Ok(callback),
+                Err(CallbackError::NotOurs(why)) => {
+                    eprintln!(
+                        "{why}. Paste the full address of the page the browser failed to load."
+                    );
+                }
+                Err(CallbackError::Failed(message)) => return Err(message),
+            },
+        }
+    }
 }
 
 fn next(events: &Receiver<Event>, deadline: Instant) -> Result<Event, String> {
@@ -273,11 +278,122 @@ fn request_target(stream: &TcpStream) -> Option<String> {
     Some(target)
 }
 
+/// Answers with `text` in a small page. `text` can carry words from the callback address, so
+/// it is escaped.
 fn respond(mut stream: &TcpStream, status: &str, text: &str) {
-    let body = format!("<!doctype html><meta charset=utf-8><title>{NAME}</title><p>{text}</p>");
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            c => escaped.push(c),
+        }
+    }
+    let body = format!("<!doctype html><meta charset=utf-8><title>{NAME}</title><p>{escaped}</p>");
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::testkit::TempHome;
+    use crate::model::testkit::run;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// A first sign-in whose callback goes to `port`, and its `state`.
+    fn sign_in(home: &TempHome, port: u16) -> (SignIn, String) {
+        let chatgpt = ChatGpt::new(
+            Store::new(&home.0),
+            run(LIMIT, async { http_client().unwrap() }),
+            Endpoints::default(),
+        );
+        let sign_in = chatgpt.begin(port, false).unwrap();
+        let state = reqwest::Url::parse(sign_in.url())
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        (sign_in, state)
+    }
+
+    #[test]
+    fn flags_parse_into_one_action() {
+        assert_eq!(parse(&[]), Some(Action::SignIn { add: false }));
+        assert_eq!(parse(&["--add"]), Some(Action::SignIn { add: true }));
+        assert_eq!(parse(&["--list"]), Some(Action::List));
+        assert_eq!(parse(&["--sign-out"]), Some(Action::SignOut));
+        assert_eq!(parse(&["--use", "2"]), Some(Action::Use(2)));
+        for wrong in [
+            &["--use"][..],
+            &["--use", "two"],
+            &["--add", "--list"],
+            &["--bogus"],
+        ] {
+            assert_eq!(parse(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_pasted_address_that_is_not_the_callback_keeps_the_wait_going() {
+        let home = TempHome::new();
+        let (sign_in, state) = sign_in(&home, 1455);
+        let deadline = Instant::now() + LIMIT;
+        let (send, events) = mpsc::channel();
+        let callback =
+            format!("http://127.0.0.1:1455/auth/callback?code=c&client_id=oaiapp_1&state={state}");
+        for line in [
+            "".to_owned(),
+            "http://127.0.0.1:1455/favicon.ico".to_owned(),
+            "http://127.0.0.1:1455/auth/callback?code=c&client_id=oaiapp_1&state=old".to_owned(),
+            format!("  {callback}  "),
+        ] {
+            send.send(Event::Line(line)).unwrap();
+        }
+        assert!(wait_for_callback(&sign_in, &events, deadline).is_ok());
+
+        let declined =
+            format!("http://127.0.0.1:1455/auth/callback?error=access_denied&state={state}");
+        send.send(Event::Line(declined)).unwrap();
+        let error = wait_for_callback(&sign_in, &events, deadline).unwrap_err();
+        assert!(error.contains("declined"), "{error}");
+    }
+
+    #[test]
+    fn the_listener_skips_other_requests_and_escapes_the_callback_error() {
+        let home = TempHome::new();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sign_in, state) = sign_in(&home, port);
+        let get = |target: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(stream, "GET {target} HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let (send, events) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| listen(&listener, &sign_in, &send));
+            assert!(get("/favicon.ico").starts_with("HTTP/1.1 404"));
+            let page = get(&format!(
+                "/auth/callback?error=%3Cscript%3Ex%3C%2Fscript%3E&state={state}"
+            ));
+            assert!(page.starts_with("HTTP/1.1 400"), "{page}");
+            assert!(
+                page.contains("&lt;script&gt;") && !page.contains("<script>"),
+                "{page}"
+            );
+        });
+        assert!(matches!(events.recv().unwrap(), Event::Callback(Err(_))));
+    }
 }

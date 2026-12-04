@@ -20,7 +20,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 
 use super::jwt::{self, Expected, IdClaims};
-use super::store::{AuthFile, ChatGptRoute, Locked, Registration, Secret, Store, Tokens};
+use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::acp::ErrorClass;
 use crate::identity;
 use crate::limits;
@@ -135,7 +135,30 @@ impl ChatGpt {
     /// A fresh token for `id`, after `seen` expired or (`after_401`) got a 401. Under the
     /// lock, the file is read again: a token other than `seen` means another process already
     /// refreshed, and that token is used without a request.
+    ///
+    /// The refresh runs on a task of its own, so it finishes and saves even when the caller is
+    /// dropped (Ciel cancels a prompt). Dropped between OpenAI's rotation of the refresh token
+    /// and the write, it would lose the new token after spending the old one.
     async fn refresh(&self, id: u32, seen: &str, after_401: bool) -> Result<String, ModelError> {
+        let (chatgpt, seen) = (self.clone(), seen.to_owned());
+        tokio::spawn(async move { chatgpt.refresh_now(id, &seen, after_401).await })
+            .await
+            .map_err(|error| {
+                ModelError::new(
+                    ErrorClass::Internal,
+                    false,
+                    format!("Refreshing the ChatGPT sign-in stopped: {error}"),
+                )
+            })?
+    }
+
+    /// `refresh` on the caller's task.
+    async fn refresh_now(
+        &self,
+        id: u32,
+        seen: &str,
+        after_401: bool,
+    ) -> Result<String, ModelError> {
         let store = self.store.clone();
         let (locked, mut file) = blocking(move || {
             let locked = store.lock()?;
@@ -215,7 +238,7 @@ impl ChatGpt {
                     let what = if code.is_empty() {
                         format!("HTTP {status}")
                     } else {
-                        code
+                        provider_words(&code)
                     };
                     return Err(connection_error(&format!(
                         "the token refresh failed with {what}"
@@ -327,7 +350,10 @@ impl ChatGpt {
                     Some("invalid_grant") => {
                         "OpenAI refused the sign-in code (invalid_grant), so nothing was saved. Sign in again.".into()
                     }
-                    Some(code) => format!("The sign-in failed ({code}), so nothing was saved."),
+                    Some(code) => format!(
+                        "The sign-in failed ({}), so nothing was saved.",
+                        provider_words(code)
+                    ),
                     None => format!("The sign-in failed (HTTP {status}), so nothing was saved."),
                 });
             }
@@ -365,7 +391,7 @@ impl ChatGpt {
         })
     }
 
-    /// Whether saving `granted` adds a new account next to saved ones, which the user
+    /// Whether saving `granted` adds a registration next to saved ones, which the user
     /// confirms first. Reads without the lock, so the question never holds it.
     pub fn is_new_account(&self, sign_in: &SignIn, granted: &Granted) -> io::Result<bool> {
         if !matches!(sign_in.target, Target::New) {
@@ -376,13 +402,15 @@ impl ChatGpt {
         Ok(!registrations.is_empty()
             && registrations
                 .iter()
-                .all(|r| r.subject != granted.claims.subject))
+                .all(|r| r.client_id != granted.client_id))
     }
 
     /// Saves a finished sign-in under the lock, into the file as it is now, so a refresh or
-    /// sign-in that ran meanwhile keeps what it wrote. A renewal must be the same account. A
-    /// new sign-in whose subject is saved renews that registration, else adds one. Either
-    /// way the account becomes current.
+    /// sign-in that ran meanwhile keeps what it wrote. Registrations match on the issued
+    /// client id, which OpenAI binds to a user and a workspace: the same user in another
+    /// workspace gets another client id and so another registration. A renewal must sign in
+    /// the registration's own subject. A new sign-in whose client id is saved renews that
+    /// registration, else adds one. Either way it becomes current.
     pub fn save(&self, sign_in: &SignIn, granted: Granted) -> Result<Saved, String> {
         let locked = self.store.lock().map_err(|e| e.to_string())?;
         let mut file = locked.read().map_err(|e| e.to_string())?;
@@ -391,23 +419,30 @@ impl ChatGpt {
             current: None,
             registrations: Vec::new(),
         });
-        let by_subject = route
+        let other_account = |account: &str| {
+            let signed_in = granted.claims.email.as_deref().unwrap_or("another account");
+            format!(
+                "The browser signed in as {signed_in}, not {account}, so nothing was saved. To add that account, run `{} --add`.",
+                login_command()
+            )
+        };
+        let same_client = route
             .registrations
             .iter()
-            .find(|r| r.subject == granted.claims.subject)
-            .map(|r| r.id);
+            .find(|r| r.client_id == granted.client_id);
+        if let Some(saved) = same_client
+            && saved.subject != granted.claims.subject
+        {
+            return Err(other_account(&saved.account()));
+        }
         let (id, renewed) = match &sign_in.target {
             Target::Renew { id, account, .. } => {
-                if by_subject != Some(*id) {
-                    let signed_in = granted.claims.email.as_deref().unwrap_or("another account");
-                    return Err(format!(
-                        "The browser signed in as {signed_in}, not {account}, so nothing was saved. To add that account, run `{} --add`.",
-                        login_command()
-                    ));
+                if same_client.map(|r| r.id) != Some(*id) {
+                    return Err(other_account(account));
                 }
                 (*id, true)
             }
-            Target::New => match by_subject {
+            Target::New => match same_client.map(|r| r.id) {
                 Some(id) => (id, true),
                 None => {
                     let id = route.registrations.iter().map(|r| r.id).max().unwrap_or(0) + 1;
@@ -462,39 +497,54 @@ impl ChatGpt {
 
     /// Signs the current account out: revokes its refresh token at the revocation endpoint
     /// from the discovery document, then clears its tokens. Its client id stays for the next
-    /// sign-in, and the machine keeps its host id. The lock is held throughout, so a refresh
-    /// cannot rotate the token between the revocation and the clearing.
+    /// sign-in, and the machine keeps its host id. The revocation runs without the lock, so
+    /// its retries never hold up a refresh. The clearing takes the lock and checks that no
+    /// refresh replaced the token meanwhile; if one did, the new token is revoked in turn.
     pub async fn sign_out(&self) -> Result<SignedOut, String> {
-        let store = self.store.clone();
-        let (locked, mut file): (Locked, AuthFile) = tokio::task::spawn_blocking(move || {
-            let locked = store.lock()?;
-            let file = locked.read()?;
-            Ok::<_, io::Error>((locked, file))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        let text = |error: ModelError| error.message;
+        let file = self.read().await.map_err(text)?;
         let route = file
             .chatgpt
-            .as_mut()
+            .as_ref()
             .ok_or("No ChatGPT account is saved.")?;
         let id = route.current.ok_or("No ChatGPT account is current.")?;
-        let registration = route
-            .registration_mut(id)
-            .ok_or("No ChatGPT account is current.")?;
-        let refresh_token = registration
-            .tokens
-            .as_ref()
-            .and_then(|tokens| tokens.refresh_token.clone());
-        let revoked = match &refresh_token {
-            Some(token) => self.revoke(token, &registration.client_id).await,
-            None => true,
+        // The registration's refresh token and client id, if it has a refresh token.
+        let held = |file: &AuthFile| {
+            let registration = file.chatgpt.as_ref()?.registration(id)?;
+            let token = registration.tokens.as_ref()?.refresh_token.clone()?;
+            Some((token, registration.client_id.clone()))
         };
-        registration.tokens = None;
-        registration.id_token = None;
-        let account = registration.account();
-        locked.write(&file).map_err(|e| e.to_string())?;
-        Ok(SignedOut { account, revoked })
+        let mut revoking = held(&file);
+        loop {
+            let revoked = match &revoking {
+                Some((token, client_id)) => self.revoke(token, client_id).await,
+                None => true,
+            };
+            let store = self.store.clone();
+            let (locked, mut file) = blocking(move || {
+                let locked = store.lock()?;
+                let file = locked.read()?;
+                Ok((locked, file))
+            })
+            .await
+            .map_err(text)?;
+            let now = held(&file);
+            if now.is_some() && now != revoking {
+                // A refresh replaced the token during the revocation.
+                revoking = now;
+                continue;
+            }
+            let registration = file
+                .chatgpt
+                .as_mut()
+                .and_then(|route| route.registration_mut(id))
+                .ok_or("The ChatGPT account is no longer saved.")?;
+            registration.tokens = None;
+            registration.id_token = None;
+            let account = registration.account();
+            blocking(move || locked.write(&file)).await.map_err(text)?;
+            return Ok(SignedOut { account, revoked });
+        }
     }
 
     /// Whether OpenAI confirmed the revocation. A server error or a lost connection is tried
@@ -666,7 +716,8 @@ impl SignIn {
             }
             Some(code) => {
                 return Err(CallbackError::Failed(format!(
-                    "The sign-in failed ({code}), so nothing was saved."
+                    "The sign-in failed ({}), so nothing was saved.",
+                    provider_words(code)
                 )));
             }
             None => {}
@@ -780,13 +831,17 @@ impl TokenAnswer {
             .as_str()
             .ok_or("OpenAI's token answer has no access token.")?;
         let secret = |name: &str| json[name].as_str().map(Secret::new);
+        // Access tokens last 1 hour, which is OpenAI's documented `expires_in`.
+        let expires_at = now + json["expires_in"].as_u64().unwrap_or(3600);
         Ok(Self {
             tokens: Tokens {
                 access_token: Secret::new(access_token),
                 refresh_token: secret("refresh_token"),
-                // Access tokens last 1 hour, which is OpenAI's documented `expires_in`.
-                expires_at: now + json["expires_in"].as_u64().unwrap_or(3600),
-                earliest_refresh_at: parse_time(&json["earliest_refresh_at"], now),
+                expires_at,
+                // Never past the expiry: a refresh is never forbidden once the token is dead,
+                // whatever unit OpenAI turns out to send.
+                earliest_refresh_at: parse_time(&json["earliest_refresh_at"], now)
+                    .map(|earliest| earliest.min(expires_at)),
             },
             id_token: secret("id_token"),
             scopes: json["scope"]
@@ -886,7 +941,8 @@ fn plan_use_off(registration: &Registration) -> ModelError {
     ))
 }
 
-fn has_plan_use(registration: &Registration) -> bool {
+/// Whether OpenAI granted the registration plan use (`chatgpt.tokens.use.direct`).
+pub fn has_plan_use(registration: &Registration) -> bool {
     registration
         .scopes
         .iter()
@@ -908,10 +964,16 @@ fn connection_error(detail: &str) -> ModelError {
 
 /// The provider's `error_description`, cut to `PROVIDER_WORDS_MAX_CHARS`. Never the raw body.
 fn provider_message(json: &Value) -> String {
-    json["error_description"]
-        .as_str()
-        .unwrap_or("no description")
-        .chars()
+    provider_words(
+        json["error_description"]
+            .as_str()
+            .unwrap_or("no description"),
+    )
+}
+
+/// Words from the provider, such as an error code, cut to `PROVIDER_WORDS_MAX_CHARS`.
+fn provider_words(text: &str) -> String {
+    text.chars()
         .take(limits::PROVIDER_WORDS_MAX_CHARS)
         .collect()
 }
@@ -984,6 +1046,15 @@ mod tests {
         assert_eq!(parse_time(&json!("2027-01-15T10:00:00.5+02:00"), now), utc);
         assert_eq!(parse_time(&json!("soon"), now), None);
         assert_eq!(parse_time(&Value::Null, now), None);
+    }
+
+    #[test]
+    fn earliest_refresh_at_never_passes_the_expiry() {
+        let now = 1_700_000_000;
+        // Milliseconds, read as seconds, would forbid a refresh for 50,000 years.
+        let json = json!({"access_token": "a", "expires_in": 3600, "earliest_refresh_at": 1_700_000_000_000u64});
+        let answer = TokenAnswer::parse(&json, now).unwrap();
+        assert_eq!(answer.tokens.earliest_refresh_at, Some(now + 3600));
     }
 
     #[test]

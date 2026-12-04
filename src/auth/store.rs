@@ -60,7 +60,8 @@ impl ChatGptRoute {
 pub struct Registration {
     /// cielR's own number for it, shown by `cielr login chatgpt --list` and never reused.
     pub id: u32,
-    /// The client id OpenAI issued at this account's first sign-in on this machine.
+    /// The client id OpenAI issued at this registration's first sign-in on this machine,
+    /// bound to one user and one workspace. Sign-ins find their registration by it.
     pub client_id: String,
     /// The ID token's `sub`.
     pub subject: String,
@@ -149,19 +150,29 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(AuthFile::default()),
             Err(error) => return Err(error),
         };
-        // serde_json's message names a line and column, never the text it read.
+        // Only the place: serde_json's message can quote a value it read, such as a token.
         serde_json::from_slice(&bytes).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} is not a valid sign-in file: {error}", path.display()),
+                format!(
+                    "{} is not a valid sign-in file (line {}, column {})",
+                    path.display(),
+                    error.line(),
+                    error.column()
+                ),
             )
         })
     }
 
     /// Takes `auth.lock`, waiting for any other process that holds it. The lock ends when
-    /// the returned `Locked` drops.
+    /// the returned `Locked` drops. Makes the folder, and sets mode 0700 on one that exists.
     pub fn lock(&self) -> io::Result<Locked> {
         private_dir(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+        }
         let file = private_file()
             .read(true)
             .write(true)
@@ -188,17 +199,18 @@ impl Locked {
         self.store.read()
     }
 
-    /// Replaces `auth.json`: a temp file with mode 0600, flushed to disk, then renamed into
-    /// place. The fixed temp name is safe because only the lock holder writes.
+    /// Replaces `auth.json`: a new temp file with mode 0600, flushed to disk, then renamed
+    /// into place. The fixed temp name is safe because only the lock holder writes. A temp
+    /// file a crash left behind is removed first, so its mode never reaches `auth.json`.
     pub fn write(&self, file: &AuthFile) -> io::Result<()> {
         let path = self.store.path();
         let temp = self.store.dir.join("auth.json.tmp");
         let json = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        let mut out = private_file()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
+        match fs::remove_file(&temp) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut out = private_file().write(true).create_new(true).open(&temp)?;
         out.write_all(&json)?;
         out.sync_all()?;
         drop(out);
