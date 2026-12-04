@@ -232,7 +232,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
 
 /// Reads one request: its path, its headers and its body, sent with a length or chunked.
 /// `None` when the connection closed.
-async fn read_request(
+pub async fn read_request(
     read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
     let mut line = String::new();
