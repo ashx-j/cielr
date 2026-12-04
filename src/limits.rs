@@ -113,3 +113,43 @@ pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// How long a write of `auth.json` retries its rename while Windows refuses it because
 /// another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
+
+/// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
+/// cut, and the prompt says so and names the file.
+pub const INSTRUCTION_FILE_MAX_BYTES: usize = 64 * KIB;
+
+/// All instruction files of a system prompt together, about 32,000 tokens. Past it the file
+/// that crosses it is cut and the files after it keep only their paths. The prompt says so in
+/// each of them.
+pub const INSTRUCTION_FILES_MAX_BYTES: usize = 128 * KIB;
+
+/// The shortest of Ciel's instruction blocks the repeat check compares, tags included. A
+/// shorter tagged text, such as one a user types, always reaches the model.
+pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
+
+/// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
+/// connection, which is retried.
+pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
+
+/// Time from the start of a model request until its first event. Past it the attempt fails as
+/// a broken connection.
+pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
+
+/// Time a model stream may go without an event. Past it the attempt fails as a broken
+/// connection.
+pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
+
+/// Retries of one model request, all before its first output event. Past them it fails.
+pub const MODEL_RETRIES: u32 = 3;
+
+/// The first wait before a model request is retried. Each later one is twice the one before.
+pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// Bytes of a provider's error answer that are read. The rest is ignored.
+pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+
+/// Characters of a provider's own words kept in an error message. Longer words are cut.
+pub const PROVIDER_WORDS_MAX_CHARS: usize = 200;

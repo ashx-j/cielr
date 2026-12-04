@@ -906,13 +906,13 @@ fn connection_error(detail: &str) -> ModelError {
     )
 }
 
-/// The provider's `error_description`, cut to 200 characters. Never the raw body.
+/// The provider's `error_description`, cut to `PROVIDER_WORDS_MAX_CHARS`. Never the raw body.
 fn provider_message(json: &Value) -> String {
     json["error_description"]
         .as_str()
         .unwrap_or("no description")
         .chars()
-        .take(200)
+        .take(limits::PROVIDER_WORDS_MAX_CHARS)
         .collect()
 }
 

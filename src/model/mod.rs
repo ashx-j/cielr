@@ -54,10 +54,16 @@ pub struct ModelError {
     /// The provider's error code, such as `subscription_sharing_user_not_eligible`, which the
     /// engine turns into the eligibility question to Ash.
     pub code: Option<String>,
+    /// The provider's `error.param`: the request field it rejected, such as the one a
+    /// `subscription_sharing_unsupported_capability` names.
+    pub param: Option<String>,
+    /// The request failed before a response stream started: no answer, or an HTTP error answer.
+    /// The provider then never got the prompt, which the contract's `kept` rule reads.
+    pub before_stream: bool,
 }
 
 impl ModelError {
-    /// An error with no reset time and no provider code.
+    /// An error with no reset time, no provider code or param, and `before_stream` false.
     pub fn new(class: ErrorClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -65,6 +71,8 @@ impl ModelError {
             retryable,
             reset_at: None,
             code: None,
+            param: None,
+            before_stream: false,
         }
     }
 }
