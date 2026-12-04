@@ -13,6 +13,8 @@ mod client;
 mod common;
 mod jsonrpc;
 
+pub use agent::ErrorClass;
+
 #[cfg(test)]
 mod wire_match;
 #[cfg(test)]
