@@ -2,8 +2,11 @@
 //! folder or reads its environment variables takes it from here.
 #![expect(
     dead_code,
-    reason = "the home folder and environment are used once the subcommands exist"
+    reason = "the environment prefix is used once the subcommands exist"
 )]
+
+use std::io;
+use std::path::PathBuf;
 
 /// Binary name. Also the `name` field of the status document, which Ciel checks.
 pub const NAME: &str = "cielr";
@@ -19,3 +22,14 @@ pub const ENV_PREFIX: &str = "CIELR_";
 
 /// Environment variable that replaces `~/.cielr`.
 pub const HOME_ENV: &str = "CIELR_HOME";
+
+/// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
+/// live under it.
+pub fn home() -> io::Result<PathBuf> {
+    match std::env::var_os(HOME_ENV) {
+        Some(dir) if !dir.is_empty() => Ok(dir.into()),
+        _ => std::env::home_dir()
+            .map(|home| home.join(HOME_DIR))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory")),
+    }
+}

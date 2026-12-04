@@ -79,3 +79,10 @@ pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
 /// fails the call.
 pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
+
+/// How long a prompt waits for a session lock another process holds before it fails with
+/// class `session_busy`.
+pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How often `cielr acp` prunes old sessions when it starts.
+pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);

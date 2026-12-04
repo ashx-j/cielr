@@ -1,0 +1,312 @@
+//! The lines of a session log. Line 1 is a `Header`. Every later line is one finished item,
+//! `{"seq":<n>,"<kind>":<body>}`, read into an `Entry` and written with `Line::encode`.
+//!
+//! Provider items stay `Box<RawValue>`: the bytes on disk are the bytes in memory and the bytes
+//! a resume reads back, so a request can be written from them unchanged. The one change is
+//! that `Line::encode` turns line breaks between tokens into spaces, in the record it writes
+//! too.
+
+use std::fmt;
+
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+
+/// Version of the log format, in every header. A log with another version fails to load.
+pub const LOG_VERSION: u32 = 1;
+
+/// The text of the result a tool call gets when the log holds no result for it: cielR stopped
+/// while the tool ran, so nobody knows what the tool did.
+pub const INTERRUPTED: &str = "interrupted, outcome unknown";
+
+/// Line 1 of a log. Written once, by `History::create` or `fork`, through a temp file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Header {
+    pub version: u32,
+    pub session_id: String,
+    /// The cwd as Ciel sent it.
+    pub cwd: String,
+    pub route: String,
+    /// The sign-in registration the thread was made under, on routes that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<String>,
+    /// The session this one was forked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
+/// Bodies typed `Box<RawValue>` are the engine's own JSON: provider items as the provider sent
+/// them, or what the engine needs to restore a setting. Stream deltas are never records.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Record {
+    /// The exact system prompt and tool list. Written at the first prompt. After a compaction
+    /// the rebuilt one is in the compaction's `start`. A resume sends it byte for byte.
+    Prefix(Box<RawValue>),
+    User(Box<RawValue>),
+    Assistant(Box<RawValue>),
+    Thinking(Box<RawValue>),
+    ToolCall(ToolCall),
+    ToolResult(ToolResult),
+    TurnEnd(TurnEnd),
+    /// Starts a new history. Loading keeps the last compaction and what follows it.
+    Compaction(Compaction),
+    /// A change of model, effort or mode, and the provider item that announces it, if any.
+    Config(Box<RawValue>),
+    /// Tools the thread was offered after its prefix, such as tools found by `tool_search`.
+    ToolsOffered(Box<RawValue>),
+    /// The instruction blocks a kept message added to what the thread holds.
+    Held(Held),
+    BackgroundExit(BackgroundExit),
+    /// The Auto reviewer's decision on a call. Its request is never logged.
+    Review(Review),
+}
+
+/// A compaction and the whole start of the history after it, in one line. A kill while the
+/// line is written leaves a partial last line, which loading ignores, so the old history
+/// stays until the new one is complete.
+///
+/// `start` holds, in request order, every record the thread needs from before the cut:
+/// - the rebuilt `Prefix`, and `ToolsOffered` with the found tools the thread still offers,
+/// - the summary, as the provider's item,
+/// - a `Config` for each setting changed from the prefix, such as the thinking level,
+/// - the kept tail,
+/// - a `Held` with the instruction blocks of the kept tail's messages, so the repeat check
+///   still sees them,
+/// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
+///
+/// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
+/// `start` holds only what cielR's own records need. In memory the records of `start` follow
+/// the compaction's entry as entries of their own, with its sequence number, and the
+/// compaction keeps an empty `start` (see `History::entries`).
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Compaction {
+    /// The engine's own JSON about the compaction, such as its id and what started it.
+    pub info: Box<RawValue>,
+    pub start: Vec<Record>,
+}
+
+/// A tool call as the model made it. Written, and synced when the tool is not read-only,
+/// before the tool runs.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub item: Box<RawValue>,
+}
+
+/// A tool's result, written before the next model request. `interrupted` marks the result
+/// loading made for a call that had none (see `INTERRUPTED`).
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResult {
+    pub call_id: String,
+    pub item: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+}
+
+/// The end of a turn, with its contract turn id. A fork names one to start from.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnEnd {
+    pub turn_id: String,
+    /// Set on the Claude route only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<ClaudeTurn>,
+}
+
+/// Where a turn ended inside Claude Code: what a Claude-route resume or fork needs.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeTurn {
+    /// The uuid of the turn's last `assistant` line.
+    pub last_assistant_uuid: String,
+    pub claude_session_id: String,
+}
+
+/// Instruction blocks of a kept message, by tag name and a hash of the whole block.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Held {
+    pub blocks: Vec<HeldBlock>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct HeldBlock {
+    pub name: String,
+    pub hash: String,
+}
+
+/// A background command's exit, and whether the model has been told. Written again with
+/// `told: true` once it has.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundExit {
+    pub command_id: String,
+    /// `None` when cielR killed the command.
+    pub exit_code: Option<i32>,
+    pub told: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub call_id: String,
+    pub decision: ReviewDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Allow,
+    Block,
+}
+
+/// A record with its sequence number, as loading reads it and `History` keeps it.
+#[derive(Debug)]
+pub struct Entry {
+    pub seq: u64,
+    pub record: Record,
+}
+
+/// One encoded log line, newline included.
+pub struct Line(pub(super) Vec<u8>);
+
+impl Line {
+    /// Writes `{"seq":<seq>,"<kind>":<body>}` and a newline. First it turns the line breaks of
+    /// the record's raw bodies into spaces, in `record` itself, so the log stays one record per
+    /// line and memory holds the bytes the log does. Valid JSON holds a raw line break only as
+    /// whitespace between tokens, and serde escapes the ones in strings.
+    pub(super) fn encode(seq: u64, record: &mut Record) -> Line {
+        record.flatten_line_breaks();
+        let mut bytes = format!("{{\"seq\":{seq}").into_bytes();
+        let brace = bytes.len();
+        serde_json::to_writer(&mut bytes, &*record).expect("a record always serializes");
+        bytes[brace] = b',';
+        bytes.push(b'\n');
+        Line(bytes)
+    }
+
+    /// Writes a header line.
+    pub(super) fn header(header: &Header) -> Line {
+        let mut bytes = serde_json::to_vec(header).expect("a header always serializes");
+        bytes.push(b'\n');
+        Line(bytes)
+    }
+}
+
+impl Record {
+    /// Turns the line breaks in every raw body into spaces.
+    fn flatten_line_breaks(&mut self) {
+        match self {
+            Record::Prefix(body)
+            | Record::User(body)
+            | Record::Assistant(body)
+            | Record::Thinking(body)
+            | Record::Config(body)
+            | Record::ToolsOffered(body) => one_line(body),
+            Record::ToolCall(call) => one_line(&mut call.item),
+            Record::ToolResult(result) => one_line(&mut result.item),
+            Record::Compaction(compaction) => {
+                one_line(&mut compaction.info);
+                compaction
+                    .start
+                    .iter_mut()
+                    .for_each(Record::flatten_line_breaks);
+            }
+            Record::TurnEnd(_)
+            | Record::Held(_)
+            | Record::BackgroundExit(_)
+            | Record::Review(_) => {}
+        }
+    }
+}
+
+fn one_line(body: &mut Box<RawValue>) {
+    if body.get().contains(['\n', '\r']) {
+        let text = body.get().replace(['\n', '\r'], " ");
+        *body = RawValue::from_string(text).expect("whitespace between tokens stays valid JSON");
+    }
+}
+
+/// What a log line is, read without its body: `{"seq":<n>,"<kind>":...}`. Loading and forking
+/// read every line this way and read a whole `Entry` only from the lines they keep.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Peek {
+    pub seq: u64,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Compaction,
+    TurnEnd,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Peek {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PeekVisitor;
+
+        impl<'de> Visitor<'de> for PeekVisitor {
+            type Value = Peek;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(r#"{"seq":<n>,"<kind>":<body>}"#)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Peek, A::Error> {
+                if map.next_key::<&str>()? != Some("seq") {
+                    return Err(de::Error::missing_field("seq"));
+                }
+                let seq = map.next_value()?;
+                let Some(kind) = map.next_key::<&str>()? else {
+                    return Err(de::Error::missing_field("<kind>"));
+                };
+                map.next_value::<de::IgnoredAny>()?;
+                let kind = match kind {
+                    "compaction" => Kind::Compaction,
+                    "turn_end" => Kind::TurnEnd,
+                    _ => Kind::Other,
+                };
+                Ok(Peek { seq, kind })
+            }
+        }
+
+        deserializer.deserialize_map(PeekVisitor)
+    }
+}
+
+/// Reads `{"seq":<n>,"<kind>":<body>}` with `seq` first. The record is read straight from the
+/// line's map, so its raw bodies keep their bytes. A derived reader would buffer them.
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = Entry;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(r#"{"seq":<n>,"<kind>":<body>}"#)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entry, A::Error> {
+                if map.next_key::<&str>()? != Some("seq") {
+                    return Err(de::Error::missing_field("seq"));
+                }
+                let seq = map.next_value()?;
+                let record = Record::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(Entry { seq, record })
+            }
+        }
+
+        deserializer.deserialize_map(EntryVisitor)
+    }
+}
