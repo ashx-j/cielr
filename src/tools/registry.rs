@@ -1,0 +1,243 @@
+//! The tool list the model sees, in one fixed order, and the scheduler that runs one model
+//! answer's calls.
+
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
+
+use tokio::sync::Semaphore;
+
+use crate::limits;
+
+/// Which tool a [`Tool`] is. The engine matches on it where a tool needs special handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolId {
+    Read,
+    Bash,
+    Edit,
+    Write,
+    Grep,
+    Find,
+    Ls,
+}
+
+/// One of cielR's own tools, as the model sees it.
+#[derive(Debug)]
+pub struct Tool {
+    pub id: ToolId,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON schema of the arguments, as text. Sent byte for byte, so a thread's prefix stays
+    /// cacheable.
+    pub parameters: &'static str,
+    /// Read-only calls may run at the same time as each other.
+    pub read_only: bool,
+    /// The ACP tool call `kind` (`reference/contract.md`, "Tool calls").
+    pub kind: &'static str,
+}
+
+/// Every tool, in the fixed order requests list them. The numbers in the descriptions are the
+/// constants in `limits.rs`.
+pub static TOOLS: [Tool; 7] = [
+    Tool {
+        id: ToolId::Read,
+        name: "read",
+        description: "Read a file. png, jpeg, gif and webp images come back as images. Text stops at 2000 lines or 50KB and says where; continue with offset.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative or absolute"},"offset":{"type":"integer","description":"First line to read, from 1"},"limit":{"type":"integer","description":"Number of lines to read"}},"required":["path"]}"#,
+        read_only: true,
+        kind: "read",
+    },
+    Tool {
+        id: ToolId::Bash,
+        name: "bash",
+        description: "Run a bash command in the working folder. Returns stdout and stderr: the last 2000 lines or 50KB, and the full output's file path when cut. A timeout or interrupt kills the command's process group; a process that daemonizes out of its group is not stopped.",
+        parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command"},"timeout":{"type":"number","description":"Seconds from the start, default 120"}},"required":["command"]}"#,
+        read_only: false,
+        kind: "execute",
+    },
+    Tool {
+        id: ToolId::Edit,
+        name: "edit",
+        description: "Edit a file by exact text replacement. Each edits[].oldText must match exactly once in the original file, and edits must not overlap. Either every edit applies or none does.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative or absolute"},"edits":{"type":"array","description":"Replacements, each matched against the original file","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace, unique in the file"},"newText":{"type":"string","description":"Replacement text"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#,
+        read_only: false,
+        kind: "edit",
+    },
+    Tool {
+        id: ToolId::Write,
+        name: "write",
+        description: "Write a file, replacing it if it exists. Creates missing parent folders.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, relative or absolute"},"content":{"type":"string","description":"The whole file"}},"required":["path","content"]}"#,
+        read_only: false,
+        kind: "edit",
+    },
+    Tool {
+        id: ToolId::Grep,
+        name: "grep",
+        description: "Search file contents for a regex. Returns path:line: text. Skips what .gitignore skips. Stops at limit matches (default 100) or 50KB; lines are cut at 500 characters.",
+        parameters: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regex, or text with literal"},"path":{"type":"string","description":"Folder or file to search, default the working folder"},"glob":{"type":"string","description":"Only files matching this glob, e.g. '*.ts'"},"ignoreCase":{"type":"boolean"},"literal":{"type":"boolean","description":"Match pattern as plain text"},"context":{"type":"integer","description":"Lines to show before and after each match"},"limit":{"type":"integer","description":"Most matches to return"}},"required":["pattern"]}"#,
+        read_only: true,
+        kind: "search",
+    },
+    Tool {
+        id: ToolId::Find,
+        name: "find",
+        description: "Find files by glob, e.g. '*.ts' or 'src/**/*.json'. Returns paths relative to the search folder. Skips what .gitignore skips. Stops at limit results (default 1000) or 50KB.",
+        parameters: r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob; without a '/' it matches file names"},"path":{"type":"string","description":"Folder to search, default the working folder"},"limit":{"type":"integer","description":"Most results to return"}},"required":["pattern"]}"#,
+        read_only: true,
+        kind: "search",
+    },
+    Tool {
+        id: ToolId::Ls,
+        name: "ls",
+        description: "List a folder, sorted, folders marked with '/'. Includes dotfiles and skips what .gitignore skips. Stops at limit entries (default 500) or 50KB.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder, default the working folder"},"limit":{"type":"integer","description":"Most entries to return"}}}"#,
+        read_only: true,
+        kind: "search",
+    },
+];
+
+/// The tool named `name`, if cielR has one.
+pub fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
+
+/// Runs the tool calls of one model answer. The engine keeps one per process, so at most
+/// `limits::READ_ONLY_TOOLS_AT_ONCE` read-only calls run at once across its threads.
+pub struct Scheduler {
+    read_only_slots: Semaphore,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Scheduler {
+            read_only_slots: Semaphore::new(limits::READ_ONLY_TOOLS_AT_ONCE),
+        }
+    }
+}
+
+impl Scheduler {
+    /// Runs `calls` in the model's order and returns their outputs in that order. Each call is
+    /// `(read_only, future)`; a future does nothing until it is polled, so the caller builds
+    /// them all up front. A run of consecutive read-only calls runs at once; any other call runs
+    /// alone, after every call before it finished and before any call after it starts. So a
+    /// write followed by a read of the same file runs in order.
+    pub async fn run_in_order<F: Future>(&self, calls: Vec<(bool, F)>) -> Vec<F::Output> {
+        let mut outputs = Vec::with_capacity(calls.len());
+        let mut calls = calls.into_iter().peekable();
+        while let Some((read_only, call)) = calls.next() {
+            if !read_only {
+                outputs.push(call.await);
+                continue;
+            }
+            let mut group = vec![call];
+            while let Some((_, call)) = calls.next_if(|(read_only, _)| *read_only) {
+                group.push(call);
+            }
+            let slotted = group.into_iter().map(|call| async {
+                let _slot = self.read_only_slots.acquire().await;
+                call.await
+            });
+            outputs.extend(join_all(slotted).await);
+        }
+        outputs
+    }
+}
+
+/// Polls every future until all are done; outputs in input order.
+async fn join_all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut futures: Vec<Pin<Box<F>>> = futures.map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(value) => *output = Some(value),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use tokio::sync::Barrier;
+
+    use super::*;
+    use crate::tools::test_support::run_test;
+
+    #[test]
+    fn two_read_only_calls_overlap() {
+        run_test(Duration::from_secs(5), async {
+            // Each call finishes only once both are running at the same time.
+            let barrier = Barrier::new(2);
+            let read_only = find("read").unwrap().read_only;
+            let calls = (0..2)
+                .map(|_| {
+                    (read_only, async {
+                        barrier.wait().await;
+                        true
+                    })
+                })
+                .collect();
+            assert_eq!(Scheduler::default().run_in_order(calls).await, [true, true]);
+        });
+    }
+
+    #[test]
+    fn a_write_then_a_read_of_the_same_file_run_in_order() {
+        run_test(Duration::from_secs(5), async {
+            let written = Cell::new(false);
+            let call = |name: &str, writes: bool| {
+                let read_only = find(name).unwrap().read_only;
+                let written = &written;
+                (read_only, async move {
+                    if writes {
+                        // Yields to the scheduler, which must not start the read meanwhile.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        written.set(true);
+                    }
+                    written.get()
+                })
+            };
+            let outputs = Scheduler::default()
+                .run_in_order(vec![call("write", true), call("read", false)])
+                .await;
+            assert_eq!(outputs, [true, true]);
+        });
+    }
+
+    #[test]
+    fn at_most_8_read_only_calls_run_at_once() {
+        run_test(Duration::from_secs(5), async {
+            let (running, most) = (Cell::new(0), Cell::new(0));
+            let calls = (0..12)
+                .map(|i| {
+                    let (running, most) = (&running, &most);
+                    (true, async move {
+                        running.set(running.get() + 1);
+                        most.set(most.get().max(running.get()));
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        running.set(running.get() - 1);
+                        i
+                    })
+                })
+                .collect();
+            let outputs = Scheduler::default().run_in_order(calls).await;
+            assert_eq!(outputs, (0..12).collect::<Vec<_>>());
+            assert_eq!(most.get(), limits::READ_ONLY_TOOLS_AT_ONCE);
+        });
+    }
+}
