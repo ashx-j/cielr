@@ -287,7 +287,7 @@ impl LogWriter {
     ) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other(
-                "an earlier failed write could not be cut off the session log",
+                "an earlier write or sync of the session log failed",
             ));
         }
         let seq = history.next_seq;
@@ -304,9 +304,12 @@ impl LogWriter {
         Ok(())
     }
 
-    /// Syncs the log to disk.
-    pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+    /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
+    /// unsynced lines, and lines written after them would sit behind a hole.
+    pub fn sync(&mut self) -> io::Result<()> {
+        let synced = self.file.sync_data();
+        self.broken |= synced.is_err();
+        synced
     }
 
     /// Stores an image in the session's folder, synced with its folder entry, and returns its
@@ -323,15 +326,18 @@ impl LogWriter {
             }
         };
         let name = format!("{number}.{extension}");
-        let mut file = private_file()
-            .write(true)
-            .create_new(true)
-            .open(self.blobs.join(&name))?;
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        sync_dir(&self.blobs)?;
+        let path = self.blobs.join(&name);
+        let mut file = private_file().write(true).create_new(true).open(&path)?;
+        // The number is used from here on, so a failed write doesn't block every later image.
         self.next_blob = Some(number + 1);
-        Ok(name)
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_data())
+            .and_then(|()| sync_dir(&self.blobs));
+        if written.is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        written.map(|()| name)
     }
 }
 
@@ -416,8 +422,9 @@ impl LogReader {
     }
 
     /// Reads the next whole line whose sequence number is higher than every earlier one, and
-    /// says what it is. Drops a line whose number is not higher than every earlier one. `None` at the end of the
-    /// whole lines: a partial last line is never read. Fails on a line that does not read.
+    /// says what it is. Drops a line whose number is not higher than every earlier one. `None`
+    /// at the end of the whole lines: a partial last line is never read. Fails on a line that
+    /// does not read.
     pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
         while self.read_line()? {
             let peek: Peek = serde_json::from_slice(&self.line).map_err(|_| self.bad_line())?;

@@ -37,7 +37,7 @@ pub struct Header {
     pub parent: Option<String>,
 }
 
-/// One finished item of a thread. The engine builds it and passes it to `History::push`.
+/// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
 /// Bodies typed `Box<RawValue>` are the engine's own JSON: provider items as the provider sent
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
 #[derive(Serialize, Deserialize, Debug)]
