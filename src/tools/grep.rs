@@ -6,7 +6,8 @@
 //!
 //! Memory stays small whatever the files hold: a line is matched on its first
 //! `GREP_LINE_MAX_BYTES` only, `context` is at most `GREP_MAX_CONTEXT_LINES`, and the search
-//! stops once its output passes `TOOL_RESULT_MAX_BYTES`, where the result is cut anyway. A cancel
+//! stops once its output, with the blocks still waiting for context lines, passes
+//! `TOOL_RESULT_MAX_BYTES`, where the result is cut anyway. A cancel
 //! stops the search within one block of the file it is reading.
 
 use std::collections::VecDeque;
@@ -153,9 +154,15 @@ impl Found {
     }
 }
 
+/// Bytes `lines` add to the output, a newline counted after each.
+fn size(lines: &[String]) -> usize {
+    lines.iter().map(|line| line.len() + 1).sum()
+}
+
 impl Search {
-    /// Adds the matches of one file to `found`, up to the match limit or until `found` passes
-    /// `TOOL_RESULT_MAX_BYTES`. A file that cannot be read or holds a NUL byte adds nothing.
+    /// Adds the matches of one file to `found`, up to the match limit or until `found` and the
+    /// blocks waiting for context pass `TOOL_RESULT_MAX_BYTES`. A file that cannot be read or
+    /// holds a NUL byte adds nothing.
     /// Fails only on cancel.
     fn file(
         &self,
@@ -173,8 +180,9 @@ impl Search {
             _ => return Ok(()),
         }
         let mut before: VecDeque<(usize, String)> = VecDeque::new();
-        // Blocks still waiting for lines after their match, oldest first.
+        // Blocks still waiting for lines after their match, oldest first, and their bytes.
         let mut waiting: VecDeque<(Vec<String>, usize)> = VecDeque::new();
+        let mut waiting_bytes = 0;
         // What `found` held before this file, to go back to when the file turns out binary.
         let (kept_lines, kept_bytes) = (found.lines.len(), found.bytes);
         let (mut matches, mut long_lines) = (0, false);
@@ -196,10 +204,13 @@ impl Search {
             }
             let text = display(&line, &mut long_lines);
             for (block, left) in waiting.iter_mut().filter(|(_, left)| *left > 0) {
-                block.push(format!("{shown}-{number}- {text}"));
+                let line = format!("{shown}-{number}- {text}");
+                waiting_bytes += line.len() + 1;
+                block.push(line);
                 *left -= 1;
             }
             while let Some((block, _)) = waiting.pop_front_if(|(_, left)| *left == 0) {
+                waiting_bytes -= size(&block);
                 found.add(block);
             }
             if is_match {
@@ -212,6 +223,7 @@ impl Search {
                 if self.context == 0 {
                     found.add(block);
                 } else {
+                    waiting_bytes += size(&block);
                     waiting.push_back((block, self.context));
                 }
             }
@@ -222,7 +234,7 @@ impl Search {
                 before.push_back((number, text));
             }
             let done = found.matches + matches >= self.limit && waiting.is_empty();
-            if done || found.bytes > TOOL_RESULT_MAX_BYTES {
+            if done || found.bytes + waiting_bytes > TOOL_RESULT_MAX_BYTES {
                 break;
             }
         }
@@ -379,10 +391,37 @@ mod tests {
     }
 
     #[test]
-    fn grep_skips_a_binary_file() {
+    fn grep_keeps_only_the_first_mib_of_a_line() {
+        let scratch = Scratch::new();
+        let path = scratch.path("a.txt");
+        write_file(&path, format!("{}\nnext\n", "a".repeat(4 * 1024 * 1024)));
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let (mut line, cancel) = (Vec::new(), CancelSignal::default());
+        assert_eq!(super::next_line(&mut reader, &mut line, &cancel), Ok(true));
+        assert_eq!(line.len(), crate::limits::GREP_LINE_MAX_BYTES);
+        assert_eq!(super::next_line(&mut reader, &mut line, &cancel), Ok(true));
+        assert_eq!(line, b"next");
+    }
+
+    #[test]
+    fn grep_skips_a_file_with_a_nul_in_its_first_block() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
+            // The match limit is reached before the NUL's line, so only the first-block check
+            // sees it.
             write_file(&scratch.path("a.bin"), b"needle\n\0\n");
+            let args = json!({"pattern": "needle", "limit": 1});
+            let out = call("grep", args, &scratch.context()).await;
+            assert_eq!(text(&out), "No matches found");
+        });
+    }
+
+    #[test]
+    fn grep_skips_a_file_with_a_nul_past_its_first_block() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let filler = format!("{}\n", "x".repeat(99)).repeat(1000);
+            write_file(&scratch.path("a.bin"), format!("needle\n{filler}\0\n"));
             write_file(&scratch.path("b.txt"), "needle\n");
             let out = call("grep", json!({"pattern": "needle"}), &scratch.context()).await;
             assert_eq!(text(&out), "b.txt:1: needle");
@@ -403,6 +442,24 @@ mod tests {
         let last = found.lines.last().unwrap().len() + 1;
         assert!(found.bytes > limit && found.bytes - last <= limit);
         assert!(found.lines.len() < 500);
+    }
+
+    #[test]
+    fn grep_counts_blocks_waiting_for_context_toward_50_kb() {
+        let scratch = Scratch::new();
+        let path = scratch.path("a.txt");
+        write_file(&path, format!("{}\n", "x".repeat(99)).repeat(10_000));
+        let mut found = super::Found::default();
+        let search = super::Search {
+            context: crate::limits::GREP_MAX_CONTEXT_LINES,
+            ..search("x")
+        };
+        search
+            .file(&path, "a.txt", &mut found, &CancelSignal::default())
+            .unwrap();
+        // Every line matches, so about 50 blocks of up to 101 lines wait at once. The search
+        // stops while they still fit in 50 KB, plus one line's worth of growth.
+        assert!(found.bytes < 2 * crate::limits::TOOL_RESULT_MAX_BYTES);
     }
 
     #[test]

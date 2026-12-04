@@ -262,10 +262,23 @@ mod tests {
     #[test]
     fn provider_keys_do_not_reach_a_child() {
         run_test(Duration::from_secs(10), async {
-            let mut command = Command::new("sh");
+            // The names are spelled out, not taken from `SECRET_ENV`, so a name dropped from it
+            // fails the test.
+            let names = [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_FOUNDRY_API_KEY",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_ACCESS_TOKEN",
+            ];
+            let mut command = Command::new("env");
+            for name in names {
+                command.env(name, "leaked");
+            }
             command
-                .args(["-c", "echo ${OPENAI_API_KEY-unset} ${CIEL_THREAD_ID-unset}"])
-                .env("OPENAI_API_KEY", "leaked")
                 .env("CIEL_THREAD_ID", "thread")
                 .stdout(Stdio::piped());
             let mut child = super::spawn(command).unwrap();
@@ -278,7 +291,8 @@ mod tests {
                 .await
                 .unwrap();
             child.wait().await.unwrap();
-            assert_eq!(out.trim(), "unset thread");
+            assert!(!out.contains("leaked"), "{out}");
+            assert!(out.lines().any(|line| line == "CIEL_THREAD_ID=thread"));
         });
     }
 

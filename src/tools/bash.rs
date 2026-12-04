@@ -8,9 +8,10 @@
 //! removed.
 //!
 //! A timeout (counted from the start) or a cancel kills the command's process group. When the
-//! shell exits by itself, processes it left running in the background keep running, and the
+//! shell exits by itself, processes it left running in the background are not killed, and the
 //! result keeps reading their output until it stays quiet for `PIPE_GRACE`, the pipes close, or
-//! the timeout or a cancel comes.
+//! the timeout or a cancel comes. A timeout or cancel then keeps the shell's exit code and adds
+//! a line saying the output was cut short.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use crate::limits::{
     BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT, COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES,
     TOOL_RESULT_MAX_LINES,
 };
-use crate::proc;
+use crate::{proc, session};
 
 /// How long the output may stay quiet after the shell exited before the result stops reading,
 /// when a process it started in the background still holds the pipes. Each chunk restarts it,
@@ -45,11 +46,11 @@ pub struct Args {
     timeout: Option<f64>,
 }
 
-/// How the command ended.
-enum End {
-    Exited(ExitStatus),
-    TimedOut(f64),
-    Cancelled,
+/// What stopped the reading of a command's output before its pipes closed.
+enum Stop {
+    /// The timeout, in seconds.
+    Timeout(f64),
+    Cancel,
 }
 
 pub async fn run(
@@ -98,9 +99,9 @@ pub async fn run(
     tokio::pin!(deadline, grace);
     let mut exited = None;
 
-    let end = loop {
-        if let (Some(status), None, None) = (exited, &stdout, &stderr) {
-            break End::Exited(status);
+    let stop = loop {
+        if let (Some(_), None, None) = (exited, &stdout, &stderr) {
+            break None;
         }
         tokio::select! {
             n = read(&mut stdout, &mut out_buffer), if stdout.is_some() => match n {
@@ -122,23 +123,21 @@ pub async fn run(
                 exited = Some(status);
                 grace.as_mut().reset(Instant::now() + PIPE_GRACE);
             }
-            () = &mut grace, if exited.is_some() => break End::Exited(exited.unwrap_or_default()),
-            () = &mut deadline => break match exited {
-                Some(status) => End::Exited(status),
-                None => End::TimedOut(timeout.as_secs_f64()),
-            },
-            () = cancel.cancelled() => break End::Cancelled,
+            () = &mut grace, if exited.is_some() => break None,
+            () = &mut deadline => break Some(Stop::Timeout(timeout.as_secs_f64())),
+            () = cancel.cancelled() => break Some(Stop::Cancel),
         }
     };
     // Processes the command left running in the background (`&`) differ by platform once the
-    // shell exited by itself. On Linux they keep running: the shell was reaped, so its group id
-    // may already name another group and is never killed. On Windows dropping `child` closes its
-    // job, which ends them. PLAN phases 6 and 7 decide which way both platforms go.
-    if !matches!(end, End::Exited(_)) {
+    // shell exited by itself. On Linux they are not killed: the shell was reaped, so its group
+    // id may already name another group. They keep running until they next write, when the
+    // closed pipe ends them with SIGPIPE. On Windows dropping `child` closes its job, which ends
+    // them. PLAN phases 6 and 7 decide which way both platforms go.
+    if exited.is_none() {
         child.kill_group();
         let _ = child.wait().await;
     }
-    Ok(sink.finish(end, &output_path).await)
+    Ok(sink.finish(exited, stop, &output_path).await)
 }
 
 /// Reads from a pipe that is still open; 0 at its end or on an error.
@@ -191,18 +190,16 @@ struct Sink {
 }
 
 impl Sink {
+    /// Makes `dir` (mode 0700) and opens the output file at `path` (mode 0600).
     async fn open(dir: &Path, path: &Path) -> Result<Sink, String> {
         let fail = |e: std::io::Error| format!("Could not create {}: {e}", path.display());
-        let mut folder = tokio::fs::DirBuilder::new();
-        folder.recursive(true);
-        let mut options = tokio::fs::OpenOptions::new();
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || session::private_dir(&dir))
+            .await
+            .map_err(|e| fail(e.into()))?
+            .map_err(fail)?;
+        let mut options = tokio::fs::OpenOptions::from(session::private_file());
         options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            folder.mode(0o700);
-            options.mode(0o600);
-        }
-        folder.create(dir).await.map_err(fail)?;
         Ok(Sink {
             file: options.open(path).await.map_err(fail)?,
             saved: 0,
@@ -240,20 +237,25 @@ impl Sink {
         }
     }
 
-    /// Builds the result and removes the output file when nothing was cut.
-    async fn finish(mut self, end: End, path: &Path) -> ToolOutput {
+    /// Builds the result and removes the output file when nothing was cut. `exited` is the
+    /// shell's status, `None` when it was killed; `stop` is what cut the reading short.
+    async fn finish(
+        mut self,
+        exited: Option<ExitStatus>,
+        stop: Option<Stop>,
+        path: &Path,
+    ) -> ToolOutput {
         let _ = self.file.flush().await;
         let tail = Vec::from(std::mem::take(&mut self.tail));
         // When older output fell out of memory, start at the first whole line kept. When the
-        // last line alone fills memory, only its final newline (if any) is in the tail, and its
-        // end is kept from the first whole character.
+        // last line alone fills memory, only its final newline (if any) is in the tail, and the
+        // whole tail is kept: the result shows only its last `TOOL_RESULT_MAX_BYTES`.
         let lost_front = self.total > tail.len() as u64;
         let start = if lost_front {
             let body = &tail[..tail.len() - usize::from(self.ends_with_newline)];
-            match body.iter().position(|&b| b == b'\n') {
-                Some(newline) => newline + 1,
-                None => tail.iter().take_while(|&&b| b & 0xC0 == 0x80).count(),
-            }
+            body.iter()
+                .position(|&b| b == b'\n')
+                .map_or(0, |newline| newline + 1)
         } else {
             0
         };
@@ -302,8 +304,8 @@ impl Sink {
             let _ = tokio::fs::remove_file(path).await;
         }
 
-        let (exit_code, status) = match end {
-            End::Exited(status) => match (status.code(), signal(status)) {
+        let (exit_code, status) = match exited {
+            Some(status) => match (status.code(), signal(status)) {
                 (Some(0), _) => (Some(0), None),
                 (Some(code), _) => (Some(code), Some(format!("Command exited with code {code}"))),
                 (None, Some(signal)) => {
@@ -311,18 +313,31 @@ impl Sink {
                 }
                 (None, None) => (None, Some("Command terminated without an exit code".into())),
             },
-            End::TimedOut(seconds) => (
-                None,
-                Some(format!("Command timed out after {seconds} seconds")),
-            ),
-            End::Cancelled => (None, Some("Command aborted".into())),
+            None => (None, None),
         };
-        let is_error = status.is_some();
-        match status {
-            Some(status) if text.is_empty() => text = status,
-            Some(status) => text = format!("{text}\n\n{status}"),
-            None if text.is_empty() => text = "(no output)".into(),
-            None => {}
+        let mut is_error = status.is_some();
+        let stopped = match stop {
+            Some(Stop::Timeout(seconds)) if exited.is_none() => {
+                is_error = true;
+                Some(format!("Command timed out after {seconds} seconds"))
+            }
+            Some(Stop::Timeout(seconds)) => Some(format!(
+                "[The command exited, but a process it started in the background kept writing. Output stopped at the {seconds} second timeout.]"
+            )),
+            Some(Stop::Cancel) => {
+                is_error = true;
+                Some("Command aborted".into())
+            }
+            None => None,
+        };
+        for line in [status, stopped].into_iter().flatten() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&line);
+        }
+        if text.is_empty() {
+            text = "(no output)".into();
         }
         let mut raw_output = serde_json::json!({ "exitCode": exit_code });
         if let Some(path) = output_path {
@@ -349,6 +364,7 @@ fn signal(_: ExitStatus) -> Option<i32> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     use serde_json::json;
@@ -455,6 +471,46 @@ mod tests {
             assert!(!out.is_error, "{}", text(&out));
             assert!(text(&out).starts_with("tick1\n"));
             assert!(!text(&out).contains("tick60"));
+            assert!(text(&out).ends_with(
+                "\n\n[The command exited, but a process it started in the background kept writing. Output stopped at the 1 second timeout.]"
+            ));
+            assert_eq!(out.raw_output, Some(json!({ "exitCode": 0 })));
+        });
+    }
+
+    #[test]
+    fn a_cancel_after_the_shell_exited_keeps_its_exit_code() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let cancel = CancelSignal::default();
+            let bash = find("bash").unwrap();
+            let command = "(while true; do echo tick; sleep 0.05; done) & exit 3";
+            let arguments = json!({ "command": command }).to_string();
+            let call = run(bash, "call_1", &arguments, &ctx, &cancel);
+            let interrupt = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                cancel.cancel();
+            };
+            let (out, ()) = tokio::join!(call, interrupt);
+            assert!(out.is_error);
+            assert!(
+                text(&out).ends_with("tick\n\nCommand exited with code 3\n\nCommand aborted"),
+                "{}",
+                text(&out)
+            );
+            assert_eq!(out.raw_output, Some(json!({ "exitCode": 3 })));
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_command_reads_no_stdin() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let args = json!({ "command": "readlink /proc/self/fd/0" });
+            let out = call("bash", args, &scratch.context()).await;
+            assert_eq!(text(&out), "/dev/null");
         });
     }
 
@@ -510,6 +566,9 @@ mod tests {
                 path.display()
             )));
             assert_eq!(std::fs::metadata(&path).unwrap().len(), 100_000);
+            let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&ctx.output_dir), 0o700);
             assert_eq!(
                 out.raw_output,
                 Some(json!({ "exitCode": 3, "outputPath": path.display().to_string() }))

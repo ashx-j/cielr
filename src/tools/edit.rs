@@ -234,6 +234,30 @@ mod tests {
     }
 
     #[test]
+    fn edit_refuses_overlapping_edits() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let path = scratch.path("a.txt");
+            write_file(&path, "abcdef");
+            let edits =
+                json!([{"oldText": "cdef", "newText": "x"}, {"oldText": "abcd", "newText": "y"}]);
+            let out = call(
+                "edit",
+                json!({"path": "a.txt", "edits": edits}),
+                &scratch.context(),
+            )
+            .await;
+            assert!(out.is_error);
+            assert!(
+                text(&out).starts_with("edits[1] and edits[0] overlap in a.txt."),
+                "{}",
+                text(&out)
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "abcdef");
+        });
+    }
+
+    #[test]
     fn edit_needs_exactly_one_match() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
