@@ -10,8 +10,8 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
-/// One server-sent event from a model provider, while it arrives. Past it the model request
-/// fails with class `internal`.
+/// One server-sent event from a model provider or an MCP server, while it arrives. Past it
+/// the model request fails with class `internal`, and the MCP request fails.
 pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
 
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
@@ -167,11 +167,30 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
-/// Bytes of a provider's error answer that are read. The rest is ignored.
+/// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
 pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
 
-/// Characters of a provider's own words kept in an error message. Longer words are cut.
+/// Characters of a provider's or MCP server's own words kept in an error message. Longer words
+/// are cut.
 pub const PROVIDER_WORDS_MAX_CHARS: usize = 200;
+
+/// One request to an MCP server other than `tools/call` (`initialize`, its notification, one
+/// page of `tools/list`), from send to its answer. Past it the request fails.
+pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One `tools/call` to an MCP server, from send to its answer. Ciel's tools can wait on other
+/// threads, and its `request_secret` waits up to 60 minutes for the user, so it is longer.
+/// Past it the call's outcome is unknown.
+pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
+
+/// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
+/// cannot hold a turn.
+pub const MCP_LIST_MAX_PAGES: usize = 100;
+
+/// One JSON answer from an MCP server. Past it the request fails, and a `tools/call` reports
+/// its outcome as unknown. An event-stream answer is held to `SSE_EVENT_MAX_BYTES` per event
+/// instead, and the events before the answer do not count.
+pub const MCP_ANSWER_MAX_BYTES: usize = 16 * MIB;
 
 /// The start of a skill's `SKILL.md` or a user command's file that is read to list it. Its
 /// frontmatter must end within it, or the file is listed as having none.

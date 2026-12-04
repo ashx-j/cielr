@@ -16,7 +16,7 @@ mod anthropic;
 pub mod catalog;
 pub mod responses;
 mod responses_ws;
-mod sse;
+pub mod sse;
 #[cfg(test)]
 pub mod testkit;
 
