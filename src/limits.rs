@@ -56,3 +56,30 @@ pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
+/// connection, which is retried.
+pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
+
+/// Time from the start of a model request until its first event. Past it the attempt fails as
+/// a broken connection.
+pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
+
+/// Time a model stream may go without an event. Past it the attempt fails as a broken
+/// connection.
+pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
+
+/// Retries of one model request, all before its first output event. Past them it fails.
+pub const MODEL_RETRIES: u32 = 3;
+
+/// The first wait before a model request is retried. Each later one is twice the one before.
+pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// Bytes of a provider's error answer that are read. The rest is ignored.
+pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+
+/// Characters of a provider's own words kept in an error message. Longer words are cut.
+pub const PROVIDER_WORDS_MAX_CHARS: usize = 200;

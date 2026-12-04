@@ -39,6 +39,10 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use super::sse::SseDecoder;
 use super::{Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
+use crate::limits::{
+    ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
+    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+};
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -64,18 +68,18 @@ const UNAVAILABLE_CODES: [&str; 2] = [
     "subscription_sharing_user_unavailable",
 ];
 
+/// The code or type of a failure inside the stream that is retried like a 5xx.
+const SERVER_ERROR_CODE: &str = "server_error";
+
+/// The code or type of a failure inside the stream that is retried like a plain 429.
+const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
+
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
 
 /// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
 /// on its own.
 const IMAGE_PIECE: usize = 48 * 1024;
-
-/// The most of an error answer's body that is read.
-const ERROR_BODY_MAX: usize = 64 * 1024;
-
-/// Longest wait a `retry-after` header can ask for.
-const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -819,7 +823,8 @@ fn sentence(
 }
 
 /// Classifies a failure the provider reported: an HTTP error answer (`status` set) or a
-/// `response.failed` or `error` event. `body` is the answer's JSON, or the failed response.
+/// `response.failed` or `error` event. `body` is the answer's JSON, or the failed response, or
+/// `Null` when the answer was not JSON.
 fn classify(
     status: Option<u16>,
     body: &Value,
@@ -832,7 +837,6 @@ fn classify(
     let (code, kind) = (field("code"), field("type"));
     let said = field("message")
         .or_else(|| body.get("detail").and_then(Value::as_str))
-        .or_else(|| body.as_str())
         .filter(|said| !said.trim().is_empty());
     let named = |list: &[&str]| {
         code.is_some_and(|c| list.contains(&c)) || kind.is_some_and(|k| list.contains(&k))
@@ -863,10 +867,10 @@ fn classify(
     } else if named(&UNAVAILABLE_CODES) {
         let lead = "The provider is unavailable".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
-    } else if status == Some(429) {
+    } else if status == Some(429) || named(&[RATE_LIMIT_CODE]) {
         let lead = "The provider's rate limit was hit".to_owned();
         (ErrorClass::RateLimit, Next::Retry(retry_after), lead)
-    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) {
+    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&[SERVER_ERROR_CODE]) {
         let lead = "The provider failed".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else {
@@ -876,7 +880,7 @@ fn classify(
     let details = status
         .map(|status| format!("HTTP {status}"))
         .into_iter()
-        .chain(said.map(|said| format!("{said:?}")));
+        .chain(said.map(|said| format!("{:?}", cut(said, PROVIDER_WORDS_MAX_CHARS))));
     Failure {
         error: ModelError {
             class,
@@ -884,8 +888,18 @@ fn classify(
             retryable: matches!(next, Next::Retry(_)),
             reset_at: resets_at.and_then(reset_time),
             code: code.map(str::to_owned),
+            param: field("param").map(str::to_owned),
+            before_stream: false,
         },
         next,
+    }
+}
+
+/// `text` cut to its first `max` characters, with `…` at the cut.
+fn cut(text: &str, max: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]).into(),
+        None => text.into(),
     }
 }
 
@@ -934,7 +948,9 @@ fn iso_8601(unix: i64) -> String {
     )
 }
 
-/// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most 60 s.
+/// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most
+/// `RETRY_AFTER_MAX`. The cap applies to the number before it becomes a `Duration`, which a
+/// huge number would overflow.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let number = |name: &str| {
         headers
@@ -946,10 +962,12 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
             .ok()
             .filter(|n| n.is_finite() && *n >= 0.0)
     };
-    let wait = number("retry-after-ms")
-        .map(|ms| Duration::from_secs_f64(ms / 1000.0))
-        .or_else(|| number("retry-after").map(Duration::from_secs_f64))?;
-    Some(wait.min(RETRY_AFTER_MAX))
+    let secs = number("retry-after-ms")
+        .map(|ms| ms / 1000.0)
+        .or_else(|| number("retry-after"))?;
+    Some(Duration::from_secs_f64(
+        secs.min(RETRY_AFTER_MAX.as_secs_f64()),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -985,14 +1003,14 @@ pub struct Timing {
 }
 
 impl Default for Timing {
-    /// The values of `reference/native-routes.md`.
+    /// The values of `reference/native-routes.md`, kept in `limits.rs`.
     fn default() -> Self {
         Self {
-            connect: Duration::from_secs(10),
-            first_event: Duration::from_secs(120),
-            between_events: Duration::from_secs(300),
-            backoff: Duration::from_secs(1),
-            max_retries: 3,
+            connect: MODEL_CONNECT,
+            first_event: MODEL_FIRST_EVENT,
+            between_events: MODEL_BETWEEN_EVENTS,
+            backoff: MODEL_BACKOFF,
+            max_retries: MODEL_RETRIES,
         }
     }
 }
@@ -1049,8 +1067,9 @@ impl<C: Credentials> Client<C> {
     /// it arrives. Returns the finished items and the usage, or the contract's error class.
     ///
     /// Before the first output event, a refused, reset or silent connection, a 429 without a
-    /// usage limit and a 5xx are retried, up to `Timing::max_retries` times. A 401 refreshes
-    /// the token once and retries. Dropping the future stops the request, also during a wait.
+    /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
+    /// retried, up to `Timing::max_retries` times. A 401 refreshes the token once and retries.
+    /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,
         request: &Request<'_>,
@@ -1095,6 +1114,60 @@ impl<C: Credentials> Client<C> {
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
+        let (mut response, mut stream) =
+            self.open(request, token, first_event)
+                .await
+                .map_err(|mut failure| {
+                    failure.error.before_stream = true;
+                    failure
+                })?;
+
+        let mut decoder = SseDecoder::default();
+        loop {
+            let deadline = stream
+                .last_event
+                .map_or(first_event, |at| at + self.timing.between_events);
+            let chunk = match timeout_at(deadline, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => {
+                    let lead = "The stream ended before the response finished";
+                    return Err(stream.broken(lead, None));
+                }
+                Ok(Err(error)) => {
+                    return Err(stream.broken("The stream broke off", Some(error.to_string())));
+                }
+                Err(_) if stream.last_event.is_some() => {
+                    return Err(stream.broken("The provider went silent mid-stream", None));
+                }
+                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
+            };
+            if decoder.push(&chunk).is_err() {
+                let lead = "The provider sent an event past the size limit";
+                return Err(stream.fatal(lead, None));
+            }
+            let mut got_event = false;
+            while let Some(data) = decoder.next_event() {
+                got_event = true;
+                let login = self.credentials.login_command();
+                if let Some(finished) = stream.handle(&data, on_event, login)? {
+                    drain(response, self.timing.between_events);
+                    return Ok(finished);
+                }
+            }
+            if got_event {
+                stream.last_event = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Sends the request and waits for a successful answer's head, which starts the stream.
+    /// Every failure here comes before the stream started.
+    async fn open(
+        &self,
+        request: &Request<'_>,
+        token: &str,
+        first_event: Instant,
+    ) -> Result<(reqwest::Response, Stream), Failure> {
         // The body's writer and this attempt's connect and answer deadlines live only until the
         // answer arrives, so no timer of theirs fires while the stream runs.
         let answer = {
@@ -1172,7 +1245,7 @@ impl<C: Credentials> Client<C> {
             let asked = retry_after(response.headers());
             let mut body = Vec::new();
             let read = async {
-                while body.len() < ERROR_BODY_MAX {
+                while body.len() < ERROR_BODY_MAX_BYTES {
                     match response.chunk().await {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                         _ => break,
@@ -1181,8 +1254,8 @@ impl<C: Credentials> Client<C> {
             };
             // A body that stops coming is classified with what arrived.
             let _ = timeout_at(first_event, read).await;
-            let json = serde_json::from_slice(&body)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+            // A body that is not JSON, such as a proxy's HTML page, gives no words.
+            let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let login = self.credentials.login_command();
             return Err(classify(
                 Some(status.as_u16()),
@@ -1192,43 +1265,7 @@ impl<C: Credentials> Client<C> {
                 login,
             ));
         }
-
-        let mut decoder = SseDecoder::default();
-        loop {
-            let deadline = stream
-                .last_event
-                .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => {
-                    let lead = "The stream ended before the response finished";
-                    return Err(stream.broken(lead, None));
-                }
-                Ok(Err(error)) => {
-                    return Err(stream.broken("The stream broke off", Some(error.to_string())));
-                }
-                Err(_) if stream.last_event.is_some() => {
-                    return Err(stream.broken("The provider went silent mid-stream", None));
-                }
-                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
-            };
-            if decoder.push(&chunk).is_err() {
-                let lead = "The provider sent an event past the size limit";
-                return Err(stream.fatal(lead, None));
-            }
-            let mut got_event = false;
-            while let Some(data) = decoder.next_event() {
-                got_event = true;
-                let login = self.credentials.login_command();
-                if let Some(finished) = stream.handle(&data, on_event, login)? {
-                    drain(response, self.timing.between_events);
-                    return Ok(finished);
-                }
-            }
-            if got_event {
-                stream.last_event = Some(Instant::now());
-            }
-        }
+        Ok((response, stream))
     }
 }
 
@@ -1472,6 +1509,7 @@ mod tests {
             assert_eq!(error.class, ErrorClass::UsageLimit);
             assert_eq!(error.reset_at, None);
             assert!(error.message.contains(USAGE_URL) && error.message.contains("req_9"));
+            assert!(error.before_stream, "the provider refused before streaming");
             assert_eq!(server.seen().len(), 1);
         });
     }
@@ -1486,6 +1524,7 @@ mod tests {
             let error = result.expect_err("a usage limit fails");
             assert_eq!(error.class, ErrorClass::UsageLimit);
             assert_eq!(error.reset_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+            assert!(!error.before_stream, "the refusal came inside the stream");
             assert_eq!(server.seen().len(), 1);
         });
     }
@@ -1699,7 +1738,8 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             result.expect("the second retry finished");
             let elapsed = started.elapsed();
-            assert!(within(elapsed, 1300, 2000), "{elapsed:?}");
+            // Honoring only 1 of the 2 headers would take 3 s or more.
+            assert!(within(elapsed, 1300, 2800), "{elapsed:?}");
         });
     }
 
@@ -1791,6 +1831,210 @@ mod tests {
             assert_eq!(ours.matches('.').count(), 1, "{}", error.message);
             assert!(ours.ends_with('.'), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn retry_after_is_capped_before_it_becomes_a_duration() {
+        for (name, value, wait) in [
+            ("retry-after-ms", "1500", Duration::from_millis(1500)),
+            ("retry-after", "2", Duration::from_secs(2)),
+            ("retry-after", "120", RETRY_AFTER_MAX),
+            // `Duration::from_secs_f64` panics on these.
+            ("retry-after", "99999999999999999999", RETRY_AFTER_MAX),
+            ("retry-after-ms", "1e300", RETRY_AFTER_MAX),
+        ] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(name, value.parse().expect("a valid header value"));
+            assert_eq!(retry_after(&headers), Some(wait), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn provider_words_in_a_message_are_json_and_short() {
+        run(LIMIT, async {
+            let page = format!("<html><body>{}</body></html>", "Bad gateway. ".repeat(1500));
+            let server = FakeServer::start(vec![Reply::status(502, &[], &page)]).await;
+            let timing = Timing {
+                max_retries: 0,
+                ..fast()
+            };
+            let (result, _) = send_text(&client(server.url(), timing), &[user("hi")]).await;
+            let error = result.expect_err("a 502 fails");
+            assert_eq!(error.message, "The provider failed (HTTP 502).");
+        });
+        let long = "x".repeat(1000);
+        let body = serde_json::json!({"error": {"code": "bad", "message": long}});
+        let message = classify(Some(400), &body, None, None, "login")
+            .error
+            .message;
+        let words = format!("{:?}", format!("{}…", &long[..PROVIDER_WORDS_MAX_CHARS]));
+        assert!(message.contains(&words), "{message}");
+        assert!(
+            message.chars().count() < PROVIDER_WORDS_MAX_CHARS + 60,
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn classify_picks_the_class_and_whether_to_retry() {
+        let error = |fields: Value| serde_json::json!({ "error": fields });
+        let cases = [
+            (
+                "a reset time without a usage-limit code",
+                None,
+                error(serde_json::json!({"code": "other", "resets_at": 1767225600})),
+                ErrorClass::UsageLimit,
+                false,
+            ),
+            (
+                "a context overflow",
+                Some(400),
+                error(serde_json::json!({"code": "context_length_exceeded"})),
+                ErrorClass::ContextOverflow,
+                false,
+            ),
+            (
+                "a 529",
+                Some(529),
+                Value::Null,
+                ErrorClass::Overloaded,
+                true,
+            ),
+            (
+                "a server error inside the stream",
+                None,
+                error(serde_json::json!({"code": "server_error"})),
+                ErrorClass::Overloaded,
+                true,
+            ),
+            (
+                "a rate limit inside the stream",
+                None,
+                error(serde_json::json!({"type": "rate_limit_exceeded"})),
+                ErrorClass::RateLimit,
+                true,
+            ),
+            (
+                "any other failure inside the stream",
+                None,
+                error(serde_json::json!({"code": "invalid_prompt"})),
+                ErrorClass::Internal,
+                false,
+            ),
+        ];
+        for (case, status, body, class, retried) in cases {
+            let failure = classify(status, &body, None, None, "login");
+            assert_eq!(failure.error.class, class, "{case}");
+            assert_eq!(matches!(failure.next, Next::Retry(_)), retried, "{case}");
+            assert_eq!(failure.error.retryable, retried, "{case}");
+        }
+    }
+
+    #[test]
+    fn classify_keeps_the_rejected_param() {
+        let body = serde_json::json!({"error": {
+            "code": "subscription_sharing_unsupported_capability",
+            "param": "include",
+            "message": "Not supported."
+        }});
+        let error = classify(Some(400), &body, None, None, "login").error;
+        assert_eq!(error.param.as_deref(), Some("include"));
+    }
+
+    #[test]
+    fn terminal_events_set_the_status() {
+        let incomplete = || Status::Incomplete {
+            reason: Some("max_output_tokens".into()),
+        };
+        let reason = r#""incomplete_details":{"reason":"max_output_tokens"}"#;
+        let cases = [
+            (
+                r#"{"type":"response.completed","response":{"status":"completed"}}"#.to_owned(),
+                Some(Status::Completed),
+            ),
+            (
+                r#"{"type":"response.done","response":{"status":"completed"}}"#.to_owned(),
+                Some(Status::Completed),
+            ),
+            // The event says incomplete, the response has no status.
+            (
+                format!(r#"{{"type":"response.incomplete","response":{{{reason}}}}}"#),
+                Some(incomplete()),
+            ),
+            // The status says incomplete, the event does not.
+            (
+                format!(
+                    r#"{{"type":"response.done","response":{{"status":"incomplete",{reason}}}}}"#
+                ),
+                Some(incomplete()),
+            ),
+            (
+                r#"{"type":"response.completed","response":{"status":"failed","error":{"code":"x"}}}"#
+                    .to_owned(),
+                None,
+            ),
+        ];
+        for (event, status) in cases {
+            let result = Stream::default().handle(&event, &mut |_| {}, "login");
+            match (result, status) {
+                (Ok(Some(finished)), Some(status)) => {
+                    assert_eq!(finished.status, status, "{event}")
+                }
+                (Err(_), None) => {}
+                (Ok(finished), _) => panic!("{event} gave {finished:?}"),
+                (Err(failure), _) => panic!("{event} failed: {}", failure.error),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_terminal_event_fails_and_is_retried() {
+        run(LIMIT, async {
+            let server =
+                FakeServer::start(vec![Reply::sse(&[CREATED]), Reply::sse(&[CREATED])]).await;
+            let timing = Timing {
+                max_retries: 1,
+                ..fast()
+            };
+            let (result, _) = send_text(&client(server.url(), timing), &[user("hi")]).await;
+            let error = result.expect_err("an unfinished stream fails");
+            assert!(error.message.contains("ended before"), "{}", error.message);
+            assert_eq!(server.seen().len(), 2, "1 request and 1 retry");
+        });
+    }
+
+    #[test]
+    fn a_tls_handshake_that_never_ends_fails_at_the_connect_deadline() {
+        run(LIMIT, async {
+            // The kernel accepts the TCP connection into the backlog, and nothing answers the
+            // TLS hello.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let addr = listener
+                .local_addr()
+                .expect("a bound listener has an address");
+            let timing = Timing {
+                connect: Duration::from_millis(300),
+                first_event: Duration::from_secs(3),
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(format!("https://{addr}/v1/responses"), timing);
+            let started = Instant::now();
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            let error = result.expect_err("the connection never finished");
+            assert!(
+                error.message.contains("did not connect"),
+                "{}",
+                error.message
+            );
+            assert!(error.retryable && error.before_stream);
+            assert!(
+                within(started.elapsed(), 300, 1500),
+                "{:?}",
+                started.elapsed()
+            );
+            drop(listener);
+        });
     }
 
     #[test]
