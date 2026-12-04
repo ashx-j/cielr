@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 base64 = "=0.23.1"
+bytes = "=1.12.2"
 globset = "=0.4.22"
+http-body = "=1.1.0"
 ignore = "=0.4.35"
 regex = "=1.13.2"
 ring = { version = "=0.17.14", default-features = false }
@@ -17,6 +19,9 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "process", "sync", "time", "io-util", "fs"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
