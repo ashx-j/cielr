@@ -9,6 +9,8 @@
 //! A skill is a folder with a `SKILL.md`, a user command a `<name>.md` file whose text is a
 //! prompt template. When 2 share a name, the one from the earlier folder wins, and within a
 //! folder the entries are read in file name order, so the same files give the same lists.
+//! A name holds only ASCII letters, digits, `.`, `_`, `:` and `-`, and `compact` is the
+//! built-in's, so a skill or command with another name is left out.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,10 +23,12 @@ use super::instructions::{Homes, read_start, real};
 use crate::acp::{AvailableCommand, CommandInput};
 use crate::identity::NAME;
 use crate::limits::{
-    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FRONTMATTER_MAX_BYTES, LOADED_FILE_MAX_BYTES, SKILLS_MAX,
+    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FOLDER_ENTRIES_MAX, FRONTMATTER_MAX_BYTES,
+    LOADED_FILE_MAX_BYTES, SKILLS_MAX,
 };
 
-/// The built-in command that compacts the thread. It wins over a user command of that name.
+/// The built-in command that compacts the thread. Skills and user commands of that name are
+/// left out.
 const COMPACT: &str = "compact";
 const COMPACT_DESCRIPTION: &str =
     "Compact the conversation, with optional instructions for the summary";
@@ -63,6 +67,7 @@ pub struct Skills {
 /// The skills and user commands a thread in one folder has.
 #[derive(Clone, Debug)]
 pub struct Catalog {
+    /// None is named `compact`.
     pub skills: Skills,
     /// The user's commands, sorted by name. None is named `compact`.
     pub commands: Vec<Command>,
@@ -96,9 +101,13 @@ impl Catalog {
     ///
     /// A command's template replaces the text, with every `$ARGUMENTS` replaced by the text
     /// after the name. A template without `$ARGUMENTS` gets that text appended after
-    /// `ARGUMENTS: `, as Claude Code does. A skill becomes its `SKILL.md` without the
-    /// frontmatter, in a `<skill name=".." path="..">` tag, followed by the text after the name.
-    /// The tag has attributes, so the repeat check of Ciel's blocks never takes it for one.
+    /// `ARGUMENTS: `, as Claude Code does. An empty template, or one that fills to empty text,
+    /// leaves the text `Plain`, so the model never gets an empty message. A skill becomes its `SKILL.md`
+    /// without the frontmatter, in a `<skill name=".." path="..">` tag, followed by the text
+    /// after the name.
+    ///
+    /// Call it after the repeat check, which reads the prompt as Ciel sent it. So the text it
+    /// returns is never dropped or held as one of Ciel's blocks.
     pub fn expand<'t>(&self, text: &'t str) -> Expanded<'t> {
         let text = text.trim();
         let Some(rest) = text.strip_prefix(['/', '$']) else {
@@ -111,7 +120,10 @@ impl Catalog {
             return Expanded::Compact(args);
         }
         let expanded = if let Some(command) = self.commands.iter().find(|c| c.name == name) {
-            loaded_body(&command.path).map(|body| fill(&body, args))
+            loaded_body(&command.path)
+                .filter(|template| !template.is_empty())
+                .map(|template| fill(&template, args))
+                .filter(|text| !text.trim().is_empty())
         } else if let Some(skill) = self.skills.list.iter().find(|s| s.name == name) {
             loaded_body(&skill.path).map(|body| {
                 let path = skill.path.display();
@@ -227,8 +239,10 @@ fn commands(cwd: &Path, homes: &Homes) -> Vec<Command> {
 
 /// The items of the entries in `roots`, at most `max` of them, each root's entries in file
 /// name order. An item whose name an earlier one has is skipped. The flag says whether an
-/// item was left out for `max`. A missing root is skipped.
-fn collect<T>(
+/// item was left out for `max`. A missing root is skipped. Only the first `FOLDER_ENTRIES_MAX`
+/// entries the system lists in a root are read, and a path that is not UTF-8 is skipped,
+/// since the prompt could not name it.
+pub(super) fn collect<T>(
     roots: &[PathBuf],
     max: usize,
     read: impl Fn(&Path) -> Option<T>,
@@ -239,7 +253,12 @@ fn collect<T>(
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let mut paths: Vec<PathBuf> = entries
+            .take(FOLDER_ENTRIES_MAX)
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.to_str().is_some())
+            .collect();
         paths.sort();
         for path in paths {
             let Some(item) = read(&path) else {
@@ -262,14 +281,14 @@ fn collect<T>(
 fn read_skill(folder: &Path) -> Option<Skill> {
     let path = folder.join("SKILL.md");
     let (start, _) = read_start(&path, FRONTMATTER_MAX_BYTES).ok()?;
-    let (fields, body) = frontmatter::split(&start);
-    let name = match fields.name {
+    let (mut fields, body) = frontmatter::split(&start);
+    let name = match fields.name.take() {
         Some(name) => name,
         None => folder.file_name()?.to_str()?.to_owned(),
     };
     valid_name(&name).then(|| Skill {
         name,
-        description: description(fields.description, body),
+        description: description(&fields, body),
         path,
     })
 }
@@ -280,45 +299,58 @@ fn read_command(file: &Path) -> Option<Command> {
         return None;
     }
     let name = file.file_stem()?.to_str()?.to_owned();
-    if !valid_name(&name) || name == COMPACT {
+    if !valid_name(&name) {
         return None;
     }
     let (start, _) = read_start(file, FRONTMATTER_MAX_BYTES).ok()?;
-    let (
-        Frontmatter {
-            description: found,
-            argument_hint,
-            ..
-        },
-        body,
-    ) = frontmatter::split(&start);
+    let (fields, body) = frontmatter::split(&start);
     Some(Command {
         name,
-        description: description(found, body),
-        argument_hint,
+        description: description(&fields, body),
+        argument_hint: fields.argument_hint,
         path: file.to_owned(),
     })
 }
 
-/// A name a prompt can type after `/` or `$`: not empty, with no whitespace and no slash.
+/// A name a prompt can run after `/` or `$`: ASCII letters, digits, `.`, `_`, `:` and `-`, and
+/// not `compact`, the built-in's. It is safe in the `<skill name="..">` tag as it is.
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+    !name.is_empty()
+        && name != COMPACT
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
 }
 
 /// The frontmatter's description, or else the body's first line that has text, without the
-/// `#`s of a heading or the `-` of a list item. Cut to `DESCRIPTION_MAX_CHARS`.
-fn description(found: Option<String>, body: &str) -> String {
-    let mut text = found.unwrap_or_else(|| {
+/// `#`s of a heading or the `-` of a list item. When the frontmatter is `unclosed`, its
+/// `key: value` lines are skipped. Control characters, which a binary file brings, are
+/// removed, and the text is cut to `DESCRIPTION_MAX_CHARS`.
+fn description(fields: &Frontmatter, body: &str) -> String {
+    let mut text = fields.description.clone().unwrap_or_else(|| {
         body.lines()
+            .filter(|line| !(fields.unclosed && is_field(line)))
             .map(|line| line.trim_start_matches(['#', '-']).trim())
             .find(|line| !line.is_empty())
             .unwrap_or_default()
             .to_owned()
     });
+    text.retain(|c| !c.is_control());
     if let Some((end, _)) = text.char_indices().nth(DESCRIPTION_MAX_CHARS) {
         text.truncate(end);
     }
     text
+}
+
+/// Whether `line` reads as a frontmatter field: `key:` at column 0, the key made of ASCII
+/// letters, digits, `_` and `-`.
+fn is_field(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(key, _)| {
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 /// A skill's or command's file without its frontmatter, trimmed, with a note at the end when
@@ -366,6 +398,8 @@ pub fn main(args: &[&str]) -> ExitCode {
     let (true, Some(route), Some(cwd)) = (json, route, cwd) else {
         return usage();
     };
+    // The route ids of `reference/contract.md`. They move next to the other route names once
+    // a route type exists.
     if !["claude", "chatgpt", "anthropic", "openai"].contains(route) {
         eprintln!("{NAME} skills: unknown route {route}");
         return ExitCode::from(2);

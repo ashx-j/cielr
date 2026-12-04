@@ -1,6 +1,7 @@
 //! Tests of the prompt builder. Every test works in a temp folder of its own and passes its own
 //! `Homes`, so none reads the real home folder.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,8 +14,9 @@ use super::instructions::without_verbatim_prefix;
 use super::repeats::{Latest, drop_repeats, hash, leading_blocks};
 use super::*;
 use crate::limits::{
-    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FRONTMATTER_MAX_BYTES, INSTRUCTION_FILE_MAX_BYTES,
-    INSTRUCTION_FILES_MAX_BYTES, LOADED_FILE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES, SKILLS_MAX,
+    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FOLDER_ENTRIES_MAX, FRONTMATTER_MAX_BYTES,
+    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, LOADED_FILE_MAX_BYTES,
+    REPEAT_BLOCK_MIN_BYTES, SKILLS_LIST_MAX_BYTES, SKILLS_MAX,
 };
 
 /// A temp folder of its own, removed when dropped.
@@ -523,11 +525,26 @@ fn frontmatter_reads_its_fields_and_skips_the_rest() {
 
 #[test]
 fn a_missing_or_broken_frontmatter_leaves_the_whole_file_as_body() {
-    for text in ["# Title\nname: x\n", "---\nname: x\n# never closed\n", ""] {
+    for (text, unclosed) in [
+        ("# Title\nname: x\n", false),
+        ("", false),
+        ("---\nname: x\n# never closed\n", true),
+    ] {
         let (fields, body) = frontmatter::split(text);
-        assert_eq!(fields, Frontmatter::default());
+        let expected = Frontmatter {
+            unclosed,
+            ..Frontmatter::default()
+        };
+        assert_eq!(fields, expected);
         assert_eq!(body, text);
     }
+}
+
+#[test]
+fn frontmatter_lines_may_end_in_crlf() {
+    let (fields, body) = frontmatter::split("---\r\nname: x\r\n---\r\nbody\r\n");
+    assert_eq!(fields.name.as_deref(), Some("x"));
+    assert_eq!(body, "body\r\n");
 }
 
 #[test]
@@ -556,7 +573,7 @@ fn a_skill_without_frontmatter_takes_its_folder_name_and_first_line() {
         .collect();
     assert_eq!(
         listed,
-        [("broken", "name: other"), ("plain", "Plain steps")]
+        [("broken", "never closed"), ("plain", "Plain steps")]
     );
 }
 
@@ -680,6 +697,7 @@ fn command_precedence_follows_the_folder_order() {
     tmp.write("work/.claude/commands/local.md", "claude project");
     // `/compact` stays the built-in, and a command wins over a skill of its name.
     tmp.write("work/.claude/commands/compact.md", "never");
+    skill(&tmp, "home/.claude/skills", "compact", "never");
     tmp.write("work/.claude/commands/review.md", "the command");
     skill(&tmp, "home/.claude/skills", "review", "the skill");
     let catalog = Catalog::read(&cwd, &tmp.homes());
@@ -701,8 +719,16 @@ fn command_precedence_follows_the_folder_order() {
         catalog.expand(" /compact keep the test names "),
         Expanded::Compact("keep the test names")
     );
+    assert_eq!(catalog.expand("$compact"), Expanded::Plain);
     let names: Vec<_> = catalog.commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["local", "review", "ship"]);
+    let skills: Vec<_> = catalog
+        .skills
+        .list
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(skills, ["review"]);
 }
 
 #[test]
@@ -775,7 +801,7 @@ fn skill_and_command_counts_stop_at_their_limits() {
     assert!(
         prompt
             .as_str()
-            .contains(&format!("[More than {SKILLS_MAX} skills exist."))
+            .contains("[More skills exist. Only these are listed.]")
     );
 }
 
@@ -809,4 +835,152 @@ fn long_files_are_cut_where_their_limits_say() {
     );
     let body = text.strip_suffix(&note).unwrap();
     assert_eq!(body.len(), LOADED_FILE_MAX_BYTES);
+}
+
+#[test]
+fn an_empty_filled_template_leaves_the_prompt_plain() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write(
+        "work/.claude/commands/empty.md",
+        "---\ndescription: nothing\n---\n\n",
+    );
+    tmp.write("work/.claude/commands/echo.md", "$ARGUMENTS\n");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    assert_eq!(catalog.expand("/empty"), Expanded::Plain);
+    assert_eq!(catalog.expand("/empty fix it"), Expanded::Plain);
+    assert_eq!(catalog.expand("/echo"), Expanded::Plain);
+    assert_eq!(catalog.expand("/echo hi"), Expanded::Text("hi".to_owned()));
+}
+
+#[test]
+fn only_plain_names_are_listed() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    for (folder, name) in [
+        ("ok", "ns:tool.v2_x-y"),
+        ("slash", "a/b"),
+        ("backslash", "a\\b"),
+        ("quote", "q\"uote<x>"),
+        ("space", "two words"),
+    ] {
+        tmp.write(
+            &format!("home/.cielr/skills/{folder}/SKILL.md"),
+            &format!("---\nname: {name}\n---\n"),
+        );
+    }
+    tmp.write("work/.claude/commands/ünï.md", "text");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = tmp
+            .dir("home/.cielr/skills")
+            .join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), "---\nname: named\n---\n").unwrap();
+    }
+
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    let names: Vec<_> = catalog
+        .skills
+        .list
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["ns:tool.v2_x-y"]);
+    assert!(catalog.commands.is_empty());
+}
+
+#[test]
+fn a_binary_skill_file_gives_a_description_without_control_characters() {
+    let tmp = TempDir::new();
+    let path = tmp.dir("home/.cielr/skills/blob").join("SKILL.md");
+    fs::write(&path, b"\x00\x01\xff\xfeA\x07B\x1b[0m\x00\n").unwrap();
+
+    let skills = catalog::skills(&tmp.dir("work"), &tmp.homes());
+
+    assert_eq!(skills.list[0].description, "\u{fffd}\u{fffd}AB[0m");
+}
+
+#[test]
+fn the_skill_list_stops_at_its_byte_limit() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    let long = "d".repeat(DESCRIPTION_MAX_CHARS);
+    let count = SKILLS_LIST_MAX_BYTES / DESCRIPTION_MAX_CHARS + 2;
+    for n in 0..count {
+        skill(&tmp, "home/.cielr/skills", &format!("s{n:02}"), &long);
+    }
+
+    let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+
+    let block = &prompt.as_str()[prompt.as_str().find("<skills>").unwrap()..];
+    let lines: Vec<_> = block.lines().filter(|l| l.starts_with("- ")).collect();
+    let listed: usize = lines.iter().map(|line| line.len() + 1).sum();
+    assert!(lines.len() < count);
+    assert!(listed <= SKILLS_LIST_MAX_BYTES);
+    // The next line, as long as the others, did not fit.
+    assert!(listed + lines[0].len() + 1 > SKILLS_LIST_MAX_BYTES);
+    assert!(block.contains("[More skills exist. Only these are listed.]"));
+}
+
+#[test]
+fn a_folder_is_read_up_to_its_entry_limit() {
+    let tmp = TempDir::new();
+    for n in 0..=FOLDER_ENTRIES_MAX {
+        tmp.write(&format!("many/{n}"), "");
+    }
+    let reads = Cell::new(0);
+
+    catalog::collect(
+        &[tmp.0.join("many")],
+        usize::MAX,
+        |_| {
+            reads.set(reads.get() + 1);
+            None::<String>
+        },
+        String::as_str,
+    );
+
+    assert_eq!(reads.get(), FOLDER_ENTRIES_MAX);
+}
+
+/// Opening a FIFO waits for a writer, so a read that opened one would never return.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_skipped_without_waiting_for_a_writer() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.dir("work/.claude/commands");
+    tmp.dir("home/.cielr/skills/pipe");
+    for fifo in [
+        "work/AGENTS.md",
+        "work/.claude/commands/pipe.md",
+        "home/.cielr/skills/pipe/SKILL.md",
+    ] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(tmp.0.join(fifo))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    let homes = tmp.homes();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = (
+            Catalog::read(&cwd, &homes),
+            SystemPrompt::read(&cwd, &homes),
+        );
+        let _ = send.send(read);
+    });
+
+    let (catalog, prompt) = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a FIFO blocked the read");
+
+    assert!(catalog.skills.list.is_empty());
+    assert!(catalog.commands.is_empty());
+    assert!(!prompt.as_str().contains("<project_instructions"));
 }

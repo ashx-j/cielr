@@ -4,6 +4,7 @@
 //! Accepted syntax:
 //! - The file starts with a `---` line (after an optional BOM) and the frontmatter ends at the
 //!   next `---` line. Without both lines the file has no frontmatter, and all of it is the body.
+//!   A `---` line that nothing closes marks the file `unclosed`.
 //! - A field is a line `key: value` that starts at column 0. Other keys, `#` comment lines and
 //!   indented lines under other keys are skipped.
 //! - A value in matching `"` or `'` quotes loses them. In `"` quotes `\"` and `\\` are
@@ -19,6 +20,8 @@ pub struct Frontmatter {
     pub description: Option<String>,
     /// Claude Code's hint for the text a command takes after its name.
     pub argument_hint: Option<String>,
+    /// The file starts with a `---` line that no `---` line closes. The fields are then `None`.
+    pub unclosed: bool,
 }
 
 /// Splits a file's text into its frontmatter and its body, the text after the closing `---`.
@@ -37,7 +40,11 @@ pub fn split(text: &str) -> (Frontmatter, &str) {
         }
         fields.push(line.trim_end());
     }
-    (Frontmatter::default(), text)
+    let unclosed = Frontmatter {
+        unclosed: true,
+        ..Frontmatter::default()
+    };
+    (unclosed, text)
 }
 
 /// Reads the fields from the frontmatter's lines, without line ends.

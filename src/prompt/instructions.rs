@@ -1,7 +1,7 @@
 //! Instruction files: the user's global file, and the project's files from the repository root
 //! down to the cwd. Every function here reads files and blocks.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -152,12 +152,13 @@ fn read(path: &Path) -> io::Result<InstructionFile> {
 }
 
 /// Reads at most `limit` bytes from the start of the file at `path`, as text, and whether the
-/// file is longer. A path that is not a file is an error other than `NotFound`.
+/// file is longer. A path that is not a file is an error other than `NotFound`. The check comes
+/// before the open, because opening a FIFO waits for a writer that may never come.
 pub(super) fn read_start(path: &Path, limit: usize) -> io::Result<(String, bool)> {
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    if !fs::metadata(path)?.is_file() {
         return Err(io::Error::other("not a file"));
     }
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     let cut = bytes.len() > limit;

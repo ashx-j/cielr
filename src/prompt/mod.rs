@@ -31,7 +31,9 @@ use std::path::Path;
 use catalog::Skills;
 use instructions::{Cut, Homes, InstructionFile};
 
-use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, SKILLS_MAX};
+use crate::limits::{
+    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, SKILLS_LIST_MAX_BYTES,
+};
 
 /// The base prompt every native-route thread starts with.
 const BASE: &str = include_str!("base.md");
@@ -101,7 +103,8 @@ fn render(files: &[(&str, InstructionFile)], skills: &Skills) -> String {
     prompt
 }
 
-/// The `<skills>` block: one line per skill with its description and file. None without skills.
+/// The `<skills>` block: one line per skill with its description and file, in name order, until
+/// the lines pass `SKILLS_LIST_MAX_BYTES`. None without skills.
 fn render_skills(prompt: &mut String, skills: &Skills) {
     if skills.list.is_empty() {
         return;
@@ -109,17 +112,23 @@ fn render_skills(prompt: &mut String, skills: &Skills) {
     prompt.push_str(
         "\n\n<skills>\nA skill holds instructions for one kind of task. When a task matches a skill's description, read its file before you start and follow it.\n",
     );
+    let mut left = SKILLS_LIST_MAX_BYTES;
+    let mut more = skills.more;
     for skill in &skills.list {
         let path = skill.path.display();
-        match skill.description.as_str() {
-            "" => prompt.push_str(&format!("- {} ({path})\n", skill.name)),
-            description => prompt.push_str(&format!("- {}: {description} ({path})\n", skill.name)),
+        let line = match skill.description.as_str() {
+            "" => format!("- {} ({path})\n", skill.name),
+            description => format!("- {}: {description} ({path})\n", skill.name),
+        };
+        if line.len() > left {
+            more = true;
+            break;
         }
+        left -= line.len();
+        prompt.push_str(&line);
     }
-    if skills.more {
-        prompt.push_str(&format!(
-            "[More than {SKILLS_MAX} skills exist. Only these are listed.]\n"
-        ));
+    if more {
+        prompt.push_str("[More skills exist. Only these are listed.]\n");
     }
     prompt.push_str("</skills>");
 }

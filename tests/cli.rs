@@ -36,6 +36,7 @@ fn skills_prints_the_contract_json() {
         .arg(tmp.join("work"))
         .env("CIELR_HOME", tmp.join("cielr"))
         .env("HOME", tmp.join("home"))
+        .env("USERPROFILE", tmp.join("home"))
         .output()
         .unwrap();
     let skill = tmp
@@ -60,4 +61,25 @@ fn skills_prints_the_contract_json() {
             ],
         })
     );
+}
+
+#[test]
+fn skills_rejects_an_unknown_route_and_a_missing_folder() {
+    let run = |route: &str, cwd: &str| {
+        Command::new(BIN)
+            .args(["skills", "--json", "--route", route, "--cwd", cwd])
+            .output()
+            .unwrap()
+    };
+    let here = env!("CARGO_MANIFEST_DIR");
+    let missing = format!("{here}/no-such-folder");
+
+    let route = run("bogus", here);
+    let folder = run("chatgpt", &missing);
+
+    assert_eq!(route.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&route.stderr).contains("unknown route bogus"));
+    assert_eq!(folder.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&folder.stderr).contains("is not a folder"));
+    assert!(route.stdout.is_empty() && folder.stdout.is_empty());
 }
