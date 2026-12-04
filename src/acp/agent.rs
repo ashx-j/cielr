@@ -183,15 +183,20 @@ pub struct PromptResponse {
     pub stop_reason: StopReason,
     pub usage: Usage,
     #[serde(rename = "_meta")]
-    pub meta: CielrMeta<Kept>,
+    pub meta: CielrMeta<PromptMark>,
 }
 
-/// Whether the prompt's message is now in the model's history, on every answer to
-/// `session/prompt`. Ciel records its instructions as delivered exactly when this is true.
+/// cielR's `_meta` on a prompt's answer. `kept` says whether the prompt's message is now in
+/// the model's history: Ciel records its instructions as delivered exactly when it is true.
+/// `turn_id` names the turn the prompt started or joined, and is unset when that turn sent
+/// no update. Ciel tells its prompt's turn from a wake turn by it.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
-pub struct Kept {
+#[serde(rename_all = "camelCase")]
+pub struct PromptMark {
     pub kept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId<'static>>,
 }
 
 /// Why a prompt's answer ended it.
@@ -232,6 +237,10 @@ pub struct ErrorData {
     /// Set on a failed `session/prompt` only: whether its message is in the history anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<bool>,
+    /// Set on a failed `session/prompt` only: the turn it started or joined, as in
+    /// `PromptMark`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId<'static>>,
     /// ISO 8601. Only when the provider gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
