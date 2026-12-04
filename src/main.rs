@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         }
         ["login", rest @ ..] => auth::login::main(rest),
         ["run", rest @ ..] => run::main(rest),
+        ["skills", rest @ ..] => prompt::catalog::main(rest),
         ["sessions", "delete", id] => delete_session(id),
         ["sessions", "delete", ..] => {
             eprintln!("usage: {NAME} sessions delete <id>");

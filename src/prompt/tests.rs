@@ -1,17 +1,22 @@
 //! Tests of the prompt builder. Every test works in a temp folder of its own and passes its own
 //! `Homes`, so none reads the real home folder.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use super::catalog::{Catalog, Expanded};
 use super::environment::{Head, environment, git_head};
+use super::frontmatter::{self, Frontmatter};
 use super::instructions::without_verbatim_prefix;
 use super::repeats::{Latest, drop_repeats, hash, leading_blocks};
 use super::*;
 use crate::limits::{
-    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES,
+    COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FOLDER_ENTRIES_MAX, FRONTMATTER_MAX_BYTES,
+    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, LOADED_FILE_MAX_BYTES,
+    REPEAT_BLOCK_MIN_BYTES, SKILLS_LIST_MAX_BYTES, SKILLS_MAX,
 };
 
 /// A temp folder of its own, removed when dropped.
@@ -492,4 +497,490 @@ fn a_block_is_compared_with_the_latest_of_its_name_in_the_same_prompt() {
     // The first A repeats the held one. The second follows B, so the model needs it again.
     assert_eq!(checked.text, format!("{b}{a}{request}"));
     assert_eq!(latest["m"], hash(&a));
+}
+
+/// Writes a skill folder with a `SKILL.md` of the given description.
+fn skill(tmp: &TempDir, folder: &str, name: &str, description: &str) -> PathBuf {
+    let text =
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nDo {name}.\n");
+    tmp.write(&format!("{folder}/{name}/SKILL.md"), &text)
+}
+
+#[test]
+fn frontmatter_reads_its_fields_and_skips_the_rest() {
+    let (fields, body) = frontmatter::split(
+        "\u{feff}---\nname: \"quoted \\\"name\\\"\"\nlicense: MIT\nmetadata:\n  description: nested\n# a comment\ndescription: >-\n  folded over\n\n  2 lines\nargument-hint: 'it''s'\n---\nbody\n",
+    );
+    assert_eq!(fields.name.as_deref(), Some("quoted \"name\""));
+    assert_eq!(fields.description.as_deref(), Some("folded over 2 lines"));
+    assert_eq!(fields.argument_hint.as_deref(), Some("it's"));
+    assert_eq!(body, "body\n");
+
+    let (fields, _) = frontmatter::split("---\ndescription: plain: with colon\n  and more\n---\n");
+    assert_eq!(
+        fields.description.as_deref(),
+        Some("plain: with colon and more")
+    );
+}
+
+#[test]
+fn a_missing_or_broken_frontmatter_leaves_the_whole_file_as_body() {
+    for (text, unclosed) in [
+        ("# Title\nname: x\n", false),
+        ("", false),
+        ("---\nname: x\n# never closed\n", true),
+    ] {
+        let (fields, body) = frontmatter::split(text);
+        let expected = Frontmatter {
+            unclosed,
+            ..Frontmatter::default()
+        };
+        assert_eq!(fields, expected);
+        assert_eq!(body, text);
+    }
+}
+
+#[test]
+fn frontmatter_lines_may_end_in_crlf() {
+    let (fields, body) = frontmatter::split("---\r\nname: x\r\n---\r\nbody\r\n");
+    assert_eq!(fields.name.as_deref(), Some("x"));
+    assert_eq!(body, "body\r\n");
+}
+
+#[test]
+fn a_skill_without_frontmatter_takes_its_folder_name_and_first_line() {
+    let tmp = TempDir::new();
+    tmp.write(
+        "home/.cielr/skills/plain/SKILL.md",
+        "\n## Plain steps\nmore\n",
+    );
+    tmp.write(
+        "home/.cielr/skills/broken/SKILL.md",
+        "---\nname: other\nnever closed\n",
+    );
+    tmp.write(
+        "home/.cielr/skills/bad/SKILL.md",
+        "---\nname: two words\n---\n",
+    );
+    tmp.write("home/.cielr/skills/no-file/README.md", "not a skill");
+
+    let skills = catalog::skills(&tmp.dir("work"), &tmp.homes());
+
+    let listed: Vec<_> = skills
+        .list
+        .iter()
+        .map(|s| (s.name.as_str(), s.description.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("broken", "never closed"), ("plain", "Plain steps")]
+    );
+}
+
+#[test]
+fn a_skill_in_2_folders_is_listed_once_from_the_first_folder() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    skill(&tmp, "work/.agents/skills", "review", "project review");
+    let user = skill(&tmp, "home/.claude/skills", "review", "user review");
+    skill(&tmp, "home/.agents/skills", "alpha", "alpha skill");
+
+    let skills = catalog::skills(&cwd, &tmp.homes());
+
+    let names: Vec<_> = skills.list.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "review"]);
+    assert_eq!(skills.list[1].description, "user review");
+    assert_eq!(skills.list[1].path.file_name(), user.file_name());
+    assert!(
+        skills.list[1]
+            .path
+            .ends_with(".claude/skills/review/SKILL.md")
+    );
+    assert!(!skills.more);
+}
+
+#[test]
+fn the_system_prompt_lists_the_skills_and_keeps_its_bytes() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write("work/AGENTS.md", "project");
+    skill(&tmp, "home/.cielr/skills", "zeta", "last");
+    skill(&tmp, "work/.claude/skills", "beta", "first");
+
+    let first = SystemPrompt::read(&cwd, &tmp.homes());
+    let second = SystemPrompt::read(&cwd, &tmp.homes());
+
+    assert_eq!(first, second);
+    let text = first.as_str();
+    let skills = &text[text.find("\n\n<skills>\n").unwrap()..];
+    assert!(text.ends_with("</skills>"));
+    let lines: Vec<_> = skills.lines().filter(|l| l.starts_with("- ")).collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("- beta: first ("));
+    assert!(lines[1].starts_with("- zeta: last ("));
+    assert!(lines[1].ends_with("zeta/SKILL.md)"));
+    assert!(text.find("<project_instructions").unwrap() < text.find("<skills>").unwrap());
+
+    let empty = TempDir::new();
+    let prompt = SystemPrompt::read(&empty.dir("work"), &empty.homes());
+    assert!(!prompt.as_str().contains("<skills>"));
+}
+
+#[test]
+fn slash_and_dollar_both_load_a_skill() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    skill(&tmp, "home/.claude/skills", "review", "reviews code");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+    let path = catalog.skills.list[0].path.display().to_string();
+
+    let expected = format!(
+        "<skill name=\"review\" path=\"{path}\">\n# review\n\nDo review.\n</skill>\n\nthe parser"
+    );
+    assert_eq!(
+        catalog.expand("/review the parser"),
+        Expanded::Text(expected.clone())
+    );
+    assert_eq!(
+        catalog.expand("  $review \n the parser \n"),
+        Expanded::Text(expected)
+    );
+    assert_eq!(
+        catalog.expand("$review"),
+        Expanded::Text(format!(
+            "<skill name=\"review\" path=\"{path}\">\n# review\n\nDo review.\n</skill>"
+        ))
+    );
+    for plain in ["/reviews", "review", "please /review", "/", "$"] {
+        assert_eq!(catalog.expand(plain), Expanded::Plain, "{plain}");
+    }
+    // A skill whose file is gone reaches the model as plain text.
+    fs::remove_dir_all(tmp.0.join("home/.claude/skills/review")).unwrap();
+    assert_eq!(catalog.expand("/review"), Expanded::Plain);
+}
+
+#[test]
+fn a_command_template_replaces_the_prompt() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write(
+        "work/.claude/commands/fix.md",
+        "---\ndescription: Fix an issue\nargument-hint: <issue>\n---\nFix issue $ARGUMENTS, then test $ARGUMENTS.\n",
+    );
+    tmp.write("work/.claude/commands/plain.md", "Run the plain steps.\n");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    let text = |prompt: &str| match catalog.expand(prompt) {
+        Expanded::Text(text) => text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        text("/fix #12 now"),
+        "Fix issue #12 now, then test #12 now."
+    );
+    assert_eq!(text("$fix"), "Fix issue , then test .");
+    assert_eq!(text("/plain"), "Run the plain steps.");
+    assert_eq!(
+        text("/plain and lint"),
+        "Run the plain steps.\n\nARGUMENTS: and lint"
+    );
+}
+
+#[test]
+fn command_precedence_follows_the_folder_order() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write("home/.cielr/commands/ship.md", "cielr home");
+    tmp.write("home/.claude/commands/ship.md", "claude home");
+    tmp.write("work/.claude/commands/ship.md", "project");
+    tmp.write("work/.cielr/commands/local.md", "cielr project");
+    tmp.write("work/.claude/commands/local.md", "claude project");
+    // `/compact` stays the built-in, and a command wins over a skill of its name.
+    tmp.write("work/.claude/commands/compact.md", "never");
+    skill(&tmp, "home/.claude/skills", "compact", "never");
+    tmp.write("work/.claude/commands/review.md", "the command");
+    skill(&tmp, "home/.claude/skills", "review", "the skill");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    assert_eq!(
+        catalog.expand("/ship"),
+        Expanded::Text("cielr home".to_owned())
+    );
+    assert_eq!(
+        catalog.expand("/local"),
+        Expanded::Text("cielr project".to_owned())
+    );
+    assert_eq!(
+        catalog.expand("$review"),
+        Expanded::Text("the command".to_owned())
+    );
+    assert_eq!(catalog.expand("/compact"), Expanded::Compact(""));
+    assert_eq!(
+        catalog.expand(" /compact keep the test names "),
+        Expanded::Compact("keep the test names")
+    );
+    assert_eq!(catalog.expand("$compact"), Expanded::Plain);
+    let names: Vec<_> = catalog.commands.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["local", "review", "ship"]);
+    let skills: Vec<_> = catalog
+        .skills
+        .list
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(skills, ["review"]);
+}
+
+#[test]
+fn available_commands_list_compact_commands_then_skills_once_each() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write(
+        "work/.claude/commands/fix.md",
+        "---\nargument-hint: <issue>\n---\nFix it\n",
+    );
+    tmp.write("work/.claude/commands/review.md", "Review the diff\n");
+    skill(&tmp, "home/.claude/skills", "review", "the skill");
+    skill(&tmp, "home/.claude/skills", "debug", "find bugs");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    let listed = serde_json::to_value(catalog.available_commands()).unwrap();
+
+    assert_eq!(
+        listed,
+        serde_json::json!([
+            {"name": "compact", "description": "Compact the conversation, with optional instructions for the summary", "input": {"hint": "instructions for the summary"}},
+            {"name": "fix", "description": "Fix it", "input": {"hint": "<issue>"}},
+            {"name": "review", "description": "Review the diff"},
+            {"name": "debug", "description": "find bugs"},
+        ])
+    );
+}
+
+#[test]
+fn skills_json_has_the_contract_shape() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    skill(&tmp, "home/.cielr/skills", "review", "reviews code");
+    tmp.write(
+        "work/.cielr/commands/fix.md",
+        "---\ndescription: Fix it\n---\nFix $ARGUMENTS\n",
+    );
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+    let path = catalog.skills.list[0].path.display().to_string();
+
+    assert_eq!(
+        catalog.to_json(),
+        serde_json::json!({
+            "skills": [{"name": "review", "description": "reviews code", "path": path}],
+            "commands": [
+                {"name": "compact", "description": "Compact the conversation, with optional instructions for the summary"},
+                {"name": "fix", "description": "Fix it"},
+            ],
+        })
+    );
+}
+
+#[test]
+fn skill_and_command_counts_stop_at_their_limits() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    for n in 0..=SKILLS_MAX {
+        tmp.write(&format!("home/.cielr/skills/s{n:03}/SKILL.md"), "text");
+    }
+    for n in 0..=COMMANDS_MAX {
+        tmp.write(&format!("home/.cielr/commands/c{n:03}.md"), "text");
+    }
+
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    assert_eq!(catalog.skills.list.len(), SKILLS_MAX);
+    assert!(catalog.skills.more);
+    assert_eq!(catalog.commands.len(), COMMANDS_MAX);
+    let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+    assert!(
+        prompt
+            .as_str()
+            .contains("[More skills exist. Only these are listed.]")
+    );
+}
+
+#[test]
+fn long_files_are_cut_where_their_limits_say() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    let long = "x".repeat(DESCRIPTION_MAX_CHARS + 10);
+    skill(&tmp, "home/.cielr/skills", "wordy", &long);
+    // A frontmatter that ends past the read start counts as none.
+    let padding = "y".repeat(FRONTMATTER_MAX_BYTES);
+    tmp.write(
+        "home/.cielr/skills/late/SKILL.md",
+        &format!("---\nname: other\nz: {padding}\n---\n"),
+    );
+    tmp.write(
+        "home/.cielr/commands/big.md",
+        &"é".repeat(LOADED_FILE_MAX_BYTES),
+    );
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    let wordy = &catalog.skills.list[1];
+    assert_eq!(wordy.description.chars().count(), DESCRIPTION_MAX_CHARS);
+    assert_eq!(catalog.skills.list[0].name, "late");
+    let Expanded::Text(text) = catalog.expand("/big") else {
+        panic!("not loaded");
+    };
+    let note = format!(
+        "\n[{} is longer than {LOADED_FILE_MAX_BYTES} bytes and was cut here. Read it for the rest.]",
+        catalog.commands[0].path.display()
+    );
+    let body = text.strip_suffix(&note).unwrap();
+    assert_eq!(body.len(), LOADED_FILE_MAX_BYTES);
+}
+
+#[test]
+fn an_empty_filled_template_leaves_the_prompt_plain() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.write(
+        "work/.claude/commands/empty.md",
+        "---\ndescription: nothing\n---\n\n",
+    );
+    tmp.write("work/.claude/commands/echo.md", "$ARGUMENTS\n");
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    assert_eq!(catalog.expand("/empty"), Expanded::Plain);
+    assert_eq!(catalog.expand("/empty fix it"), Expanded::Plain);
+    assert_eq!(catalog.expand("/echo"), Expanded::Plain);
+    assert_eq!(catalog.expand("/echo hi"), Expanded::Text("hi".to_owned()));
+}
+
+#[test]
+fn only_plain_names_are_listed() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    for (folder, name) in [
+        ("ok", "ns:tool.v2_x-y"),
+        ("slash", "a/b"),
+        ("backslash", "a\\b"),
+        ("quote", "q\"uote<x>"),
+        ("space", "two words"),
+    ] {
+        tmp.write(
+            &format!("home/.cielr/skills/{folder}/SKILL.md"),
+            &format!("---\nname: {name}\n---\n"),
+        );
+    }
+    tmp.write("work/.claude/commands/ünï.md", "text");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = tmp
+            .dir("home/.cielr/skills")
+            .join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), "---\nname: named\n---\n").unwrap();
+    }
+
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+
+    let names: Vec<_> = catalog
+        .skills
+        .list
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names, ["ns:tool.v2_x-y"]);
+    assert!(catalog.commands.is_empty());
+}
+
+#[test]
+fn a_binary_skill_file_gives_a_description_without_control_characters() {
+    let tmp = TempDir::new();
+    let path = tmp.dir("home/.cielr/skills/blob").join("SKILL.md");
+    fs::write(&path, b"\x00\x01\xff\xfeA\x07B\x1b[0m\x00\n").unwrap();
+
+    let skills = catalog::skills(&tmp.dir("work"), &tmp.homes());
+
+    assert_eq!(skills.list[0].description, "\u{fffd}\u{fffd}AB[0m");
+}
+
+#[test]
+fn the_skill_list_stops_at_its_byte_limit() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    let long = "d".repeat(DESCRIPTION_MAX_CHARS);
+    let count = SKILLS_LIST_MAX_BYTES / DESCRIPTION_MAX_CHARS + 2;
+    for n in 0..count {
+        skill(&tmp, "home/.cielr/skills", &format!("s{n:02}"), &long);
+    }
+
+    let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+
+    let block = &prompt.as_str()[prompt.as_str().find("<skills>").unwrap()..];
+    let lines: Vec<_> = block.lines().filter(|l| l.starts_with("- ")).collect();
+    let listed: usize = lines.iter().map(|line| line.len() + 1).sum();
+    assert!(lines.len() < count);
+    assert!(listed <= SKILLS_LIST_MAX_BYTES);
+    // The next line, as long as the others, did not fit.
+    assert!(listed + lines[0].len() + 1 > SKILLS_LIST_MAX_BYTES);
+    assert!(block.contains("[More skills exist. Only these are listed.]"));
+}
+
+#[test]
+fn a_folder_is_read_up_to_its_entry_limit() {
+    let tmp = TempDir::new();
+    for n in 0..=FOLDER_ENTRIES_MAX {
+        tmp.write(&format!("many/{n}"), "");
+    }
+    let reads = Cell::new(0);
+
+    catalog::collect(
+        &[tmp.0.join("many")],
+        usize::MAX,
+        |_| {
+            reads.set(reads.get() + 1);
+            None::<String>
+        },
+        String::as_str,
+    );
+
+    assert_eq!(reads.get(), FOLDER_ENTRIES_MAX);
+}
+
+/// Opening a FIFO waits for a writer, so a read that opened one would never return.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_skipped_without_waiting_for_a_writer() {
+    let tmp = TempDir::new();
+    let cwd = tmp.dir("work");
+    tmp.dir("work/.claude/commands");
+    tmp.dir("home/.cielr/skills/pipe");
+    for fifo in [
+        "work/AGENTS.md",
+        "work/.claude/commands/pipe.md",
+        "home/.cielr/skills/pipe/SKILL.md",
+    ] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(tmp.0.join(fifo))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    let homes = tmp.homes();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = (
+            Catalog::read(&cwd, &homes),
+            SystemPrompt::read(&cwd, &homes),
+        );
+        let _ = send.send(read);
+    });
+
+    let (catalog, prompt) = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a FIFO blocked the read");
+
+    assert!(catalog.skills.list.is_empty());
+    assert!(catalog.commands.is_empty());
+    assert!(!prompt.as_str().contains("<project_instructions"));
 }
