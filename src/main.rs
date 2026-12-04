@@ -12,6 +12,7 @@ mod model;
 mod proc;
 mod prompt;
 mod session;
+mod status;
 mod tools;
 
 use std::process::ExitCode;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
         }
         ["login", rest @ ..] => auth::login::main(rest),
         ["skills", rest @ ..] => prompt::catalog::main(rest),
+        ["status", rest @ ..] => status::main(rest),
         ["sessions", "delete", id] => delete_session(id),
         ["sessions", "delete", ..] => {
             eprintln!("usage: {NAME} sessions delete <id>");

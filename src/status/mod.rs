@@ -1,0 +1,500 @@
+//! `cielr status --json --route <id> [--refresh]`: the status document Ciel reads every 5
+//! minutes ("Commands" in `reference/contract.md`), and the cache it comes from.
+//!
+//! - `document` prints a route's document from its cache. It reads one file, starts no
+//!   process and calls no network, so it answers within 50 ms. With no usable cache the state
+//!   is `uninitialized`.
+//! - `refresh` rebuilds the cache, under a lock file, so 2 refreshes at once do the work once,
+//!   and within `STATUS_REFRESH_DEADLINE`, so it ends before Ciel's 60 s limit. Each route's
+//!   builder fills it: `chatgpt::build` reads the sign-in and the model list.
+//! - A route with no builder yet (`unbuilt`) is `unavailable` without a cache, and a refresh of
+//!   it fails and writes nothing. Phase 3 adds the Claude route's builder to `build` and takes
+//!   the route out of `unbuilt`.
+//! - `read` and `Cache::model` are how the engine finds a model's effort levels, context
+//!   window and image input.
+//!
+//! The cache is `<cielR home>/status/<route>.json`, mode 0600, written to a temp file and
+//! renamed into place. It records the cielR version and, on the Claude route, the
+//! `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` it was built with. A cache another
+//! version or other Claude settings built counts as none.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::auth::chatgpt::Endpoints;
+use crate::auth::store::rename_retrying;
+use crate::identity::{self, NAME};
+use crate::limits;
+use crate::model::catalog::{CHATGPT_MODELS_URL, ModelInfo};
+use crate::model::responses::iso_8601;
+use crate::session::{private_dir, private_file, sync_dir};
+
+mod chatgpt;
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// The cache file's own format. A cache in another format counts as none.
+const FORMAT: u32 = 1;
+
+/// The folder under cielR's home that holds each route's cache and lock.
+const DIR: &str = "status";
+
+/// The number in `reference/wire/VERSION`, which Ciel compares with the one it was built for.
+const WIRE_VERSION: &str = include_str!("../../reference/wire/VERSION");
+
+/// A route of the contract ("Routes"). One cielR process serves one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Claude,
+    ChatGpt,
+    Anthropic,
+    OpenAi,
+}
+
+impl Route {
+    const ALL: [Route; 4] = [
+        Route::Claude,
+        Route::ChatGpt,
+        Route::Anthropic,
+        Route::OpenAi,
+    ];
+
+    /// The route named by `--route <id>`.
+    pub fn parse(id: &str) -> Option<Route> {
+        Self::ALL.into_iter().find(|route| route.id() == id)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Route::Claude => "claude",
+            Route::ChatGpt => "chatgpt",
+            Route::Anthropic => "anthropic",
+            Route::OpenAi => "openai",
+        }
+    }
+
+    /// The document's `label`.
+    fn label(self) -> &'static str {
+        match self {
+            Route::Claude => "Claude subscription",
+            Route::ChatGpt => "ChatGPT subscription",
+            Route::Anthropic => "Anthropic API key",
+            Route::OpenAi => "OpenAI API key",
+        }
+    }
+}
+
+/// The document's `state`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Ready,
+    Uninitialized,
+    SignedOut,
+    Unavailable,
+}
+
+/// The Claude route's settings from `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR`, an
+/// empty value counting as unset. A Claude-route cache built with other values counts as none.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeEnv {
+    pub claude_path: Option<String>,
+    pub config_dir: Option<String>,
+}
+
+impl ClaudeEnv {
+    /// The values of this process's environment.
+    pub fn from_process() -> Self {
+        Self::from_lookup(|name| std::env::var_os(name))
+    }
+
+    /// The values `get` gives for the 2 variables.
+    fn from_lookup(get: impl Fn(&str) -> Option<OsString>) -> Self {
+        let value = |name: &str| {
+            get(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        Self {
+            claude_path: value(identity::CLAUDE_PATH_ENV),
+            config_dir: value(identity::CLAUDE_CONFIG_DIR_ENV),
+        }
+    }
+}
+
+/// `usageLimits`, in the shape of Ciel's `ServerProviderUsageLimits`
+/// (`packages/contracts/src/providerUsageLimits.ts:47-66`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimits {
+    pub checked_at: String,
+    /// Empty when cielR knows none, as on the ChatGPT route.
+    pub windows: Vec<Window>,
+    /// The provider's own usage page. Only the ChatGPT route sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_usage: Option<ExternalUsage>,
+}
+
+/// One usage window of a plan. Phase 4 fills them on the Claude route.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Window {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExternalUsage {
+    pub label: String,
+    pub url: String,
+}
+
+/// A route's cache file, `<home>/status/<route>.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Cache {
+    format: u32,
+    /// The cielR version that built it.
+    version: String,
+    route: String,
+    claude: ClaudeEnv,
+    /// When the refresh that built it ended, in Unix milliseconds. A refresh that waited for
+    /// the lock reuses a cache built after it started.
+    built_at_ms: u64,
+    pub state: State,
+    pub detail: String,
+    pub checked_at: String,
+    /// In the route's own order. A state other than `ready` keeps the last good list.
+    pub models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limits: Option<UsageLimits>,
+}
+
+impl Cache {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the ACP layer reads it when it offers models")
+    )]
+    /// The model with id `id`, for its effort levels, context window and image input.
+    pub fn model(&self, id: &str) -> Option<&ModelInfo> {
+        self.models.iter().find(|model| model.id == id)
+    }
+}
+
+/// What a route's builder found: the cache's fields that come from the provider.
+struct Built {
+    state: State,
+    detail: String,
+    /// `None` keeps the models of the previous cache: the last good list.
+    models: Option<Vec<ModelInfo>>,
+    usage_limits: Option<UsageLimits>,
+}
+
+impl Built {
+    fn not_ready(state: State, detail: String, usage_limits: Option<UsageLimits>) -> Self {
+        Self {
+            state,
+            detail,
+            models: None,
+            usage_limits,
+        }
+    }
+}
+
+/// Where a refresh reads from. Tests point it at fake servers.
+#[derive(Clone, Debug)]
+pub struct Sources {
+    pub chatgpt_models: String,
+    /// OpenAI's sign-in server, for a token refresh.
+    pub oauth: Endpoints,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            chatgpt_models: CHATGPT_MODELS_URL.to_owned(),
+            oauth: Endpoints::default(),
+        }
+    }
+}
+
+/// Runs `cielr status` with the arguments after `status`.
+pub fn main(args: &[&str]) -> ExitCode {
+    let usage = || {
+        eprintln!("usage: {NAME} status --json --route <id> [--refresh]");
+        ExitCode::from(2)
+    };
+    let (mut json, mut refresh_first, mut route) = (false, false, None);
+    let mut rest = args.iter();
+    while let Some(&arg) = rest.next() {
+        match arg {
+            "--json" => json = true,
+            "--refresh" => refresh_first = true,
+            "--route" => match rest.next().and_then(|id| Route::parse(id)) {
+                Some(id) => route = Some(id),
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    let (true, Some(route)) = (json, route) else {
+        return usage();
+    };
+    let home = match identity::home() {
+        Ok(home) => home,
+        Err(error) => {
+            eprintln!("{NAME} status: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let claude = ClaudeEnv::from_process();
+    let text = if refresh_first {
+        match refresh(&home, route, &claude, &Sources::default()) {
+            Ok(cache) => render(route, Some(&cache)),
+            Err(message) => {
+                eprintln!("{NAME} status: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        document(&home, route, &claude)
+    };
+    println!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// The status document of `route` as JSON text, from its cache. Reads at most one file and
+/// nothing else, and none on a route with no builder.
+pub fn document(home: &Path, route: Route, claude: &ClaudeEnv) -> String {
+    let cache = unbuilt(route).is_none().then(|| read(home, route, claude));
+    render(route, cache.flatten().as_ref())
+}
+
+/// The cache of `route`, or `None` when there is none, it is not a regular file of at most
+/// `STATUS_CACHE_MAX_BYTES`, it cannot be read, or another cielR version or (on the Claude
+/// route) other Claude settings built it. The size and kind are checked before the file is
+/// opened, so a FIFO or a huge file at the path costs nothing.
+pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
+    let path = cache_path(home, route);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > limits::STATUS_CACHE_MAX_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    let usable = cache.format == FORMAT
+        && cache.version == identity::VERSION
+        && cache.route == route.id()
+        && (route != Route::Claude || cache.claude == *claude);
+    usable.then_some(cache)
+}
+
+/// Rebuilds the cache of `route` and returns it, within `STATUS_REFRESH_DEADLINE`. Waits for a
+/// refresh another process runs, and then reuses its cache. On a failure that says nothing
+/// about the route's state, such as a model list that could not be read or a refresh past the
+/// deadline, it keeps the cache it had and returns the message. A route with no builder fails
+/// before it touches the disk.
+pub fn refresh(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    sources: &Sources,
+) -> Result<Cache, String> {
+    let deadline = Instant::now() + limits::STATUS_REFRESH_DEADLINE;
+    refresh_by(home, route, claude, sources, deadline)
+}
+
+/// `refresh`, ending by `deadline`.
+fn refresh_by(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    sources: &Sources,
+    deadline: Instant,
+) -> Result<Cache, String> {
+    if let Some(detail) = unbuilt(route) {
+        return Err(detail);
+    }
+    let started = now_ms();
+    let failed = |error: io::Error| format!("cielR could not use its status cache: {error}");
+    let late = || {
+        format!(
+            "the status refresh did not finish within {} s",
+            limits::STATUS_REFRESH_DEADLINE.as_secs()
+        )
+    };
+    let dir = home.join(DIR);
+    private_dir(&dir).map_err(failed)?;
+    let lock = private_file()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{}.lock", route.id())))
+        .map_err(failed)?;
+    // Polled, so the wait ends at the deadline too.
+    let mut waited = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                waited = true;
+                std::thread::sleep(limits::STATUS_LOCK_POLL);
+            }
+            Err(fs::TryLockError::WouldBlock) => return Err(late()),
+            Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+
+    // A refresh that ran while this one waited built the cache this one would build.
+    let previous = read(home, route, claude);
+    if let Some(cache) = previous
+        .as_ref()
+        .filter(|c| waited && c.built_at_ms >= started)
+    {
+        return Ok(cache.clone());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(crate::limits::BLOCKING_THREADS)
+        .build()
+        .map_err(failed)?;
+    let deadline = tokio::time::Instant::from_std(deadline);
+    let built = runtime
+        .block_on(async { tokio::time::timeout_at(deadline, build(home, route, sources)).await })
+        .map_err(|_| late())??;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let cache = Cache {
+        format: FORMAT,
+        version: identity::VERSION.to_owned(),
+        route: route.id().to_owned(),
+        claude: claude.clone(),
+        built_at_ms: now_ms(),
+        state: built.state,
+        detail: built.detail,
+        checked_at: iso_8601(now.as_secs() as i64),
+        models: built
+            .models
+            .or(previous.map(|previous| previous.models))
+            .unwrap_or_default(),
+        usage_limits: built.usage_limits,
+    };
+    write(home, route, &cache).map_err(failed)?;
+    Ok(cache)
+}
+
+/// Asks `route`'s provider for its state. Each route that is built has its own builder here.
+async fn build(home: &Path, route: Route, sources: &Sources) -> Result<Built, String> {
+    match route {
+        Route::ChatGpt => chatgpt::build(home, sources).await,
+        // `refresh` stops at `unbuilt` before it gets here.
+        Route::Claude | Route::Anthropic | Route::OpenAi => Err(unbuilt(route).unwrap_or_default()),
+    }
+}
+
+/// The `detail` of a route this cielR has no builder for yet, or `None` when `build` has one.
+/// Such a route is `unavailable` without a cache, so Ciel never refreshes it.
+fn unbuilt(route: Route) -> Option<String> {
+    let what = match route {
+        Route::ChatGpt => return None,
+        Route::Claude => "Claude route",
+        Route::Anthropic => "Anthropic API key route",
+        Route::OpenAi => "OpenAI API key route",
+    };
+    Some(format!(
+        "{}'s {what} is not built yet.",
+        identity::DISPLAY_NAME
+    ))
+}
+
+/// The document of `route` from `cache` as JSON text. No cache gives `uninitialized`, and a
+/// route with no builder `unavailable`.
+fn render(route: Route, cache: Option<&Cache>) -> String {
+    /// The document's fields, in the contract's order.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Document<'a> {
+        name: &'static str,
+        version: &'static str,
+        wire_version: u32,
+        route: &'static str,
+        label: &'static str,
+        state: State,
+        detail: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checked_at: Option<&'a str>,
+        models: &'a [ModelInfo],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage_limits: Option<&'a UsageLimits>,
+    }
+    let (state, detail) = match (unbuilt(route), cache) {
+        (Some(detail), _) => (State::Unavailable, detail),
+        (None, Some(cache)) => (cache.state, cache.detail.clone()),
+        (None, None) => (
+            State::Uninitialized,
+            format!(
+                "{} has no status for this route yet; run `{NAME} status --json --route {} --refresh`.",
+                identity::DISPLAY_NAME,
+                route.id()
+            ),
+        ),
+    };
+    let document = Document {
+        name: NAME,
+        version: identity::VERSION,
+        wire_version: WIRE_VERSION
+            .trim()
+            .parse()
+            .expect("reference/wire/VERSION holds a number"),
+        route: route.id(),
+        label: route.label(),
+        state,
+        detail: &detail,
+        checked_at: cache.map(|cache| cache.checked_at.as_str()),
+        models: cache.map_or(&[], |cache| &cache.models),
+        usage_limits: cache.and_then(|cache| cache.usage_limits.as_ref()),
+    };
+    serde_json::to_string(&document).expect("the status document serializes")
+}
+
+fn cache_path(home: &Path, route: Route) -> PathBuf {
+    home.join(DIR).join(format!("{}.json", route.id()))
+}
+
+/// Replaces the cache of `route`: a new temp file with mode 0600, flushed to disk, then renamed
+/// into place. The caller holds the route's lock, so the fixed temp name is safe. A temp file a
+/// crash left behind is removed first, so its mode never reaches the cache.
+fn write(home: &Path, route: Route, cache: &Cache) -> io::Result<()> {
+    let path = cache_path(home, route);
+    let temp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec_pretty(cache).map_err(io::Error::other)?;
+    match fs::remove_file(&temp) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut out = private_file().write(true).create_new(true).open(&temp)?;
+    out.write_all(&json)?;
+    out.sync_all()?;
+    drop(out);
+    rename_retrying(&temp, &path)?;
+    sync_dir(&home.join(DIR))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
