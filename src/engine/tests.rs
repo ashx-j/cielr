@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 
 use super::native::{Config, Native, NativeThread};
 use super::{
-    Engine, Event, Failure, NewThread, Part, Prompt, Settings, Steer, Stop, Thread, ToolSet,
+    Engine, Event, Failure, Listen, NewThread, Part, Prompt, Settings, Steer, Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
+use crate::approvals::Mode;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -138,6 +139,7 @@ fn settings(effort: Option<&str>) -> Settings {
         model: "gpt-6.2".to_owned(),
         effort: effort.map(str::to_owned),
         tools: ToolSet::All,
+        mode: Mode::Ask,
     }
 }
 
@@ -168,6 +170,7 @@ fn prompt(id: u64, text: &str) -> Prompt {
     Prompt {
         id,
         parts: vec![Part::Text(text.to_owned())],
+        held: Vec::new(),
     }
 }
 
@@ -203,7 +206,7 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
 async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failure>, Vec<Seen>) {
     let seen = RefCell::new(Vec::new());
     let ended = thread
-        .turn(prompt(1, text), |event| record(&seen, &event))
+        .turn(prompt(1, text), &Listen::new(|event| record(&seen, &event)))
         .await;
     (ended.result, seen.into_inner())
 }
@@ -246,16 +249,19 @@ async fn turn_holding_files(
     let seen = RefCell::new(Vec::new());
     let held = RefCell::new(None);
     let ended = thread
-        .turn(prompt(1, text), |event| {
-            match &event {
-                Event::ToolCall(call) if call.call_id == "call_1" => {
-                    *held.borrow_mut() = Some(hold_files(wait));
+        .turn(
+            prompt(1, text),
+            &Listen::new(|event| {
+                match &event {
+                    Event::ToolCall(call) if call.call_id == "call_1" => {
+                        *held.borrow_mut() = Some(hold_files(wait));
+                    }
+                    Event::ToolRunning { call_id: "call_2" } => drop(held.borrow_mut().take()),
+                    _ => {}
                 }
-                Event::ToolRunning { call_id: "call_2" } => drop(held.borrow_mut().take()),
-                _ => {}
-            }
-            record(&seen, &event);
-        })
+                record(&seen, &event);
+            }),
+        )
         .await;
     let tools = seen
         .into_inner()
@@ -530,12 +536,15 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         let seen = RefCell::new(Vec::new());
         let steered = RefCell::new(None);
         let ended = thread
-            .turn(prompt(1, "write it"), |event| {
-                if let Event::Kept { .. } = event {
-                    *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
-                }
-                record(&seen, &event);
-            })
+            .turn(
+                prompt(1, "write it"),
+                &Listen::new(|event| {
+                    if let Event::Kept { .. } = event {
+                        *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
+                    }
+                    record(&seen, &event);
+                }),
+            )
             .await;
         let (result, seen) = (ended.result, seen.into_inner());
         let failure = result.expect_err("a cut stream fails the turn");
@@ -632,11 +641,14 @@ fn killed_after_a_write_child() {
         };
         let thread = engine.create(thread).await.unwrap();
         let _ = thread
-            .turn(prompt(1, "write it"), |event| {
-                if let Event::ToolDone { .. } = event {
-                    std::process::exit(0);
-                }
-            })
+            .turn(
+                prompt(1, "write it"),
+                &Listen::new(|event| {
+                    if let Event::ToolDone { .. } = event {
+                        std::process::exit(0);
+                    }
+                }),
+            )
             .await;
         panic!("the write never ended");
     });
@@ -790,16 +802,22 @@ fn a_steering_message_joins_the_next_request() {
         let seen = RefCell::new(Vec::new());
         let (started, joined) = (RefCell::new(String::new()), RefCell::new(String::new()));
         let ended = thread
-            .turn(prompt(1, "list"), |event| {
-                match &event {
-                    Event::TurnStarted { turn_id } => *started.borrow_mut() = (*turn_id).to_owned(),
-                    Event::ToolRunning { .. } => {
-                        *joined.borrow_mut() = thread.steer(prompt(2, "and then stop")).unwrap();
+            .turn(
+                prompt(1, "list"),
+                &Listen::new(|event| {
+                    match &event {
+                        Event::TurnStarted { turn_id } => {
+                            *started.borrow_mut() = (*turn_id).to_owned()
+                        }
+                        Event::ToolRunning { .. } => {
+                            *joined.borrow_mut() =
+                                thread.steer(prompt(2, "and then stop")).unwrap();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                record(&seen, &event);
-            })
+                    record(&seen, &event);
+                }),
+            )
             .await;
         assert_eq!(ended.result, Ok(Stop::EndTurn));
         // The steered prompt joined the turn its first prompt started.
@@ -872,14 +890,17 @@ fn an_interrupt_ends_steering_and_starts_no_later_call() {
         let seen = RefCell::new(Vec::new());
         let steered = RefCell::new(None);
         let ended = thread
-            .turn(prompt(1, "run both"), |event| {
-                if let Event::ToolRunning { call_id: "call_1" } = event {
-                    thread.set_effort(Some("high"));
-                    thread.interrupt();
-                    *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
-                }
-                record(&seen, &event);
-            })
+            .turn(
+                prompt(1, "run both"),
+                &Listen::new(|event| {
+                    if let Event::ToolRunning { call_id: "call_1" } = event {
+                        thread.set_effort(Some("high"));
+                        thread.interrupt();
+                        *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
+                    }
+                    record(&seen, &event);
+                }),
+            )
             .await;
         assert_eq!(ended.result, Ok(Stop::Cancelled));
         assert!(
@@ -907,20 +928,23 @@ fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
         let seen = RefCell::new(Vec::new());
         let late = RefCell::new(None);
         let ended = thread
-            .turn(prompt(1, "hi"), |event| {
-                match event {
-                    // The request finished, and its answer is in the log.
-                    Event::Kept { prompt: 1 } => {
-                        thread.steer(prompt(2, "queued")).unwrap();
-                        thread.interrupt();
+            .turn(
+                prompt(1, "hi"),
+                &Listen::new(|event| {
+                    match event {
+                        // The request finished, and its answer is in the log.
+                        Event::Kept { prompt: 1 } => {
+                            thread.steer(prompt(2, "queued")).unwrap();
+                            thread.interrupt();
+                        }
+                        Event::Usage { .. } => {
+                            *late.borrow_mut() = Some(thread.steer(prompt(3, "late")));
+                        }
+                        _ => {}
                     }
-                    Event::Usage { .. } => {
-                        *late.borrow_mut() = Some(thread.steer(prompt(3, "late")));
-                    }
-                    _ => {}
-                }
-                record(&seen, &event);
-            })
+                    record(&seen, &event);
+                }),
+            )
             .await;
         assert_eq!(ended.result, Ok(Stop::Cancelled));
         // The queued steer does not reopen steering, so this request ends the turn.
@@ -952,7 +976,7 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
             let Err(Steer::NoTurn(next)) = thread.steer(prompt(2, "next")) else {
                 panic!("an interrupted turn takes no steering");
             };
-            thread.turn(next, |_| {}).await
+            thread.turn(next, &Listen::new(|_| {})).await
         };
         let ((first, _), second) = join2(turn(&thread, "run it"), next).await;
         assert_eq!(first, Ok(Stop::Cancelled));
@@ -975,15 +999,18 @@ fn a_result_that_cannot_be_logged_stops_the_round() {
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());
         let ended = thread
-            .turn(prompt(1, "write and run"), |event| {
-                if let Event::ToolDone {
-                    call_id: "call_1", ..
-                } = event
-                {
-                    thread.break_log();
-                }
-                record(&seen, &event);
-            })
+            .turn(
+                prompt(1, "write and run"),
+                &Listen::new(|event| {
+                    if let Event::ToolDone {
+                        call_id: "call_1", ..
+                    } = event
+                    {
+                        thread.break_log();
+                    }
+                    record(&seen, &event);
+                }),
+            )
             .await;
         let failure = ended.result.expect_err("the turn fails");
         assert_eq!(failure.class, ErrorClass::Internal);
@@ -1010,11 +1037,14 @@ fn a_finished_write_is_logged_before_the_next_call_runs() {
         let thread = new_thread(&engine, &scratch, None).await;
         let on_disk = RefCell::new(Vec::new());
         let ended = thread
-            .turn(prompt(1, "write and run"), |event| {
-                if let Event::ToolRunning { call_id: "call_2" } = event {
-                    *on_disk.borrow_mut() = results_on_disk(&scratch, thread.id());
-                }
-            })
+            .turn(
+                prompt(1, "write and run"),
+                &Listen::new(|event| {
+                    if let Event::ToolRunning { call_id: "call_2" } = event {
+                        *on_disk.borrow_mut() = results_on_disk(&scratch, thread.id());
+                    }
+                }),
+            )
             .await;
         assert_eq!(ended.result, Ok(Stop::EndTurn));
         assert_eq!(on_disk.into_inner(), ["call_1"]);
@@ -1150,17 +1180,21 @@ fn the_steering_queue_is_limited() {
             _ => false,
         };
         let ended = thread
-            .turn(prompt(1, "list"), |event| {
-                if !matches!(event, Event::ToolRunning { .. }) {
-                    return;
-                }
-                let large = prompt(2, &"x".repeat(STEERING_QUEUE_MAX_BYTES + 1));
-                refused.set(refused.get() + u32::from(full(thread.steer(large))));
-                for id in 0..STEERING_QUEUE_MAX_MESSAGES as u64 {
-                    thread.steer(prompt(10 + id, "more")).unwrap();
-                }
-                refused.set(refused.get() + u32::from(full(thread.steer(prompt(99, "one more")))));
-            })
+            .turn(
+                prompt(1, "list"),
+                &Listen::new(|event| {
+                    if !matches!(event, Event::ToolRunning { .. }) {
+                        return;
+                    }
+                    let large = prompt(2, &"x".repeat(STEERING_QUEUE_MAX_BYTES + 1));
+                    refused.set(refused.get() + u32::from(full(thread.steer(large))));
+                    for id in 0..STEERING_QUEUE_MAX_MESSAGES as u64 {
+                        thread.steer(prompt(10 + id, "more")).unwrap();
+                    }
+                    refused
+                        .set(refused.get() + u32::from(full(thread.steer(prompt(99, "one more")))));
+                }),
+            )
             .await;
         assert_eq!(ended.result, Ok(Stop::EndTurn));
         assert_eq!(refused.get(), 2);

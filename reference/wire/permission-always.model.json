@@ -1,0 +1,60 @@
+{
+  "files": {
+    "work/README.md": "# demo\n\nA small command line tool that prints the weather.\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "notes.txt",
+            "content": "hello\n"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        60,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "README.md",
+            "edits": [
+              {
+                "oldText": "# demo\n",
+                "newText": "# demo\n\nSee notes.txt.\n"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9700,
+        9600,
+        80,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Created notes.txt and linked it from the README."
+      ],
+      "usage": [
+        9810,
+        9700,
+        30,
+        0
+      ]
+    }
+  ],
+  "after": {
+    "work/README.md": "# demo\n\nSee notes.txt.\n\nA small command line tool that prints the weather.\n"
+  }
+}

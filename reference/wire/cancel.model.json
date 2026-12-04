@@ -1,0 +1,63 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cargo test --workspace"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        50,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cargo test parser"
+          }
+        }
+      ],
+      "usage": [
+        9680,
+        9600,
+        40,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Done."
+      ],
+      "usage": [
+        9760,
+        9720,
+        5,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "\"output\":\"Cancelled by the user.\"",
+        "Run only the parser tests."
+      ]
+    },
+    {
+      "index": 2,
+      "has": [
+        "Command aborted",
+        "Never mind. Say done."
+      ]
+    }
+  ]
+}

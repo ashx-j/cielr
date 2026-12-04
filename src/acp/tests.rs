@@ -1,0 +1,1019 @@
+//! `cielr acp` as a process. Each test starts this test binary again as `cielr acp --route
+//! chatgpt` (`acp_child`), with its own `CIELR_HOME`, `HOME` and working folder, against
+//! `model::testkit`'s fake Responses server, and talks to it over its stdio.
+//!
+//! Most tests replay an exchange in the format of `reference/wire/` (`replay`): the client's
+//! lines are sent in order, with their placeholders filled, and each of cielR's lines must
+//! match its pattern. A case's sidecar, `reference/wire/<case>.model.json`, holds what the wire
+//! does not show (`Sidecar`): the fake model's answers, what the model requests must hold, and
+//! the files and held commands the case needs.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+use super::wire_match::{Bindings, named};
+use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
+use crate::engine::new_id;
+use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::model::testkit::{FakeServer, Reply, run};
+
+const LIMIT: Duration = Duration::from_secs(30);
+/// How long a line from cielR may take.
+const LINE_WAIT: Duration = Duration::from_secs(10);
+/// The child's arguments after `acp`, as a JSON array.
+const ARGS_ENV: &str = "CIELR_TEST_ACP_ARGS";
+/// The child prints this line before it serves, so the parent can skip the test harness's own
+/// lines.
+const STDOUT_MARK: &str = "\u{1}cielr acp starts\u{1}";
+const WIRE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/reference/wire");
+
+#[test]
+#[ignore = "the tests below run it as `cielr acp`"]
+fn acp_child() {
+    let Ok(args) = std::env::var(ARGS_ENV) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // What `main` does before it reads its arguments.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    println!("{STDOUT_MARK}");
+    let code = super::main(&args);
+    std::process::exit(if code == std::process::ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fixtures this slice replays against the binary
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn replay_initialize() {
+    replay("initialize");
+}
+
+#[test]
+fn replay_new_and_prompt() {
+    replay("new-and-prompt");
+}
+
+#[test]
+fn replay_permission_granted() {
+    replay("permission-granted");
+}
+
+#[test]
+fn replay_permission_rejected() {
+    replay("permission-rejected");
+}
+
+#[test]
+fn replay_permission_always() {
+    replay("permission-always");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_steer() {
+    replay("steer");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_cancel() {
+    replay("cancel");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_set_config_option() {
+    replay("set-config-option");
+}
+
+#[test]
+fn replay_close_and_resume() {
+    replay("close-and-resume");
+}
+
+#[test]
+fn replay_resume_missing() {
+    replay("resume-missing");
+}
+
+#[test]
+fn replay_prompt_error() {
+    replay("prompt-error");
+}
+
+#[test]
+fn replay_repeated_instructions() {
+    replay("repeated-instructions");
+}
+
+/// Replays `reference/wire/<case>.ndjson` with its sidecar.
+fn replay(case: &str) {
+    let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
+    let sidecar = fs::read_to_string(format!("{WIRE_DIR}/{case}.model.json")).unwrap();
+    let sidecar: Sidecar = serde_json::from_str(&sidecar).unwrap();
+    let scratch = Scratch::new();
+    run(LIMIT, play(&scratch, &lines, &sidecar));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rest of phase 2's tests this slice covers
+// ---------------------------------------------------------------------------------------------
+
+const INITIALIZE: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741824,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741824,"result":"<any>"}}"#;
+
+/// `session/new` as request 1073741825 in `<cwd>`, its answer and its commands, with the
+/// session bound to `<session:main>`.
+const NEW_SESSION: &str = r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741825,"method":"session/new","params":{"cwd":"<any>","mcpServers":[]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741825,"result":{"sessionId":"<session:main>","configOptions":"<any>"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>"}}}"#;
+
+/// The client's lines and cielR's, one JSON object per line, as `reference/wire/` writes them.
+fn script(parts: &[&str]) -> String {
+    parts.join("\n")
+}
+
+#[cfg(unix)]
+#[test]
+fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
+    let lines = script(&[
+        INITIALIZE,
+        NEW_SESSION,
+        r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741826,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"mode","value":"full"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741826,"result":"<any>"}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741827,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"List src."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call","toolCallId":"<tool:ls>","title":"ls src","kind":"search","status":"pending","locations":"<any>","rawInput":{"path":"src"}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"usage_update","used":110,"size":272000},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"in_progress"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741828,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Only main.rs."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741827,"result":{"stopReason":"end_turn","usage":{"totalTokens":110,"inputTokens":100,"cachedReadTokens":0,"outputTokens":10,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741829,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"And be brief."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"completed","content":"<any>"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"usage_update","used":225,"size":272000},"_meta":{"cielr":{"turnId":"<turn:1>","turnEnd":true}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741829,"result":{"stopReason":"end_turn","usage":{"totalTokens":225,"inputTokens":200,"cachedReadTokens":100,"outputTokens":25,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}"#,
+    ]);
+    let sidecar = json!({
+        "files": {"work/src/main.rs": "fn main() {}\n"},
+        "fifos": ["work/.ignore"],
+        "release": {"14": "work/.ignore"},
+        "replies": [
+            {"calls": [{"name": "ls", "arguments": {"path": "src"}}], "usage": [100, 0, 10, 0]},
+            {"text": ["main.rs starts it."], "usage": [200, 100, 25, 0]},
+        ],
+        "requests": [{"index": 1, "has": ["Only main.rs.", "And be brief."]}],
+    });
+    replay_inline(&lines, sidecar);
+}
+
+#[test]
+fn a_model_change_takes_effect_at_the_next_turn_and_an_effort_change_at_the_next_request() {
+    let lines = script(&[
+        INITIALIZE,
+        NEW_SESSION,
+        r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741826,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"mode","value":"full"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741826,"result":"<any>"}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741827,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Run it."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:run>","status":"in_progress"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741828,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"model","value":"gpt-6-luna"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":"<any>"}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741829,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"reasoningEffort","value":"low"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741829,"result":"<any>"}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:run>","status":"completed","content":"<any>","rawOutput":{"exitCode":0}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>","turnEnd":true}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741827,"result":"<any>"}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Again."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:2>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:2>","turnEnd":true}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741830,"result":"<any>"}}"#,
+    ]);
+    let sidecar = json!({
+        "fifos": ["holds/test"],
+        "release": {"15": "holds/test"},
+        "replies": [
+            {"calls": [{"name": "bash", "arguments": {"command": "cargo test"}}], "usage": [100, 0, 10, 0]},
+            {"text": ["Passed."], "usage": [200, 100, 10, 0]},
+            {"text": ["Passed again."], "usage": [300, 200, 10, 0]},
+        ],
+        "requests": [
+            {"index": 0, "has": ["\"model\":\"gpt-6-astra\""], "lacks": ["configuration_update"]},
+            {"index": 1, "has": ["\"model\":\"gpt-6-astra\"", "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}"]},
+            {"index": 2, "has": ["\"model\":\"gpt-6-luna\""]},
+        ],
+    });
+    replay_inline(&lines, sidecar);
+}
+
+#[test]
+fn a_skill_and_a_user_command_named_in_a_prompt_reach_the_model_expanded() {
+    let lines = script(&[
+        INITIALIZE,
+        r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741825,"method":"session/new","params":{"cwd":"<any>","mcpServers":[]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741825,"result":{"sessionId":"<session:main>","configOptions":"<any>"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"<any>","input":"<any>"},{"name":"fix","description":"Fix an issue"},{"name":"review","description":"Reviews code"}]}}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741826,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"/fix the parser"}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:1>","turnEnd":true}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741826,"result":"<any>"}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741827,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"<t3_code_instructions>\nmode\n</t3_code_instructions>\n\n<user_request>\n$review the lexer\n</user_request>"}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:2>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":"<any>","_meta":{"cielr":{"turnId":"<turn:2>","turnEnd":true}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741827,"result":"<any>"}}"#,
+    ]);
+    let sidecar = json!({
+        "files": {
+            "home/skills/review/SKILL.md": "---\nname: review\ndescription: Reviews code\n---\nRead the diff first.\n",
+            "work/.claude/commands/fix.md": "---\ndescription: Fix an issue\n---\nFind and fix the bug in $ARGUMENTS.\n",
+        },
+        "replies": [
+            {"text": ["Fixed."], "usage": [100, 0, 10, 0]},
+            {"text": ["Reviewed."], "usage": [200, 100, 10, 0]},
+        ],
+        "requests": [
+            {"index": 0, "has": ["Find and fix the bug in the parser."], "lacks": ["/fix"]},
+            {"index": 1, "has": ["<t3_code_instructions>\\nmode\\n</t3_code_instructions>\\n\\n<skill name=\\\"review\\\"", "Read the diff first.\\n</skill>\\n\\nthe lexer"], "lacks": ["$review"]},
+        ],
+    });
+    replay_inline(&lines, sidecar);
+}
+
+#[test]
+fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
+    let failed = |id: u32, class: &str, retryable: bool| {
+        format!(
+            r#"{{"from":"client","message":{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"<session:main>","prompt":[{{"type":"text","text":"Go."}}]}}}}}}
+{{"from":"agent","message":{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"<text:{class}>","data":{{"class":"{class}","message":"<text:{class}>","retryable":{retryable},"kept":false}}}}}}}}"#
+        )
+    };
+    let lines = script(&[
+        INITIALIZE,
+        NEW_SESSION,
+        r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741826,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Go."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741826,"error":{"code":-32000,"message":"<text:limit>","data":{"class":"usage_limit","message":"<text:limit>","retryable":false,"kept":false,"resetAt":"2030-01-01T00:00:00Z"}}}}"#,
+        &failed(1073741827, "rate_limit", true),
+        &failed(1073741828, "overloaded", true),
+        &failed(1073741829, "context_overflow", false),
+        &failed(1073741830, "internal", false),
+        r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741831,"method":"session/prompt","params":{"sessionId":"<session:other>","prompt":[{"type":"text","text":"Go."}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741831,"error":{"code":-32000,"message":"<any>","data":{"class":"internal","message":"<any>","retryable":false}}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741832,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"reasoningEffort","value":"ultra"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741832,"error":{"code":-32602,"message":"The reasoning effort option does not offer ultra."}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741833,"method":"session/load","params":{}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741833,"error":{"code":-32601,"message":"<any>"}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:main>","cwd":"<any>","mcpServers":[]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR cannot fork a thread yet.","data":{"class":"session_missing","message":"cielR cannot fork a thread yet.","retryable":false}}}}"#,
+    ]);
+    let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
+    let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
+    let busy = || refused(503, json!({"detail": "busy"}));
+    let sidecar = json!({
+        "replies": [
+            refused(429, json!({"error": {"code": "usage_limit_reached", "resets_at": 1893456000}})),
+            slow(), slow(), slow(), slow(),
+            busy(), busy(), busy(), busy(),
+            refused(400, json!({"error": {"code": "context_length_exceeded", "message": "Too long."}})),
+            refused(400, json!({"error": {"message": "Bad field."}})),
+        ],
+    });
+    replay_inline(&lines, sidecar);
+}
+
+#[test]
+fn a_resumed_thread_whose_account_signed_out_succeeds_and_its_prompt_fails_with_auth() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut first = Acp::start(&scratch, &server).await;
+        let session = first.new_session(&scratch).await;
+        first.prompt(1073741826, &session, "Hello.").await;
+        first.close_session(1073741827, &session).await;
+        first.end().await;
+
+        fs::remove_file(Store::new(&scratch.home()).path()).unwrap();
+        let mut second = Acp::start(&scratch, &server).await;
+        let resumed = second.resume(1073741825, &session).await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        let answer = second.prompt(1073741826, &session, "Again.").await;
+        assert_eq!(answer["error"]["code"], -32000, "{answer}");
+        assert_eq!(answer["error"]["data"]["class"], "auth");
+        assert_eq!(answer["error"]["data"]["kept"], false);
+        assert!(answer["error"]["data"].get("turnId").is_none());
+        second.end().await;
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn a_thread_another_process_holds_resumes_and_its_prompt_fails_busy_after_3_s() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut holder = Acp::start(&scratch, &server).await;
+        let session = holder.new_session(&scratch).await;
+        // The first prompt takes the session lock, and the holder keeps the session open.
+        holder.prompt(1073741826, &session, "Hello.").await;
+        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+        let before = fs::read(&log).unwrap();
+
+        let mut other = Acp::start(&scratch, &server).await;
+        let resumed = other.resume(1073741825, &session).await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+        let asked = Instant::now();
+        let answer = other.prompt(1073741826, &session, "Mine now.").await;
+        assert!(
+            asked.elapsed() >= Duration::from_secs(3),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(answer["error"]["data"]["class"], "session_busy", "{answer}");
+        assert_eq!(answer["error"]["data"]["retryable"], true);
+        assert_eq!(answer["error"]["data"]["kept"], false);
+        assert_eq!(fs::read(&log).unwrap(), before, "the log is untouched");
+        other.end().await;
+        holder.end().await;
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let pid_file = scratch.work().join("pid");
+        let command = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+        let server = FakeServer::start(vec![reply(
+            &serde_json::from_value(
+                json!({"calls": [{"name": "bash", "arguments": {"command": command}}], "usage": [1, 0, 1, 0]}),
+            )
+            .unwrap(),
+            0,
+        )])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": "mode", "value": "full"}}),
+        ])
+        .await;
+        acp.next().await;
+        acp.send(&[prompt_request(1073741827, &session, "Wait.")])
+            .await;
+        while !fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let closed = Instant::now();
+        drop(acp.stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(1), acp.child.wait())
+            .await
+            .expect("the process ends within 1 s")
+            .unwrap();
+        assert!(status.success(), "{status}");
+        assert!(closed.elapsed() < Duration::from_secs(1));
+        assert!(crate::tools::test_support::dead(pid), "the command is gone");
+    });
+}
+
+#[test]
+fn a_line_past_the_limit_fails_and_the_next_line_works() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(Vec::new()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let mut long = vec![b' '; crate::limits::ACP_LINE_MAX_BYTES + 1];
+        long.push(b'\n');
+        let stdin = acp.stdin.as_mut().unwrap();
+        stdin.write_all(&long).await.unwrap();
+        let answer = acp.next().await;
+        assert_eq!(answer["id"], Value::Null, "{answer}");
+        assert_eq!(answer["error"]["data"]["class"], "internal");
+        acp.new_session(&scratch).await;
+        acp.end().await;
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay
+// ---------------------------------------------------------------------------------------------
+
+/// What a case needs beyond its wire lines.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Sidecar {
+    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`).
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    /// FIFOs to make before the run, by path under the scratch folder. A tool that opens one
+    /// waits until `release` names it. `work/.ignore` holds the search tools, and `holds/<args>`
+    /// holds the fake `cargo` run with those arguments, spaces as `_`.
+    #[serde(default)]
+    fifos: Vec<String>,
+    /// After the fixture line with this number, counted from 1, the FIFO is opened for writing
+    /// and closed, which lets its reader go on.
+    #[serde(default)]
+    release: BTreeMap<usize, String>,
+    /// The fake model's answers, one per request, in order.
+    replies: Vec<ReplySpec>,
+    /// What the model requests must hold.
+    #[serde(default)]
+    requests: Vec<RequestCheck>,
+    /// The fixture line, counted from 1, the replay stops before, for a case whose later lines
+    /// need a feature a later slice builds.
+    #[serde(default)]
+    stop_before: Option<usize>,
+    /// Files and their text after the run.
+    #[serde(default)]
+    after: BTreeMap<String, String>,
+}
+
+/// One answer of the fake model: a streamed response, or an HTTP error.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReplySpec {
+    thinking: Option<String>,
+    #[serde(default)]
+    text: Vec<String>,
+    #[serde(default)]
+    calls: Vec<CallSpec>,
+    /// Input tokens (cached included), cached input, output (reasoning included), reasoning.
+    usage: Option<[u64; 4]>,
+    status: Option<u16>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    body: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallSpec {
+    name: String,
+    arguments: Value,
+}
+
+/// What one model request's body must hold and lack, as text, and how often.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestCheck {
+    index: usize,
+    #[serde(default)]
+    has: Vec<String>,
+    #[serde(default)]
+    lacks: Vec<String>,
+    #[serde(default)]
+    count: BTreeMap<String, usize>,
+}
+
+fn replay_inline(lines: &str, sidecar: Value) {
+    let sidecar: Sidecar = serde_json::from_value(sidecar).unwrap();
+    let scratch = Scratch::new();
+    run(LIMIT, play(&scratch, lines, &sidecar));
+}
+
+/// Plays `lines` against `cielr acp` processes, then checks the sidecar's requests and files.
+async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
+    for (path, text) in &sidecar.files {
+        scratch.write(path, text);
+    }
+    for fifo in &sidecar.fifos {
+        scratch.fifo(fifo);
+    }
+    let replies = (sidecar.replies.iter().enumerate())
+        .map(|(index, spec)| reply(spec, index))
+        .collect();
+    let server = FakeServer::start(replies).await;
+    let mut fill = Fill::new(scratch);
+    let mut processes: Vec<Acp> = Vec::new();
+    let mut waiting: Vec<Value> = Vec::new();
+    for (index, line) in lines.lines().enumerate() {
+        let number = index + 1;
+        if sidecar.stop_before == Some(number) {
+            break;
+        }
+        let line: Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("line {number} is not JSON: {error}"));
+        let message = &line["message"];
+        match line["from"].as_str() {
+            Some("client") => {
+                if message["method"] == "initialize" {
+                    if let Some(current) = processes.last_mut() {
+                        current.send(&std::mem::take(&mut waiting)).await;
+                    }
+                    processes.push(Acp::start(scratch, &server).await);
+                }
+                waiting.push(fill.value(message, None));
+            }
+            Some("agent") => {
+                let current = processes.last_mut().expect("a line before initialize");
+                // Client lines written one after another go out in one write, as Ciel's would.
+                current.send(&std::mem::take(&mut waiting)).await;
+                let actual = current.next().await;
+                if let Err(error) = fill.bindings.check(message, &actual) {
+                    panic!("line {number}: {error}\nexpected {message}\ngot      {actual}");
+                }
+            }
+            other => panic!("line {number} is from {other:?}"),
+        }
+        if let Some(fifo) = sidecar.release.get(&number) {
+            let current = processes.last_mut().expect("a line before initialize");
+            current.send(&std::mem::take(&mut waiting)).await;
+            scratch.release(fifo).await;
+        }
+    }
+    if let Some(current) = processes.last_mut() {
+        current.send(&waiting).await;
+    }
+    for process in processes {
+        process.end().await;
+    }
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), sidecar.replies.len(), "model requests");
+    for check in &sidecar.requests {
+        let body = String::from_utf8_lossy(&seen[check.index].body);
+        for text in &check.has {
+            assert!(
+                body.contains(text),
+                "request {} lacks {text:?}: {body}",
+                check.index
+            );
+        }
+        for text in &check.lacks {
+            assert!(
+                !body.contains(text),
+                "request {} has {text:?}: {body}",
+                check.index
+            );
+        }
+        for (text, count) in &check.count {
+            let found = body.matches(text.as_str()).count();
+            assert_eq!(
+                found, *count,
+                "request {} holds {text:?} {found} times",
+                check.index
+            );
+        }
+    }
+    for (path, text) in &sidecar.after {
+        assert_eq!(
+            &fs::read_to_string(scratch.dir.join(path)).unwrap(),
+            text,
+            "{path}"
+        );
+    }
+}
+
+/// Fills the placeholders of the client's lines: a named one with the value cielR's lines
+/// bound it to, or a fresh one; `<any>` with a value that fits its key; `<text:label>` inside a
+/// string with a text over 1 KiB, the same for each label.
+struct Fill {
+    bindings: Bindings,
+    work: String,
+    texts: HashMap<String, String>,
+}
+
+impl Fill {
+    fn new(scratch: &Scratch) -> Fill {
+        Fill {
+            bindings: Bindings::default(),
+            work: scratch.work().to_string_lossy().into_owned(),
+            texts: HashMap::new(),
+        }
+    }
+
+    fn value(&mut self, value: &Value, key: Option<&str>) -> Value {
+        match value {
+            Value::String(text) if text == "<any>" => match key {
+                Some("cwd") => Value::from(self.work.clone()),
+                Some("sessionId") => Value::from(new_id()),
+                _ => Value::from("x"),
+            },
+            Value::String(text) if let Some((kind, label)) = named(text) => {
+                let name = format!("{kind}:{label}");
+                if let Some(bound) = self.bindings.value(&name) {
+                    return bound.clone();
+                }
+                let fresh = Value::from(new_id());
+                self.bindings.check(value, &fresh).unwrap();
+                fresh
+            }
+            Value::String(text) => Value::from(self.text(text)),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), self.value(value, Some(key))))
+                    .collect::<Map<_, _>>(),
+            ),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.value(item, key)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn text(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('<') {
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            if let Some(after) = rest.strip_prefix("<any>") {
+                out.push('x');
+                rest = after;
+            } else if let Some(end) = rest.find('>')
+                && let Some(("text", label)) = named(&rest[..=end])
+            {
+                let filler = self.texts.entry(label.to_owned()).or_insert_with(|| {
+                    format!(
+                        "Notes {label}: {}",
+                        "n".repeat(crate::limits::REPEAT_BLOCK_MIN_BYTES)
+                    )
+                });
+                out.push_str(filler);
+                rest = &rest[end + 1..];
+            } else {
+                out.push('<');
+                rest = &rest[1..];
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// The fake model's answer for a sidecar's reply. Call ids are `call_<reply>_<call>`.
+fn reply(spec: &ReplySpec, index: usize) -> Reply {
+    if let Some(status) = spec.status {
+        let headers: Vec<(&str, &str)> = (spec.headers.iter())
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let body = spec.body.clone().unwrap_or_default().to_string();
+        return Reply::status(status, &headers, &body);
+    }
+    let done =
+        |item: Value| json!({"type": "response.output_item.done", "output_index": 0, "item": item});
+    let mut events = vec![
+        json!({"type": "response.created", "response": {"id": "resp", "status": "in_progress"}}),
+    ];
+    if let Some(thinking) = &spec.thinking {
+        events.push(json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": thinking}));
+        events.push(done(json!({"type": "reasoning", "id": format!("rs_{index}"),
+            "summary": [{"type": "summary_text", "text": thinking}], "encrypted_content": "secret"})));
+    }
+    for delta in &spec.text {
+        events.push(json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": delta}));
+    }
+    if !spec.text.is_empty() {
+        events.push(done(json!({"type": "message", "id": format!("msg_{index}"), "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": spec.text.concat(), "annotations": []}]})));
+    }
+    for (number, call) in spec.calls.iter().enumerate() {
+        let call_id = format!("call_{index}_{number}");
+        events.push(done(json!({"type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+            "namespace": "cielr", "name": call.name, "arguments": call.arguments.to_string(), "status": "completed"})));
+    }
+    let [input, cached, output, reasoning] = spec.usage.unwrap_or_default();
+    events.push(json!({"type": "response.completed", "response": {"id": "resp", "status": "completed", "usage": {
+        "input_tokens": input, "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": output, "output_tokens_details": {"reasoning_tokens": reasoning},
+        "total_tokens": input + output}}}));
+    let events: Vec<String> = events.iter().map(Value::to_string).collect();
+    Reply::sse(&events.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn text_reply(text: &str) -> Reply {
+    let spec = ReplySpec {
+        text: vec![text.to_owned()],
+        usage: Some([10, 0, 1, 0]),
+        ..ReplySpec::default()
+    };
+    reply(&spec, 0)
+}
+
+fn prompt_request(id: u64, session: &str, text: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+        "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
+}
+
+// ---------------------------------------------------------------------------------------------
+// The child process and its scratch folder
+// ---------------------------------------------------------------------------------------------
+
+/// A cielR home, a user home, a working folder, a `bin` folder with a fake `cargo`, and the
+/// FIFOs that hold it, removed when dropped.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cielr-acp-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in ["home/status", "user", "work", "bin", "holds"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let scratch = Scratch { dir };
+        scratch.sign_in();
+        scratch.write("home/status/chatgpt.json", &status_cache().to_string());
+        scratch.fake_cargo();
+        scratch
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn fifo(&self, path: &str) {
+        let path = self.dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    #[cfg(not(unix))]
+    fn fifo(&self, _path: &str) {
+        panic!("FIFOs need Unix");
+    }
+
+    /// Lets the reader of a FIFO go on: opens it for writing, which waits for the reader, and
+    /// closes it.
+    async fn release(&self, path: &str) {
+        let path = self.dir.join(path);
+        tokio::task::spawn_blocking(move || drop(fs::OpenOptions::new().write(true).open(path)))
+            .await
+            .unwrap();
+    }
+
+    /// Registration 1, current, signed in with plan use.
+    fn sign_in(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let registration = Registration {
+            id: 1,
+            client_id: "oaiapp_1".to_owned(),
+            subject: "user1".to_owned(),
+            email: Some("user1@test".to_owned()),
+            id_token: None,
+            tokens: Some(Tokens {
+                access_token: Secret::new("token-1"),
+                refresh_token: None,
+                expires_at: now + 24 * 60 * 60,
+                earliest_refresh_at: None,
+            }),
+            scopes: vec!["chatgpt.tokens.use.direct".to_owned()],
+        };
+        let file = AuthFile {
+            chatgpt: Some(ChatGptRoute {
+                host_id: "urn:uuid:00000000-0000-4000-8000-000000000000".to_owned(),
+                current: Some(1),
+                registrations: vec![registration],
+            }),
+            other: Map::new(),
+        };
+        let store = Store::new(&self.home());
+        store.lock().unwrap().write(&file).unwrap();
+    }
+
+    /// A `cargo` that prints what the fixtures show. One run with arguments that `holds/`
+    /// has a FIFO for waits until the FIFO is released. Any other run sleeps.
+    fn fake_cargo(&self) {
+        let holds = self.dir.join("holds");
+        let script = format!(
+            "#!/bin/sh\nhold=\"{}/$(printf %s \"$*\" | tr ' ' _)\"\n[ -p \"$hold\" ] && cat \"$hold\" > /dev/null\ncase \"$*\" in\n  test) printf 'test result: ok. 12 passed\\n' ;;\n  clippy) printf 'No warnings.\\n' ;;\n  *) sleep 30 ;;\nesac\n",
+            holds.display()
+        );
+        let path = self.dir.join("bin/cargo");
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The route's status cache, in `status::Cache`'s shape, with the models the fixtures offer.
+fn status_cache() -> Value {
+    let model = |id: &str, label: &str, default: bool, efforts: &[&str]| {
+        json!({"id": id, "label": label, "default": default, "contextWindow": 272000,
+            "efforts": efforts, "defaultEffort": "medium", "images": true})
+    };
+    json!({"format": 1, "version": crate::identity::VERSION, "route": "chatgpt",
+        "claude": {"claudePath": null, "configDir": null}, "builtAtMs": 0, "state": "ready",
+        "detail": "", "checkedAt": "2026-12-01T12:00:00Z", "models": [
+        model("gpt-6-astra", "GPT-6 Astra", true, &["low", "medium", "high", "xhigh"]),
+        model("gpt-6-luna", "GPT-6 Luna", false, &["low", "medium", "high"]),
+    ]})
+}
+
+/// A running `cielr acp` child.
+struct Acp {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Lines<BufReader<ChildStdout>>,
+}
+
+impl Acp {
+    async fn start(scratch: &Scratch, server: &FakeServer) -> Acp {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![scratch.dir.join("bin")];
+        paths.extend(std::env::split_paths(&path));
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "acp::tests::acp_child",
+                "--exact",
+                "--ignored",
+                "--quiet",
+                "--nocapture",
+            ])
+            .env(ARGS_ENV, json!(["--route", "chatgpt"]).to_string())
+            .env(HOME_ENV, scratch.home())
+            .env("HOME", scratch.dir.join("user"))
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env(TEST_RESPONSES_URL_ENV, server.url())
+            .current_dir(scratch.work())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        loop {
+            let line = stdout.next_line().await.unwrap();
+            match line {
+                Some(line) if line == STDOUT_MARK => break,
+                Some(_) => {}
+                None => panic!("the child ended before it served"),
+            }
+        }
+        Acp {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    /// Writes `messages` in one write, one per line.
+    async fn send(&mut self, messages: &[Value]) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        for message in messages {
+            bytes.extend_from_slice(message.to_string().as_bytes());
+            bytes.push(b'\n');
+        }
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin.write_all(&bytes).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    /// cielR's next line.
+    async fn next(&mut self) -> Value {
+        let line = tokio::time::timeout(LINE_WAIT, self.stdout.next_line())
+            .await
+            .expect("cielR sent its next line in time")
+            .unwrap()
+            .expect("cielR's stdout is open");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line}"))
+    }
+
+    /// Closes stdin and waits for the process to end. cielR may send nothing more.
+    async fn end(mut self) {
+        drop(self.stdin.take());
+        let rest = tokio::time::timeout(LINE_WAIT, async {
+            let mut rest = Vec::new();
+            while let Some(line) = self.stdout.next_line().await.unwrap() {
+                rest.push(line);
+            }
+            rest
+        })
+        .await
+        .expect("stdout closes");
+        assert!(rest.is_empty(), "lines after the exchange: {rest:?}");
+        let status = tokio::time::timeout(LINE_WAIT, self.child.wait())
+            .await
+            .expect("the process ends")
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// `initialize` and `session/new` in `scratch`'s working folder. Returns the session id.
+    async fn new_session(&mut self, scratch: &Scratch) -> String {
+        let answer = self.new_session_answer(scratch).await;
+        let id = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        let commands = self.next().await;
+        assert_eq!(
+            commands["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+        id
+    }
+
+    async fn new_session_answer(&mut self, scratch: &Scratch) -> Value {
+        self.initialize().await;
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741825, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        self.next().await
+    }
+
+    async fn initialize(&mut self) {
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
+            "params": {"protocolVersion": 1}}),
+        ])
+        .await;
+        assert_eq!(self.next().await["result"]["protocolVersion"], 1);
+    }
+
+    /// `initialize` and `session/resume`. Returns the answer, after the commands on success.
+    async fn resume(&mut self, id: u64, session: &str) -> Value {
+        self.initialize().await;
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/resume",
+            "params": {"sessionId": session, "cwd": "/", "mcpServers": []}}),
+        ])
+        .await;
+        let answer = self.next().await;
+        if answer.get("result").is_some() {
+            self.next().await;
+        }
+        answer
+    }
+
+    /// Sends a prompt and returns its answer, skipping the updates before it.
+    async fn prompt(&mut self, id: u64, session: &str, text: &str) -> Value {
+        self.send(&[prompt_request(id, session, text)]).await;
+        loop {
+            let line = self.next().await;
+            if line["id"] == id {
+                return line;
+            }
+        }
+    }
+
+    async fn close_session(&mut self, id: u64, session: &str) {
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        assert_eq!(self.next().await["result"], json!({}));
+    }
+}

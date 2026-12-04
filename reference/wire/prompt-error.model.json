@@ -1,0 +1,95 @@
+{
+  "files": {
+    "work/scripts/release.sh": "#!/bin/sh\ncargo build --release\n"
+  },
+  "replies": [
+    {
+      "status": 429,
+      "body": {
+        "error": {
+          "code": "subscription_sharing_usage_limit_exceeded",
+          "message": "The plan's limit is reached."
+        }
+      }
+    },
+    {
+      "text": [
+        "It compiles the crate and copies the binary to dist/."
+      ],
+      "usage": [
+        9620,
+        0,
+        40,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "scripts/release.sh"
+          }
+        }
+      ],
+      "usage": [
+        9690,
+        9620,
+        30,
+        0
+      ]
+    },
+    {
+      "status": 429,
+      "headers": {
+        "retry-after-ms": "1"
+      },
+      "body": {
+        "error": {
+          "message": "Slow down."
+        }
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "retry-after-ms": "1"
+      },
+      "body": {
+        "error": {
+          "message": "Slow down."
+        }
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "retry-after-ms": "1"
+      },
+      "body": {
+        "error": {
+          "message": "Slow down."
+        }
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "retry-after-ms": "1"
+      },
+      "body": {
+        "error": {
+          "message": "Slow down."
+        }
+      }
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "count": {
+        "Explain the build script.": 1
+      }
+    }
+  ]
+}

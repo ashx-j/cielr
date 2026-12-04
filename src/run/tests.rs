@@ -441,7 +441,7 @@ fn a_run_prints_its_events_and_a_resume_continues_its_session() {
         assert_eq!(
             words,
             [
-                "session", "turn", "usage", "call", "running", "done", "text", "usage", "end"
+                "session", "turn", "call", "usage", "running", "done", "text", "usage", "end"
             ]
         );
         assert!(ran.stdout.contains("\ntext Wrote it.\n  Done.\n"));

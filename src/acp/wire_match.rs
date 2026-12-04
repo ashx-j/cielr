@@ -6,8 +6,8 @@
 //! The pattern is the fixture's message. The actual line is:
 //! - in `wire_tests`, the fixture's line read into cielR's types and written back. A field the
 //!   types lack or name differently fails, and each placeholder binds to its own text.
-//! - in phase 2's replay, the line the running binary wrote, so each placeholder binds to the
-//!   real id.
+//! - in `tests`' replay, the line the running `cielr acp` wrote, so each placeholder binds to
+//!   the real id. The replay fills the placeholders of the client's lines from `value`.
 
 use std::collections::HashMap;
 
@@ -25,6 +25,11 @@ pub struct Bindings {
 }
 
 impl Bindings {
+    /// The value `<kind:label>` is bound to, by its `kind:label`.
+    pub fn value(&self, name: &str) -> Option<&Value> {
+        self.values.get(name)
+    }
+
     /// Checks `actual` against `pattern`: the same key sets and values, with placeholders
     /// matched and bound. Bindings made before a failure stay.
     pub fn check(&mut self, pattern: &Value, actual: &Value) -> Result<(), String> {

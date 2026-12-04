@@ -50,16 +50,17 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use crate::acp::ErrorClass;
-use crate::auth::chatgpt::{ChatGpt, Endpoints, ThreadCredentials};
+use crate::approvals::Mode;
+use crate::auth::chatgpt::{self, ChatGpt, HeaderCredentials};
 use crate::auth::store::Store;
 use crate::engine::native::{Config, Native};
 use crate::engine::{
-    Ended, Engine, Event, Failure, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet,
+    Ended, Engine, Event, Failure, Listen, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet,
 };
 use crate::identity::{self, NAME};
 use crate::limits;
-use crate::model::responses::{Timing, http_client};
-use crate::model::{Credentials, ModelError};
+use crate::model::ModelError;
+use crate::model::responses::{self, Timing, http_client};
 use crate::prompt::instructions::Homes;
 use crate::tools::Content;
 use print::PrintHome;
@@ -267,17 +268,21 @@ async fn run_turn(
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
     let mut stop = pin!(stop_signal().map_err(internal)?);
     let http = http_client().map_err(|error| Exit::new(EXIT_FAILED, error.to_string()))?;
-    let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), oauth_endpoints());
+    let chatgpt = ChatGpt::new(
+        Store::new(&home),
+        http.clone(),
+        chatgpt::Endpoints::of_build(),
+    );
     let config = Config {
         home: thread_home,
         homes: Homes::detect().map_err(internal)?,
         route: options.route.clone(),
-        url: responses_url()?,
+        url: responses::url().map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
     };
     let signed_in = chatgpt.clone();
     let engine = Native::new(config, http, move |registration| {
-        SignIn::of(&signed_in, registration)
+        HeaderCredentials::of(&signed_in, registration)
     });
 
     let settings = Settings {
@@ -288,6 +293,8 @@ async fn run_turn(
             (true, false) => ToolSet::None,
             (false, false) => ToolSet::All,
         },
+        // `cielr run` asks no one: every tool it offers runs.
+        mode: Mode::Full,
     };
     let thread = match &options.resume {
         Some(id) => engine.resume(id, settings).await?,
@@ -306,6 +313,7 @@ async fn run_turn(
     let prompt = Prompt {
         id: 1,
         parts: vec![Part::Text(prompt)],
+        held: Vec::new(),
     };
 
     let (stopped, result) = if options.print {
@@ -355,7 +363,8 @@ async fn turn_until<T: Thread>(
     on_event: impl FnMut(Event<'_>),
     stop: std::pin::Pin<&mut impl Future<Output = ()>>,
 ) -> (bool, Ended) {
-    let mut turn = pin!(thread.turn(prompt, on_event));
+    let listen = Listen::new(on_event);
+    let mut turn = pin!(thread.turn(prompt, &listen));
     tokio::select! {
         // The turn goes first, so it has started when a signal that came early interrupts it.
         biased;
@@ -410,59 +419,6 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
 fn exit_at_second_signal() -> ! {
     let _ = writeln!(io::stderr(), "{NAME} run: stopped by a second signal");
     std::process::exit(EXIT_FAILED.into());
-}
-
-/// The ChatGPT credentials of a thread, from the registration its header names. The engine and
-/// the session log keep a registration as text, because routes without numbered sign-ins
-/// share them, and `auth` numbers registrations. A header without a number this route can read
-/// fails every request with class `auth`.
-enum SignIn {
-    Registered(ThreadCredentials),
-    Unreadable(String),
-}
-
-impl SignIn {
-    fn of(chatgpt: &ChatGpt, registration: Option<&str>) -> SignIn {
-        match registration.and_then(|text| text.parse().ok()) {
-            Some(id) => SignIn::Registered(chatgpt.credentials(id)),
-            None => SignIn::Unreadable(crate::auth::chatgpt::login_command()),
-        }
-    }
-
-    fn unreadable(login: &str) -> ModelError {
-        let mut error = ModelError::new(
-            ErrorClass::Auth,
-            false,
-            format!(
-                "This thread names no ChatGPT account it was made under; start a new thread after `{login}`"
-            ),
-        );
-        error.before_stream = true;
-        error
-    }
-}
-
-impl Credentials for SignIn {
-    async fn token(&self) -> Result<String, ModelError> {
-        match self {
-            SignIn::Registered(credentials) => credentials.token().await,
-            SignIn::Unreadable(login) => Err(SignIn::unreadable(login)),
-        }
-    }
-
-    async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
-        match self {
-            SignIn::Registered(credentials) => credentials.refresh(failed).await,
-            SignIn::Unreadable(login) => Err(SignIn::unreadable(login)),
-        }
-    }
-
-    fn login_command(&self) -> &str {
-        match self {
-            SignIn::Registered(credentials) => credentials.login_command(),
-            SignIn::Unreadable(login) => login,
-        }
-    }
 }
 
 /// The final answer of a `--print` turn: the text of its last model request. Text the model
@@ -579,34 +535,6 @@ fn stop_name(stop: Stop) -> &'static str {
         Stop::Cancelled => "cancelled",
         Stop::MaxTokens => "max_tokens",
         Stop::Refusal => "refusal",
-    }
-}
-
-/// The Responses endpoint. Test builds read it from `identity::TEST_RESPONSES_URL_ENV` and
-/// have no default, so no test reaches OpenAI.
-#[cfg(not(test))]
-fn responses_url() -> Result<String, Exit> {
-    Ok(crate::model::responses::URL.to_owned())
-}
-
-#[cfg(test)]
-fn responses_url() -> Result<String, Exit> {
-    let name = identity::TEST_RESPONSES_URL_ENV;
-    std::env::var(name).map_err(|_| Exit::new(EXIT_USAGE, format!("{name} is not set")))
-}
-
-/// OpenAI's sign-in server, which a token refresh calls. Test builds point it at a closed
-/// local port, so no test reaches OpenAI.
-fn oauth_endpoints() -> Endpoints {
-    if cfg!(test) {
-        let closed = "http://127.0.0.1:0/".to_owned();
-        Endpoints {
-            authorize: closed.clone(),
-            token: closed.clone(),
-            discovery: closed,
-        }
-    } else {
-        Endpoints::default()
     }
 }
 

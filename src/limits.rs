@@ -10,6 +10,11 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to
+/// close, then for its last lines to be written, then for blocking work still running. A
+/// cancelled turn kills its commands at once, so the process is gone within 1 s.
+pub const ACP_EXIT_WAIT: Duration = Duration::from_millis(300);
+
 /// One server-sent event from a model provider or an MCP server, while it arrives. Past it
 /// the model request fails with class `internal`, and the MCP request fails.
 pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;

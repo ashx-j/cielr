@@ -5,6 +5,13 @@
 //! cielR only writes these types. `Deserialize` is derived for the fixture test alone, which
 //! reads cielR's lines back. The hot types (`SessionNotification`, `ContentBlock`, `ToolCall`
 //! and its updates) borrow their strings and JSON, so writing a chunk copies nothing.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "later slices of phase 2 send plans, questions, compactions and background commands"
+    )
+)]
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -455,15 +462,6 @@ pub struct CommandOutput<'a> {
     /// The file with the full output, only when the result was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<Cow<'a, str>>,
-}
-
-impl<'a> CommandOutput<'a> {
-    pub fn new(exit_code: Option<i32>, output_path: Option<&'a Path>) -> Self {
-        Self {
-            exit_code,
-            output_path: output_path.map(Path::to_string_lossy),
-        }
-    }
 }
 
 /// The `rawOutput` of a `bash` call with `background: true`.

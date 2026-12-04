@@ -48,9 +48,10 @@ use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Prompt, Settings, Steer, Stop, Thread,
-    ToolCall, ToolSet, new_id,
+    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
+    Stop, Thread, ToolCall, ToolSet, new_id,
 };
+use crate::approvals::Mode;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::Credentials;
 use crate::model::responses::{
@@ -60,8 +61,9 @@ use crate::model::responses::{
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
+use crate::prompt::repeats::Latest;
 use crate::session::history::{History, LogWriter};
-use crate::session::record::{self, Entry, Header, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
 use crate::session::{self, Paths};
 use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolOutput};
 
@@ -71,6 +73,9 @@ const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The result of a call whose permission request the user cancelled.
+const CANCELLED: &str = "Cancelled by the user.";
 
 /// Where the engine keeps its sessions and which provider it talks to.
 pub struct Config {
@@ -133,6 +138,7 @@ impl<C: Credentials> Native<C> {
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
+        let latest = held_blocks(&history);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -149,6 +155,7 @@ impl<C: Credentials> Native<C> {
             state: RefCell::new(State {
                 want,
                 logged,
+                latest,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -182,6 +189,7 @@ impl<C: Credentials> Engine for Native<C> {
                 model,
                 effort: logged.effort.clone(),
                 tools: fallback.tools,
+                mode: logged.mode,
             },
             None => fallback,
         };
@@ -243,6 +251,8 @@ struct State {
     want: Settings,
     /// The settings the log says the thread uses. A turn appends what differs from `want`.
     logged: Logged,
+    /// The latest instruction block of each name in the kept messages, from `Held` records.
+    latest: Latest,
     turn: Option<Running>,
 }
 
@@ -264,6 +274,8 @@ struct Logged {
     /// `None` before the first prompt wrote the prefix.
     model: Option<String>,
     effort: Option<String>,
+    /// `Ask` until a `config` record says otherwise.
+    mode: Mode,
 }
 
 impl Logged {
@@ -285,6 +297,9 @@ impl Logged {
                         if let Some(reasoning) = config.reasoning {
                             logged.effort = Some(reasoning.effort);
                         }
+                        if let Some(mode) = config.mode {
+                            logged.mode = mode;
+                        }
                     }
                 }
                 _ => {}
@@ -292,6 +307,19 @@ impl Logged {
         }
         logged
     }
+}
+
+/// The latest block of each name the `Held` records of `history` name.
+fn held_blocks(history: &History) -> Latest {
+    let mut latest = Latest::new();
+    for entry in history.entries() {
+        if let Record::Held(held) = &entry.record {
+            for block in &held.blocks {
+                latest.insert(block.name.clone(), block.hash.clone());
+            }
+        }
+    }
+    latest
 }
 
 impl<C: Credentials> NativeThread<C> {
@@ -315,18 +343,22 @@ impl<C: Credentials> NativeThread<C> {
         }
     }
 
-    /// Takes the session lock at the thread's first prompt. Reads the logged settings again,
-    /// because the lock reloads a log another process appended to since it was read.
+    /// Takes the session lock at the thread's first prompt. Reads the logged settings and
+    /// held blocks again, because the lock reloads a log another process appended to since it
+    /// was read.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let logged = self
+        let (logged, latest) = self
             .with_log(|log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
-                Ok::<_, session::Error>(Logged::read(&log.history))
+                let history = &log.history;
+                Ok::<_, session::Error>((Logged::read(history), held_blocks(history)))
             })
             .await?;
-        self.state.borrow_mut().logged = logged;
+        let mut state = self.state.borrow_mut();
+        state.logged = logged;
+        state.latest = latest;
         Ok(())
     }
 
@@ -346,7 +378,11 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.paths.id()
     }
 
-    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Ended {
+    fn cwd(&self) -> &Path {
+        &self.context.cwd
+    }
+
+    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
         let id = new_id();
         let cancel = loop {
             // Made before the check, so a slot freed right after it still wakes this call.
@@ -384,7 +420,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             thread: self,
             id,
             cancel,
-            events: RefCell::new(on_event),
+            sink,
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
             wrote: Cell::new(false),
@@ -440,19 +476,27 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow_mut().want.effort = effort.map(str::to_owned);
     }
 
+    fn set_mode(&self, mode: Mode) {
+        self.state.borrow_mut().want.mode = mode;
+    }
+
+    fn settings(&self) -> Settings {
+        self.state.borrow().want.clone()
+    }
+
+    fn latest(&self) -> Latest {
+        self.state.borrow().latest.clone()
+    }
+
     /// Phase 2 ("Compaction" in `reference/native-routes.md`).
-    async fn compact(
-        &self,
-        _instructions: Option<&str>,
-        _on_event: impl FnMut(Event<'_>),
-    ) -> Result<(), Failure> {
-        Err(Failure::not_built("compaction"))
+    async fn compact(&self, _instructions: Option<&str>, _sink: &impl Sink) -> Result<(), Failure> {
+        Err(Failure::not_built("Compaction"))
     }
 
     /// Phase 2: opens the provider connection ahead of the prompt. Nothing sends a prewarm yet.
     fn prewarm(&self) {}
 
-    async fn close(self) -> Result<(), Failure> {
+    async fn close(&self) -> Result<(), Failure> {
         self.with_log(|log| match log.writer.take() {
             Some(mut writer) => writer.sync(),
             None => Ok(()),
@@ -474,11 +518,11 @@ impl<C> Drop for TurnSlot<'_, C> {
 }
 
 /// One running turn of a thread.
-struct Turn<'t, C, F> {
+struct Turn<'t, C, S> {
     thread: &'t NativeThread<C>,
     id: String,
     cancel: CancelSignal,
-    events: RefCell<F>,
+    sink: &'t S,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
     /// The model began answering `pending`, but the turn failed or was interrupted before the
@@ -517,9 +561,9 @@ struct Front {
     offered: Vec<&'static Tool>,
 }
 
-impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
+impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn emit(&self, event: Event<'_>) {
-        (self.events.borrow_mut())(event);
+        self.sink.event(event);
     }
 
     /// The loop of "The loop" in `reference/native-routes.md`.
@@ -561,6 +605,10 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
             // The one place a turn decides whether a waiting steering message joins it.
             let complete = status == Status::Completed;
             let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
+            let resolved = match complete {
+                true => self.announce(&calls, &front.offered),
+                false => Vec::new(),
+            };
             self.emit(Event::Usage {
                 usage,
                 used: usage.uncached_input + usage.cached_input + usage.output,
@@ -583,7 +631,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                self.run_tools(calls, &front.offered).await?;
+                self.run_tools(calls, resolved).await?;
             }
         }
     }
@@ -616,8 +664,9 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     }
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
-    /// instruction files, unless the thread is offered no tools, and writes the prefix. A changed model is logged here: it takes
-    /// effect at the next turn.
+    /// instruction files, unless the thread is offered no tools, and writes the prefix. A
+    /// changed model is logged here: it takes effect at the next turn. So is a changed mode,
+    /// for a resume to restore.
     async fn front(&self) -> Result<Front, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
@@ -636,19 +685,23 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
             let cache_key = thread.paths.id();
             let prefix = prefix_body(&want, prompt.as_str(), cache_key);
             self.append(vec![Record::Prefix(prefix)], false).await?;
-            thread.state.borrow_mut().logged = Logged {
-                model: Some(want.model.clone()),
-                effort: want.effort.clone(),
-            };
+            let logged = &mut thread.state.borrow_mut().logged;
+            logged.model = Some(want.model.clone());
+            logged.effort = want.effort.clone();
         }
-        let logged_model = thread.state.borrow().logged.model.clone();
-        if logged_model.as_deref() != Some(&want.model) {
+        let logged = thread.state.borrow().logged.clone();
+        let model = (logged.model.as_deref() != Some(&want.model)).then(|| want.model.clone());
+        let mode = (logged.mode != want.mode).then_some(want.mode);
+        if model.is_some() || mode.is_some() {
             let config = raw(&ConfigBody {
-                model: Some(want.model.clone()),
+                model,
                 reasoning: None,
+                mode,
             });
             self.append(vec![Record::Config(config)], false).await?;
-            thread.state.borrow_mut().logged.model = Some(want.model.clone());
+            let mut state = thread.state.borrow_mut();
+            state.logged.model = Some(want.model.clone());
+            state.logged.mode = want.mode;
         }
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
@@ -675,10 +728,11 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         Ok(())
     }
 
-    /// Adds a prompt to the next request's new input. Its images are written to the session's
-    /// image folder now. An unsent image file costs disk only.
-    async fn stage(&self, prompt: Prompt) -> Result<(), Failure> {
+    /// Adds a prompt to the next request's new input, followed by its held blocks. Its images
+    /// are written to the session's image folder now. An unsent image file costs disk only.
+    async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let id = prompt.id;
+        let held = mem::take(&mut prompt.held);
         let body = self
             .thread
             .with_log(move |log| {
@@ -694,10 +748,17 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
             })
             .await
             .map_err(log_failure)?;
-        self.pending.borrow_mut().push(Pending {
+        let mut pending = self.pending.borrow_mut();
+        pending.push(Pending {
             record: Record::User(body),
             prompt: Some(id),
         });
+        if !held.is_empty() {
+            pending.push(Pending {
+                record: Record::Held(Held { blocks: held }),
+                prompt: None,
+            });
+        }
         Ok(())
     }
 
@@ -789,13 +850,24 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         }
     }
 
-    /// Writes the new input, then `answer`, and reports each prompt kept.
+    /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
+    /// the kept prompts join the thread's latest ones.
     async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
         let pending = mem::take(&mut *self.pending.borrow_mut());
         let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
+        let held: Vec<(String, String)> = pending
+            .iter()
+            .filter_map(|p| match &p.record {
+                Record::Held(held) => Some(&held.blocks),
+                _ => None,
+            })
+            .flatten()
+            .map(|block| (block.name.clone(), block.hash.clone()))
+            .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
         self.append(records, sync).await?;
+        self.thread.state.borrow_mut().latest.extend(held);
         for prompt in prompts {
             self.emit(Event::Kept { prompt });
         }
@@ -867,32 +939,34 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         self.append(results, false).await
     }
 
+    /// Finds the tool and location of each of an answer's calls, and reports each call with
+    /// `Event::ToolCall`.
+    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Resolved> {
+        let cwd = &self.thread.context.cwd;
+        let resolved: Vec<Resolved> = calls
+            .iter()
+            .map(|call| {
+                let tool = resolve(call, offered);
+                let location = tool.and_then(|tool| tools::location(tool, &call.arguments, cwd));
+                (tool, location)
+            })
+            .collect();
+        for (call, (tool, location)) in calls.iter().zip(&resolved) {
+            self.emit(Event::ToolCall(event_call(
+                call,
+                *tool,
+                location.as_deref(),
+            )));
+        }
+        resolved
+    }
+
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's
     /// order. An interrupt reaches each through the turn's `CancelSignal`. The results are
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
     /// the rest once all have ended. When that first append fails, the turn interrupts itself,
     /// so no later call runs, and fails.
-    async fn run_tools(&self, calls: Vec<Call>, offered: &[&'static Tool]) -> Result<(), Failure> {
-        let context = &self.thread.context;
-        let resolved: Vec<(Option<&'static Tool>, Option<PathBuf>)> = calls
-            .iter()
-            .map(|call| {
-                let tool = resolve(call, offered);
-                let location =
-                    tool.and_then(|tool| tools::location(tool, &call.arguments, &context.cwd));
-                (tool, location)
-            })
-            .collect();
-        for (call, (tool, location)) in calls.iter().zip(&resolved) {
-            self.emit(Event::ToolCall(ToolCall {
-                call_id: &call.call_id,
-                namespace: call.namespace.as_deref(),
-                name: &call.name,
-                arguments: &call.arguments,
-                tool: *tool,
-                location: location.as_deref(),
-            }));
-        }
+    async fn run_tools(&self, calls: Vec<Call>, resolved: Vec<Resolved>) -> Result<(), Failure> {
         let round = Round {
             calls,
             outputs: RefCell::new(resolved.iter().map(|_| None).collect()),
@@ -904,11 +978,11 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
             .iter()
             .zip(&resolved)
             .enumerate()
-            .map(|(index, (call, (tool, _)))| {
+            .map(|(index, (call, (tool, location)))| {
                 let read_only = tool.is_none_or(|tool| tool.read_only);
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, *tool).await;
+                    let output = self.run_call(call, *tool, location.as_deref()).await;
                     round.outputs.borrow_mut()[index] = Some(output);
                     // The scheduler ran this call alone, after every earlier one ended.
                     if !read_only && let Err(failure) = self.append_results(round).await {
@@ -954,31 +1028,84 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         Ok(())
     }
 
-    async fn run_call(&self, call: &Call, tool: Option<&'static Tool>) -> ToolOutput {
+    async fn run_call(
+        &self,
+        call: &Call,
+        tool: Option<&'static Tool>,
+        location: Option<&Path>,
+    ) -> ToolOutput {
         let output = match tool {
             None => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
-            Some(tool) => {
-                self.emit(Event::ToolRunning {
-                    call_id: &call.call_id,
-                });
-                tools::run(
-                    tool,
-                    &call.call_id,
-                    &call.arguments,
-                    &self.thread.context,
-                    &self.cancel,
-                )
-                .await
-            }
+            Some(tool) => match self.refusal(call, tool, location).await {
+                Some(refused) => refused,
+                None => {
+                    self.emit(Event::ToolRunning {
+                        call_id: &call.call_id,
+                    });
+                    tools::run(
+                        tool,
+                        &call.call_id,
+                        &call.arguments,
+                        &self.thread.context,
+                        &self.cancel,
+                    )
+                    .await
+                }
+            },
         };
         self.emit(Event::ToolDone {
             call_id: &call.call_id,
             output: &output,
         });
         output
+    }
+
+    /// Asks the sink whether a call that is not read-only may run. Returns the failed result
+    /// of a call that may not. A cancelled permission request interrupts the turn.
+    async fn refusal(
+        &self,
+        call: &Call,
+        tool: &'static Tool,
+        location: Option<&Path>,
+    ) -> Option<ToolOutput> {
+        if tool.read_only {
+            return None;
+        }
+        let asked = event_call(call, Some(tool), location);
+        let permission = tokio::select! {
+            permission = self.sink.permission(&asked) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
+        };
+        match permission {
+            Permission::Allow => None,
+            Permission::Reject(reason) => Some(error_output(reason)),
+            Permission::Cancel => {
+                self.thread.interrupt();
+                Some(error_output(CANCELLED.to_owned()))
+            }
+        }
+    }
+}
+
+/// A call's tool, if cielR offers it, and the path it works on.
+type Resolved = (Option<&'static Tool>, Option<PathBuf>);
+
+/// A call as `Event::ToolCall` and `Sink::permission` show it.
+fn event_call<'a>(
+    call: &'a Call,
+    tool: Option<&'static Tool>,
+    location: Option<&'a Path>,
+) -> ToolCall<'a> {
+    ToolCall {
+        call_id: &call.call_id,
+        namespace: call.namespace.as_deref(),
+        name: &call.name,
+        arguments: &call.arguments,
+        tool,
+        location,
     }
 }
 
@@ -1051,8 +1178,9 @@ impl<'l> Lent<'l> {
             }
         }
         for pending in pending {
+            // Held blocks are cielR's own record, not request input.
             let Record::User(body) = &pending.record else {
-                unreachable!("new input is a message")
+                continue;
             };
             let item = match has_blobs(body) {
                 false => InputItem::Raw(body.clone()),
@@ -1238,7 +1366,7 @@ struct StoredFunction<'a> {
     parameters: &'a RawValue,
 }
 
-/// A `config` record that is not a provider item: a model change. Read back from a
+/// A `config` record that is not a provider item: a model or mode change. Read back from a
 /// `configuration_update` item too, for its thinking level.
 #[derive(Serialize, Deserialize)]
 struct ConfigBody {
@@ -1246,6 +1374,8 @@ struct ConfigBody {
     model: Option<String>,
     #[serde(default, skip_serializing)]
     reasoning: Option<ReasoningBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<Mode>,
 }
 
 #[derive(Deserialize)]

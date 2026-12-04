@@ -1,0 +1,50 @@
+{
+  "files": {
+    "work/src/lib.rs": "",
+    "work/src/main.rs": "fn main() {}\n"
+  },
+  "fifos": [
+    "work/.ignore"
+  ],
+  "release": {
+    "13": "work/.ignore"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "ls",
+          "arguments": {
+            "path": "src"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        60,
+        20
+      ]
+    },
+    {
+      "text": [
+        "main.rs is the entry point: it parses the flags and calls lib.rs."
+      ],
+      "usage": [
+        9690,
+        9660,
+        40,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Only describe main.rs.",
+        "\"type\":\"input_image\""
+      ]
+    }
+  ]
+}

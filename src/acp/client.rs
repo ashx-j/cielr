@@ -5,6 +5,13 @@
 //! `Serialize` is derived for the fixture test alone. It writes each of Ciel's lines back from
 //! these types and compares the result with the fixture, so a misspelled or missing field in a
 //! fixture fails although cielR itself would ignore it.
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "later slices of phase 2 read forks, questions, capabilities and MCP servers"
+    )
+)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -119,6 +126,10 @@ struct ElicitationCapabilities {
     form: Option<Empty>,
 }
 
+#[expect(
+    dead_code,
+    reason = "later slices of phase 2 send compactions and questions"
+)]
 impl ClientCapabilities {
     /// Whether cielR may send `compaction_update`.
     pub fn compaction(&self) -> bool {
@@ -177,6 +188,7 @@ struct ForkFrom {
     turn_id: TurnId<'static>,
 }
 
+#[expect(dead_code, reason = "a later slice of phase 2 builds forks")]
 impl ForkSessionRequest {
     /// The turn the fork ends at, or `None` for the source's last finished turn.
     pub fn turn_id(&self) -> Option<&TurnId<'static>> {
