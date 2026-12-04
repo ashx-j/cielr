@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{Credentials, ModelError};
+use super::{Credentials, ErrorClass, ModelError};
 
 /// What the server answers to one request.
 pub enum Reply {
@@ -287,6 +287,15 @@ async fn read_request(
 pub struct FakeCredentials {
     token: RefCell<String>,
     refreshes: Cell<u32>,
+    /// Which calls fail with class `auth`, as a signed-out route does.
+    signed_out: SignedOut,
+}
+
+#[derive(PartialEq)]
+enum SignedOut {
+    No,
+    AtRefresh,
+    Always,
 }
 
 impl FakeCredentials {
@@ -294,7 +303,28 @@ impl FakeCredentials {
         Self {
             token: RefCell::new(token.to_owned()),
             refreshes: Cell::new(0),
+            signed_out: SignedOut::No,
         }
+    }
+
+    /// Credentials whose `token` fails with class `auth`.
+    pub fn signed_out() -> Self {
+        Self {
+            signed_out: SignedOut::Always,
+            ..Self::new("old")
+        }
+    }
+
+    /// Credentials that hand out `token` once and fail with class `auth` at refresh.
+    pub fn signed_out_at_refresh(token: &str) -> Self {
+        Self {
+            signed_out: SignedOut::AtRefresh,
+            ..Self::new(token)
+        }
+    }
+
+    fn signed_out_error() -> ModelError {
+        ModelError::new(ErrorClass::Auth, false, "The route is signed out.")
     }
 
     pub fn refreshes(&self) -> u32 {
@@ -304,11 +334,17 @@ impl FakeCredentials {
 
 impl Credentials for FakeCredentials {
     async fn token(&self) -> Result<String, ModelError> {
+        if self.signed_out == SignedOut::Always {
+            return Err(Self::signed_out_error());
+        }
         Ok(self.token.borrow().clone())
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        if self.signed_out == SignedOut::AtRefresh {
+            return Err(Self::signed_out_error());
+        }
         let count = self.refreshes.get() + 1;
         self.refreshes.set(count);
         let token = format!("token-{count}");

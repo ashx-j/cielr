@@ -195,8 +195,12 @@ struct Exchange {
     processes: Vec<Process>,
     /// Each session's open turn.
     open_turns: HashMap<String, String>,
-    /// Every turn id started so far, with its session.
-    turns: HashMap<String, String>,
+    /// Every turn id started so far, with its session and its place in the order turns
+    /// started.
+    turns: HashMap<String, (String, usize)>,
+    /// Per session, the turn a prompt's answer named before that turn sent its first update.
+    /// The session's next turn must be it.
+    named_turns: HashMap<String, String>,
 }
 
 /// One cielR process: a second `initialize` starts the next, and the earlier one stays alive.
@@ -208,6 +212,17 @@ struct Process {
     agent: Requests,
     /// The sessions this process activated and has not closed.
     sessions: HashSet<String>,
+    /// Each open prompt's turn, as known when it arrived.
+    prompts: HashMap<RequestId, PromptTurn>,
+}
+
+/// Where an open prompt meets its turn.
+enum PromptTurn {
+    /// It arrived while this turn ran, so it joined it.
+    Joined(String),
+    /// It arrived while no turn ran, after this many turns had started, so its turn starts
+    /// later, if at all.
+    After(usize),
 }
 
 /// The requests one side of a process sent.
@@ -290,6 +305,13 @@ impl Exchange {
         }
         match (from, method, id) {
             (Side::Client, Some(method), Some(id)) => {
+                if method == "session/prompt" {
+                    let turn = match session.as_ref().and_then(|s| self.open_turns.get(s)) {
+                        Some(open) => PromptTurn::Joined(open.clone()),
+                        None => PromptTurn::After(self.turns.len()),
+                    };
+                    process.prompts.insert(id.clone(), turn);
+                }
                 process.client.open(CIEL_FIRST_ID, id, method, session)?;
             }
             (Side::Agent, Some(method), Some(id)) => {
@@ -330,9 +352,61 @@ impl Exchange {
                 // A prompt answered early by a steer leaves the turn open for the next one.
                 let other_prompt = (process.client.open.values())
                     .any(|(m, s)| m == "session/prompt" && *s == session);
-                let turn = session.and_then(|s| self.open_turns.get(&s));
-                if let (false, Some(turn)) = (other_prompt, turn) {
+                let session = session.ok_or("a prompt without a session")?;
+                if let (false, Some(turn)) = (other_prompt, self.open_turns.get(&session)) {
                     return Err(format!("the last open prompt is answered in turn {turn}").into());
+                }
+                let named = (message.pointer("/result/_meta/cielr/turnId"))
+                    .or_else(|| message.pointer("/error/data/turnId"))
+                    .and_then(Value::as_str);
+                let start = process.prompts.remove(&id).ok_or("an unknown prompt")?;
+                match (start, named) {
+                    (PromptTurn::Joined(joined), Some(named)) if joined == named => {}
+                    (PromptTurn::Joined(joined), named) => {
+                        let named = named.unwrap_or("no turn");
+                        return Err(format!("a prompt that joined {joined} names {named}").into());
+                    }
+                    // A turn that started after the prompt and already ended was its own, so
+                    // the answer must name it. One still running is a wake turn.
+                    (PromptTurn::After(before), None) => {
+                        // A prompt answered early by a steer names its turn. A failed steer may not.
+                        if other_prompt && !failed {
+                            return Err("a prompt answered early by a steer names no turn".into());
+                        }
+                        let ended = self.turns.iter().find(|(turn, (s, index))| {
+                            *s == session
+                                && *index >= before
+                                && self.open_turns.get(s) != Some(*turn)
+                        });
+                        if let Some((turn, _)) = ended {
+                            return Err(format!(
+                                "the answer names no turn, but its turn {turn} ended"
+                            )
+                            .into());
+                        }
+                    }
+                    // Its turn is the session's first one that started after it arrived.
+                    (PromptTurn::After(before), Some(named)) => match self.turns.get(named) {
+                        Some(_) => {
+                            let own = (self.turns.iter())
+                                .filter(|(_, (s, index))| *s == session && *index >= before)
+                                .min_by_key(|(_, (_, index))| *index);
+                            if own.is_none_or(|(turn, _)| turn != named) {
+                                return Err(
+                                    format!("the answer names {named}, not its turn").into()
+                                );
+                            }
+                        }
+                        // Answered early by a steer before the turn's first update.
+                        None if other_prompt => {
+                            self.named_turns.insert(session, named.to_owned());
+                        }
+                        None => {
+                            return Err(
+                                format!("the answer names {named}, which never started").into()
+                            );
+                        }
+                    },
                 }
             }
             (Side::Agent, Some("session/update"), None) => {
@@ -363,10 +437,16 @@ impl Exchange {
             }
             Some(_) => {}
             None => {
-                if let Some(other) = self.turns.insert(turn.to_owned(), session.clone()) {
+                let start = (session.clone(), self.turns.len());
+                if let Some((other, _)) = self.turns.insert(turn.to_owned(), start) {
                     return Err(format!("turn {turn} started again, it was {other}'s").into());
                 }
                 self.open_turns.insert(session.clone(), turn.to_owned());
+                if let Some(named) = self.named_turns.remove(&session)
+                    && named != turn
+                {
+                    return Err(format!("turn {turn} starts, but a prompt named {named}").into());
+                }
             }
         }
         if end {
@@ -378,8 +458,8 @@ impl Exchange {
         Ok(())
     }
 
-    /// What is still open at the end of the file: every request must have its answer, and
-    /// every turn its end.
+    /// What is still open at the end of the file: every request must have its answer, every
+    /// turn its end, and every turn a prompt named must have started.
     fn finish(self) -> impl Iterator<Item = String> {
         let requests = self
             .processes
@@ -395,7 +475,9 @@ impl Exchange {
             .open_turns
             .into_iter()
             .map(|(session, turn)| format!("turn {turn} of {session} never ends"));
-        requests.chain(turns)
+        let named = (self.named_turns.into_iter())
+            .map(|(session, turn)| format!("turn {turn} of {session} is named but never starts"));
+        requests.chain(turns).chain(named)
     }
 }
 

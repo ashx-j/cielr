@@ -96,8 +96,7 @@ Status document:
     "checkedAt": "2026-12-01T11:58:00Z",
     "windows": [
       { "id": "session", "kind": "session", "label": "5 hour limit", "usedPercent": 41, "resetsAt": "2026-12-01T15:00:00Z" }
-    ],
-    "manageUrl": "https://chatgpt.com/settings/usage"
+    ]
   }
 }
 ```
@@ -107,12 +106,12 @@ Status document:
 - `state`:
   - `ready`.
   - `uninitialized`: no cache yet. Ciel calls `--refresh` once.
-  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
+  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
   - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
-- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:46-53`. `windows` is empty when cielR knows none. `manageUrl` is set on the ChatGPT route.
+- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
 `cielr skills` prints `{"skills": [{"name", "description", "path"}], "commands": [{"name", "description"}]}`. Commands are `compact` and the user's own command files.
 
@@ -121,6 +120,8 @@ Status document:
 - Ciel sets `CIEL_THREAD_ID` and `T3_ACP_MCP_*` on the cielR process. cielR passes them to every command its `bash` tool runs, so a script can reach its own thread. That is Ciel's intent for an ACP agent's shell (`packages/provider-acp/src/server/adapter.ts:1146-1158`). cielR does not pass them to Claude Code or to a model provider, and removes provider keys and sign-in tokens from every child's environment.
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
+- `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
+- The status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`.
 
 ## ACP: initialize
 
@@ -161,7 +162,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 - A session id is a UUID. It stays the same across release and `session/resume`.
 - `session/resume` restores the thread without sending any history to the client.
 - **Activation fails for one reason only: `session_missing`**, when cielR has no readable thread for that id. Ciel answers any failed resume by starting a fresh session and handing the history over as text (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1794-1830`), and that is the right recovery for a missing thread and the wrong one for everything else. So `session/resume` and `session/fork` do no work that can fail for another reason: they do not take the session lock, do not check the sign-in, and do not wait for Claude Code. Those happen at the first `session/prompt`, whose failure keeps the thread.
-- **Turn ids.** Every `session/update` notification of a turn carries `_meta: {"cielr": {"turnId": "<id>"}}` on the notification's params, next to `sessionId` and `update`. A turn id is a UUID, unique across threads and forks. A turn keeps one id from its first update to its last, across steering prompts. The id names a point in the thread that a fork can start from. An update sent outside any turn, such as `available_commands_update` or an exit update that `session/close` causes, carries no turn id.
+- **Turn ids.** Every `session/update` notification of a turn carries `_meta: {"cielr": {"turnId": "<id>"}}` on the notification's params, next to `sessionId` and `update`. A turn id is a UUID, unique across threads and forks. A turn keeps one id from its first update to its last, across steering prompts. The id names a point in the thread that a fork can start from. An update sent outside any turn, such as `available_commands_update` or an exit update that `session/close` causes, carries no turn id. The answer to each `session/prompt` names its turn too ("A turn").
 - `session/fork` follows Ciel's real flow: Ciel starts a **new** cielR process for the fork, calls `session/new` there, may set options, and then calls `session/fork` with the source's id (`ProviderTurnStartService.ts:1029-1046, 1484`, `adapter.ts:8655, 11238`). The source may be open in another cielR process at that moment. So:
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
   - Without `_meta`, the fork holds the source's history up to its last finished turn. With `_meta: {"cielr": {"turnId": "<id>"}}` on the request, it holds the history up to the end of that turn.
@@ -203,7 +204,17 @@ The answer to `session/prompt` carries the stop reason, `usage` and `kept`. `usa
 
 **Kept prompts.** Every answer to `session/prompt` says whether the prompt's message is now in the model's history: `_meta: {"cielr": {"kept": <bool>}}` on a result, `"kept": <bool>` in the error's `data`. A message is kept once it is in the model's history. On the native routes that is when it is written to the log and sent in a request, on the Claude route when Claude Code accepted it. A prompt is not kept, and leaves no trace in the history, when it fails because of its own content (a context overflow the prompt itself causes, an image that is too large), or before the model got it (`claude_unavailable` at the start, `auth`, `session_busy`, a `usage_limit`, `rate_limit` or `overloaded` refusal before the response stream started, a cancel before the request left). A `/compact` prompt adds no message and is not kept. "Held" in "Ciel's instructions, once" means "in a kept message".
 
-**Turn end.** The last update of every turn is a `usage_update` whose `_meta.cielr` carries `"turnEnd": true`, and no other update carries it. A turn runs from its first update to its last: a prompt's turn with every steering prompt that joined it, or a wake turn. When the turn's last step was a model request, that request's `usage_update` carries the marker. Otherwise cielR sends one more `usage_update` with the same `used` and `size`. The marker comes before the answer to the turn's last open prompt. A prompt answered early by a steer needs no `usage_update` of its own. A prompt answered before any update of its turn was sent, as a failure or as a cancel before the request left, sends none. Ciel settles a wake run, which has no prompt answer, on the marker.
+**Turn end.** The last update of every turn is a `usage_update` whose `_meta.cielr` carries `"turnEnd": true`, and no other update carries it. A turn runs from its first update to its last: a prompt's turn with every steering prompt that joined it, or a wake turn. When the turn's last step was a model request, that request's `usage_update` carries the marker. Otherwise cielR sends one more `usage_update` with the same `used` and `size`. The marker comes before the answer to the turn's last open prompt. A prompt answered early by a steer needs no `usage_update` of its own. A prompt answered before any update of its turn was sent, as a failure or as a cancel before the request left, sends none unless an earlier answer named the turn. Ciel settles a wake run, which has no prompt answer, on the marker.
+
+**The prompt's turn.** Every answer to `session/prompt` names the turn the prompt started or joined, with the id that turn's updates carry: `"turnId": "<id>"` in `_meta.cielr` next to `kept` on a result, and next to `kept` in the error's `data`. A turn that sends no update and that no answer named has no id on the wire. Ciel tells its prompt's turn from a wake turn by this id.
+
+- A prompt that arrives while no turn runs starts a turn, and its answer names it.
+- A steering prompt joins the running turn, a wake turn included. The prompt it answers early and the steering prompt both name that turn. When 2 steering prompts join one turn, every answer of that turn carries the same id.
+- A prompt joins a turn only when cielR reads it before it sends that turn's `turnEnd` marker. A prompt cielR reads after the marker starts the next turn, with a new id, even when Ciel sent it before the marker reached it. Ciel learns which from the id.
+- A prompt answered early by a steer names the turn even when its answer comes before the turn's first update.
+- Once an answer names a turn, the turn ends with its `turnEnd` marker even if it then fails or is cancelled before any other update, and every later answer of the turn names it.
+- A prompt answered `cancelled` names its turn like any other.
+- A prompt that fails or is cancelled before any update of its turn was sent, and whose turn no earlier answer named, carries no `turnId`. Every update before or after its answer belongs to another turn, such as a wake turn.
 
 **Tool calls.** `tool_call` has status `pending`. When the tool starts running, after any permission, cielR sends a `tool_call_update` with `in_progress`, for every tool. One more update then ends the call with `completed` or `failed`. A call that never runs (rejected, refused in plan mode, cancelled while it waited) goes from `pending` to `failed`.
 
@@ -236,10 +247,10 @@ Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
 **Cancel.** On `session/cancel` cielR interrupts the model request, stops the tools the turn is running, treats every waiting permission request and question as cancelled, and answers the prompt with `cancelled`. Background commands keep running. cielR then accepts a new prompt.
 
-- A permission request answered `cancelled` ends the turn the same way. Ciel answers a waiting permission request `cancelled` first and sends `session/cancel` after it (`adapter.ts:10972, 11001`). Another ACP client may send them the other way round.
-- An answer to a request cielR already treated as cancelled is ignored. A `session/cancel` that arrives while no turn runs does nothing.
+- A permission request answered `cancelled` ends the turn the same way. Ciel answers a waiting permission request `cancelled` and sends `session/cancel` (`adapter.ts:10972, 11001`) from different fibers, so either may arrive first.
+- An answer to a request cielR already treated as cancelled is ignored. That includes Ciel's answer to a permission request or a question that arrives after the `session/cancel`, which already settled the request. A `session/cancel` that arrives while no turn runs does nothing.
 - A form answered `cancel` does not end the turn. Ciel sends `cancel` for a form the user dismissed (`adapter.ts:7866-7870, 11082`).
-- **Stop during a question.** Ciel's Stop answers a waiting form `cancel` and then sends `session/cancel` (`adapter.ts:6941-6944, 7895`). The form's `cancel` ends `ask_user` as unanswered, and the `session/cancel` interrupts the model request that follows it. No tool from that request runs.
+- **Stop during a question.** Ciel's Stop answers a waiting form `cancel` and then sends `session/cancel` (`adapter.ts:6941-6944, 7895`). The form's `cancel` ends `ask_user` as unanswered, and the `session/cancel` interrupts the model request that follows it. No tool from that request runs. The 2 may arrive in either order. When `session/cancel` arrives first, it ends `ask_user` as unanswered with the same `completed` update, and the form's later `cancel` is ignored.
 
 ## ACP: modes and permissions
 
@@ -289,7 +300,7 @@ The answers become the tool's result. A declined or cancelled form reaches the m
 - A `bash` call with `background: true` gives the model its result at once (the task id). Its `in_progress` update carries `rawOutput: {"type": "background_started", "taskId": "<id>"}`, and the call stays `in_progress` while the command runs.
 - The command does not hold the prompt open. The prompt is answered when the model's turn ends.
 - When the command ends, for any reason, cielR sends a final `tool_call_update` on the same `toolCallId` with `rawOutput: {"type": "background_exited", "taskId": "<id>", "exitCode": <n or null>, "reason": "exited" | "stopped" | "timed_out"}` and the last 2 KB of output as `content`. Its status is `completed` for `exited` with code 0 and for `stopped` (by `bash_stop` or `session/close`), and `failed` for `exited` with any other code and for `timed_out`. The update carries the turn id of the turn running when it is sent, which in a wake is the wake turn. One sent outside any turn, after `session/close` stopped the command, carries no turn id.
-- **Waking the agent.** If a command ends by itself while no turn is running, cielR starts a turn itself, with the exit notice as its input. It sends that turn's updates with no prompt open and ends them with the turn end marker. This is how an ACP agent continues in Ciel: a continuation run takes in the agent's own output and sends no prompt (`adapter.ts:9834-9860`, `apps/server/src/orchestration-v2/ProviderContinuationRequests.ts:26`). A wake turn can ask for permissions like any turn. A `session/prompt` that arrives during it joins it as a steering message and is answered when the turn ends, with the usage of every request of the wake turn.
+- **Waking the agent.** If a command ends by itself while no turn is running, cielR starts a turn itself, with the exit notice as its input. It sends that turn's updates with no prompt open and ends them with the turn end marker. This is how an ACP agent continues in Ciel: a continuation run takes in the agent's own output and sends no prompt (`adapter.ts:9834-9860`, `apps/server/src/orchestration-v2/ProviderContinuationRequests.ts:26`). A wake turn can ask for permissions like any turn. A `session/prompt` that arrives during it joins it as a steering message and is answered when the turn ends, with the usage of every request of the wake turn and the wake turn's id.
 - Several commands that end close together start 1 turn. A command the model stopped with `bash_stop` wakes nobody.
 - If a command ends while a turn is running, the notice reaches the model with the turn's next tool result. If the turn ends first, the wake rule applies.
 - The exit is written to the thread's log before the notice is sent. After a crash, a notice that may not have reached the model is sent again, marked as possibly repeated.
@@ -298,7 +309,7 @@ The answers become the tool's result. A declined or cancelled form reaches the m
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<one sentence>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. A failed `session/prompt` adds `"kept": <bool>` to the data. The one exception is a value an option does not offer, which is `-32602`.
+A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<one sentence>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
@@ -350,7 +361,8 @@ The fixtures are for route `chatgpt`, where phase 2 records them: its model ids 
 - A named placeholder `"<kind:label>"` as a whole value, such as `"<session:src>"`, `"<turn:1>"`, `"<tool:build>"`, `"<task:build>"` or `"<compaction:auto>"`, binds to the value at its first occurrence in the file. Every later occurrence must equal the bound value, and 2 different labels of the same kind must have different values. Every session id, turn id, `toolCallId`, task id and compaction id that occurs more than once in a file is a named placeholder.
 - Inside a longer string, `<any>` matches any run of characters, and the whole string must match, anchored at both ends: `"<any>/README.md"` matches a path that ends in `/README.md`. `<text:label>` inside a string also matches any run of characters, and binds like a named placeholder.
 - Key sets must match exactly. A line has no keys beyond the fixture's, and `null` differs from a missing key.
-- Order is enforced within each direction. Between the 2 directions the file shows one possible order.
+- Requests and notifications keep file order within each direction, and so does every line of cielR's. A response from the client may arrive anywhere after the request it answers, earlier or later than its place in the file, because Ciel answers cielR's requests from other fibers than the one that sends its own messages. In `background-wake`, a person may approve the permission request before typing the prompt that comes first in the file. Between the 2 directions the file shows one possible order.
+- cielR's lines follow from the file's order of the client's lines, and phase 2's replay sends the client's lines to cielR in that order. A client that sends a response elsewhere may get other lines from cielR. In `cancel`, an `allow_once` that arrives after the `session/cancel` is ignored, so the tool never starts and goes from `pending` to `failed`.
 - A side that plays the other side's lines fills each placeholder with a value of the right type that satisfies the same bindings: a fresh UUID for each session and turn label, and the value it received when one exists.
 
 Phase 2 adds a sidecar file to each case with the fake model's script and the model requests cielR must send, and it may fix a placeholder's value. That is how cases such as `repeated-instructions`, `fork-from-turn` and `compaction` assert what reached the model, which the wire does not show. Cases that need a command still running when a line arrives use a fake shell.
@@ -371,5 +383,13 @@ The harness agent answers each entry of `reference/ciel-requests.md` here, with 
 **2026-12-01: kept prompts.** Not a request from Ciel, but Ciel needs to act on it. Ciel records its instructions as delivered only when a prompt ends without `cancelled`, `refusal` or an error (`adapter.ts:9524-9531`). On cielR that is wrong both ways. A cancelled prompt the model already got holds the instructions, so after a cancelled Plan prompt, Ciel's state still says Default, the next Default prompt carries no block, and the model keeps the Plan instructions. On the Claude route a prompt Claude Code accepted is in its history whatever the stop reason. And a prompt that failed on its own content left nothing, so the instructions it carried must be sent again. Every answer to `session/prompt` now says `kept` ("A turn"). Ciel's cielR flavor must record its instructions and runtime instructions as delivered exactly when `kept` is `true`, whatever the stop reason.
 
 **2026-12-01: turn end marker.** Not a request from Ciel, but Ciel needs to act on it. A wake run has no prompt answer to settle it. The last update of every turn is a `usage_update` with `"turnEnd": true` in `_meta.cielr` ("A turn"). Ciel's cielR flavor settles a wake run on it.
+
+**2026-12-04: Claude Code's path and config folder.** Done. cielR reads `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` ("Environment"). They are its only source for both, and an empty value counts as unset. A status cache built with other values reports `uninitialized`. cielR builds them in phase 3.
+
+**2026-12-04: `externalUsage`.** Done. `usageLimits` carries `externalUsage: {"label", "url"}` in place of `manageUrl`. Ciel's flavor reads it as is and drops its `manageUrl` mapping (`packages/provider-cielr/src/server/status.ts`).
+
+**2026-12-04: the turn on a prompt's answer.** Done. Every answer to `session/prompt` names the turn the prompt started or joined: `turnId` next to `kept`, in `_meta.cielr` on a result and in the error's `data` on a failure ("A turn"). A prompt cielR reads before it sends a turn's `turnEnd` marker joins that turn, and one it reads after starts the next, so the id settles a prompt sent while the marker was in flight. A prompt that fails or is cancelled before any update of its turn carries no `turnId` and started no turn, so a wake's updates that reached Ciel before that failure belong to the wake. Every prompt answer in the fixtures that reached a turn carries it, and `prompt-error` has one that fails after its turn's updates. Ciel's cielR flavor matches each prompt to its turn by this id and stops guessing from order.
+
+**2026-12-04: order of Ciel's responses in the fixtures.** Done, in the wider form. cielR does not need the stricter order. Requests and notifications keep file order within each direction, and a response from Ciel may arrive anywhere after the request it answers ("Wire fixtures"). An answer to a permission request or a question that arrives after the `session/cancel` is ignored, because the cancel already settled it ("Cancel"). cielR's lines follow from the file's order of Ciel's lines, so a stub that moves a response still plays cielR's lines as written. A real cielR may then send other lines. In `cancel`, an `allow_once` after the `session/cancel` means the tool never starts.
 
 **2026-12-01: recommended, the mode text in its own tag.** Ciel sends the mode text and its tool notes in one `<t3_code_instructions>` block (`orchestrationInstructions.ts:90-104`). A switch between Plan and Default changes that block, so cielR keeps all of it and the model reads the unchanged tool notes again. If Ciel put the mode text in a leading tagged block of its own, next to `<t3_code_instructions>` and not nested inside it, a switch would resend only the mode text: cielR compares top-level leading blocks only.

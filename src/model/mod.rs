@@ -57,8 +57,9 @@ pub struct ModelError {
     /// The provider's `error.param`: the request field it rejected, such as the one a
     /// `subscription_sharing_unsupported_capability` names.
     pub param: Option<String>,
-    /// The request failed before a response stream started: no answer, or an HTTP error answer.
-    /// The provider then never got the prompt, which the contract's `kept` rule reads.
+    /// No attempt of the request got a response stream: no answer, an HTTP error answer, or no
+    /// token to send. The provider then never got the prompt, which the contract's `kept` rule
+    /// reads. A timeout waiting for the answer counts as no answer.
     pub before_stream: bool,
 }
 
