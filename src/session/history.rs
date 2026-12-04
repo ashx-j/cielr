@@ -146,6 +146,12 @@ impl History {
         &self.entries
     }
 
+    /// The entries, for the engine to lend their raw bodies to a model request. It puts every
+    /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
+    pub fn entries_mut(&mut self) -> &mut [Entry] {
+        &mut self.entries
+    }
+
     /// The latest `prefix`: the exact system prompt and tool list to send.
     pub fn prefix(&self) -> Option<&RawValue> {
         self.entries
@@ -277,6 +283,12 @@ impl LogWriter {
             file.write_all(&line[..keep.min(line.len())])?;
             Err(io::Error::other("disk full"))
         })
+    }
+
+    /// Makes every later `append` fail, as after a failed line that could not be cut off.
+    #[cfg(test)]
+    pub fn break_now(&mut self) {
+        self.broken = true;
     }
 
     fn append_with(

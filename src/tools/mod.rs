@@ -31,11 +31,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
-#[expect(
-    unused_imports,
-    reason = "the engine uses the registry from phase 1 item 4"
-)]
 pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
+
+pub use bash::shell;
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]

@@ -149,7 +149,7 @@ async fn read(pipe: &mut Option<impl AsyncRead + Unpin>, buffer: &mut [u8]) -> u
 }
 
 /// The shell commands run in. Git Bash on Windows comes in phase 7.
-fn shell() -> &'static str {
+pub fn shell() -> &'static str {
     static SHELL: OnceLock<&str> = OnceLock::new();
     SHELL.get_or_init(|| {
         ["/bin/bash", "/usr/bin/bash"]
