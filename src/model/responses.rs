@@ -951,6 +951,13 @@ fn iso_8601(unix: i64) -> String {
 /// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most
 /// `RETRY_AFTER_MAX`. The cap applies to the number before it becomes a `Duration`, which a
 /// huge number would overflow.
+/// Marks a credentials error as coming before any request reached the provider, so the engine
+/// knows the prompt was not kept.
+fn before_stream(mut error: ModelError) -> ModelError {
+    error.before_stream = true;
+    error
+}
+
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let number = |name: &str| {
         headers
@@ -1075,7 +1082,7 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let mut token = self.credentials.token().await?;
+        let mut token = self.credentials.token().await.map_err(before_stream)?;
         let (mut retries, mut refreshed) = (0, false);
         loop {
             let failure = match self.attempt(request, &token, &mut on_event).await {
@@ -1085,7 +1092,7 @@ impl<C: Credentials> Client<C> {
             match failure.next {
                 Next::Refresh if !refreshed => {
                     refreshed = true;
-                    token = self.refresh(&token).await?;
+                    token = self.refresh(&token).await.map_err(before_stream)?;
                 }
                 Next::Retry(asked) if retries < self.timing.max_retries => {
                     sleep(self.timing.delay(retries, asked)).await;
@@ -2049,6 +2056,36 @@ mod tests {
             let seen = server.seen();
             assert_eq!(seen[0].header("authorization"), Some("Bearer old"));
             assert_eq!(seen[1].header("authorization"), Some("Bearer token-1"));
+        });
+    }
+
+    #[test]
+    fn a_signed_out_route_fails_before_the_stream_and_sends_nothing() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![hello()]).await;
+            let http = http_client().expect("the client builds");
+            let client = Client::new(http, server.url(), FakeCredentials::signed_out(), fast());
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            let error = result.expect_err("a signed-out route fails");
+            assert_eq!(error.class, ErrorClass::Auth);
+            assert!(error.before_stream, "no request reached the provider");
+            assert!(server.seen().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_failed_refresh_after_a_401_fails_before_the_stream() {
+        run(LIMIT, async {
+            let refused = Reply::status(401, &[], r#"{"detail":"token expired"}"#);
+            let server = FakeServer::start(vec![refused, hello()]).await;
+            let http = http_client().expect("the client builds");
+            let credentials = FakeCredentials::signed_out_at_refresh("old");
+            let client = Client::new(http, server.url(), credentials, fast());
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            let error = result.expect_err("the refresh fails");
+            assert_eq!(error.class, ErrorClass::Auth);
+            assert!(error.before_stream, "the provider refused before streaming");
+            assert_eq!(server.seen().len(), 1);
         });
     }
 
