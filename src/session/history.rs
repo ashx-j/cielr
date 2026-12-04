@@ -19,8 +19,8 @@ use crate::limits;
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
 /// A thread's items since its last compaction, kept once, as the raw JSON the log holds.
-/// The engine writes requests from `entries`, and adds an item with `push` once it is
-/// finished.
+/// The engine writes requests from `entries`, and adds an item with `LogWriter::append` once
+/// it is finished.
 pub struct History {
     paths: Paths,
     header: Header,
@@ -157,17 +157,6 @@ impl History {
             })
     }
 
-    /// Adds a finished item and returns its line for `LogWriter::write`. A `Compaction`
-    /// drops every earlier item from memory. The engine writes the line before it relies on
-    /// the item being on disk: before a tool runs, before the next request, at turn end.
-    pub fn push(&mut self, mut record: Record) -> Line {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let line = Line::encode(seq, &mut record);
-        add(&mut self.entries, Entry { seq, record });
-        line
-    }
-
     /// Takes the session lock for a thread's first prompt, waiting up to
     /// `limits::SESSION_LOCK_WAIT`, and returns the writer that holds it. Fails with `Busy`
     /// and leaves the log untouched when another process holds it.
@@ -206,6 +195,7 @@ impl History {
             blobs: self.paths.blobs(),
             sessions: self.paths.dir.clone(),
             next_blob: None,
+            broken: false,
             _lock: lock,
         })
     }
@@ -255,43 +245,63 @@ pub struct LogWriter {
     sessions: PathBuf,
     /// Number of the next image file, found on the first `write_blob`.
     next_blob: Option<u64>,
+    /// A failed line could not be cut off. A later line would leave it in the middle of the
+    /// log, where it fails every load, so every later `append` fails. As the last line,
+    /// loading ignores it.
+    broken: bool,
     _lock: SessionLock,
 }
 
 impl LogWriter {
-    /// Appends a line from `History::push`. Not synced: call `sync` after a tool call that is
-    /// not read-only and at turn end. A write that fails, such as on a full disk, is cut off
-    /// the file, so the next line starts on a clean line.
-    pub fn write(&mut self, line: &Line) -> io::Result<()> {
-        let written = self.file.write_all(&line.0);
-        self.settle(written, line.0.len())
+    /// Writes a finished item as the next line of `history`'s log, then adds it to `history`,
+    /// which must be the one whose `lock` returned this writer. A `Compaction` drops every
+    /// earlier item from memory.
+    ///
+    /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
+    /// end. A write that fails, such as on a full disk, is cut off the file and leaves
+    /// `history` unchanged, so memory and the log hold the same items.
+    pub fn append(&mut self, history: &mut History, record: Record) -> io::Result<()> {
+        self.append_with(history, record, |file, line| file.write_all(line))
     }
 
-    /// Writes only the first `keep` bytes of `line` and fails, the way a full disk does.
+    /// `append` that writes only the first `keep` bytes of the line and fails, the way a full
+    /// disk does.
     #[cfg(test)]
-    pub(super) fn write_torn(&mut self, line: &Line, keep: usize) -> io::Result<()> {
-        let written = self
-            .file
-            .write_all(&line.0[..keep])
-            .and(Err(io::Error::other("disk full")));
-        self.settle(written, line.0.len())
+    pub(super) fn append_torn(
+        &mut self,
+        history: &mut History,
+        record: Record,
+        keep: usize,
+    ) -> io::Result<()> {
+        self.append_with(history, record, |file, line| {
+            file.write_all(&line[..keep.min(line.len())])?;
+            Err(io::Error::other("disk full"))
+        })
     }
 
-    /// Counts a written line, or cuts a failed one off and returns its error.
-    fn settle(&mut self, written: io::Result<()>, len: usize) -> io::Result<()> {
-        match written {
-            Ok(()) => {
-                self.committed += len as u64;
-                Ok(())
-            }
-            Err(error) => {
-                // Best effort: when the cut fails too, loading still ignores the partial
-                // line if it is the last.
-                let _ = self.file.set_len(self.committed);
-                let _ = self.file.seek(SeekFrom::Start(self.committed));
-                Err(error)
-            }
+    fn append_with(
+        &mut self,
+        history: &mut History,
+        mut record: Record,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "an earlier failed write could not be cut off the session log",
+            ));
         }
+        let seq = history.next_seq;
+        let line = Line::encode(seq, &mut record);
+        if let Err(error) = write(&mut self.file, &line.0) {
+            let cut = self.file.set_len(self.committed);
+            let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
+            self.broken = cut.is_err();
+            return Err(error);
+        }
+        self.committed += line.0.len() as u64;
+        history.next_seq += 1;
+        add(&mut history.entries, Entry { seq, record });
+        Ok(())
     }
 
     /// Syncs the log to disk.
@@ -406,7 +416,7 @@ impl LogReader {
     }
 
     /// Reads the next whole line whose sequence number is higher than every earlier one, and
-    /// says what it is. Drops a line that repeats a sequence number. `None` at the end of the
+    /// says what it is. Drops a line whose number is not higher than every earlier one. `None` at the end of the
     /// whole lines: a partial last line is never read. Fails on a line that does not read.
     pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
         while self.read_line()? {
@@ -440,12 +450,14 @@ impl LogReader {
     }
 
     /// Goes back to `to` and reads on up to `limit`, the end of the whole lines a first pass
-    /// found, as if no line had been read since `to`.
+    /// found, as if no line had been read since `to`. Frees the line buffer, which kept the
+    /// size of the longest line read so far.
     pub(super) fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
         self.reader
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
+        self.line = Vec::new();
         Ok(())
     }
 
@@ -480,7 +492,8 @@ impl LogReader {
 }
 
 /// Writes a log with `header` through a temp file renamed into place, then syncs the folder so
-/// the new name survives a crash. `body` may append more to the temp file first.
+/// the new name survives a crash. `body` may append more to the temp file first. On failure it
+/// leaves neither the temp file nor the log.
 pub(super) fn write_new_log(
     paths: &Paths,
     header: &Line,
@@ -504,7 +517,10 @@ pub(super) fn write_new_log(
         let _ = fs::remove_file(&temp);
     }
     written?;
-    sync_dir(&paths.dir)?;
+    if let Err(error) = sync_dir(&paths.dir) {
+        let _ = fs::remove_file(paths.log());
+        return Err(error.into());
+    }
     Ok(())
 }
 

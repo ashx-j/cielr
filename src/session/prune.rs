@@ -126,7 +126,11 @@ fn last_uses(dir: &Path) -> io::Result<BTreeMap<String, SystemTime>> {
         {
             continue;
         }
-        let modified = entry.metadata()?.modified()?;
+        // A file can vanish after the listing, such as a fork's temp log renamed into place.
+        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
         if kind == "jsonl" {
             logs.insert(id, modified);
         } else {

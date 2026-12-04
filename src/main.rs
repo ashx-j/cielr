@@ -29,14 +29,22 @@ fn main() -> ExitCode {
         .install_default()
         .expect("no crypto provider is installed before main");
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["--version", ..] => {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
-        ["sessions", "delete", id, ..] => delete_session(id),
+        ["sessions", "delete", id] => delete_session(id),
+        ["sessions", "delete", ..] => {
+            eprintln!("usage: {NAME} sessions delete <id>");
+            ExitCode::from(2)
+        }
         [command, ..] if SUBCOMMANDS.contains(command) => {
             eprintln!("{NAME} {command}: not implemented yet");
             ExitCode::FAILURE

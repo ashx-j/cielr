@@ -51,17 +51,23 @@ pub fn fork(
         // Before the log is renamed into place, so a fork's log never names a missing image.
         link_blobs(&from, &to)
     });
-    if let Err(error) = written {
+    // A failed `write_new_log` leaves no log. A load can fail on a copied line that the
+    // source's own load skipped, one before the source's last compaction.
+    let forked = written.and_then(|()| {
+        History::load(home, &header.session_id, interrupted).inspect_err(|_| {
+            let _ = fs::remove_file(to.log());
+        })
+    });
+    forked.map_err(|error| {
         let _ = fs::remove_dir_all(to.blobs());
-        return Err(match error {
+        match error {
             Error::Io(error) => Error::Missing(format!(
                 "cannot write the fork's log {}: {error}",
                 to.log().display()
             )),
             other => other,
-        });
-    }
-    History::load(home, &header.session_id, interrupted)
+        }
+    })
 }
 
 /// Appends the lines the fork copies to `file` and returns how many bytes of them it keeps:

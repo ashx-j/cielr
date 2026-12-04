@@ -43,8 +43,8 @@ pub struct Header {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Record {
-    /// The exact system prompt and tool list. Written at the first prompt and again after each
-    /// compaction. A resume sends it byte for byte.
+    /// The exact system prompt and tool list. Written at the first prompt. After a compaction
+    /// the rebuilt one is in the compaction's `start`. A resume sends it byte for byte.
     Prefix(Box<RawValue>),
     User(Box<RawValue>),
     Assistant(Box<RawValue>),
@@ -176,8 +176,7 @@ pub struct Entry {
     pub record: Record,
 }
 
-/// One encoded log line, newline included. `History::push` makes it and `LogWriter::write`
-/// writes it.
+/// One encoded log line, newline included.
 pub struct Line(pub(super) Vec<u8>);
 
 impl Line {

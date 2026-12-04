@@ -107,7 +107,7 @@ fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) 
     let mut history = History::create(home, header(id), interrupted).unwrap();
     let mut writer = history.lock().unwrap();
     for record in records {
-        writer.write(&history.push(record)).unwrap();
+        writer.append(&mut history, record).unwrap();
     }
     writer.sync().unwrap();
     (history, writer)
@@ -144,22 +144,23 @@ const LIMIT: Duration = Duration::from_secs(5);
 fn partial_last_line_is_cut_before_the_next_append() {
     within(LIMIT, || {
         let home = TempHome::new();
-        let (history, writer) = session(&home, "s1", vec![user("one"), turn_end("t1")]);
-        drop((history, writer));
+        drop(session(&home, "s1", vec![user("one"), turn_end("t1")]));
         let log = Paths::new(&home, "s1").unwrap().log();
-        append_raw(&log, br#"{"seq":3,"user":{"role":"us"#);
+        let whole = fs::read(&log).unwrap();
+        // Longer than the next line, so a line written over it in place leaves its tail.
+        let mut partial = br#"{"seq":3,"user":{"role":"us"#.to_vec();
+        partial.resize(200, b'x');
+        append_raw(&log, &partial);
 
         let mut history = History::load(&home, "s1", interrupted).unwrap();
         assert_eq!(summary(&history), ["one", "end t1"]);
         let mut writer = history.lock().unwrap();
-        writer.write(&history.push(user("two"))).unwrap();
+        writer.append(&mut history, user("two")).unwrap();
         drop(writer);
 
-        let text = fs::read_to_string(&log).unwrap();
-        assert!(text.ends_with('\n'));
-        assert!(!text.contains(r#""role":"us""#));
-        let history = History::load(&home, "s1", interrupted).unwrap();
-        assert_eq!(summary(&history), ["one", "end t1", "two"]);
+        let mut expected = whole;
+        expected.extend_from_slice(&Line::encode(3, &mut user("two")).0);
+        assert_eq!(fs::read(&log).unwrap(), expected);
     });
 }
 
@@ -179,6 +180,12 @@ fn a_call_without_a_result_is_interrupted_and_never_run_again() {
         assert_eq!(result.call_id, "c1");
         assert!(result.item.get().contains(INTERRUPTED));
         drop(history.lock().unwrap());
+        let log = fs::read_to_string(Paths::new(&home, "s1").unwrap().log()).unwrap();
+        let last: Entry = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let Record::ToolResult(written) = last.record else {
+            panic!("lock wrote no result");
+        };
+        assert!(written.interrupted && written.call_id == "c1");
 
         // The made result is now in the log, so the next load makes no second one.
         let history = History::load(&home, "s1", interrupted).unwrap();
@@ -217,7 +224,7 @@ fn another_process_appending_since_load_is_read_again_under_the_lock() {
         let home = TempHome::new();
         let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
         let mut stale = History::load(&home, "s1", interrupted).unwrap();
-        writer.write(&history.push(user("two"))).unwrap();
+        writer.append(&mut history, user("two")).unwrap();
         drop(writer);
 
         drop(stale.lock().unwrap());
@@ -371,17 +378,42 @@ fn load_reads_no_record_before_the_last_compaction() {
 }
 
 #[test]
-fn a_failed_write_is_cut_off_before_the_next_line() {
+fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
     within(LIMIT, || {
         let home = TempHome::new();
         let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
-        let line = history.push(user("two"));
-        assert!(writer.write_torn(&line, 10).is_err());
-        writer.write(&history.push(user("three"))).unwrap();
-        drop(writer);
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let before = fs::read(&log).unwrap();
+        // Torn after more bytes than the next line has, so a line written over it in place
+        // leaves its tail.
+        let failed = compaction(vec![user(&"summary ".repeat(30))]);
+        assert!(writer.append_torn(&mut history, failed, 150).is_err());
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert_eq!(summary(&history), ["one"]);
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        writer.append(&mut history, user("three")).unwrap();
+        drop(writer);
+        let mut expected = before;
+        expected.extend_from_slice(&Line::encode(2, &mut user("three")).0);
+        assert_eq!(fs::read(&log).unwrap(), expected);
+        let loaded = History::load(&home, "s1", interrupted).unwrap();
         assert_eq!(summary(&history), ["one", "three"]);
+        assert_eq!(summary(&loaded), summary(&history));
+    });
+}
+
+#[test]
+fn a_log_of_another_format_version_fails_session_missing() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let mut newer = header("s1");
+        newer.version = LOG_VERSION + 1;
+        drop(History::create(&home, newer, interrupted).unwrap());
+
+        let Err(Error::Missing(message)) = History::load(&home, "s1", interrupted) else {
+            panic!("a log of another version loaded");
+        };
+        assert!(message.contains("version"), "{message}");
     });
 }
 
@@ -398,11 +430,11 @@ fn a_stale_resume_never_cuts_lines_another_process_wrote() {
 
         let mut other = History::load(&home, "s1", interrupted).unwrap();
         let mut writer = other.lock().unwrap();
-        writer.write(&other.push(user("from C"))).unwrap();
+        writer.append(&mut other, user("from C")).unwrap();
         drop(writer);
 
         let mut writer = stale.lock().unwrap();
-        writer.write(&stale.push(user("from B"))).unwrap();
+        writer.append(&mut stale, user("from B")).unwrap();
         drop(writer);
         let history = History::load(&home, "s1", interrupted).unwrap();
         assert_eq!(summary(&history), ["one", "from C", "from B"]);
@@ -471,6 +503,38 @@ fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
             panic!("the fork did not fail session_missing");
         };
         assert!(message.contains(&odd.display().to_string()), "{message}");
+        let fk = Paths::new(&home, "fk").unwrap();
+        assert!(!fk.log().exists() && !fk.blobs().exists());
+    });
+}
+
+#[test]
+fn a_fork_that_fails_to_load_leaves_no_files() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (history, mut writer) = session(&home, "src", vec![user("one")]);
+        writer.write_blob(b"x", "png").unwrap();
+        drop((history, writer));
+        let log = Paths::new(&home, "src").unwrap().log();
+        // Valid JSON, but no tool call. The source's load skips it, since the last compaction
+        // follows it. The fork from t1 copies it and no compaction.
+        append_raw(&log, b"{\"seq\":2,\"tool_call\":{}}\n");
+        append_raw(&log, &Line::encode(3, &mut turn_end("t1")).0);
+        append_raw(
+            &log,
+            &Line::encode(4, &mut compaction(vec![user("summary")])).0,
+        );
+        assert!(History::load(&home, "src", interrupted).is_ok());
+
+        let forked = fork(
+            &home,
+            "src",
+            header("fk"),
+            Some("t1"),
+            ForkCopy::History,
+            interrupted,
+        );
+        assert!(matches!(forked, Err(Error::Missing(_))));
         let fk = Paths::new(&home, "fk").unwrap();
         assert!(!fk.log().exists() && !fk.blobs().exists());
     });
@@ -569,8 +633,8 @@ fn a_fork_of_a_fork_starts_from_an_inherited_turn() {
         )
         .unwrap();
         let mut writer = first.lock().unwrap();
-        writer.write(&first.push(user("three"))).unwrap();
-        writer.write(&first.push(turn_end("t3"))).unwrap();
+        writer.append(&mut first, user("three")).unwrap();
+        writer.append(&mut first, turn_end("t3")).unwrap();
         drop(writer);
 
         let second = fork(
@@ -678,13 +742,39 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
 }
 
 #[test]
-fn a_fork_hard_links_the_source_images() {
+fn a_claude_fork_fails_when_a_compaction_follows_the_last_finished_turn() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        // The source compacted mid-turn, and the turn has not ended.
+        let records = vec![
+            user("one"),
+            claude_end("t1", "a1"),
+            user("two"),
+            compaction(Vec::new()),
+        ];
+        drop(session(&home, "src", records));
+
+        let forked = fork(
+            &home,
+            "src",
+            header("fk"),
+            None,
+            ForkCopy::TurnEnds,
+            interrupted,
+        );
+        assert!(matches!(forked, Err(Error::Missing(_))));
+        assert!(!Paths::new(&home, "fk").unwrap().log().exists());
+    });
+}
+
+#[test]
+fn a_fork_links_the_source_images_and_numbers_new_ones_after_them() {
     within(LIMIT, || {
         let home = TempHome::new();
         let (_source, mut writer) = session(&home, "src", vec![user("one"), turn_end("t1")]);
         let name = writer.write_blob(b"png bytes", "png").unwrap();
 
-        let forked = fork(
+        let mut forked = fork(
             &home,
             "src",
             header("fk"),
@@ -700,10 +790,15 @@ fn a_fork_hard_links_the_source_images() {
             use std::os::unix::fs::MetadataExt;
             let source = Paths::new(&home, "src").unwrap().blobs().join(&name);
             assert_eq!(
-                fs::metadata(linked).unwrap().ino(),
+                fs::metadata(&linked).unwrap().ino(),
                 fs::metadata(source).unwrap().ino()
             );
         }
+
+        let mut writer = forked.lock().unwrap();
+        let own = writer.write_blob(b"fork bytes", "png").unwrap();
+        assert_ne!(own, name);
+        assert_eq!(fs::read(&linked).unwrap(), b"png bytes");
     });
 }
 
@@ -789,6 +884,21 @@ fn delete_removes_one_session_now() {
         assert!(!Paths::new(&home, "s1").unwrap().log().exists());
         assert!(Paths::new(&home, "s2").unwrap().log().exists());
         assert!(matches!(delete(&home, "s1"), Err(Error::Missing(_))));
+        // An id that leaves the sessions folder names no session, even when a file matches it.
+        let outside = home.join("s2.jsonl");
+        fs::write(&outside, b"x").unwrap();
         assert!(matches!(delete(&home, "../s2"), Err(Error::Missing(_))));
+        assert!(outside.exists());
+    });
+}
+
+#[test]
+fn delete_of_a_held_session_fails_session_busy_and_keeps_its_files() {
+    within(limits::SESSION_LOCK_WAIT + LIMIT, || {
+        let home = TempHome::new();
+        let (_history, _held) = session(&home, "s1", vec![user("one")]);
+
+        assert!(matches!(delete(&home, "s1"), Err(Error::Busy)));
+        assert!(Paths::new(&home, "s1").unwrap().log().exists());
     });
 }
