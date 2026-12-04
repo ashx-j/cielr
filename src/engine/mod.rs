@@ -73,8 +73,11 @@ pub trait Thread {
     fn id(&self) -> &str;
 
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
-    /// message waits, the user interrupts, or a request fails. At most one turn runs at a time:
-    /// a second call while one runs fails with class `internal` and starts no turn.
+    /// message waits, the user interrupts, or a request fails. At most one turn runs at a time.
+    /// While a turn that takes no more steering (`Steer::NoTurn`) is still ending, a call waits
+    /// for it to end, then starts its own. A call while a turn still takes steering fails with
+    /// class `internal` and starts no turn. A turn's future may be dropped: the thread then
+    /// treats its tool calls without a logged result as interrupted.
     ///
     /// Phase 2 changes this signature: permission requests, questions and MCP calls need an
     /// event sink the turn can wait on, which a sync `FnMut` cannot be.
@@ -88,8 +91,8 @@ pub trait Thread {
     fn steer(&self, prompt: Prompt) -> Result<String, Steer>;
 
     /// Stops the running turn: aborts its model request, and kills the commands its tools run.
-    /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on starts
-    /// a new turn. Does nothing when no turn runs.
+    /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on gives
+    /// its prompt back for a new turn. Does nothing when no turn runs.
     fn interrupt(&self);
 
     /// Sets the model from the next turn on.
@@ -181,8 +184,11 @@ impl Prompt {
 /// How `Thread::turn` ended.
 #[derive(Debug)]
 pub struct Ended {
-    /// The turn the prompt started, for `_meta.cielr.turnId` on its answer. `None` when the
-    /// prompt never reached a turn.
+    /// The turn the prompt started. Always given once a turn started, also when it failed or
+    /// was cancelled before any update. `None` only when `turn` failed without starting one.
+    /// The ACP layer puts it on the prompt's answer as `_meta.cielr.turnId`, and leaves it off
+    /// when no update of the turn was sent and no earlier answer named the turn. Once an answer
+    /// named the turn, the ACP layer sends the turn's end marker itself if the engine sent none.
     pub turn_id: Option<String>,
     pub result: Result<Stop, Failure>,
 }
@@ -190,7 +196,8 @@ pub struct Ended {
 /// Why `Thread::steer` did not take a prompt.
 #[derive(Debug)]
 pub enum Steer {
-    /// No turn runs, or the running one already decided to end. Start a turn with it.
+    /// No turn runs, or the running one already decided to end, was interrupted or failed.
+    /// Start a turn with it: `Thread::turn` waits for a turn that is still ending.
     NoTurn(Prompt),
     /// The queue holds `limits::STEERING_QUEUE_MAX_MESSAGES` messages or
     /// `limits::STEERING_QUEUE_MAX_BYTES`. The prompt fails with class `internal`.

@@ -527,9 +527,23 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         let server = FakeServer::start(vec![cut]).await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        let (result, seen) = turn(&thread, "write it").await;
+        let seen = RefCell::new(Vec::new());
+        let steered = RefCell::new(None);
+        let ended = thread
+            .turn(prompt(1, "write it"), |event| {
+                if let Event::Kept { .. } = event {
+                    *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
+                }
+                record(&seen, &event);
+            })
+            .await;
+        let (result, seen) = (ended.result, seen.into_inner());
         let failure = result.expect_err("a cut stream fails the turn");
         assert_eq!(failure.class, ErrorClass::Internal);
+        assert!(
+            matches!(steered.into_inner(), Some(Err(Steer::NoTurn(_)))),
+            "the turn failed, so a steer while it writes the prompt starts a new turn"
+        );
         assert!(!scratch.file("x.txt").exists());
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
         // Output began, so the model got the prompt.
@@ -880,6 +894,103 @@ fn an_interrupt_ends_steering_and_starts_no_later_call() {
         assert_eq!(server.seen().len(), 1);
         // The turn took no step after the interrupt: the level change waits for a request.
         assert!(!kinds(&scratch, thread.id()).contains(&"config"));
+    });
+}
+
+#[test]
+fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let late = RefCell::new(None);
+        let ended = thread
+            .turn(prompt(1, "hi"), |event| {
+                match event {
+                    // The request finished, and its answer is in the log.
+                    Event::Kept { prompt: 1 } => {
+                        thread.steer(prompt(2, "queued")).unwrap();
+                        thread.interrupt();
+                    }
+                    Event::Usage { .. } => {
+                        *late.borrow_mut() = Some(thread.steer(prompt(3, "late")));
+                    }
+                    _ => {}
+                }
+                record(&seen, &event);
+            })
+            .await;
+        assert_eq!(ended.result, Ok(Stop::Cancelled));
+        // The queued steer does not reopen steering, so this request ends the turn.
+        assert!(seen.into_inner().contains(&Seen::Usage { turn_end: true }));
+        assert!(matches!(late.into_inner(), Some(Err(Steer::NoTurn(_)))));
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
+    let scratch = Scratch::new();
+    let started = scratch.file("started");
+    run(LIMIT, async {
+        let command = format!("touch {}; sleep 30", started.display());
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": command}))]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let next = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The first turn still has to kill the command and sync its log.
+            thread.interrupt();
+            let Err(Steer::NoTurn(next)) = thread.steer(prompt(2, "next")) else {
+                panic!("an interrupted turn takes no steering");
+            };
+            thread.turn(next, |_| {}).await
+        };
+        let ((first, _), second) = join2(turn(&thread, "run it"), next).await;
+        assert_eq!(first, Ok(Stop::Cancelled));
+        assert_eq!(second.result, Ok(Stop::EndTurn));
+        assert!(second.turn_id.is_some());
+        assert_eq!(server.seen().len(), 2);
+    });
+}
+
+#[test]
+fn a_result_that_cannot_be_logged_stops_the_round() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[
+            call("call_1", "write", json!({"path": "a.txt", "content": "x"})),
+            call("call_2", "bash", json!({"command": "touch two"})),
+        ])])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let ended = thread
+            .turn(prompt(1, "write and run"), |event| {
+                if let Event::ToolDone {
+                    call_id: "call_1", ..
+                } = event
+                {
+                    thread.break_log();
+                }
+                record(&seen, &event);
+            })
+            .await;
+        let failure = ended.result.expect_err("the turn fails");
+        assert_eq!(failure.class, ErrorClass::Internal);
+        let seen = seen.into_inner();
+        assert!(!seen.contains(&Seen::Running("call_2".into())));
+        assert!(seen.contains(&Seen::Done("call_2".into())));
+        assert!(!scratch.file("two").exists());
     });
 }
 
