@@ -171,7 +171,9 @@ impl Store {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+            if fs::metadata(&self.dir)?.permissions().mode() & 0o777 != 0o700 {
+                fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
+            }
         }
         let file = private_file()
             .read(true)

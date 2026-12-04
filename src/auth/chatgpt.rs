@@ -499,7 +499,9 @@ impl ChatGpt {
     /// from the discovery document, then clears its tokens. Its client id stays for the next
     /// sign-in, and the machine keeps its host id. The revocation runs without the lock, so
     /// its retries never hold up a refresh. The clearing takes the lock and checks that no
-    /// refresh replaced the token meanwhile; if one did, the new token is revoked in turn.
+    /// refresh replaced the token meanwhile; if one did, the new token is revoked in turn. A
+    /// sign-in meanwhile, which replaces the saved ID token, wins: sign-out stops and leaves it.
+    /// After `REVOKE_ATTEMPTS` rounds it clears the tokens without revoking the newest.
     pub async fn sign_out(&self) -> Result<SignedOut, String> {
         let text = |error: ModelError| error.message;
         let file = self.read().await.map_err(text)?;
@@ -515,7 +517,14 @@ impl ChatGpt {
             Some((token, registration.client_id.clone()))
         };
         let mut revoking = held(&file);
+        let id_token = |file: &AuthFile| {
+            let registration = file.chatgpt.as_ref()?.registration(id)?;
+            registration.id_token.clone()
+        };
+        let signed_in_as = id_token(&file);
+        let mut round = 0;
         loop {
+            round += 1;
             let revoked = match &revoking {
                 Some((token, client_id)) => self.revoke(token, client_id).await,
                 None => true,
@@ -528,8 +537,11 @@ impl ChatGpt {
             })
             .await
             .map_err(text)?;
+            if id_token(&file) != signed_in_as {
+                return Err("A sign-in during sign-out replaced the account's tokens, so it stays signed in.".into());
+            }
             let now = held(&file);
-            if now.is_some() && now != revoking {
+            if now.is_some() && now != revoking && round < limits::REVOKE_ATTEMPTS {
                 // A refresh replaced the token during the revocation.
                 revoking = now;
                 continue;

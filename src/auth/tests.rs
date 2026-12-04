@@ -561,6 +561,32 @@ fn sign_out_retries_a_failed_revocation_and_stops_at_a_refusal() {
 }
 
 #[test]
+fn a_sign_in_during_sign_out_stays_signed_in() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    // The first revocation fails, so sign-out waits 1 s before it tries again.
+    fake.reply_revoke(503);
+    let mut fresh = registration(1, "b1", now() + 3000);
+    fresh.id_token = Some(Secret::new("id-token-fresh"));
+    run(LIMIT, async {
+        let sign_in = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            seed(&home, vec![fresh], 1);
+        };
+        let chatgpt = chatgpt(&home, &fake);
+        let (out, ()) = tokio::join!(chatgpt.sign_out(), sign_in);
+        assert!(out.unwrap_err().contains("stays signed in"));
+    });
+    let tokens = saved(&home).registrations[0].tokens.clone().unwrap();
+    assert_eq!(tokens.access_token.expose(), "b1");
+    assert!(
+        fake.revoke_forms()
+            .iter()
+            .all(|form| form["token"] == "refresh-of-a1")
+    );
+}
+
+#[test]
 fn a_callback_must_carry_an_issued_client_id_and_a_renewal_keeps_its_own() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
