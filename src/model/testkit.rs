@@ -291,7 +291,7 @@ pub struct FakeCredentials {
     signed_out: SignedOut,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum SignedOut {
     No,
     AtRefresh,
@@ -324,11 +324,7 @@ impl FakeCredentials {
     }
 
     fn signed_out_error() -> ModelError {
-        ModelError::new(
-            ErrorClass::Auth,
-            false,
-            "Signed out. Run cielr login chatgpt.",
-        )
+        ModelError::new(ErrorClass::Auth, false, "The route is signed out.")
     }
 
     pub fn refreshes(&self) -> u32 {
