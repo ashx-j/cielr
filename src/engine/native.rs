@@ -28,7 +28,9 @@
 //! that failed to write its results, leaves such calls behind.
 //!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
-//! and its writer behind a mutex, so a turn that is dropped midway never loses them.
+//! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
+//! one at a time in the order they were asked for, also when their caller was dropped, so a
+//! dropped turn's last write ends before the next turn reads the history.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -43,6 +45,7 @@ use std::time::SystemTime;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use tokio::sync::Notify;
 
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Prompt, Settings, Steer, Stop, Thread,
@@ -142,11 +145,13 @@ impl<C: Credentials> Native<C> {
                 history,
                 writer: None,
             })),
+            log_order: Arc::default(),
             state: RefCell::new(State {
                 want,
                 logged,
                 turn: None,
             }),
+            turn_ended: Notify::new(),
         }
     }
 }
@@ -202,7 +207,11 @@ pub struct NativeThread<C> {
     paths: Paths,
     context: ToolContext,
     log: Arc<Mutex<Log>>,
+    /// Held by each log operation from before it starts until it ends (`with_log`).
+    log_order: Arc<tokio::sync::Mutex<()>>,
     state: RefCell<State>,
+    /// Signalled when the running turn's slot is freed.
+    turn_ended: Notify,
 }
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
@@ -287,13 +296,20 @@ impl Logged {
 
 impl<C: Credentials> NativeThread<C> {
     /// Runs `work` on the log on the blocking pool. The log stays in its mutex, so a caller
-    /// that is dropped while it waits loses nothing.
+    /// that is dropped while it waits loses nothing. Operations run in the order they were
+    /// asked for: `work` keeps its place in `log_order` until it ends, also when its caller was
+    /// dropped, so a later turn never reads the history while a dropped turn still writes it.
     async fn with_log<R: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Log) -> R + Send + 'static,
     ) -> R {
+        let order = self.log_order.clone().lock_owned().await;
         let log = self.log.clone();
-        match tokio::task::spawn_blocking(move || work(&mut lock(&log))).await {
+        let work = move || {
+            let _order = order;
+            work(&mut lock(&log))
+        };
+        match tokio::task::spawn_blocking(work).await {
             Ok(result) => result,
             Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
@@ -313,6 +329,16 @@ impl<C: Credentials> NativeThread<C> {
         self.state.borrow_mut().logged = logged;
         Ok(())
     }
+
+    /// Makes every later log write fail, the way a full disk does.
+    #[cfg(test)]
+    pub(super) fn break_log(&self) {
+        lock(&self.log)
+            .writer
+            .as_mut()
+            .expect("the turn took the session lock")
+            .break_now();
+    }
 }
 
 impl<C: Credentials> Thread for NativeThread<C> {
@@ -322,44 +348,61 @@ impl<C: Credentials> Thread for NativeThread<C> {
 
     async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Ended {
         let id = new_id();
-        let cancel = {
-            let mut state = self.state.borrow_mut();
-            if state.turn.is_some() {
-                return Ended {
-                    turn_id: None,
-                    result: Err(Failure::internal(
-                        "a turn is already running on this thread",
-                    )),
-                };
+        let cancel = loop {
+            // Made before the check, so a slot freed right after it still wakes this call.
+            let freed = self.turn_ended.notified();
+            {
+                let mut state = self.state.borrow_mut();
+                match &state.turn {
+                    Some(running) if running.open => {
+                        return Ended {
+                            turn_id: None,
+                            result: Err(Failure::internal(
+                                "a turn is already running on this thread",
+                            )),
+                        };
+                    }
+                    // Interrupted, failed or ending: it takes no more prompts.
+                    Some(_) => {}
+                    None => {
+                        let cancel = CancelSignal::default();
+                        state.turn = Some(Running {
+                            id: id.clone(),
+                            cancel: cancel.clone(),
+                            queue: VecDeque::new(),
+                            queued_bytes: 0,
+                            open: true,
+                        });
+                        break cancel;
+                    }
+                }
             }
-            let cancel = CancelSignal::default();
-            state.turn = Some(Running {
-                id: id.clone(),
-                cancel: cancel.clone(),
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                open: true,
-            });
-            cancel
+            freed.await;
         };
-        let _running = TurnSlot(&self.state);
+        let _running = TurnSlot(self);
         let turn = Turn {
             thread: self,
             id,
             cancel,
             events: RefCell::new(on_event),
             pending: RefCell::new(Vec::new()),
+            answered: Cell::new(false),
             wrote: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
-        // Ended or failed: a steer from here on starts a new turn.
+        // Ended, failed or interrupted: a steer from here on starts a new turn.
         if let Some(running) = &mut self.state.borrow_mut().turn {
             running.open = false;
         }
+        let committed = if turn.answered.get() {
+            turn.commit(Vec::new(), false).await
+        } else {
+            Ok(())
+        };
         let ended = turn.end().await;
         Ended {
-            result: stop.and_then(|stop| ended.map(|()| stop)),
+            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
             turn_id: Some(turn.id),
         }
     }
@@ -419,12 +462,14 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 }
 
-/// Clears the thread's running turn when the turn's future ends or is dropped.
-struct TurnSlot<'s>(&'s RefCell<State>);
+/// Clears the thread's running turn when the turn's future ends or is dropped, and wakes a
+/// `turn` call that waits for it.
+struct TurnSlot<'s, C>(&'s NativeThread<C>);
 
-impl Drop for TurnSlot<'_> {
+impl<C> Drop for TurnSlot<'_, C> {
     fn drop(&mut self) {
-        self.0.borrow_mut().turn = None;
+        self.0.state.borrow_mut().turn = None;
+        self.0.turn_ended.notify_waiters();
     }
 }
 
@@ -436,6 +481,9 @@ struct Turn<'t, C, F> {
     events: RefCell<F>,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
+    /// The model began answering `pending`, but the turn failed or was interrupted before the
+    /// answer was logged. `turn` writes `pending` once steering is closed.
+    answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
 }
@@ -699,8 +747,8 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         self.append(results, false).await
     }
 
-    /// Sends one request and streams its answer. `None` when the user interrupted it. Writes
-    /// the request's new input to the log when output began, if the request did not finish.
+    /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
+    /// `answered` when output began, if the request did not finish.
     async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
         let output_began = Cell::new(false);
         let result = {
@@ -728,7 +776,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
         if result.as_ref().is_none_or(Result::is_err) && output_began.get() {
-            self.commit(Vec::new(), false).await?;
+            self.answered.set(true);
         }
         match result {
             None => Ok(None),
@@ -775,7 +823,7 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
                 Ok(ItemView::Reasoning) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
-                    self.commit(Vec::new(), false).await?;
+                    self.answered.set(true);
                     return Err(error.into());
                 }
             };
@@ -817,7 +865,8 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's
     /// order. An interrupt reaches each through the turn's `CancelSignal`. The results are
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
-    /// the rest once all have ended.
+    /// the rest once all have ended. When that first append fails, the turn interrupts itself,
+    /// so no later call runs, and fails.
     async fn run_tools(&self, calls: Vec<Call>, offered: &[&'static Tool]) -> Result<(), Failure> {
         let context = &self.thread.context;
         let resolved: Vec<(Option<&'static Tool>, Option<PathBuf>)> = calls
@@ -858,6 +907,8 @@ impl<C: Credentials, F: FnMut(Event<'_>)> Turn<'_, C, F> {
                     round.outputs.borrow_mut()[index] = Some(output);
                     // The scheduler ran this call alone, after every earlier one ended.
                     if !read_only && let Err(failure) = self.append_results(round).await {
+                        // The turn fails: the later calls end as "Operation aborted" unrun.
+                        self.thread.interrupt();
                         failed.borrow_mut().get_or_insert(failure);
                     }
                 };

@@ -285,6 +285,12 @@ impl LogWriter {
         })
     }
 
+    /// Makes every later `append` fail, as after a failed line that could not be cut off.
+    #[cfg(test)]
+    pub fn break_now(&mut self) {
+        self.broken = true;
+    }
+
     fn append_with(
         &mut self,
         history: &mut History,
