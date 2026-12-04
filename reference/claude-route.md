@@ -83,9 +83,9 @@ Session flags:
 - **The Claude Code session id is its own value**, stored in cielR's session log. It starts equal to nothing and changes when the restart rule below picks a new one. The ACP session id never changes.
 - Claude Code stores a thread under `~/.claude/projects/<cwd slug>/<uuid>.jsonl`. Pass the cwd string exactly as Ciel sent it. A canonicalized path changes the folder name, and on Windows it gains a `\\?\` prefix.
 - Every user frame cielR writes carries a `uuid` field that cielR chose.
-- Find `claude` from cielR's `claude_path` setting, else on `PATH`. On Windows resolve it with `PATHEXT`, because an npm install provides `claude.cmd`.
+- Find `claude` from `CIELR_CLAUDE_PATH`, else cielR's `claude_path` setting, else on `PATH`. On Windows resolve it with `PATHEXT`, because an npm install provides `claude.cmd`.
 - On Ash's server `claude` on `PATH` is a shell wrapper that moves Claude Code into a systemd scope with CPU and memory caps Ash set. Use it as found. The process keeps its pid, so cielR's stop and the parent-death signal still reach it. Ciel's own containment does not, which is fine because cielR stops it.
-- `claude_config_dir` in cielR's settings is passed to Claude Code as `CLAUDE_CONFIG_DIR`. Tests use it to run Claude Code against a scratch sign-in and scratch transcripts.
+- `CIELR_CLAUDE_CONFIG_DIR`, else `claude_config_dir` in cielR's settings, is passed to Claude Code as `CLAUDE_CONFIG_DIR`. Tests use it to run Claude Code against a scratch sign-in and scratch transcripts.
 - Read Claude Code's stdout with a line limit of 64 MiB. A line that echoes a prompt with images can exceed 13 MB.
 - Send Claude Code's stderr to a bounded buffer that is always drained. An undrained pipe blocks the child, and the last line holds the reason when it exits.
 - Spawn from the runtime's main thread. cielR sets the Linux parent-death signal so Claude Code dies if cielR crashes, and that signal fires when the spawning thread exits.

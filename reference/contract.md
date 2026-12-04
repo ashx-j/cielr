@@ -97,7 +97,7 @@ Status document:
     "windows": [
       { "id": "session", "kind": "session", "label": "5 hour limit", "usedPercent": 41, "resetsAt": "2026-12-01T15:00:00Z" }
     ],
-    "manageUrl": "https://chatgpt.com/settings/usage"
+    "externalUsage": { "label": "Manage usage", "url": "https://chatgpt.com/settings/usage" }
   }
 }
 ```
@@ -112,7 +112,7 @@ Status document:
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
-- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:46-53`. `windows` is empty when cielR knows none. `manageUrl` is set on the ChatGPT route.
+- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:46-53`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set on the ChatGPT route.
 
 `cielr skills` prints `{"skills": [{"name", "description", "path"}], "commands": [{"name", "description"}]}`. Commands are `compact` and the user's own command files.
 
@@ -121,6 +121,7 @@ Status document:
 - Ciel sets `CIEL_THREAD_ID` and `T3_ACP_MCP_*` on the cielR process. cielR passes them to every command its `bash` tool runs, so a script can reach its own thread. That is Ciel's intent for an ACP agent's shell (`packages/provider-acp/src/server/adapter.ts:1146-1158`). cielR does not pass them to Claude Code or to a model provider, and removes provider keys and sign-in tokens from every child's environment.
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
+- `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They override cielR's `claude_path` and `claude_config_dir` settings. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command, the same way as `CIELR_HOME`.
 
 ## ACP: initialize
 

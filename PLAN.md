@@ -376,7 +376,7 @@ And these live checks pass:
 ## Phase 4: plan usage
 
 1. On the Claude route, read the plan's windows with `get_usage` once per start of Claude Code, and from `rate_limit_event` lines.
-2. On the ChatGPT route, OpenAI documents no usage reading for the plan route. Report no windows, and set `manageUrl`.
+2. On the ChatGPT route, OpenAI documents no usage reading for the plan route. Report no windows, and set `externalUsage`.
 3. Put the result in the status document's `usageLimits`.
 
 Done when:
