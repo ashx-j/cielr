@@ -107,8 +107,8 @@ pub trait Thread {
     fn set_mode(&self, mode: Mode);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
-    /// resume restores them. Does nothing while a turn runs, which logs them itself, or before
-    /// the thread's first prompt. Takes the session lock if the thread does not hold it yet.
+    /// resume restores them. Does nothing while a turn runs, since the turn logs them when it
+    /// ends, or before the thread's first prompt. Takes the session lock if the thread does not hold it yet.
     /// `close` calls it too.
     async fn log_settings(&self) -> Result<(), Failure>;
 

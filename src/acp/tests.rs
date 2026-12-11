@@ -481,6 +481,48 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_mode_changed_during_a_turn_survives_a_kill_after_the_turn() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Hi."),
+            call_reply("cargo test"),
+            text_reply("Skipped."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &session, "Hello.").await;
+        acp.set_option(1073741827, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(1073741828, &session, "Test it.")])
+            .await;
+        let asked = acp
+            .next_where(|line| line["method"] == "session/request_permission")
+            .await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741829, "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": "mode", "value": "full"}}),
+        ])
+        .await;
+        acp.next_where(|line| line["id"] == 1073741829).await;
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 1073741828).await;
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(1073741825, &session).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(mode["currentValue"], "full", "{resumed}");
+        acp.end().await;
+    });
+}
+
 #[test]
 fn a_resumed_turn_cancelled_during_its_first_request_reports_the_logged_context_use() {
     let scratch = Scratch::new();

@@ -163,7 +163,7 @@ impl History {
             })
     }
 
-    /// Takes the session lock for a thread's first prompt, waiting up to
+    /// Takes the session lock for a thread's first prompt or settings change, waiting up to
     /// `limits::SESSION_LOCK_WAIT`, and returns the writer that holds it. Fails with `Busy`
     /// and leaves the log untouched when another process holds it.
     ///

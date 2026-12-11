@@ -455,7 +455,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             }
             freed.await;
         };
-        let _running = TurnSlot(self);
+        let running = TurnSlot(self);
         let turn = Turn {
             thread: self,
             id,
@@ -477,6 +477,9 @@ impl<C: Credentials> Thread for NativeThread<C> {
             Ok(())
         };
         let ended = turn.end().await;
+        drop(running);
+        // A model or mode change made during the turn is logged only once the turn is over.
+        let _ = self.log_settings().await;
         Ended {
             result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
             turn_id: Some(turn.id),
@@ -552,8 +555,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 Ok::<_, session::Error>(Some(logged))
             })
             .await?;
-        if let Some(logged) = logged {
-            self.state.borrow_mut().logged = logged;
+        let mut state = self.state.borrow_mut();
+        // A turn that started meanwhile keeps the record of what it logged itself.
+        if let (Some(logged), None) = (logged, &state.turn) {
+            state.logged = logged;
         }
         Ok(())
     }
@@ -579,7 +584,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
     fn prewarm(&self) {}
 
     async fn close(&self) -> Result<(), Failure> {
-        self.log_settings().await?;
+        // A close always answers and releases, so a busy lock only loses the unlogged settings.
+        let _ = self.log_settings().await;
         self.with_log(|log| match log.writer.take() {
             Some(mut writer) => writer.sync(),
             None => Ok(()),
