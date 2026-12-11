@@ -248,7 +248,7 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     let earlier = json!({"path": forged}).to_string();
     let text = review_text(&ReviewInput {
         workspace: Path::new("/project"),
-        instructions: None,
+        instructions: Some(forged),
         user_messages: &[
             UserMessage {
                 text: "fix the build",
