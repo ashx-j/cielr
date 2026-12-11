@@ -207,6 +207,12 @@ impl History {
     }
 }
 
+/// The header of session `id`'s log, read without the lock. Fails only with `Missing`, naming
+/// the file.
+pub fn read_header(home: &Path, id: &str) -> Result<Header, Error> {
+    LogReader::open(&Paths::new(home, id)?).map(|(_, header)| header)
+}
+
 /// Adds an entry to a history in memory. A compaction clears it first, and the records of its
 /// `start` follow it as entries of their own.
 fn add(entries: &mut Vec<Entry>, entry: Entry) {
