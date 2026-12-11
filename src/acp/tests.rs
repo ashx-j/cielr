@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -110,6 +110,21 @@ fn replay_close_and_resume() {
 #[test]
 fn replay_resume_missing() {
     replay("resume-missing");
+}
+
+#[test]
+fn replay_fork() {
+    replay("fork");
+}
+
+#[test]
+fn replay_fork_from_turn() {
+    replay("fork-from-turn");
+}
+
+#[test]
+fn replay_fork_failed() {
+    replay("fork-failed");
 }
 
 #[test]
@@ -285,8 +300,8 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741832,"error":{"code":-32602,"message":"The reasoning effort option does not offer ultra."}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741833,"method":"session/load","params":{}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741833,"error":{"code":-32601,"message":"<any>"}}}
-{"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:main>","cwd":"<any>","mcpServers":[]}}}
-{"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR cannot fork a thread yet.","data":{"class":"session_missing","message":"cielR cannot fork a thread yet.","retryable":false}}}}"#,
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:gone>","cwd":"<any>","mcpServers":[]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR has no readable thread with this id<any>","data":{"class":"session_missing","message":"cielR has no readable thread with this id<any>","retryable":false}}}}"#,
     ]);
     let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
     let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
@@ -662,6 +677,242 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
         );
         acp.end().await;
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fork_while_the_source_runs_a_turn_in_another_process_holds_its_last_finished_turn() {
+    let scratch = Scratch::new();
+    scratch.fifo("holds/test");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Noted: teal."),
+            call_reply("cargo test"),
+            text_reply("Only teal."),
+            text_reply("Tests pass."),
+            text_reply("Source goes on."),
+            text_reply("Fork goes on."),
+        ])
+        .await;
+        let mut source = Acp::start(&scratch, &server).await;
+        let src = source.new_session(&scratch).await;
+        source.set_option(1073741826, &src, "mode", "full").await;
+        source
+            .prompt(1073741827, &src, "Remember the word teal.")
+            .await;
+        source
+            .send(&[prompt_request(1073741828, &src, "Run the tests.")])
+            .await;
+        source
+            .next_where(|line| line["params"]["update"]["status"] == "in_progress")
+            .await;
+
+        let mut fork = Acp::start(&scratch, &server).await;
+        let answer = fork.fork(&scratch, &src, &scratch.work(), None).await;
+        let forked = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        fork.prompt(1073741827, &forked, "What do you know?").await;
+        scratch.release("holds/test").await;
+        source.next_where(|line| line["id"] == 1073741828).await;
+        source.prompt(1073741829, &src, "Source again.").await;
+        fork.prompt(1073741828, &forked, "Fork again.").await;
+        source.end().await;
+        fork.end().await;
+
+        let bodies = model_bodies(&server);
+        let [first_of_fork, source_after, fork_after] = [&bodies[2], &bodies[4], &bodies[5]];
+        assert!(first_of_fork.contains("Remember the word teal."));
+        assert!(!first_of_fork.contains("Run the tests."));
+        assert!(
+            source_after.contains("Tests pass.") && !source_after.contains("What do you know?")
+        );
+        assert!(fork_after.contains("Only teal.") && !fork_after.contains("Run the tests."));
+    });
+}
+
+#[test]
+fn a_fork_of_a_fork_starts_from_a_turn_it_inherited() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Noted: amber."),
+            text_reply("Noted: birch."),
+            text_reply("Noted: cedar."),
+            text_reply("Only amber."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        let first = acp.prompt(1073741826, &src, "Word one: amber.").await;
+        let amber = first["result"]["_meta"]["cielr"]["turnId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        acp.prompt(1073741827, &src, "Word two: birch.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &src, &scratch.work(), None).await;
+        let first_fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &first_fork, "Word three: cedar.")
+            .await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp
+            .fork(&scratch, &first_fork, &scratch.work(), Some(&amber))
+            .await;
+        let second_fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &second_fork, "Which words?").await;
+        acp.end().await;
+
+        let last = &model_bodies(&server)[3];
+        assert!(last.contains("Word one: amber.") && last.contains("Which words?"));
+        assert!(!last.contains("birch") && !last.contains("cedar"), "{last}");
+    });
+}
+
+#[test]
+fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
+    let scratch = Scratch::new();
+    scratch.write("work/AGENTS.md", "Indent with tabs.\n");
+    scratch.write("other/AGENTS.md", "Indent with spaces.\n");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Hi again.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        acp.end().await;
+
+        let other = scratch.dir.join("other");
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &src, &other, None).await;
+        let forked = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &forked, "Where are we?").await;
+        acp.end().await;
+
+        let bodies = model_bodies(&server);
+        assert!(bodies[0].contains("Indent with tabs."));
+        let fork = &bodies[1];
+        assert!(fork.contains("Indent with spaces.") && !fork.contains("Indent with tabs."));
+        assert!(fork.contains("Hello.") && fork.contains("Hi."));
+        // The environment item of the fork names its own cwd.
+        assert!(fork.contains(&format!("{}\\n", other.display())), "{fork}");
+    });
+}
+
+#[test]
+fn only_a_fork_that_worked_drops_the_unprompted_session() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Still here.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        acp.end().await;
+        let files = |id: &str| {
+            let dir = scratch.home().join("sessions");
+            dir.join(format!("{id}.jsonl")).exists()
+        };
+
+        // A failed fork leaves the session Ciel falls back to.
+        let mut acp = Acp::start(&scratch, &server).await;
+        let kept = acp.new_session(&scratch).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": [],
+            "_meta": {"cielr": {"turnId": new_id()}}}}),
+        ])
+        .await;
+        let answer = acp.next().await;
+        assert_eq!(
+            answer["error"]["data"]["class"], "session_missing",
+            "{answer}"
+        );
+        let prompt = acp.prompt(1073741827, &kept, "Hello?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+
+        // A fork that worked replaces the unprompted session.
+        let dropped = acp.new_session(&scratch).await;
+        assert!(files(&dropped));
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(1073741829, &dropped, "Hello?").await;
+        assert_eq!(prompt["error"]["data"]["class"], "internal", "{prompt}");
+        acp.end().await;
+        assert!(!files(&dropped));
+        assert!(files(&kept));
+        assert_eq!(server.seen().len(), 2);
+    });
+}
+
+#[test]
+fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &src, "mode", "full").await;
+        acp.prompt(1073741827, &src, "Hello.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741826).await;
+        let fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.next_where(|line| kind(line) == "available_commands_update")
+            .await;
+        // A kill, so the close does not log the fork's settings itself.
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(1073741825, &fork).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(mode["currentValue"], "ask", "{resumed}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_prewarm_opens_the_connection_the_next_request_reuses() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[json!({"jsonrpc": "2.0", "method": "_cielr/prewarm",
+            "params": {"sessionId": session}})])
+            .await;
+        acp.prompt(1073741826, &session, "Hello.").await;
+        acp.end().await;
+
+        let seen: Vec<(String, usize)> = (server.seen().into_iter())
+            .map(|seen| (seen.method, seen.connection))
+            .collect();
+        assert_eq!(seen, [("HEAD".to_owned(), 0), ("POST".to_owned(), 0)]);
+        assert!(server.seen()[0].header("authorization").is_none());
+    });
+}
+
+/// The body of each model request the server read, as text.
+fn model_bodies(server: &FakeServer) -> Vec<String> {
+    (server.seen().iter())
+        .map(|seen| String::from_utf8_lossy(&seen.body).into_owned())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1254,6 +1505,31 @@ impl Acp {
         ])
         .await;
         self.next().await
+    }
+
+    /// `initialize`, `session/new`, then `session/fork` of `source` into `cwd`, from `turn`
+    /// when given. Returns the fork's answer, after its commands on success.
+    async fn fork(
+        &mut self,
+        scratch: &Scratch,
+        source: &str,
+        cwd: &Path,
+        turn: Option<&str>,
+    ) -> Value {
+        self.new_session(scratch).await;
+        let mut params = json!({"sessionId": source, "cwd": cwd, "mcpServers": []});
+        if let Some(turn) = turn {
+            params["_meta"] = json!({"cielr": {"turnId": turn}});
+        }
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork", "params": params}),
+        ])
+        .await;
+        let answer = self.next().await;
+        if answer.get("result").is_some() {
+            self.next().await;
+        }
+        answer
     }
 
     async fn initialize(&mut self) {

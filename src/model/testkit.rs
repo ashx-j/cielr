@@ -12,9 +12,9 @@
 //! });
 //! ```
 //!
-//! Each request the server reads, on any connection, takes the next `Reply` of the script.
-//! Connections are kept alive, so a client can reuse one. When the script runs out, the
-//! server answers 599.
+//! Each request the server reads, on any connection, takes the next `Reply` of the script,
+//! except a `HEAD`, which is answered 200 with no body. Connections are kept alive, so a
+//! client can reuse one. When the script runs out, the server answers 599.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -89,6 +89,7 @@ pub fn sse_body(events: &[&str]) -> Vec<u8> {
 pub struct Seen {
     /// Which connection it came on, counted from 0 in the order they were accepted.
     pub connection: usize,
+    pub method: String,
     pub path: String,
     /// In the order sent, names in lowercase.
     pub headers: Vec<(String, String)>,
@@ -159,17 +160,29 @@ impl FakeServer {
 async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
-    while let Some((path, headers, body)) = read_request(&mut read).await {
+    while let Some((method, path, headers, body)) = read_request(&mut read).await {
+        let head = method == "HEAD";
         let reply = {
             let mut shared = shared.lock().expect("no test panicked");
             shared.seen.push(Seen {
                 connection,
+                method,
                 path,
                 headers,
                 body,
             });
-            shared.replies.pop_front()
+            (!head).then(|| shared.replies.pop_front()).flatten()
         };
+        if head {
+            if write
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
         let reply =
             reply.unwrap_or_else(|| Reply::status(599, &[], r#"{"detail":"the script ran out"}"#));
         match reply {
@@ -230,16 +243,17 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
     }
 }
 
-/// Reads one request: its path, its headers and its body, sent with a length or chunked.
-/// `None` when the connection closed.
+/// Reads one request: its method, its path, its headers and its body, sent with a length or
+/// chunked. `None` when the connection closed.
 pub async fn read_request(
     read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)> {
     let mut line = String::new();
     if read.read_line(&mut line).await.ok()? == 0 {
         return None;
     }
-    let path = line.split(' ').nth(1)?.to_owned();
+    let mut words = line.split(' ');
+    let (method, path) = (words.next()?.to_owned(), words.next()?.to_owned());
     let (mut headers, mut length, mut chunked) = (Vec::new(), 0, false);
     loop {
         line.clear();
@@ -279,7 +293,7 @@ pub async fn read_request(
         body.resize(length, 0);
         read.read_exact(&mut body).await.ok()?;
     }
-    Some((path, headers, body))
+    Some((method, path, headers, body))
 }
 
 /// Credentials that hand out a token and count refreshes. A refresh takes 50 ms, so requests

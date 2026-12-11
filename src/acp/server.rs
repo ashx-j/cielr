@@ -9,7 +9,7 @@
 //! and the process exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,14 +21,13 @@ use super::agent::{
     AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
     NewSessionResponse, PromptCapabilities, SessionCapabilities,
 };
-use super::client::{ClientNotification, ClientRequest, McpServer};
+use super::client::{ClientNotification, ClientRequest, ForkSessionRequest, McpServer};
 use super::common::{Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
-use crate::acp::ErrorClass;
 use crate::approvals::Mode;
 use crate::auth::chatgpt::{ChatGpt, HeaderCredentials};
 use crate::engine::native::{Native, NativeThread};
@@ -53,6 +52,8 @@ pub struct Agent {
     sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
+    /// The sessions `session/new` made that have had no prompt yet. A fork drops them.
+    unprompted: RefCell<HashSet<String>>,
 }
 
 impl Agent {
@@ -72,6 +73,7 @@ impl Agent {
             route,
             sessions: RefCell::new(HashMap::new()),
             compaction: Cell::new(false),
+            unprompted: RefCell::new(HashSet::new()),
         }
     }
 
@@ -153,22 +155,16 @@ impl Agent {
                 warn_other_servers(&resume.mcp_servers);
                 spawn(async move { agent.resume(id, resume.session_id).await });
             }
-            ClientRequest::ForkSession(_) => {
-                // A fork that fails with `session_missing` sends Ciel to its own handoff.
-                let failure = Failure {
-                    class: ErrorClass::SessionMissing,
-                    message: "cielR cannot fork a thread yet.".to_owned(),
-                    retryable: false,
-                    reset_at: None,
-                };
-                self.peer
-                    .fail(Some(id), RpcError::Failed(error_data(&failure)));
+            ClientRequest::ForkSession(fork) => {
+                warn_other_servers(&fork.mcp_servers);
+                spawn(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
                 spawn(async move { agent.close(id, close.session_id).await });
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
+                    self.unprompted.borrow_mut().remove(session.id());
                     spawn(session.prompt(id, prompt.prompt));
                 }
             }
@@ -251,16 +247,60 @@ impl Agent {
         match self.engine.create(thread).await {
             Ok(thread) => {
                 let session = self.open(thread, models, catalog);
-                let answer = NewSessionResponse {
-                    session_id: SessionId(session.id().into()),
-                    config_options: session.config_options(),
-                };
-                self.peer.answer(request, answer);
-                session.send_commands();
+                self.unprompted.borrow_mut().insert(session.id().to_owned());
+                self.answer_new(request, &session);
             }
             Err(failure) => self
                 .peer
                 .fail(Some(request), RpcError::Failed(error_data(&failure))),
+        }
+    }
+
+    /// `session/fork`, which Ciel sends in place of the first prompt of a `session/new`. The
+    /// unprompted sessions are dropped first, whether the fork succeeds or not.
+    async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
+        let (models, catalog) = self.read_route(fork.cwd.clone()).await;
+        let registration = self.chatgpt.current_registration().await.ok();
+        let thread = NewThread {
+            id: new_id(),
+            cwd: fork.cwd.to_string_lossy().into_owned(),
+            registration: registration.map(|id| id.to_string()),
+            settings: fallback_settings(&models),
+        };
+        let turn = fork.turn_id().map(|turn| turn.0.as_ref());
+        match self.engine.fork(&fork.session_id.0, turn, thread).await {
+            // Only a fork that worked replaces the unprompted session, which Ciel falls back to.
+            Ok(thread) => {
+                self.drop_unprompted().await;
+                let session = self.open(thread, models, catalog);
+                self.answer_new(request, &session);
+            }
+            Err(failure) => self
+                .peer
+                .fail(Some(request), RpcError::Failed(error_data(&failure))),
+        }
+    }
+
+    /// Answers `session/new` or `session/fork` with the session, then sends its commands.
+    fn answer_new(&self, request: RequestId, session: &Session<ThreadOf>) {
+        let answer = NewSessionResponse {
+            session_id: SessionId(session.id().into()),
+            config_options: session.config_options(),
+        };
+        self.peer.answer(request, answer);
+        session.send_commands();
+    }
+
+    /// Closes the unprompted sessions of `session/new` and deletes their header-only logs.
+    async fn drop_unprompted(&self) {
+        let ids: Vec<String> = self.unprompted.borrow_mut().drain().collect();
+        for id in ids {
+            let session = self.sessions.borrow_mut().remove(&id);
+            if let Some(session) = session {
+                let _ = session.thread.close().await;
+            }
+            let home = self.home.clone();
+            blocking(move || prune::delete(&home, &id)).await.ok();
         }
     }
 
@@ -276,15 +316,7 @@ impl Agent {
             let (home, route) = (self.home.clone(), self.route);
             blocking(move || Models::read(&home, route)).await
         };
-        let fallback = Settings {
-            model: (models.default_model().map(|model| model.id.clone())).unwrap_or_default(),
-            effort: (models.default_model())
-                .and_then(models::first_effort)
-                .map(str::to_owned),
-            tools: ToolSet::All,
-            mode: Mode::default(),
-        };
-        match self.engine.resume(&id.0, fallback).await {
+        match self.engine.resume(&id.0, fallback_settings(&models)).await {
             Ok(thread) => {
                 let cwd = thread.cwd().to_owned();
                 let homes = self.homes.clone();
@@ -295,20 +327,14 @@ impl Agent {
                     .answer(request, ConfigOptionsResponse { config_options });
                 session.send_commands();
             }
-            Err(mut failure) => {
-                if failure.class == ErrorClass::SessionMissing {
-                    failure.message = format!(
-                        "{DISPLAY_NAME} has no readable thread with this id ({}).",
-                        failure.message.trim_end_matches('.')
-                    );
-                }
-                self.peer
-                    .fail(Some(request), RpcError::Failed(error_data(&failure)));
-            }
+            Err(failure) => self
+                .peer
+                .fail(Some(request), RpcError::Failed(error_data(&failure))),
         }
     }
 
     async fn close(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
+        self.unprompted.borrow_mut().remove(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
             session.stop_turns().await;
@@ -374,6 +400,18 @@ fn initialize_answer() -> InitializeResponse {
             title: DISPLAY_NAME.to_owned(),
             version: identity::VERSION.to_owned(),
         },
+    }
+}
+
+/// The settings of a resumed or forked thread whose log holds none, because it never had a
+/// prompt: the route's default model.
+fn fallback_settings(models: &Models) -> Settings {
+    let model = models.default_model();
+    Settings {
+        model: model.map(|model| model.id.clone()).unwrap_or_default(),
+        effort: model.and_then(models::first_effort).map(str::to_owned),
+        tools: ToolSet::All,
+        mode: Mode::default(),
     }
 }
 

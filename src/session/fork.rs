@@ -28,9 +28,9 @@ pub enum ForkCopy {
 /// images are hard-linked into the fork's folder, or copied where linking fails. Its shell
 /// output (`<id>.out/`) is not: the fork inherits no command.
 ///
-/// Fails only with `Missing`, naming the file: when the source has no readable log or no turn
-/// `turn`, when a file cannot be read, linked or written, and with `ForkCopy::TurnEnds` when a
-/// compaction follows the turn. A failed fork leaves no files behind and the source
+/// Fails with `NoTurn` when the source has no turn `turn`, or with `ForkCopy::TurnEnds` when a
+/// compaction follows the turn. Fails with `Missing` when the source has no readable log, or a
+/// file cannot be read, linked or written. Both name the file. A failed fork leaves no files behind and the source
 /// unchanged. The engine deletes the header-only log of the `session/new` the fork replaces,
 /// with `prune::delete`.
 pub fn fork(
@@ -120,7 +120,7 @@ fn copy_lines(
     out.flush()?;
     let log = from.log();
     if let (false, Some(turn)) = (found, turn) {
-        return Err(Error::Missing(format!(
+        return Err(Error::NoTurn(format!(
             "turn {turn} is not in session log {}",
             log.display()
         )));
@@ -129,7 +129,7 @@ fn copy_lines(
         let turn = turn.map_or("the last finished turn".to_owned(), |turn| {
             format!("turn {turn}")
         });
-        return Err(Error::Missing(format!(
+        return Err(Error::NoTurn(format!(
             "{turn} is older than the last compaction in session log {}",
             log.display()
         )));

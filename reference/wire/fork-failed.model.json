@@ -1,0 +1,36 @@
+{
+  "replies": [
+    {
+      "text": [
+        "Noted: teal."
+      ],
+      "usage": [
+        9600,
+        0,
+        10,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Teal."
+      ],
+      "usage": [
+        9640,
+        9610,
+        5,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Remember the word teal.",
+        "Noted: teal.",
+        "Which word did I ask you to remember?"
+      ]
+    }
+  ]
+}

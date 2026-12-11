@@ -185,7 +185,7 @@ impl FakeMcp {
 async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
-    while let Some((_, headers, body)) = read_request(&mut read).await {
+    while let Some((_, _, headers, body)) = read_request(&mut read).await {
         let seen = Seen {
             headers,
             message: serde_json::from_slice(&body).unwrap_or(Value::Null),
