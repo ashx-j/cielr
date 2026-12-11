@@ -34,7 +34,7 @@ use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
 use super::prompt::{self, Built};
-use crate::approvals::{Allowed, Decision, Mode};
+use crate::approvals::{self, Allowed, Decision, Mode, ReviewModel, Verdict};
 use crate::engine::{
     Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall,
 };
@@ -43,9 +43,6 @@ use crate::prompt::catalog::Catalog;
 
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
-
-/// Why the Auto reviewer did not approve a call, until cielR has one.
-const NO_REVIEWER: &str = "cielR has no reviewer yet";
 
 pub struct Session<T> {
     peer: Rc<Peer>,
@@ -542,30 +539,48 @@ impl<T: Thread + 'static> Session<T> {
             }));
     }
 
-    /// Asks the user whether `call` may run, by the session's mode.
-    async fn permission(&self, view: &View, call: &ToolCall<'_>) -> Permission {
+    /// Decides whether `call` may run, by the session's mode. In mode `auto` a call that
+    /// `allow_always` does not cover goes to `review`, and the user is asked only when the
+    /// reviewer did not approve it.
+    async fn permission(
+        &self,
+        view: &View,
+        call: &ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         let Some(tool) = call.tool else {
             return Permission::Allow;
         };
         if view.cancelled.get() {
             return Permission::Cancel;
         }
-        match self
-            .allowed
-            .borrow()
-            .decide(self.mode.get(), tool, call.arguments)
-        {
+        let mode = self.mode.get();
+        match self.allowed.borrow().decide(mode, tool, call.arguments) {
             Decision::Allow => return Permission::Allow,
             Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
             Decision::Ask => {}
         }
+        let unapproved = match mode {
+            Mode::Auto => {
+                let thread_model = self.thread.settings().model;
+                let model = approvals::review_model(None, &self.models.0, &thread_model);
+                match review(&model).await {
+                    Verdict::Allow => return Permission::Allow,
+                    Verdict::Block { reason } => Some(reason),
+                }
+            }
+            Mode::Ask | Mode::Full | Mode::Plan => None,
+        };
         let option = |kind, name: &str| PermissionOption {
             option_id: kind,
             name: name.to_owned(),
             kind,
         };
-        let unapproved = (self.mode.get() == Mode::Auto).then_some(NO_REVIEWER);
         let mut tool_call = cards::tool_call(call);
+        // The reason is one sentence that may end in a period, and the texts below add their own.
+        let unapproved = unapproved
+            .as_deref()
+            .map(|reason| reason.trim_end_matches('.'));
         if let Some(reason) = unapproved {
             tool_call.title = Cow::Owned(format!(
                 "{} (not approved by the reviewer: {reason})",
@@ -688,7 +703,11 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         }
     }
 
-    async fn permission(&self, call: &ToolCall<'_>) -> Permission {
-        self.session.permission(self.view, call).await
+    async fn permission(
+        &self,
+        call: &ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        self.session.permission(self.view, call, review).await
     }
 }

@@ -19,7 +19,7 @@ use super::{
     Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -121,6 +121,7 @@ fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Acc
         route: "chatgpt".to_owned(),
         url,
         timing: fast(),
+        review_limit: Duration::from_secs(1),
     };
     Native::new(config, http_client().unwrap(), move |registration| {
         Account {
@@ -354,6 +355,7 @@ fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
             Record::ToolResult(_) => "tool_result",
             Record::Config(_) => "config",
             Record::TurnEnd(_) => "turn_end",
+            Record::Review(_) => "review",
             _ => "other",
         })
         .collect()
@@ -931,10 +933,68 @@ impl Sink for AllowWithCancel<'_> {
         record(&self.seen, &event);
     }
 
-    async fn permission(&self, _call: &super::ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         self.thread.interrupt();
         Permission::Allow
     }
+}
+
+/// A sink in mode `auto`: it asks the reviewer about every call, runs what it allows and
+/// rejects the rest, and keeps each verdict.
+#[derive(Default)]
+struct Reviewing {
+    verdicts: RefCell<Vec<Verdict>>,
+}
+
+impl Sink for Reviewing {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        let verdict = review(&model).await;
+        self.verdicts.borrow_mut().push(verdict.clone());
+        match verdict {
+            Verdict::Allow => Permission::Allow,
+            Verdict::Block { reason } => Permission::Reject(reason),
+        }
+    }
+}
+
+#[test]
+fn a_reviewer_that_times_out_blocks_the_call() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+            Reply::Hang,
+            text_answer("Not ", "run."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Reviewing::default();
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let reason = "The reviewer did not answer within 1 s.".to_owned();
+        assert_eq!(sink.verdicts.into_inner(), [Verdict::Block { reason }]);
+        assert!(!scratch.file("ran").exists());
+        assert_eq!(server.seen().len(), 3);
+        let review = (kinds(&scratch, thread.id()).iter())
+            .position(|kind| *kind == "review")
+            .unwrap();
+        assert_eq!(kinds(&scratch, thread.id())[review - 1], "tool_call");
+    });
 }
 
 #[test]

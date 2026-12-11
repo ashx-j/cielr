@@ -169,7 +169,7 @@ In mode `auto` on a native route, cielR asks a model whether a risky tool call m
 - **Its answer** is one JSON object, `{"decision": "allow"}` or `{"decision": "block", "reason": "<one sentence>"}`. Anything else counts as a block.
 - **The model.** The setting `auto_review_model` names it. The default is the route's cheapest model that has no thinking level above low, picked from the model list, and the thread's own model when there is none. One request per reviewed action, with no tools, the lowest thinking level and a 30 s limit.
 - Reviews of one model answer's tool calls run at the same time. A read-only call never waits for one.
-- The reviewer's requests are not part of the thread's history and are not written to the session log, except for a line that records the decision and reason.
+- The reviewer's requests are not part of the thread's history and are not written to the session log, except for a line that records the decision, the reason and the time the review took.
 
 ## Compaction
 

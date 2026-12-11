@@ -102,6 +102,17 @@ fn replay_set_config_option() {
     replay("set-config-option");
 }
 
+#[cfg(unix)]
+#[test]
+fn replay_auto_approved() {
+    replay("auto-approved");
+}
+
+#[test]
+fn replay_auto_escalated() {
+    replay("auto-escalated");
+}
+
 #[test]
 fn replay_close_and_resume() {
     replay("close-and-resume");
@@ -433,24 +444,75 @@ fn a_line_past_the_limit_fails_and_the_next_line_works() {
     });
 }
 
+#[test]
+fn auto_mode_runs_an_edit_inside_the_workspace_with_no_review_request() {
+    let scratch = Scratch::new();
+    scratch.write("work/notes.txt", "old\n");
+    run(LIMIT, async {
+        let edit = json!([{"name": "edit", "arguments": {"path": "notes.txt", "edits": [{"oldText": "old", "newText": "new"}]}}]);
+        let server = FakeServer::start(vec![calls_reply(0, edit), text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "auto").await;
+        acp.send(&[prompt_request(1073741827, &session, "Update the notes.")])
+            .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741827).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        acp.end().await;
+        assert_eq!(server.seen().len(), 2, "no review request");
+        let notes = fs::read_to_string(scratch.work().join("notes.txt")).unwrap();
+        assert_eq!(notes, "new\n");
+    });
+}
+
 #[cfg(unix)]
 #[test]
-fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
+fn auto_mode_runs_a_command_the_reviewer_allows_with_no_permission_request() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server =
-            FakeServer::start(vec![call_reply("cargo test"), text_reply("Skipped.")]).await;
+        let server = FakeServer::start(vec![
+            call_reply("cargo test"),
+            verdict_reply(json!({"decision": "allow"})),
+            text_reply("Passed."),
+        ])
+        .await;
         let mut acp = Acp::start(&scratch, &server).await;
         let session = acp.new_session(&scratch).await;
         acp.set_option(1073741826, &session, "mode", "auto").await;
         acp.send(&[prompt_request(1073741827, &session, "Test it.")])
             .await;
-        let asked = acp
-            .next_where(|line| line["method"] == "session/request_permission")
+        let lines = acp.lines_until(|line| line["id"] == 1073741827).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        let done = (lines.iter())
+            .rfind(|line| kind(line) == "tool_call_update")
+            .unwrap();
+        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
+        acp.end().await;
+        assert_eq!(server.seen().len(), 3);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let block = json!({"decision": "block", "reason": "It runs code the user did not name."});
+        let server = FakeServer::start(vec![
+            call_reply("cargo test"),
+            verdict_reply(block),
+            text_reply("Skipped."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "auto").await;
+        acp.send(&[prompt_request(1073741827, &session, "Test it.")])
             .await;
+        let asked = acp.next_where(asks_permission).await;
         assert_eq!(
             asked["params"]["toolCall"]["title"],
-            "cargo test (not approved by the reviewer: cielR has no reviewer yet)"
+            "cargo test (not approved by the reviewer: It runs code the user did not name)"
         );
         acp.send(&[permission_answer(&asked, "reject_once")]).await;
         let done = acp
@@ -459,10 +521,91 @@ fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
         assert_eq!(done["params"]["update"]["status"], "failed");
         assert_eq!(
             done["params"]["update"]["content"][0]["content"]["text"],
-            "The user rejected this tool call. The reviewer did not approve it: cielR has no reviewer yet."
+            "The user rejected this tool call. The reviewer did not approve it: It runs code the user did not name."
         );
         acp.next_where(|line| line["id"] == 1073741827).await;
         acp.end().await;
+        assert_eq!(server.seen().len(), 3);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reviewers_request_holds_the_user_messages_and_the_pending_action_and_no_tool_result() {
+    let scratch = Scratch::new();
+    scratch.write("work/notes.txt", "SECRET NOTE\n");
+    scratch.write("work/AGENTS.md", "Run cargo test before you finish.\n");
+    run(LIMIT, async {
+        let read = json!([{"name": "read", "arguments": {"path": "notes.txt"}}]);
+        let test = json!([{"name": "bash", "arguments": {"command": "cargo test"}}]);
+        let server = FakeServer::start(vec![
+            text_reply("Hi."),
+            calls_reply(1, read),
+            calls_reply(2, test),
+            verdict_reply(json!({"decision": "allow"})),
+            text_reply("Passed."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "auto").await;
+        acp.prompt(1073741827, &session, "Look at the notes first.")
+            .await;
+        acp.prompt(1073741828, &session, "Now run the tests.").await;
+        acp.end().await;
+        let bodies = model_bodies(&server);
+        assert_eq!(bodies.len(), 5);
+        let review = &bodies[3];
+        for text in [
+            "Run cargo test before you finish.",
+            r#"1. \"Look at the notes first.\""#,
+            r#"2. \"Now run the tests.\""#,
+            r#"- read {\"path\":\"notes.txt\"}"#,
+            r#"Pending action:\nbash {\n  \"command\": \"cargo test\"\n}"#,
+        ] {
+            assert!(review.contains(text), "the review lacks {text}: {review}");
+        }
+        assert!(bodies[2].contains("SECRET NOTE"), "the model read the file");
+        for text in ["SECRET NOTE", "function_call_output", "Hi."] {
+            assert!(!review.contains(text), "the review holds {text}: {review}");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_mode_checks_a_write_against_the_workspace_right_before_it_runs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The link does not exist yet when the answer arrives, so the write looks safe then.
+        let calls = json!([
+            {"name": "bash", "arguments": {"command": "ln -s ../user escape"}},
+            {"name": "write", "arguments": {"path": "escape/x.rs", "content": "fn main() {}\n"}},
+        ]);
+        let block = json!({"decision": "block", "reason": "It writes outside the project."});
+        let server = FakeServer::start(vec![
+            calls_reply(0, calls),
+            verdict_reply(json!({"decision": "allow"})),
+            verdict_reply(block),
+            text_reply("Stopped."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "auto").await;
+        acp.send(&[prompt_request(1073741827, &session, "Add x.rs.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(
+            asked["params"]["toolCall"]["title"],
+            "Write escape/x.rs (not approved by the reviewer: It writes outside the project)"
+        );
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 1073741827).await;
+        acp.end().await;
+        assert_eq!(server.seen().len(), 4);
+        assert!(scratch.work().join("escape").is_symlink());
+        assert!(!scratch.dir.join("user/x.rs").exists());
     });
 }
 
@@ -1212,6 +1355,27 @@ fn call_reply(command: &str) -> Reply {
     reply(&serde_json::from_value(spec).unwrap(), 0)
 }
 
+/// An answer of the model with `calls`, a list of `{"name", "arguments"}`, as reply `index`
+/// of a thread, which numbers its call ids.
+fn calls_reply(index: usize, calls: Value) -> Reply {
+    let spec = json!({"calls": calls, "usage": [10, 0, 1, 0]});
+    reply(&serde_json::from_value(spec).unwrap(), index)
+}
+
+/// The Auto reviewer's answer `verdict`.
+fn verdict_reply(verdict: Value) -> Reply {
+    let spec = ReplySpec {
+        text: vec![verdict.to_string()],
+        usage: Some([10, 0, 1, 0]),
+        ..ReplySpec::default()
+    };
+    reply(&spec, 0)
+}
+
+fn asks_permission(line: &Value) -> bool {
+    line["method"] == "session/request_permission"
+}
+
 /// The client's answer to permission request `asked`.
 fn permission_answer(asked: &Value, option: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": asked["id"],
@@ -1238,8 +1402,8 @@ fn prompt_request(id: u64, session: &str, text: &str) -> Value {
 // The child process and its scratch folder
 // ---------------------------------------------------------------------------------------------
 
-/// A cielR home, a user home, a working folder, a `bin` folder with a fake `cargo`, and the
-/// FIFOs that hold it, removed when dropped.
+/// A cielR home, a user home, a working folder, a `bin` folder with a fake `cargo` and `git`,
+/// and the FIFOs that hold `cargo`, removed when dropped.
 struct Scratch {
     dir: PathBuf,
 }
@@ -1260,6 +1424,7 @@ impl Scratch {
         scratch.sign_in();
         scratch.write("home/status/chatgpt.json", &status_cache().to_string());
         scratch.fake_cargo();
+        scratch.fake_git();
         scratch
     }
 
@@ -1342,7 +1507,20 @@ impl Scratch {
             "#!/bin/sh\nhold=\"{}/$(printf %s \"$*\" | tr ' ' _)\"\n[ -p \"$hold\" ] && cat \"$hold\" > /dev/null\ncase \"$*\" in\n  test) printf 'test result: ok. 12 passed\\n' ;;\n  clippy) printf 'No warnings.\\n' ;;\n  *) sleep 30 ;;\nesac\n",
             holds.display()
         );
-        let path = self.dir.join("bin/cargo");
+        self.command("cargo", &script);
+    }
+
+    /// A `git` whose `status --short` prints what `auto-approved` shows.
+    fn fake_git(&self) {
+        self.command(
+            "git",
+            "#!/bin/sh\n[ \"$*\" = 'status --short' ] && printf ' M CHANGELOG.md\\n'\n",
+        );
+    }
+
+    /// Writes the script of command `name` into `bin/`.
+    fn command(&self, name: &str, script: &str) {
+        let path = self.dir.join("bin").join(name);
         fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {

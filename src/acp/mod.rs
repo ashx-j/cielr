@@ -95,6 +95,7 @@ fn serve() -> Result<(), String> {
             route: "chatgpt".to_owned(),
             url,
             timing: Timing::default(),
+            review_limit: limits::REVIEW_TIMEOUT,
         };
         let signed_in = chatgpt.clone();
         let engine = Native::new(config, http, move |registration| {

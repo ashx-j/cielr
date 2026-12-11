@@ -3,10 +3,13 @@
 //! permissions" in `reference/contract.md`). Ported from lunR's
 //! `packages/coding-agent/src/core/auto-review.ts` at `4b03013b`.
 //!
-//! The engine uses it per tool call in mode `auto`:
+//! How a call that is not read-only gets to run in mode `auto`:
 //!
-//! 1. `needs_review` says whether the call goes to the reviewer. A call that needs none runs.
-//! 2. Once per thread and after a model change, `review_model` picks the model.
+//! 1. The ACP session's `Allowed::decide` lets through what `allow_always` covers.
+//! 2. For the rest it picks the model with `review_model` and calls the engine's review step,
+//!    which runs right before the call. `needs_review` reads the file system then, so a path
+//!    an earlier call of the same answer changed is checked as it is now. A call that needs no
+//!    review runs.
 //! 3. `review` sends 1 request and returns a `Verdict`. `Allow` runs the call. `Block` becomes
 //!    a `session/request_permission` whose title ends with
 //!    ` (not approved by the reviewer: <reason>)`.
@@ -17,10 +20,6 @@
 //! The engine keeps a thread's `Mode` in its settings and log. The ACP layer keeps an `Allowed`
 //! per session, and calls `Allowed::decide` each time the engine asks whether a call of a tool
 //! that is not read-only may run, so a mode change takes effect at the next tool call.
-#![expect(
-    dead_code,
-    reason = "the engine calls the reviewer once mode `auto` is wired in phase 2"
-)]
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -33,8 +32,8 @@ use serde_json::Value;
 
 use crate::limits::{
     REVIEW_ACTION_MAX_CHARS, REVIEW_EARLIER_ACTION_MAX_CHARS, REVIEW_EARLIER_ACTIONS,
-    REVIEW_INSTRUCTIONS_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_TIMEOUT,
-    REVIEW_USER_MESSAGE_MAX_CHARS, REVIEW_USER_MESSAGES,
+    REVIEW_INSTRUCTIONS_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_USER_MESSAGE_MAX_CHARS,
+    REVIEW_USER_MESSAGES,
 };
 use crate::model::catalog::ModelInfo;
 use crate::model::responses::{self, Client, Content, InputItem, ItemView, Prefix, Request, Role};
@@ -52,8 +51,7 @@ pub enum Mode {
     /// Asks before every `bash`, `write` and `edit` call.
     #[default]
     Ask,
-    /// A reviewer decides. Until the reviewer is wired in, it asks like `Ask`, and the ACP
-    /// layer marks each request as not approved by the reviewer.
+    /// A reviewer decides, and the user is asked only about a call it did not approve.
     Auto,
     /// Every tool runs.
     Full,
@@ -155,6 +153,13 @@ fn command(arguments: &str) -> Option<String> {
 
 /// Whose tool a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the engine runs only cielR's tools until MCP tools reach it"
+    )
+)]
 pub enum Owner {
     /// One of cielR's own tools, `tools::TOOLS` and the phase 2 ones such as `todo_write`.
     Cielr,
@@ -457,8 +462,8 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// The session log's line about this decision on call `call_id`.
-    pub fn record(&self, call_id: &str) -> Review {
+    /// The session log's line about this decision on call `call_id`, which took `took`.
+    pub fn record(&self, call_id: &str, took: Duration) -> Review {
         let (decision, reason) = match self {
             Verdict::Allow => (ReviewDecision::Allow, None),
             Verdict::Block { reason } => (ReviewDecision::Block, Some(reason.clone())),
@@ -467,11 +472,12 @@ impl Verdict {
             call_id: call_id.to_owned(),
             decision,
             reason,
+            ms: took.as_millis().try_into().unwrap_or(u64::MAX),
         }
     }
 
     /// A block whose reason is cut to `REVIEW_REASON_MAX_CHARS`.
-    fn block(reason: impl Into<String>) -> Self {
+    pub fn block(reason: impl Into<String>) -> Self {
         let mut reason = reason.into();
         if let Some((at, _)) = reason.char_indices().nth(REVIEW_REASON_MAX_CHARS) {
             reason.truncate(at);
@@ -568,18 +574,10 @@ pub fn review_model(
 }
 
 /// Asks `model` whether `input.action` may run: 1 request on `client` with no tools, within
-/// 30 s, retries included. A timeout, a failed request or an answer that is not a decision is
-/// a `Block` whose reason says so. Several reviews may run at once on one client.
+/// `limit` (`limits::REVIEW_TIMEOUT` outside tests), retries included. A timeout, a failed
+/// request or an answer that is not a decision is a `Block` whose reason says so. Several
+/// reviews may run at once on one client.
 pub async fn review<C: Credentials>(
-    client: &Client<C>,
-    model: &ReviewModel,
-    input: &ReviewInput<'_>,
-) -> Verdict {
-    review_within(client, model, input, REVIEW_TIMEOUT).await
-}
-
-/// `review` with its time limit given, so tests need not wait 30 s.
-async fn review_within<C: Credentials>(
     client: &Client<C>,
     model: &ReviewModel,
     input: &ReviewInput<'_>,

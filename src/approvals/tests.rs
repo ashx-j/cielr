@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::limits::REVIEW_TIMEOUT;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 use crate::tools::find;
@@ -354,7 +355,7 @@ async fn review_once(reply: Reply, limit: Duration) -> (Verdict, Option<Value>) 
         earlier_actions: &[own("read", r#"{"path":"Cargo.toml"}"#)],
         action: own("bash", r#"{"command":"rm -rf dist"}"#),
     };
-    let verdict = review_within(&client, &reviewer, &input, limit).await;
+    let verdict = review(&client, &reviewer, &input, limit).await;
     let body = server
         .seen()
         .first()
@@ -395,17 +396,21 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
         let (verdict, _) = review_once(answer(words), REVIEW_TIMEOUT).await;
         let reason = "Deletes build output nobody asked to remove.";
         assert_eq!(verdict, Verdict::block(reason));
-        let record = serde_json::to_value(verdict.record("call_1")).unwrap();
+        let record =
+            serde_json::to_value(verdict.record("call_1", Duration::from_millis(1500))).unwrap();
         assert_eq!(
             record,
-            json!({"callId": "call_1", "decision": "block", "reason": reason})
+            json!({"callId": "call_1", "decision": "block", "reason": reason, "ms": 1500})
         );
         let Verdict::Block { reason } = Verdict::block("é".repeat(400)) else {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
-        let allow = serde_json::to_value(Verdict::Allow.record("call_2")).unwrap();
-        assert_eq!(allow, json!({"callId": "call_2", "decision": "allow"}));
+        let allow = serde_json::to_value(Verdict::Allow.record("call_2", Duration::ZERO)).unwrap();
+        assert_eq!(
+            allow,
+            json!({"callId": "call_2", "decision": "allow", "ms": 0})
+        );
     });
 }
 
