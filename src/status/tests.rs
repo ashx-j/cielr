@@ -180,7 +180,9 @@ fn a_refresh_builds_a_ready_document() {
             doc["usageLimits"]["externalUsage"],
             json!({"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"})
         );
-        assert_eq!(doc["usageLimits"]["checkedAt"], doc["checkedAt"]);
+        // The usage reading is taken before the model list, so it can be a second older.
+        let usage_checked = doc["usageLimits"]["checkedAt"].as_str().unwrap();
+        assert!(usage_checked <= doc["checkedAt"].as_str().unwrap(), "{doc}");
 
         // What the engine looks up.
         let cache = super::read(&home, Route::ChatGpt, &ClaudeEnv::default()).unwrap();
