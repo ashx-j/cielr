@@ -8,7 +8,8 @@
 //!   and `fork::fork` copies one. None of them takes the lock, so `session/new`,
 //!   `session/resume` and `session/fork` cannot fail with `session_busy`. `load` and `fork`
 //!   fail only with `Missing`.
-//! - `History::lock` takes the lock at a thread's first prompt and returns the `LogWriter`.
+//! - `History::lock` takes the lock at a thread's first prompt, or when a setting changes on a
+//!   thread that has one, and returns the `LogWriter`.
 //!   The engine then calls `LogWriter::append` for each finished item, which writes its line
 //!   and only then adds it to the `History`.
 //! - `prune::prune_if_due` runs when `cielr acp` starts, after it answered `initialize`, so

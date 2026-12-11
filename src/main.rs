@@ -42,6 +42,7 @@ fn main() -> ExitCode {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
+        ["acp", rest @ ..] => acp::main(rest),
         ["login", rest @ ..] => auth::login::main(rest),
         ["run", rest @ ..] => run::main(rest),
         ["skills", rest @ ..] => prompt::catalog::main(rest),

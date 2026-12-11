@@ -1,0 +1,94 @@
+{
+  "stopBefore": 44,
+  "replies": [
+    {
+      "text": [
+        "Noted: teal."
+      ],
+      "usage": [
+        9600,
+        0,
+        10,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Teal."
+      ],
+      "usage": [
+        9640,
+        9610,
+        5,
+        0
+      ]
+    },
+    {
+      "text": [
+        "You asked that before. Still noted: teal."
+      ],
+      "usage": [
+        9670,
+        9645,
+        15,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I would write it to notes.txt."
+      ],
+      "usage": [
+        9800,
+        9685,
+        10,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Teal."
+      ],
+      "usage": [
+        9900,
+        9810,
+        5,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 0,
+      "count": {
+        "interaction mode: Default": 1
+      }
+    },
+    {
+      "index": 1,
+      "count": {
+        "interaction mode: Default": 1
+      }
+    },
+    {
+      "index": 2,
+      "count": {
+        "interaction mode: Default": 1
+      }
+    },
+    {
+      "index": 3,
+      "count": {
+        "interaction mode: Default": 1,
+        "interaction mode: Plan": 1
+      }
+    },
+    {
+      "index": 4,
+      "count": {
+        "interaction mode: Default": 2,
+        "interaction mode: Plan": 1
+      }
+    }
+  ]
+}

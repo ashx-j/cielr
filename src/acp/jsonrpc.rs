@@ -63,6 +63,11 @@ pub struct Envelope<'a> {
     pub params: Option<&'a RawValue>,
     #[serde(borrow)]
     pub result: Option<&'a RawValue>,
+    /// cielR reads an error answer as one with no result.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the fixture test reads it")
+    )]
     #[serde(borrow)]
     pub error: Option<&'a RawValue>,
 }

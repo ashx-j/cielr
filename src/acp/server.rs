@@ -1,0 +1,413 @@
+//! `cielr acp --route <id>`: reads the client's lines, runs each request, and keeps the
+//! process's sessions.
+//!
+//! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
+//! of it before it waits again. A request that does file or network work runs as a task of its
+//! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
+//! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
+//! session is closed, a token refresh still running is awaited so a rotated token is saved,
+//! and the process exits. Without such a refresh it is gone within 1 s.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use serde_json::value::RawValue;
+
+use super::agent::{
+    AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
+    NewSessionResponse, PromptCapabilities, SessionCapabilities,
+};
+use super::client::{ClientNotification, ClientRequest, McpServer};
+use super::common::{Empty, SessionId};
+use super::jsonrpc::{Envelope, RequestId, RpcError};
+use super::models::{self, Models};
+use super::peer::Peer;
+use super::session::{Activation, Session, error_data};
+use super::stdio::{Line, Out, read_lines};
+use crate::acp::ErrorClass;
+use crate::approvals::Mode;
+use crate::auth::chatgpt::{ChatGpt, HeaderCredentials};
+use crate::engine::native::{Native, NativeThread};
+use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
+use crate::identity::{self, DISPLAY_NAME, NAME};
+use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
+use crate::prompt::catalog::Catalog;
+use crate::prompt::instructions::Homes;
+use crate::session::prune;
+use crate::status::Route;
+
+type ThreadOf = NativeThread<HeaderCredentials>;
+
+/// The process's state: its engine, the client, and the open sessions by id.
+pub struct Agent {
+    engine: Native<HeaderCredentials>,
+    chatgpt: ChatGpt,
+    peer: Rc<Peer>,
+    home: PathBuf,
+    homes: Homes,
+    route: Route,
+    sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
+}
+
+impl Agent {
+    pub fn new(
+        engine: Native<HeaderCredentials>,
+        chatgpt: ChatGpt,
+        home: PathBuf,
+        homes: Homes,
+        route: Route,
+    ) -> Agent {
+        Agent {
+            engine,
+            chatgpt,
+            peer: Rc::new(Peer::new(Out::start())),
+            home,
+            homes,
+            route,
+            sessions: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Serves stdin until it closes, then ends every session.
+    pub async fn serve(self: Rc<Self>) {
+        let mut lines = read_lines(ACP_LINE_MAX_BYTES);
+        while let Some(batch) = lines.recv().await {
+            for line in batch {
+                match line {
+                    Line::Text(line) => self.dispatch(&line),
+                    Line::TooLong => self.peer.fail(
+                        None,
+                        RpcError::Failed(error_data(&Failure::internal(format!(
+                            "A line is longer than {ACP_LINE_MAX_BYTES} bytes."
+                        )))),
+                    ),
+                }
+            }
+        }
+        let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
+        let closing = sessions.iter().map(|session| async move {
+            session.stop_turns().await;
+            let _ = session.thread.close().await;
+        });
+        let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
+        self.chatgpt.finish_refreshes().await;
+        self.peer.finish(ACP_EXIT_WAIT);
+    }
+
+    fn dispatch(self: &Rc<Self>, line: &[u8]) {
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(line) else {
+            let error = RpcError::ParseError("The line is not a JSON-RPC message.".into());
+            return self.peer.fail(None, error);
+        };
+        match (envelope.id, envelope.method.as_deref()) {
+            (Some(id), Some(method)) => {
+                let params = envelope.params.unwrap_or(empty_params());
+                match ClientRequest::parse(method, params) {
+                    Ok(Some(request)) => self.request(id, request),
+                    Ok(None) => self.peer.fail(
+                        Some(id),
+                        RpcError::MethodNotFound(format!("cielR has no method {method}.")),
+                    ),
+                    Err(error) => self.peer.fail(
+                        Some(id),
+                        RpcError::InvalidParams(format!("The params of {method}: {error}.")),
+                    ),
+                }
+            }
+            (None, Some(method)) => {
+                let params = envelope.params.unwrap_or(empty_params());
+                if let Ok(Some(notification)) = ClientNotification::parse(method, params) {
+                    self.notification(notification);
+                }
+            }
+            (Some(id), None) => self.peer.answered(&id, envelope.result),
+            (None, None) => self.peer.fail(
+                None,
+                RpcError::InvalidRequest("The line has no method and no id.".into()),
+            ),
+        }
+    }
+
+    fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
+        let agent = self.clone();
+        match request {
+            ClientRequest::Initialize(_) => {
+                self.peer.answer(id, initialize_answer());
+                // After the answer, which must leave within 20 ms of the spawn.
+                let home = self.home.clone();
+                tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
+            }
+            ClientRequest::NewSession(new) => {
+                warn_other_servers(&new.mcp_servers);
+                spawn(async move { agent.new_session(id, new.cwd).await });
+            }
+            ClientRequest::ResumeSession(resume) => {
+                warn_other_servers(&resume.mcp_servers);
+                spawn(async move { agent.resume(id, resume.session_id).await });
+            }
+            ClientRequest::ForkSession(_) => {
+                // A fork that fails with `session_missing` sends Ciel to its own handoff.
+                let failure = Failure {
+                    class: ErrorClass::SessionMissing,
+                    message: "cielR cannot fork a thread yet.".to_owned(),
+                    retryable: false,
+                    reset_at: None,
+                };
+                self.peer
+                    .fail(Some(id), RpcError::Failed(error_data(&failure)));
+            }
+            ClientRequest::CloseSession(close) => {
+                spawn(async move { agent.close(id, close.session_id).await });
+            }
+            ClientRequest::Prompt(prompt) => {
+                if let Some(session) = self.session(&id, &prompt.session_id) {
+                    spawn(session.prompt(id, prompt.prompt));
+                }
+            }
+            ClientRequest::SetConfigOption(set) => {
+                if let Some(session) = self.session(&id, &set.session_id) {
+                    match session.set_option(&set.config_id, &set.value) {
+                        Ok(config_options) => {
+                            self.peer
+                                .answer(id, ConfigOptionsResponse { config_options });
+                            // A failure here leaves the change to the next turn and to close.
+                            spawn(async move {
+                                let _ = session.thread.log_settings().await;
+                            });
+                        }
+                        Err(error) => self.peer.fail(Some(id), error),
+                    }
+                }
+            }
+        }
+    }
+
+    fn notification(&self, notification: ClientNotification) {
+        let (ClientNotification::Cancel(target) | ClientNotification::Prewarm(target)) =
+            &notification;
+        let Some(session) = self
+            .sessions
+            .borrow()
+            .get(target.session_id.0.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        match notification {
+            ClientNotification::Cancel(_) => session.cancel(),
+            ClientNotification::Prewarm(_) => session.thread.prewarm(),
+        }
+    }
+
+    /// The open session `id` names, or `None` after failing request `request` for it.
+    fn session(&self, request: &RequestId, id: &SessionId) -> Option<Rc<Session<ThreadOf>>> {
+        let session = self.sessions.borrow().get(id.0.as_ref()).cloned();
+        if session.is_none() {
+            let failure = Failure::internal(format!(
+                "No session {} is open in this cielR process.",
+                id.0
+            ));
+            self.peer.fail(
+                Some(request.clone()),
+                RpcError::Failed(error_data(&failure)),
+            );
+        }
+        session
+    }
+
+    async fn new_session(self: Rc<Self>, request: RequestId, cwd: PathBuf) {
+        let (models, catalog) = self.read_route(cwd.clone()).await;
+        let Some(model) = models.default_model() else {
+            let failure = Failure::internal(format!(
+                "cielR knows no models of route {route} yet; run `{NAME} status --json --route {route} --refresh`.",
+                route = self.route.id()
+            ));
+            return self
+                .peer
+                .fail(Some(request), RpcError::Failed(error_data(&failure)));
+        };
+        let settings = Settings {
+            model: model.id.clone(),
+            effort: models::first_effort(model).map(str::to_owned),
+            tools: ToolSet::All,
+            mode: Mode::default(),
+        };
+        // A thread made while the route is signed out fails its prompts with class `auth`.
+        let registration = self.chatgpt.current_registration().await.ok();
+        let thread = NewThread {
+            id: new_id(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            registration: registration.map(|id| id.to_string()),
+            settings,
+        };
+        match self.engine.create(thread).await {
+            Ok(thread) => {
+                let session = self.open(thread, models, catalog);
+                let answer = NewSessionResponse {
+                    session_id: SessionId(session.id().into()),
+                    config_options: session.config_options(),
+                };
+                self.peer.answer(request, answer);
+                session.send_commands();
+            }
+            Err(failure) => self
+                .peer
+                .fail(Some(request), RpcError::Failed(error_data(&failure))),
+        }
+    }
+
+    async fn resume(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
+        if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
+            let config_options = session.config_options();
+            self.peer
+                .answer(request, ConfigOptionsResponse { config_options });
+            return session.send_commands();
+        }
+        // The cwd is the thread's own, from its log, so the catalog is read once it is known.
+        let models = {
+            let (home, route) = (self.home.clone(), self.route);
+            blocking(move || Models::read(&home, route)).await
+        };
+        let fallback = Settings {
+            model: (models.default_model().map(|model| model.id.clone())).unwrap_or_default(),
+            effort: (models.default_model())
+                .and_then(models::first_effort)
+                .map(str::to_owned),
+            tools: ToolSet::All,
+            mode: Mode::default(),
+        };
+        match self.engine.resume(&id.0, fallback).await {
+            Ok(thread) => {
+                let cwd = thread.cwd().to_owned();
+                let homes = self.homes.clone();
+                let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
+                let session = self.open(thread, models, Arc::new(catalog));
+                let config_options = session.config_options();
+                self.peer
+                    .answer(request, ConfigOptionsResponse { config_options });
+                session.send_commands();
+            }
+            Err(mut failure) => {
+                if failure.class == ErrorClass::SessionMissing {
+                    failure.message = format!(
+                        "{DISPLAY_NAME} has no readable thread with this id ({}).",
+                        failure.message.trim_end_matches('.')
+                    );
+                }
+                self.peer
+                    .fail(Some(request), RpcError::Failed(error_data(&failure)));
+            }
+        }
+    }
+
+    async fn close(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
+        let session = self.sessions.borrow_mut().remove(id.0.as_ref());
+        if let Some(session) = session {
+            session.stop_turns().await;
+            if let Err(failure) = session.thread.close().await {
+                return self
+                    .peer
+                    .fail(Some(request), RpcError::Failed(error_data(&failure)));
+            }
+        }
+        self.peer.answer(request, Empty {});
+    }
+
+    /// The route's models and the catalog of a thread in `cwd`.
+    async fn read_route(&self, cwd: PathBuf) -> (Models, Arc<Catalog>) {
+        let (home, homes, route) = (self.home.clone(), self.homes.clone(), self.route);
+        blocking(move || {
+            let catalog = Catalog::read(&cwd, &homes);
+            (Models::read(&home, route), Arc::new(catalog))
+        })
+        .await
+    }
+
+    fn open(
+        &self,
+        thread: ThreadOf,
+        models: Models,
+        catalog: Arc<Catalog>,
+    ) -> Rc<Session<ThreadOf>> {
+        let session = Rc::new(Session::new(Activation {
+            peer: self.peer.clone(),
+            thread,
+            catalog,
+            models,
+        }));
+        self.sessions
+            .borrow_mut()
+            .insert(session.id().to_owned(), session.clone());
+        session
+    }
+}
+
+/// The `initialize` answer, in the version 1 shape whatever version was asked for.
+fn initialize_answer() -> InitializeResponse {
+    InitializeResponse {
+        protocol_version: 1,
+        agent_capabilities: AgentCapabilities {
+            load_session: false,
+            prompt_capabilities: PromptCapabilities {
+                image: true,
+                audio: false,
+                embedded_context: false,
+            },
+            mcp_capabilities: McpCapabilities {
+                http: true,
+                sse: false,
+            },
+            session_capabilities: SessionCapabilities::default(),
+        },
+        auth_methods: [],
+        agent_info: Implementation {
+            name: NAME.to_owned(),
+            title: DISPLAY_NAME.to_owned(),
+            version: identity::VERSION.to_owned(),
+        },
+    }
+}
+
+/// cielR uses HTTP MCP servers only, and says so on stderr for any other.
+fn warn_other_servers(servers: &[McpServer]) {
+    for server in servers {
+        if let McpServer::Other { kind, name } = server {
+            let kind = kind.as_deref().unwrap_or("stdio");
+            eprintln!(
+                "{NAME}: ignoring MCP server {name}: cielR uses HTTP servers only, not {kind}"
+            );
+        }
+    }
+}
+
+fn empty_params() -> &'static RawValue {
+    serde_json::from_str("{}").expect("{} is JSON")
+}
+
+fn spawn(task: impl Future<Output = ()> + 'static) {
+    tokio::task::spawn_local(task);
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// Runs the futures at once on this task and waits for all of them.
+async fn futures_join(futures: impl Iterator<Item = impl Future<Output = ()>>) {
+    let mut pinned: Vec<_> = futures.map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        pinned.retain_mut(|future| future.as_mut().poll(cx).is_pending());
+        match pinned.is_empty() {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await;
+}

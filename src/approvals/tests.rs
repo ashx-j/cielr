@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
+use crate::tools::find;
 
 /// A workspace folder inside a scratch folder of its own, removed when dropped.
 struct Scratch(PathBuf);
@@ -444,4 +445,39 @@ fn a_timeout_a_failure_or_an_unreadable_answer_is_a_block() {
             Verdict::block("The reviewer's answer was not a decision.")
         );
     });
+}
+
+#[test]
+fn allow_always_covers_every_file_change_and_the_same_command_only() {
+    let (write, edit, bash) = (
+        find("write").unwrap(),
+        find("edit").unwrap(),
+        find("bash").unwrap(),
+    );
+    let mut allowed = Allowed::default();
+    let test = r#"{"command":"cargo test"}"#;
+    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Ask);
+    allowed.allow_always(write, r#"{"path":"a"}"#);
+    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Allow);
+    allowed.allow_always(bash, test);
+    assert_eq!(allowed.decide(Mode::Ask, bash, test), Decision::Allow);
+    let other = r#"{"command":"cargo test --all"}"#;
+    assert_eq!(allowed.decide(Mode::Ask, bash, other), Decision::Ask);
+}
+
+#[test]
+fn plan_mode_refuses_file_changes_and_asks_for_commands() {
+    let allowed = Allowed::default();
+    let write = find("write").unwrap();
+    assert!(matches!(
+        allowed.decide(Mode::Plan, write, "{}"),
+        Decision::Refuse(_)
+    ));
+    let bash = find("bash").unwrap();
+    assert_eq!(allowed.decide(Mode::Plan, bash, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Full, bash, "{}"), Decision::Allow);
+    assert_eq!(
+        allowed.decide(Mode::Ask, find("read").unwrap(), "{}"),
+        Decision::Allow
+    );
 }

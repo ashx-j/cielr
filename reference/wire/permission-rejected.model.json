@@ -1,0 +1,39 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cargo test"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        50,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I did not run the tests, because the command was rejected."
+      ],
+      "usage": [
+        9680,
+        9600,
+        40,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "\"output\":\"The user rejected this tool call.\""
+      ]
+    }
+  ]
+}

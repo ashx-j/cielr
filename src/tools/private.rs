@@ -3,7 +3,8 @@
 //! sign-in files cielR promises never to read: `~/.claude/.credentials.json`,
 //! `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and
 //! `$CODEX_HOME/auth.json`. The thread's own output folder is the one exception, so `read` can
-//! open a cut command's full output.
+//! open a cut command's full output. The skill and command files a prompt loads are checked
+//! the same way, with cielR's own `skills` and `commands` folders as the exceptions.
 //!
 //! The check compares real paths, with symlinks resolved, dangling ones too, so a `~/` path, a
 //! `../` path and a link into the folder all fail. On Windows it ignores case and the dots and
@@ -28,32 +29,26 @@ pub struct Private {
     /// The last part of each private path, as configured and as resolved. A walk resolves only
     /// an entry with one of these names.
     names: Vec<OsString>,
-    /// The thread's own output folder, resolved.
-    own_output: PathBuf,
+    /// The folders inside private paths that stay readable, resolved.
+    allowed: Vec<PathBuf>,
 }
 
 impl Private {
-    /// The private paths, from the environment as the process has it. An empty variable
-    /// counts as unset.
+    /// The private paths of a file tool's call.
     pub fn of(ctx: &ToolContext) -> Private {
-        let env = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let mut paths: Vec<PathBuf> = identity::home().into_iter().collect();
-        if let Some(user) = std::env::home_dir() {
-            paths.push(user.join(identity::HOME_DIR));
-            paths.push(user.join(".claude").join(".credentials.json"));
-            paths.push(user.join(".codex").join("auth.json"));
-        }
-        paths.extend(env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json")));
-        paths.extend(env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json")));
-        Private::new(&paths, &ctx.output_dir)
+        Private::new(&private_paths(), std::slice::from_ref(&ctx.output_dir))
     }
 
-    /// Resolves `paths` and `own_output` once, for every check of the call.
-    fn new(paths: &[PathBuf], own_output: &Path) -> Private {
+    /// The private paths for the skill and command files a prompt loads.
+    pub fn of_catalog() -> Private {
+        let allowed: Vec<PathBuf> = (identity::home().into_iter())
+            .flat_map(|home| [home.join("skills"), home.join("commands")])
+            .collect();
+        Private::new(&private_paths(), &allowed)
+    }
+
+    /// Resolves `paths` and `allowed` once, for every check of the call.
+    fn new(paths: &[PathBuf], allowed: &[PathBuf]) -> Private {
         let denied: Vec<PathBuf> = paths.iter().map(|path| real(path)).collect();
         let names = paths
             .iter()
@@ -64,7 +59,7 @@ impl Private {
         Private {
             denied,
             names,
-            own_output: real(own_output),
+            allowed: allowed.iter().map(|path| real(path)).collect(),
         }
     }
 
@@ -89,10 +84,31 @@ impl Private {
         self.names.iter().any(|private| same_name(private, name)) && self.denies(path)
     }
 
-    fn denies(&self, path: &Path) -> bool {
+    /// Whether `path` is a private path or lies inside one, outside the allowed folders.
+    pub fn denies(&self, path: &Path) -> bool {
         let path = real(path);
-        !inside(&path, &self.own_output) && self.denied.iter().any(|private| inside(&path, private))
+        !self.allowed.iter().any(|allowed| inside(&path, allowed))
+            && self.denied.iter().any(|private| inside(&path, private))
     }
+}
+
+/// The private paths, from the environment as the process has it. An empty variable counts as
+/// unset.
+fn private_paths() -> Vec<PathBuf> {
+    let env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let mut paths: Vec<PathBuf> = identity::home().into_iter().collect();
+    if let Some(user) = std::env::home_dir() {
+        paths.push(user.join(identity::HOME_DIR));
+        paths.push(user.join(".claude").join(".credentials.json"));
+        paths.push(user.join(".codex").join("auth.json"));
+    }
+    paths.extend(env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json")));
+    paths.extend(env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json")));
+    paths
 }
 
 /// `path` with every symlink resolved. A path that does not exist yet is the real path of its
@@ -208,7 +224,7 @@ mod tests {
         std::fs::write(scratch.path("cielr/auth.json"), "{}").unwrap();
         Private::new(
             &[scratch.path("cielr")],
-            &scratch.path("cielr/sessions/a.out"),
+            &[scratch.path("cielr/sessions/a.out")],
         )
     }
 

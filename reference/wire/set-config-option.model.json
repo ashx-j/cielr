@@ -1,0 +1,68 @@
+{
+  "fifos": [
+    "holds/test"
+  ],
+  "release": {
+    "17": "holds/test"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cargo test"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        40,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "cargo clippy"
+          }
+        }
+      ],
+      "usage": [
+        9680,
+        9640,
+        40,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The tests pass and clippy reports no warnings."
+      ],
+      "usage": [
+        9750,
+        9720,
+        30,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 0,
+      "has": [
+        "\"model\":\"gpt-6-luna\"",
+        "\"effort\":\"high\""
+      ]
+    },
+    {
+      "index": 2,
+      "has": [
+        "No warnings."
+      ]
+    }
+  ]
+}

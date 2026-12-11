@@ -1,0 +1,35 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "notes.txt",
+            "content": "hello\n"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        60,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Created notes.txt."
+      ],
+      "usage": [
+        9700,
+        9600,
+        20,
+        0
+      ]
+    }
+  ],
+  "after": {
+    "work/notes.txt": "hello\n"
+  }
+}

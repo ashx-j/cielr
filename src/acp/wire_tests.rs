@@ -234,15 +234,6 @@ struct Requests {
     count: i64,
 }
 
-impl Process {
-    fn requests(&mut self, from: Side) -> &mut Requests {
-        match from {
-            Side::Client => &mut self.client,
-            Side::Agent => &mut self.agent,
-        }
-    }
-}
-
 impl Requests {
     /// Opens request `id`, which must not be open and must be the side's next id: `first`
     /// plus the requests sent before it.

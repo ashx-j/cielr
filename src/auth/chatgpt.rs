@@ -59,6 +59,23 @@ pub struct Endpoints {
     pub discovery: String,
 }
 
+impl Endpoints {
+    /// OpenAI's sign-in server. Test builds point every endpoint at a closed local port, so
+    /// no test reaches OpenAI.
+    pub fn of_build() -> Endpoints {
+        if cfg!(test) {
+            let closed = "http://127.0.0.1:0/".to_owned();
+            Endpoints {
+                authorize: closed.clone(),
+                token: closed.clone(),
+                discovery: closed,
+            }
+        } else {
+            Endpoints::default()
+        }
+    }
+}
+
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
@@ -799,6 +816,59 @@ pub struct SignedOut {
     pub account: String,
     /// Whether OpenAI confirmed the revocation. The tokens are cleared either way.
     pub revoked: bool,
+}
+
+/// The ChatGPT credentials of a thread, from the registration its header names. The engine and
+/// the session log keep a registration as text, because routes without numbered sign-ins
+/// share them, and `auth` numbers registrations. A header without a number this route can read
+/// fails every request with class `auth`.
+pub enum HeaderCredentials {
+    Registered(ThreadCredentials),
+    Unreadable(String),
+}
+
+impl HeaderCredentials {
+    pub fn of(chatgpt: &ChatGpt, registration: Option<&str>) -> HeaderCredentials {
+        match registration.and_then(|text| text.parse().ok()) {
+            Some(id) => HeaderCredentials::Registered(chatgpt.credentials(id)),
+            None => HeaderCredentials::Unreadable(login_command()),
+        }
+    }
+
+    fn unreadable(login: &str) -> ModelError {
+        let mut error = ModelError::new(
+            ErrorClass::Auth,
+            false,
+            format!(
+                "This thread names no ChatGPT account it was made under; start a new thread after `{login}`"
+            ),
+        );
+        error.before_stream = true;
+        error
+    }
+}
+
+impl Credentials for HeaderCredentials {
+    async fn token(&self) -> Result<String, ModelError> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.token().await,
+            HeaderCredentials::Unreadable(login) => Err(HeaderCredentials::unreadable(login)),
+        }
+    }
+
+    async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
+            HeaderCredentials::Unreadable(login) => Err(HeaderCredentials::unreadable(login)),
+        }
+    }
+
+    fn login_command(&self) -> &str {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.login_command(),
+            HeaderCredentials::Unreadable(login) => login,
+        }
+    }
 }
 
 /// A thread's credentials: the tokens of the registration it was made under, read from

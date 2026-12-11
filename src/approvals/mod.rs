@@ -12,12 +12,18 @@
 //!    ` (not approved by the reviewer: <reason>)`.
 //! 4. `Verdict::record` is the session log's one line about the review. The request itself is
 //!    never logged and never joins the thread's history.
+//!
+//! A thread's mode and what `allow_always` covers live here too.
+//! The engine keeps a thread's `Mode` in its settings and log. The ACP layer keeps an `Allowed`
+//! per session, and calls `Allowed::decide` each time the engine asks whether a call of a tool
+//! that is not read-only may run, so a mode change takes effect at the next tool call.
 #![expect(
     dead_code,
     reason = "the engine calls the reviewer once mode `auto` is wired in phase 2"
 )]
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -34,10 +40,118 @@ use crate::model::catalog::ModelInfo;
 use crate::model::responses::{self, Client, Content, InputItem, ItemView, Prefix, Request, Role};
 use crate::model::{Credentials, ModelError};
 use crate::session::record::{Review, ReviewDecision};
-use crate::tools::{self, ToolId};
+use crate::tools::{self, Tool, ToolId};
 
 #[cfg(test)]
 mod tests;
+
+/// The `mode` config option. A new session starts in `Ask`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Asks before every `bash`, `write` and `edit` call.
+    #[default]
+    Ask,
+    /// A reviewer decides. Until the reviewer is wired in, it asks like `Ask`, and the ACP
+    /// layer marks each request as not approved by the reviewer.
+    Auto,
+    /// Every tool runs.
+    Full,
+    /// File changes are refused without asking, and `bash` asks. `propose_plan` comes with the
+    /// plan tools.
+    Plan,
+}
+
+impl Mode {
+    /// The modes in the order the option lists them.
+    pub const ALL: [Mode; 4] = [Mode::Ask, Mode::Auto, Mode::Full, Mode::Plan];
+
+    /// The option value.
+    pub fn id(self) -> &'static str {
+        match self {
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Full => "full",
+            Mode::Plan => "plan",
+        }
+    }
+
+    /// The name Ciel shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Ask => "Ask",
+            Mode::Auto => "Auto",
+            Mode::Full => "Full access",
+            Mode::Plan => "Plan",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|mode| mode.id() == id)
+    }
+}
+
+/// What `allow_always` allowed for the rest of a session: every file change after one for
+/// `write` or `edit`, and the same command text for `bash`.
+#[derive(Debug, Default)]
+pub struct Allowed {
+    files: bool,
+    commands: HashSet<String>,
+}
+
+/// What `Allowed::decide` says about one call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    /// Send `session/request_permission` and wait for the user.
+    Ask,
+    /// Fail the call without asking. The model gets this text as its result.
+    Refuse(&'static str),
+}
+
+impl Allowed {
+    /// Whether a call of `tool` with the model's `arguments` runs in `mode`.
+    pub fn decide(&self, mode: Mode, tool: &Tool, arguments: &str) -> Decision {
+        let changes_files = matches!(tool.id, ToolId::Write | ToolId::Edit);
+        match mode {
+            _ if tool.read_only => Decision::Allow,
+            Mode::Full => Decision::Allow,
+            Mode::Plan if changes_files => Decision::Refuse("Plan mode does not change files."),
+            Mode::Ask | Mode::Auto | Mode::Plan => {
+                let allowed = match tool.id {
+                    ToolId::Write | ToolId::Edit => self.files,
+                    ToolId::Bash => command(arguments).is_some_and(|c| self.commands.contains(&c)),
+                    _ => false,
+                };
+                if allowed {
+                    Decision::Allow
+                } else {
+                    Decision::Ask
+                }
+            }
+        }
+    }
+
+    /// Records the user's `allow_always` for a call of `tool` with `arguments`.
+    pub fn allow_always(&mut self, tool: &Tool, arguments: &str) {
+        match tool.id {
+            ToolId::Write | ToolId::Edit => self.files = true,
+            ToolId::Bash => self.commands.extend(command(arguments)),
+            _ => {}
+        }
+    }
+}
+
+/// The `command` of a `bash` call.
+fn command(arguments: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Args {
+        command: String,
+    }
+    serde_json::from_str::<Args>(arguments)
+        .ok()
+        .map(|args| args.command)
+}
 
 /// Whose tool a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,22 +358,14 @@ fn review_text(input: &ReviewInput<'_>) -> String {
         action.name,
         arguments_text(action.arguments, REVIEW_ACTION_MAX_CHARS, true)
     );
-    if action.owner == Owner::Cielr && action.name == "bash" && sets_variable(&command(&action)) {
+    if action.owner == Owner::Cielr
+        && action.name == "bash"
+        && command(action.arguments).is_some_and(|c| sets_variable(&c))
+    {
         pending.push_str("\n\nThe command sets an environment variable at the start of a segment (NAME=value). Such a variable can make a harmless-looking command run code, as GIT_EXTERNAL_DIFF, PAGER or LD_PRELOAD do.");
     }
     sections.push(pending);
     sections.join("\n\n")
-}
-
-/// A `bash` call's `command`, or nothing when the arguments have none.
-fn command(call: &Call<'_>) -> String {
-    #[derive(Deserialize)]
-    struct Command {
-        command: String,
-    }
-    serde_json::from_str::<Command>(call.arguments)
-        .map(|c| c.command)
-        .unwrap_or_default()
 }
 
 /// `text` as a JSON string, so a line break in it cannot start a line of the reviewer's text.

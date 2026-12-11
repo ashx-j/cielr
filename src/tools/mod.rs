@@ -38,7 +38,7 @@ pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
 
-use private::Private;
+pub use private::Private;
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]

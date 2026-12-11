@@ -8,10 +8,11 @@
 //!    `Engine::fork` for `session/fork` give a `Thread`. None of them takes the session lock or
 //!    checks the sign-in, so they fail only with class `session_missing` (or `internal` on a
 //!    write error), as the contract wants of an activation.
-//! 2. `Thread::turn` runs one turn to its end and reports it through its `on_event` callback:
-//!    `Event::TurnStarted` first, then text, thinking, tool calls and one `Event::Usage` per
-//!    model request. It returns the turn id and the stop reason, or a `Failure` in the
-//!    contract's error classes.
+//! 2. `Thread::turn` runs one turn to its end and reports it to its `Sink`: `Event::TurnStarted`
+//!    first, then text, thinking, tool calls and one `Event::Usage` per model request. Before a
+//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`. It
+//!    returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
+//!    `Listen` is the sink of a caller that only listens and allows every call.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
 //!    current-thread runtime, so these take `&self`. A `steer` that takes its prompt returns
@@ -24,24 +25,23 @@
 //! Turn end: when a turn's last step was a model request that finished, that request's
 //! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
 //! request or a tool, a failure) sends none, and the ACP layer sends the marker itself with
-//! the last `used` it saw.
-#![expect(
-    dead_code,
-    reason = "the ACP layer (phase 2) drives steering, forks, compaction and prewarm"
-)]
-
+//! `Thread::used`.
 mod claude_code;
 pub mod native;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
+use crate::approvals::Mode;
 use crate::model::{ModelError, Usage};
+use crate::prompt::repeats::Latest;
 use crate::session;
+use crate::session::record::HeldBlock;
 use crate::tools::{Tool, ToolOutput};
 
 /// Starts, resumes and forks threads on one route.
@@ -59,6 +59,7 @@ pub trait Engine {
 
     /// A new thread holding `source`'s history up to the end of `turn`, or of its last finished
     /// turn (`session/fork`). `thread` names the new id and cwd.
+    #[expect(dead_code, reason = "a later slice of phase 2 builds forks")]
     async fn fork(
         &self,
         source: &str,
@@ -72,16 +73,16 @@ pub trait Engine {
 pub trait Thread {
     fn id(&self) -> &str;
 
+    /// The folder the thread works in, as its header holds it.
+    fn cwd(&self) -> &Path;
+
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
     /// message waits, the user interrupts, or a request fails. At most one turn runs at a time.
     /// While a turn that takes no more steering (`Steer::NoTurn`) is still ending, a call waits
     /// for it to end, then starts its own. A call while a turn still takes steering fails with
     /// class `internal` and starts no turn. A turn's future may be dropped: the thread then
     /// treats its tool calls without a logged result as interrupted.
-    ///
-    /// Phase 2 changes this signature: permission requests, questions and MCP calls need an
-    /// event sink the turn can wait on, which a sync `FnMut` cannot be.
-    async fn turn(&self, prompt: Prompt, on_event: impl FnMut(Event<'_>)) -> Ended;
+    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended;
 
     /// Adds `prompt` to the running turn: it reaches the model with the turn's next request.
     /// Returns the turn's id. Gives the prompt back when no turn takes it any more, so the
@@ -102,19 +103,38 @@ pub trait Thread {
     /// levels.
     fn set_effort(&self, effort: Option<&str>);
 
+    /// Sets the mode from the next tool call on.
+    fn set_mode(&self, mode: Mode);
+
+    /// Logs the model, thinking level and mode set since the log last recorded them, so a
+    /// resume restores them. Does nothing while a turn runs, since the turn logs them when it
+    /// ends, or before the thread's first prompt. Takes the session lock if the thread does not hold it yet.
+    /// `close` calls it too.
+    async fn log_settings(&self) -> Result<(), Failure>;
+
+    /// The model, thinking level, tools and mode the next turn uses. After a resume they are
+    /// the ones the log holds.
+    fn settings(&self) -> Settings;
+
+    /// The tokens in the context window after the thread's last model request, read from the
+    /// log after a resume. 0 before any.
+    fn used(&self) -> u64;
+
+    /// The latest instruction block of each tag name the thread holds, for the repeat check
+    /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.
+    fn latest(&self) -> Latest;
+
     /// Compacts the history, with the user's instructions for the summary (`/compact`).
-    async fn compact(
-        &self,
-        instructions: Option<&str>,
-        on_event: impl FnMut(Event<'_>),
-    ) -> Result<(), Failure>;
+    #[expect(dead_code, reason = "a later slice of phase 2 builds compaction")]
+    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Result<(), Failure>;
 
     /// A prompt is likely soon (`_cielr/prewarm`): open the provider connection, or start
     /// Claude Code.
     fn prewarm(&self);
 
-    /// Ends the session (`session/close`): syncs its log and releases its lock.
-    async fn close(self) -> Result<(), Failure>;
+    /// Ends the session (`session/close`): syncs its log and releases its lock. The thread is
+    /// not used afterwards.
+    async fn close(&self) -> Result<(), Failure>;
 }
 
 /// What `Engine::create` and `Engine::fork` make a thread from.
@@ -137,6 +157,7 @@ pub struct Settings {
     /// `None` for a model without thinking levels.
     pub effort: Option<String>,
     pub tools: ToolSet,
+    pub mode: Mode,
 }
 
 /// Which of cielR's tools a thread offers. Fixed when its system prompt is written.
@@ -155,6 +176,9 @@ pub struct Prompt {
     /// The caller's name for it, reported back in `Event::Kept`.
     pub id: u64,
     pub parts: Vec<Part>,
+    /// The instruction blocks its text holds after the repeat check (`repeats::drop_repeats`).
+    /// They are logged with the message once it is kept, and join `Thread::latest`.
+    pub held: Vec<HeldBlock>,
 }
 
 #[derive(Debug)]
@@ -204,6 +228,48 @@ pub enum Steer {
     QueueFull(Failure),
 }
 
+/// Where a turn reports its events and asks whether a call may run. The ACP layer sends each
+/// event as a `session/update` and asks the user with `session/request_permission`.
+pub trait Sink {
+    /// One event of the turn.
+    fn event(&self, event: Event<'_>);
+
+    /// Whether `call` may run. The turn asks before every call of a tool that is not read-only,
+    /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
+    /// wait as `Permission::Cancel`.
+    async fn permission(&self, call: &ToolCall<'_>) -> Permission;
+}
+
+/// The answer to `Sink::permission`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permission {
+    Allow,
+    /// The call fails without running, with this text as its result.
+    Reject(String),
+    /// The user cancelled the turn: it is interrupted, as by `Thread::interrupt`.
+    Cancel,
+}
+
+/// The `Sink` of a caller that only listens, such as `cielr run`: each event goes to the
+/// function, and every call may run.
+pub struct Listen<F>(RefCell<F>);
+
+impl<F: FnMut(Event<'_>)> Listen<F> {
+    pub fn new(on_event: F) -> Listen<F> {
+        Listen(RefCell::new(on_event))
+    }
+}
+
+impl<F: FnMut(Event<'_>)> Sink for Listen<F> {
+    fn event(&self, event: Event<'_>) {
+        (self.0.borrow_mut())(event);
+    }
+
+    async fn permission(&self, _call: &ToolCall<'_>) -> Permission {
+        Permission::Allow
+    }
+}
+
 /// What a turn reports while it runs, borrowed: copy what you keep.
 #[derive(Debug)]
 pub enum Event<'a> {
@@ -218,8 +284,8 @@ pub enum Event<'a> {
     Kept {
         prompt: u64,
     },
-    /// A tool call the model made, before it runs. `tool` is `None` for a tool cielR does not
-    /// offer, whose call fails.
+    /// A tool call the model made, sent with its response's other calls before that
+    /// response's `Usage`. `tool` is `None` for a tool cielR does not offer, whose call fails.
     ToolCall(ToolCall<'a>),
     /// The call started running (ACP `in_progress`).
     ToolRunning {
@@ -273,7 +339,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn internal(message: impl Into<String>) -> Failure {
+    pub fn internal(message: impl Into<String>) -> Failure {
         Failure {
             class: ErrorClass::Internal,
             message: message.into(),
@@ -283,7 +349,7 @@ impl Failure {
     }
 
     /// A stub for a method a later phase builds.
-    fn not_built(what: &str) -> Failure {
+    pub fn not_built(what: &str) -> Failure {
         Failure::internal(format!("{what} is not built yet"))
     }
 }

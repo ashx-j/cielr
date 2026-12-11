@@ -13,10 +13,6 @@
 //! `SystemPrompt::read`, `catalog::Catalog::read`, `catalog::Catalog::expand`,
 //! `environment::environment` and `environment::git_head` read files and block. Their callers
 //! run them with `spawn_blocking`.
-#![expect(
-    dead_code,
-    reason = "the ACP layer of phase 2 calls the catalog and the repeat check"
-)]
 
 pub mod catalog;
 pub mod environment;
@@ -67,6 +63,10 @@ impl SystemPrompt {
     }
 
     /// The prompt a thread's log holds, for a resume or a fork into the same cwd. Reads no file.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a later slice of phase 2 builds forks")
+    )]
     pub fn frozen(text: String) -> SystemPrompt {
         SystemPrompt(text)
     }

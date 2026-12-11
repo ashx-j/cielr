@@ -1,0 +1,694 @@
+//! One ACP session: a thread, its config options, its mode, and the contract's turn rules
+//! ("ACP: a turn" in `reference/contract.md`).
+//!
+//! **Prompts reach the engine one at a time, in the order they arrived** (`Session::prompt`).
+//! A prompt that arrives while a turn takes steering joins it with `Thread::steer`. Otherwise it
+//! starts a turn, and the next prompt waits until that turn started, so it steers into it
+//! rather than racing it for the thread.
+//!
+//! **Each turn has a `View`**: what the ACP side knows of it. Its `Sink` sends the engine's
+//! events as `session/update`s with the turn's id, answers a steered prompt once its message is
+//! kept, and asks the user before a call runs. When the turn ends, `finish` sends the turn end
+//! marker if the engine sent none and the turn was seen, then answers the prompts still open.
+//!
+//! **A cancel** interrupts the thread and marks every turn not yet finished, so a turn that
+//! starts after the cancel interrupts itself at its first event. A prompt still waiting for its
+//! turn when the cancel arrives is answered `cancelled` without reaching the engine.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use tokio::sync::Notify;
+
+use super::agent::{
+    self, AgentNotification, AgentRequest, ConfigCategory, ConfigKind, ConfigOption, ConfigValue,
+    ErrorData, PermissionOption, PermissionOptionKind, PromptMark, PromptResponse,
+    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
+};
+use super::cards;
+use super::client::{PermissionOutcome, RequestPermissionResponse};
+use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
+use super::jsonrpc::{RequestId, RpcError};
+use super::models::{self, Models};
+use super::peer::Peer;
+use super::prompt::{self, Built};
+use crate::approvals::{Allowed, Decision, Mode};
+use crate::engine::{
+    Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall,
+};
+use crate::model::Usage;
+use crate::prompt::catalog::Catalog;
+
+/// The result of a call the user rejected.
+const REJECTED: &str = "The user rejected this tool call.";
+
+/// Why the Auto reviewer did not approve a call, until cielR has one.
+const NO_REVIEWER: &str = "cielR has no reviewer yet";
+
+pub struct Session<T> {
+    peer: Rc<Peer>,
+    id: String,
+    pub thread: T,
+    catalog: Arc<Catalog>,
+    models: Models,
+    mode: Cell<Mode>,
+    allowed: RefCell<Allowed>,
+    /// Counts the cancels, so a prompt that waited through one is cancelled too.
+    cancels: Cell<u64>,
+    next_prompt: Cell<u64>,
+    /// Held by a prompt from its arrival until it reached the engine.
+    delivery: tokio::sync::Mutex<()>,
+    /// The turn a new prompt steers into.
+    current: RefCell<Option<Rc<View>>>,
+    /// Every turn that has not finished, for a cancel.
+    live: RefCell<Vec<Rc<View>>>,
+    /// Signalled when the last live turn finished.
+    idle: Notify,
+}
+
+/// The ACP side of one engine turn.
+struct View {
+    /// The contract's turn id, from `Event::TurnStarted` or a steer that joined.
+    id: RefCell<Option<String>>,
+    /// An update of the turn was sent, or an answer named it. From then on the turn ends with
+    /// its marker and every answer names it.
+    named: Cell<bool>,
+    /// The engine's last `Event::Usage` carried `turn_end`.
+    ended: Cell<bool>,
+    /// A cancel arrived while the turn had not finished.
+    cancelled: Cell<bool>,
+    started: Cell<bool>,
+    on_start: Notify,
+    /// The model's context window, the `size` of each `usage_update`.
+    size: u64,
+    /// Tokens of the requests since the last answer of the turn.
+    usage: Cell<Tokens>,
+    /// The turn's prompts not answered yet, in arrival order.
+    open: RefCell<Vec<Open>>,
+    /// The prompts the engine reported kept.
+    kept: RefCell<Vec<u64>>,
+}
+
+/// A prompt of a turn that waits for its answer.
+struct Open {
+    request: RequestId,
+    prompt: u64,
+    /// A later prompt joined the turn: this one is answered `end_turn` once it is kept.
+    early: bool,
+}
+
+/// The `usage` of a prompt's answer, summed over model requests.
+#[derive(Clone, Copy, Default)]
+struct Tokens {
+    input: u64,
+    cached: u64,
+    output: u64,
+    thought: u64,
+}
+
+impl Tokens {
+    fn add(self, usage: Usage) -> Tokens {
+        Tokens {
+            input: self.input + usage.uncached_input + usage.cached_input,
+            cached: self.cached + usage.cached_input,
+            output: self.output + usage.output,
+            thought: self.thought + usage.reasoning,
+        }
+    }
+
+    fn wire(self) -> agent::Usage {
+        agent::Usage {
+            total_tokens: self.input + self.output,
+            input_tokens: self.input,
+            cached_read_tokens: self.cached,
+            output_tokens: self.output,
+            thought_tokens: self.thought,
+        }
+    }
+}
+
+impl View {
+    fn new(size: u64) -> View {
+        View {
+            id: RefCell::new(None),
+            named: Cell::new(false),
+            ended: Cell::new(false),
+            cancelled: Cell::new(false),
+            started: Cell::new(false),
+            on_start: Notify::new(),
+            size,
+            usage: Cell::new(Tokens::default()),
+            open: RefCell::new(Vec::new()),
+            kept: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn mark_started(&self) {
+        self.started.set(true);
+        self.on_start.notify_waiters();
+    }
+
+    /// Completes once the turn started or finished.
+    async fn wait_started(&self) {
+        loop {
+            let notified = self.on_start.notified();
+            if self.started.get() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// The turn id an answer carries now.
+    fn named_id(&self) -> Option<TurnId<'static>> {
+        let id = self.id.borrow().clone()?;
+        self.named.get().then_some(TurnId(Cow::Owned(id)))
+    }
+}
+
+/// What `session/new` and `session/resume` make a session from.
+pub struct Activation<T> {
+    pub peer: Rc<Peer>,
+    pub thread: T,
+    pub catalog: Arc<Catalog>,
+    pub models: Models,
+}
+
+impl<T: Thread + 'static> Session<T> {
+    pub fn new(activation: Activation<T>) -> Session<T> {
+        let Activation {
+            peer,
+            thread,
+            catalog,
+            mut models,
+        } = activation;
+        let settings = thread.settings();
+        models.include(&settings.model);
+        Session {
+            peer,
+            id: thread.id().to_owned(),
+            catalog,
+            models,
+            mode: Cell::new(settings.mode),
+            thread,
+            allowed: RefCell::new(Allowed::default()),
+            cancels: Cell::new(0),
+            next_prompt: Cell::new(1),
+            delivery: tokio::sync::Mutex::new(()),
+            current: RefCell::new(None),
+            live: RefCell::new(Vec::new()),
+            idle: Notify::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Sends `available_commands_update`, once per activation.
+    pub fn send_commands(&self) {
+        self.send(
+            SessionUpdate::AvailableCommandsUpdate {
+                available_commands: self.catalog.available_commands(),
+            },
+            None,
+        );
+    }
+
+    /// The `configOptions` of activation and `session/set_config_option` answers.
+    pub fn config_options(&self) -> Vec<ConfigOption> {
+        let settings = self.thread.settings();
+        let select = |id: &str, name: &str, category, current: &str, options| ConfigOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            category: Some(category),
+            kind: ConfigKind::Select,
+            current_value: current.to_owned(),
+            options,
+        };
+        let value = |value: &str, name: &str| ConfigValue {
+            value: value.to_owned(),
+            name: name.to_owned(),
+        };
+        let mut options = vec![select(
+            "model",
+            "Model",
+            ConfigCategory::Model,
+            &settings.model,
+            self.models
+                .0
+                .iter()
+                .map(|m| value(&m.id, &m.label))
+                .collect(),
+        )];
+        let efforts = (self.models.get(&settings.model))
+            .map(models::efforts)
+            .unwrap_or_default();
+        if let (Some(effort), false) = (&settings.effort, efforts.is_empty()) {
+            options.push(select(
+                "reasoningEffort",
+                "Reasoning effort",
+                ConfigCategory::ThoughtLevel,
+                effort,
+                efforts.iter().map(|e| value(e, e)).collect(),
+            ));
+        }
+        options.push(select(
+            "mode",
+            "Mode",
+            ConfigCategory::Mode,
+            self.mode.get().id(),
+            Mode::ALL.iter().map(|m| value(m.id(), m.label())).collect(),
+        ));
+        options
+    }
+
+    /// `session/set_config_option`. A value the option does not offer fails with `-32602`.
+    pub fn set_option(&self, id: &str, value: &str) -> Result<Vec<ConfigOption>, RpcError> {
+        let offers_not = |name: &str| {
+            Err(RpcError::InvalidParams(format!(
+                "The {name} option does not offer {value}."
+            )))
+        };
+        match id {
+            "model" => {
+                let Some(model) = self.models.get(value) else {
+                    return offers_not("model");
+                };
+                self.thread.set_model(&model.id);
+                // The thinking level stays when the new model offers it.
+                let effort = self.thread.settings().effort;
+                if effort.is_none_or(|e| !models::efforts(model).contains(&e)) {
+                    self.thread.set_effort(models::first_effort(model));
+                }
+            }
+            "reasoningEffort" => {
+                let model = self.thread.settings().model;
+                let offered = self.models.get(&model).map(models::efforts);
+                if !offered.unwrap_or_default().iter().any(|e| e == value) {
+                    return offers_not("reasoning effort");
+                }
+                self.thread.set_effort(Some(value));
+            }
+            "mode" => {
+                let Some(mode) = Mode::parse(value) else {
+                    return offers_not("mode");
+                };
+                self.mode.set(mode);
+                self.thread.set_mode(mode);
+            }
+            _ => {
+                return Err(RpcError::InvalidParams(format!(
+                    "cielR has no config option {id}."
+                )));
+            }
+        }
+        Ok(self.config_options())
+    }
+
+    /// `session/prompt`: answers request `request` once its turn ends, or once a later prompt
+    /// joined the turn and this one is kept. Call it when the request is read: a cancel read
+    /// after it cancels it too.
+    pub fn prompt(
+        self: Rc<Self>,
+        request: RequestId,
+        content: Vec<ContentBlock<'static>>,
+    ) -> impl Future<Output = ()> {
+        let cancels = self.cancels.get();
+        self.deliver(request, content, cancels)
+    }
+
+    /// Delivers a prompt to the engine once the prompts before it are delivered. `cancels` is
+    /// the count of cancels when it arrived.
+    async fn deliver(
+        self: Rc<Self>,
+        request: RequestId,
+        content: Vec<ContentBlock<'static>>,
+        cancels: u64,
+    ) {
+        let _delivery = self.delivery.lock().await;
+        let id = self.next_prompt.get();
+        self.next_prompt.set(id + 1);
+        let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
+        let built =
+            tokio::task::spawn_blocking(move || prompt::build(id, content, latest, &catalog))
+                .await
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        if self.cancels.get() != cancels {
+            return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
+        }
+        let prompt = match built {
+            Ok(Built::Prompt(prompt)) => prompt,
+            Ok(Built::Compact) => {
+                let failure = Failure::not_built("Compaction");
+                return self.answer(request, Err(&failure), Tokens::default(), false, None);
+            }
+            Err(failure) => {
+                return self.answer(request, Err(&failure), Tokens::default(), false, None);
+            }
+        };
+        let current = self.current.borrow().clone();
+        let prompt = match current {
+            None => prompt,
+            Some(view) => match self.thread.steer(prompt) {
+                Ok(turn_id) => return self.join(&view, turn_id, request, id),
+                Err(Steer::QueueFull(failure)) => {
+                    return self.answer(request, Err(&failure), Tokens::default(), false, None);
+                }
+                Err(Steer::NoTurn(prompt)) => prompt,
+            },
+        };
+        let size = (self.models.get(&self.thread.settings().model))
+            .and_then(|model| model.context_window)
+            .unwrap_or(0);
+        let view = Rc::new(View::new(size));
+        view.open.borrow_mut().push(Open {
+            request,
+            prompt: id,
+            early: false,
+        });
+        *self.current.borrow_mut() = Some(view.clone());
+        self.live.borrow_mut().push(view.clone());
+        tokio::task::spawn_local(self.clone().run_turn(view.clone(), prompt));
+        view.wait_started().await;
+    }
+
+    /// A prompt `steer` took into `view`'s turn: every earlier open prompt is answered once it
+    /// is kept.
+    fn join(&self, view: &View, turn_id: String, request: RequestId, prompt: u64) {
+        view.id.borrow_mut().get_or_insert(turn_id);
+        let mut open = view.open.borrow_mut();
+        for earlier in open.iter_mut() {
+            earlier.early = true;
+        }
+        open.push(Open {
+            request,
+            prompt,
+            early: false,
+        });
+        drop(open);
+        self.answer_kept(view);
+    }
+
+    /// Answers each early prompt that is kept, `end_turn` with the usage so far.
+    fn answer_kept(&self, view: &View) {
+        let ready: Vec<Open> = {
+            let kept = view.kept.borrow();
+            let mut open = view.open.borrow_mut();
+            let (ready, waiting) = std::mem::take(&mut *open)
+                .into_iter()
+                .partition(|o| o.early && kept.contains(&o.prompt));
+            *open = waiting;
+            ready
+        };
+        for open in ready {
+            view.named.set(true);
+            let usage = view.usage.take();
+            self.answer(
+                open.request,
+                Ok(Stop::EndTurn),
+                usage,
+                true,
+                view.named_id(),
+            );
+        }
+    }
+
+    async fn run_turn(self: Rc<Self>, view: Rc<View>, prompt: Prompt) {
+        let sink = TurnSink {
+            session: &self,
+            view: &view,
+        };
+        let ended = self.thread.turn(prompt, &sink).await;
+        self.finish(&view, ended);
+    }
+
+    /// Ends `view`'s turn: sends its marker when the engine sent none and the turn was seen,
+    /// then answers its open prompts with the turn's result.
+    fn finish(&self, view: &Rc<View>, ended: Ended) {
+        if view.id.borrow().is_none() {
+            *view.id.borrow_mut() = ended.turn_id;
+        }
+        if view.named.get() && !view.ended.get() {
+            let marker = SessionUpdate::UsageUpdate {
+                used: self.thread.used(),
+                size: view.size,
+            };
+            self.update(view, marker, true);
+        }
+        let open = view.open.take();
+        for open in open {
+            let kept = view.kept.borrow().contains(&open.prompt);
+            let result = ended.result.as_ref().copied();
+            self.answer(
+                open.request,
+                result,
+                view.usage.take(),
+                kept,
+                view.named_id(),
+            );
+        }
+        self.current
+            .borrow_mut()
+            .take_if(|current| Rc::ptr_eq(current, view));
+        let mut live = self.live.borrow_mut();
+        live.retain(|other| !Rc::ptr_eq(other, view));
+        if live.is_empty() {
+            self.idle.notify_waiters();
+        }
+        drop(live);
+        view.mark_started();
+    }
+
+    /// `session/cancel`: interrupts the running turn, and marks every unfinished turn and
+    /// every prompt still on its way. Does nothing when no turn runs.
+    pub fn cancel(&self) {
+        self.cancels.set(self.cancels.get() + 1);
+        for view in self.live.borrow().iter() {
+            view.cancelled.set(true);
+        }
+        self.thread.interrupt();
+    }
+
+    /// Cancels every turn and waits until all have finished, for `session/close` and the end
+    /// of the process.
+    pub async fn stop_turns(&self) {
+        self.cancel();
+        loop {
+            let idle = self.idle.notified();
+            if self.live.borrow().is_empty() {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Answers a prompt: a result with its stop reason and usage, or an error whose data says
+    /// whether it was kept. `turn_id` is set when the answer names its turn.
+    fn answer(
+        &self,
+        request: RequestId,
+        result: Result<Stop, &Failure>,
+        usage: Tokens,
+        kept: bool,
+        turn_id: Option<TurnId<'static>>,
+    ) {
+        match result {
+            Ok(stop) => self.peer.answer(
+                request,
+                PromptResponse {
+                    stop_reason: match stop {
+                        Stop::EndTurn => StopReason::EndTurn,
+                        Stop::Cancelled => StopReason::Cancelled,
+                        Stop::MaxTokens => StopReason::MaxTokens,
+                        Stop::Refusal => StopReason::Refusal,
+                    },
+                    usage: usage.wire(),
+                    meta: CielrMeta {
+                        cielr: PromptMark { kept, turn_id },
+                    },
+                },
+            ),
+            Err(failure) => {
+                let mut data = error_data(failure);
+                data.kept = Some(kept);
+                data.turn_id = turn_id;
+                self.peer.fail(Some(request), RpcError::Failed(data));
+            }
+        }
+    }
+
+    /// Sends one update of `view`'s turn, which names the turn from now on.
+    fn update(&self, view: &View, update: SessionUpdate<'_>, turn_end: bool) {
+        view.named.set(true);
+        let id = view.id.borrow();
+        let mark = id.as_deref().map(|id| CielrMeta {
+            cielr: TurnMark {
+                turn_id: TurnId(Cow::Borrowed(id)),
+                turn_end,
+            },
+        });
+        self.send(update, mark);
+    }
+
+    fn send(&self, update: SessionUpdate<'_>, meta: Option<CielrMeta<TurnMark<'_>>>) {
+        self.peer
+            .notify(AgentNotification::SessionUpdate(SessionNotification {
+                session_id: SessionId(Cow::Borrowed(&self.id)),
+                update,
+                meta,
+            }));
+    }
+
+    /// Asks the user whether `call` may run, by the session's mode.
+    async fn permission(&self, view: &View, call: &ToolCall<'_>) -> Permission {
+        let Some(tool) = call.tool else {
+            return Permission::Allow;
+        };
+        if view.cancelled.get() {
+            return Permission::Cancel;
+        }
+        match self
+            .allowed
+            .borrow()
+            .decide(self.mode.get(), tool, call.arguments)
+        {
+            Decision::Allow => return Permission::Allow,
+            Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
+            Decision::Ask => {}
+        }
+        let option = |kind, name: &str| PermissionOption {
+            option_id: kind,
+            name: name.to_owned(),
+            kind,
+        };
+        let unapproved = (self.mode.get() == Mode::Auto).then_some(NO_REVIEWER);
+        let mut tool_call = cards::tool_call(call);
+        if let Some(reason) = unapproved {
+            tool_call.title = Cow::Owned(format!(
+                "{} (not approved by the reviewer: {reason})",
+                tool_call.title
+            ));
+        }
+        let rejected = match unapproved {
+            Some(reason) => format!("{REJECTED} The reviewer did not approve it: {reason}."),
+            None => REJECTED.to_owned(),
+        };
+        let request = RequestPermissionRequest {
+            session_id: SessionId(Cow::Borrowed(&self.id)),
+            tool_call,
+            options: vec![
+                option(PermissionOptionKind::AllowOnce, "Allow once"),
+                option(PermissionOptionKind::AllowAlways, "Allow for this session"),
+                option(PermissionOptionKind::RejectOnce, "Reject"),
+            ],
+        };
+        let answer = self
+            .peer
+            .request(AgentRequest::RequestPermission(request))
+            .await;
+        let outcome = answer
+            .and_then(|raw| serde_json::from_str::<RequestPermissionResponse>(raw.get()).ok())
+            .map(|answer| answer.outcome);
+        match outcome {
+            Some(PermissionOutcome::Selected { option_id }) => match option_id {
+                PermissionOptionKind::AllowOnce => Permission::Allow,
+                PermissionOptionKind::AllowAlways => {
+                    self.allowed.borrow_mut().allow_always(tool, call.arguments);
+                    Permission::Allow
+                }
+                PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
+            },
+            Some(PermissionOutcome::Cancelled) => Permission::Cancel,
+            // An error answer, or one cielR cannot read, refuses the call.
+            None => Permission::Reject(rejected),
+        }
+    }
+}
+
+/// The error data of a failure, without the prompt's `kept` and `turnId`.
+pub fn error_data(failure: &Failure) -> ErrorData {
+    ErrorData {
+        class: failure.class,
+        message: failure.message.clone(),
+        retryable: failure.retryable,
+        kept: None,
+        turn_id: None,
+        reset_at: failure.reset_at.clone(),
+    }
+}
+
+/// The `Sink` of one turn.
+struct TurnSink<'s, T> {
+    session: &'s Session<T>,
+    view: &'s View,
+}
+
+impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
+    fn event(&self, event: Event<'_>) {
+        let (session, view) = (self.session, self.view);
+        let text = |text| ContentBlock::Text {
+            text: Cow::Borrowed(text),
+        };
+        match event {
+            Event::TurnStarted { turn_id } => {
+                *view.id.borrow_mut() = Some(turn_id.to_owned());
+                view.mark_started();
+                // A cancel that came before the turn had started.
+                if view.cancelled.get() {
+                    session.thread.interrupt();
+                }
+            }
+            Event::Text(delta) => {
+                let chunk = SessionUpdate::AgentMessageChunk {
+                    content: text(delta),
+                };
+                session.update(view, chunk, false);
+            }
+            Event::Thinking(delta) => {
+                let chunk = SessionUpdate::AgentThoughtChunk {
+                    content: text(delta),
+                };
+                session.update(view, chunk, false);
+            }
+            Event::Kept { prompt } => {
+                view.kept.borrow_mut().push(prompt);
+                session.answer_kept(view);
+            }
+            Event::ToolCall(call) => {
+                session.update(
+                    view,
+                    SessionUpdate::ToolCall(cards::tool_call(&call)),
+                    false,
+                );
+            }
+            Event::ToolRunning { call_id } => {
+                let running = SessionUpdate::ToolCallUpdate(cards::running(call_id));
+                session.update(view, running, false);
+            }
+            Event::ToolDone { call_id, output } => {
+                let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
+                session.update(view, done, false);
+            }
+            Event::Usage {
+                usage,
+                used,
+                turn_end,
+            } => {
+                view.usage.set(view.usage.get().add(usage));
+                view.ended.set(turn_end);
+                let update = SessionUpdate::UsageUpdate {
+                    used,
+                    size: view.size,
+                };
+                session.update(view, update, turn_end);
+            }
+        }
+    }
+
+    async fn permission(&self, call: &ToolCall<'_>) -> Permission {
+        self.session.permission(self.view, call).await
+    }
+}
