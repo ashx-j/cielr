@@ -44,6 +44,9 @@ use crate::prompt::catalog::Catalog;
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
 
+/// Why the Auto reviewer did not approve a call, until cielR has one.
+const NO_REVIEWER: &str = "cielR has no reviewer yet";
+
 pub struct Session<T> {
     peer: Rc<Peer>,
     id: String,
@@ -52,8 +55,6 @@ pub struct Session<T> {
     models: Models,
     mode: Cell<Mode>,
     allowed: RefCell<Allowed>,
-    /// The last `used` a `usage_update` sent, for a turn end marker cielR sends itself.
-    used: Cell<u64>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
     cancels: Cell<u64>,
     next_prompt: Cell<u64>,
@@ -193,7 +194,6 @@ impl<T: Thread + 'static> Session<T> {
             mode: Cell::new(settings.mode),
             thread,
             allowed: RefCell::new(Allowed::default()),
-            used: Cell::new(0),
             cancels: Cell::new(0),
             next_prompt: Cell::new(1),
             delivery: tokio::sync::Mutex::new(()),
@@ -432,9 +432,8 @@ impl<T: Thread + 'static> Session<T> {
             *view.id.borrow_mut() = ended.turn_id;
         }
         if view.named.get() && !view.ended.get() {
-            let used = self.used.get();
             let marker = SessionUpdate::UsageUpdate {
-                used,
+                used: self.thread.used(),
                 size: view.size,
             };
             self.update(view, marker, true);
@@ -565,9 +564,21 @@ impl<T: Thread + 'static> Session<T> {
             name: name.to_owned(),
             kind,
         };
+        let unapproved = (self.mode.get() == Mode::Auto).then_some(NO_REVIEWER);
+        let mut tool_call = cards::tool_call(call);
+        if let Some(reason) = unapproved {
+            tool_call.title = Cow::Owned(format!(
+                "{} (not approved by the reviewer: {reason})",
+                tool_call.title
+            ));
+        }
+        let rejected = match unapproved {
+            Some(reason) => format!("{REJECTED} The reviewer did not approve it: {reason}."),
+            None => REJECTED.to_owned(),
+        };
         let request = RequestPermissionRequest {
             session_id: SessionId(Cow::Borrowed(&self.id)),
-            tool_call: cards::tool_call(call),
+            tool_call,
             options: vec![
                 option(PermissionOptionKind::AllowOnce, "Allow once"),
                 option(PermissionOptionKind::AllowAlways, "Allow for this session"),
@@ -588,11 +599,11 @@ impl<T: Thread + 'static> Session<T> {
                     self.allowed.borrow_mut().allow_always(tool, call.arguments);
                     Permission::Allow
                 }
-                PermissionOptionKind::RejectOnce => Permission::Reject(REJECTED.to_owned()),
+                PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
             },
             Some(PermissionOutcome::Cancelled) => Permission::Cancel,
             // An error answer, or one cielR cannot read, refuses the call.
-            None => Permission::Reject(REJECTED.to_owned()),
+            None => Permission::Reject(rejected),
         }
     }
 }
@@ -667,7 +678,6 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 turn_end,
             } => {
                 view.usage.set(view.usage.get().add(usage));
-                session.used.set(used);
                 view.ended.set(turn_end);
                 let update = SessionUpdate::UsageUpdate {
                     used,

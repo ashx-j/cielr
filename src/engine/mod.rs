@@ -25,7 +25,7 @@
 //! Turn end: when a turn's last step was a model request that finished, that request's
 //! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
 //! request or a tool, a failure) sends none, and the ACP layer sends the marker itself with
-//! the last `used` it saw.
+//! `Thread::used`.
 mod claude_code;
 pub mod native;
 #[cfg(test)]
@@ -103,12 +103,22 @@ pub trait Thread {
     /// levels.
     fn set_effort(&self, effort: Option<&str>);
 
-    /// Sets the mode. The thread logs it at its next turn, so a resume restores it.
+    /// Sets the mode from the next tool call on.
     fn set_mode(&self, mode: Mode);
+
+    /// Logs the model, thinking level and mode set since the log last recorded them, so a
+    /// resume restores them. Does nothing while a turn runs, which logs them itself, or before
+    /// the thread's first prompt. Takes the session lock if the thread does not hold it yet.
+    /// `close` calls it too.
+    async fn log_settings(&self) -> Result<(), Failure>;
 
     /// The model, thinking level, tools and mode the next turn uses. After a resume they are
     /// the ones the log holds.
     fn settings(&self) -> Settings;
+
+    /// The tokens in the context window after the thread's last model request, read from the
+    /// log after a resume. 0 before any.
+    fn used(&self) -> u64;
 
     /// The latest instruction block of each tag name the thread holds, for the repeat check
     /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.

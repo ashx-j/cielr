@@ -171,9 +171,14 @@ impl Agent {
             ClientRequest::SetConfigOption(set) => {
                 if let Some(session) = self.session(&id, &set.session_id) {
                     match session.set_option(&set.config_id, &set.value) {
-                        Ok(config_options) => self
-                            .peer
-                            .answer(id, ConfigOptionsResponse { config_options }),
+                        Ok(config_options) => {
+                            self.peer
+                                .answer(id, ConfigOptionsResponse { config_options });
+                            // A failure here leaves the change to the next turn and to close.
+                            spawn(async move {
+                                let _ = session.thread.log_settings().await;
+                            });
+                        }
                         Err(error) => self.peer.fail(Some(id), error),
                     }
                 }

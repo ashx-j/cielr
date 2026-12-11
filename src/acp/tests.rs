@@ -24,7 +24,7 @@ use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
-use crate::model::testkit::{FakeServer, Reply, run};
+use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.
@@ -418,6 +418,205 @@ fn a_line_past_the_limit_fails_and_the_next_line_works() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server =
+            FakeServer::start(vec![call_reply("cargo test"), text_reply("Skipped.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "auto").await;
+        acp.send(&[prompt_request(1073741827, &session, "Test it.")])
+            .await;
+        let asked = acp
+            .next_where(|line| line["method"] == "session/request_permission")
+            .await;
+        assert_eq!(
+            asked["params"]["toolCall"]["title"],
+            "cargo test (not approved by the reviewer: cielR has no reviewer yet)"
+        );
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        let done = acp
+            .next_where(|line| kind(line) == "tool_call_update")
+            .await;
+        assert_eq!(done["params"]["update"]["status"], "failed");
+        assert_eq!(
+            done["params"]["update"]["content"][0]["content"]["text"],
+            "The user rejected this tool call. The reviewer did not approve it: cielR has no reviewer yet."
+        );
+        acp.next_where(|line| line["id"] == 1073741827).await;
+        acp.end().await;
+    });
+}
+
+#[test]
+fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &session, "Hello.").await;
+        acp.set_option(1073741827, &session, "mode", "full").await;
+        acp.set_option(1073741828, &session, "reasoningEffort", "low")
+            .await;
+        acp.set_option(1073741829, &session, "model", "gpt-6-luna")
+            .await;
+        acp.close_session(1073741830, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(1073741825, &session).await;
+        let current = |id: &str| {
+            let options = resumed["result"]["configOptions"].as_array().unwrap();
+            let option = options.iter().find(|option| option["id"] == id).unwrap();
+            option["currentValue"].clone()
+        };
+        assert_eq!(current("model"), "gpt-6-luna", "{resumed}");
+        assert_eq!(current("reasoningEffort"), "low", "{resumed}");
+        assert_eq!(current("mode"), "full", "{resumed}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_resumed_turn_cancelled_during_its_first_request_reports_the_logged_context_use() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let started = sse_body(&[
+            r#"{"type":"response.created","response":{"id":"resp","status":"in_progress"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Wo"}"#,
+        ]);
+        let server = FakeServer::start(vec![
+            text_reply("Hi."),
+            Reply::Sse(vec![Part::Bytes(started), Part::Hang]),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &session, "Hello.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(1073741825, &session).await;
+        acp.send(&[prompt_request(1073741826, &session, "Go on.")])
+            .await;
+        acp.next_where(|line| kind(line) == "agent_message_chunk")
+            .await;
+        acp.send(&[cancel(&session)]).await;
+        let marker = acp.next().await;
+        assert_eq!(
+            marker["params"]["update"]["sessionUpdate"], "usage_update",
+            "{marker}"
+        );
+        assert_eq!(marker["params"]["update"]["used"], 11, "{marker}");
+        assert_eq!(
+            marker["params"]["_meta"]["cielr"]["turnEnd"], true,
+            "{marker}"
+        );
+        let answer = acp.next().await;
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+        acp.end().await;
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_file_that_resolves_to_a_private_file_is_never_loaded() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let secret = scratch.dir.join("user/.codex/auth.json");
+        scratch.write("user/.codex/auth.json", "{\"token\": \"SECRET-TOKEN\"}\n");
+        scratch.write("work/.claude/commands/fix.md", "Fix $ARGUMENTS.\n");
+        let commands = scratch.work().join(".claude/commands");
+        std::os::unix::fs::symlink(&secret, commands.join("leak.md")).unwrap();
+        let server = FakeServer::start(vec![text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.new_session_answer(&scratch).await;
+        let session = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        let listed = acp.next().await;
+        let names: Vec<&str> = (listed["params"]["update"]["availableCommands"].as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|command| command["name"].as_str())
+            .collect();
+        assert_eq!(names, ["compact", "fix"], "{listed}");
+
+        // The listed command now points at the private file.
+        fs::remove_file(commands.join("fix.md")).unwrap();
+        std::os::unix::fs::symlink(&secret, commands.join("fix.md")).unwrap();
+        acp.prompt(1073741826, &session, "/fix the parser").await;
+        acp.end().await;
+        let body = String::from_utf8_lossy(&server.seen()[0].body).into_owned();
+        assert!(!body.contains("SECRET-TOKEN"), "{body}");
+        assert!(body.contains("/fix the parser"), "{body}");
+    });
+}
+
+#[test]
+fn a_cancel_while_a_permission_request_waits_unanswered_ends_the_turn_and_runs_nothing() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![call_reply("touch ran")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Touch it.")])
+            .await;
+        acp.next_where(|line| line["method"] == "session/request_permission")
+            .await;
+        acp.send(&[cancel(&session)]).await;
+        let done = acp.next().await;
+        assert_eq!(
+            done["params"]["update"]["sessionUpdate"], "tool_call_update",
+            "{done}"
+        );
+        assert_eq!(done["params"]["update"]["status"], "failed", "{done}");
+        let marker = acp.next().await;
+        assert_eq!(
+            marker["params"]["_meta"]["cielr"]["turnEnd"], true,
+            "{marker}"
+        );
+        let answer = acp.next().await;
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+        acp.end().await;
+        assert!(!scratch.work().join("ran").exists());
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_close_during_a_turn_answers_after_the_turn_ended() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![call_reply("cargo build")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "full").await;
+        acp.send(&[prompt_request(1073741827, &session, "Build it.")])
+            .await;
+        acp.next_where(|line| line["params"]["update"]["status"] == "in_progress")
+            .await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741828).await;
+        let answered = lines.iter().position(|line| line["id"] == 1073741827);
+        let marker =
+            (lines.iter()).position(|line| line["params"]["_meta"]["cielr"]["turnEnd"] == true);
+        assert!(answered.is_some() && marker.is_some(), "{lines:?}");
+        assert_eq!(
+            lines[answered.unwrap()]["result"]["stopReason"],
+            "cancelled"
+        );
+        acp.end().await;
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The replay
 // ---------------------------------------------------------------------------------------------
@@ -714,6 +913,29 @@ fn text_reply(text: &str) -> Reply {
     reply(&spec, 0)
 }
 
+/// One `bash` call of `command`, the first reply's.
+fn call_reply(command: &str) -> Reply {
+    let spec = json!({"calls": [{"name": "bash", "arguments": {"command": command}}], "usage": [10, 0, 1, 0]});
+    reply(&serde_json::from_value(spec).unwrap(), 0)
+}
+
+/// The client's answer to permission request `asked`.
+fn permission_answer(asked: &Value, option: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+}
+
+fn cancel(session: &str) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})
+}
+
+/// The `sessionUpdate` of an update line, or "".
+fn kind(line: &Value) -> &str {
+    line["params"]["update"]["sessionUpdate"]
+        .as_str()
+        .unwrap_or_default()
+}
+
 fn prompt_request(id: u64, session: &str, text: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
         "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})
@@ -1006,6 +1228,35 @@ impl Acp {
                 return line;
             }
         }
+    }
+
+    /// cielR's lines up to and including the first `until` accepts.
+    async fn lines_until(&mut self, until: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.next().await;
+            let last = until(&line);
+            lines.push(line);
+            if last {
+                return lines;
+            }
+        }
+    }
+
+    /// cielR's first line `wanted` accepts, skipping the lines before it.
+    async fn next_where(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let mut lines = self.lines_until(wanted).await;
+        lines.pop().expect("the last line")
+    }
+
+    async fn set_option(&mut self, id: u64, session: &str, option: &str, value: &str) {
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": option, "value": value}}),
+        ])
+        .await;
+        let answer = self.next().await;
+        assert!(answer.get("result").is_some(), "{answer}");
     }
 
     async fn close_session(&mut self, id: u64, session: &str) {

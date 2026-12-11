@@ -90,6 +90,7 @@ fn user(text: &str) -> Record {
 fn turn_end(id: &str) -> Record {
     Record::TurnEnd(TurnEnd {
         turn_id: id.to_owned(),
+        used: None,
         claude: None,
     })
 }
@@ -656,6 +657,7 @@ fn a_claude_fork_copies_only_turn_ends() {
         let home = TempHome::new();
         let end = Record::TurnEnd(TurnEnd {
             turn_id: "t1".to_owned(),
+            used: None,
             claude: Some(ClaudeTurn {
                 last_assistant_uuid: "a1".to_owned(),
                 claude_session_id: "cc1".to_owned(),
@@ -688,6 +690,7 @@ fn a_claude_fork_copies_only_turn_ends() {
 fn claude_end(turn: &str, uuid: &str) -> Record {
     Record::TurnEnd(TurnEnd {
         turn_id: turn.to_owned(),
+        used: None,
         claude: Some(ClaudeTurn {
             last_assistant_uuid: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),

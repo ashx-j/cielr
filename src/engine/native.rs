@@ -139,6 +139,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
+        let used = last_used(&history);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -156,6 +157,7 @@ impl<C: Credentials> Native<C> {
                 want,
                 logged,
                 latest,
+                used,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -253,6 +255,8 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
     latest: Latest,
+    /// The tokens in the context window after the last model request.
+    used: u64,
     turn: Option<Running>,
 }
 
@@ -279,6 +283,32 @@ struct Logged {
 }
 
 impl Logged {
+    /// The `config` record of a model or mode `want` changed, and marks it logged.
+    fn config_record(&mut self, want: &Settings) -> Option<Record> {
+        let model = (self.model.as_deref() != Some(&want.model)).then(|| want.model.clone());
+        let mode = (self.mode != want.mode).then_some(want.mode);
+        if model.is_none() && mode.is_none() {
+            return None;
+        }
+        self.model = Some(want.model.clone());
+        self.mode = want.mode;
+        let body = raw(&ConfigBody {
+            model,
+            reasoning: None,
+            mode,
+        });
+        Some(Record::Config(body))
+    }
+
+    /// The `configuration_update` item of a thinking level `want` changed, and marks it
+    /// logged.
+    fn effort_record(&mut self, want: &Settings) -> Option<Record> {
+        let effort =
+            (want.effort.as_ref()).filter(|effort| self.effort.as_ref() != Some(effort))?;
+        self.effort = Some(effort.clone());
+        Some(Record::Config(responses::configuration_update(effort)))
+    }
+
     fn read(history: &History) -> Logged {
         let mut logged = Logged::default();
         for entry in history.entries() {
@@ -307,6 +337,16 @@ impl Logged {
         }
         logged
     }
+}
+
+/// The `used` of the last `turn_end` record that has one, or 0.
+fn last_used(history: &History) -> u64 {
+    (history.entries().iter().rev())
+        .find_map(|entry| match &entry.record {
+            Record::TurnEnd(end) => end.used,
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// The latest block of each name the `Held` records of `history` name.
@@ -480,8 +520,50 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow_mut().want.mode = mode;
     }
 
+    async fn log_settings(&self) -> Result<(), Failure> {
+        let want = {
+            let state = self.state.borrow();
+            if state.turn.is_some() {
+                return Ok(());
+            }
+            state.want.clone()
+        };
+        let logged = self
+            .with_log(move |log| {
+                if log.history.prefix().is_none() {
+                    return Ok(None);
+                }
+                let records = |logged: &mut Logged| -> Vec<Record> {
+                    [logged.config_record(&want), logged.effort_record(&want)]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                let mut logged = Logged::read(&log.history);
+                let mut changes = records(&mut logged);
+                if !changes.is_empty() && log.writer.is_none() {
+                    log.writer = Some(log.history.lock()?);
+                    logged = Logged::read(&log.history);
+                    changes = records(&mut logged);
+                }
+                if !changes.is_empty() {
+                    log.append(changes, true)?;
+                }
+                Ok::<_, session::Error>(Some(logged))
+            })
+            .await?;
+        if let Some(logged) = logged {
+            self.state.borrow_mut().logged = logged;
+        }
+        Ok(())
+    }
+
     fn settings(&self) -> Settings {
         self.state.borrow().want.clone()
+    }
+
+    fn used(&self) -> u64 {
+        self.state.borrow().used
     }
 
     fn latest(&self) -> Latest {
@@ -497,6 +579,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     fn prewarm(&self) {}
 
     async fn close(&self) -> Result<(), Failure> {
+        self.log_settings().await?;
         self.with_log(|log| match log.writer.take() {
             Some(mut writer) => writer.sync(),
             None => Ok(()),
@@ -609,9 +692,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
             };
+            let used = usage.uncached_input + usage.cached_input + usage.output;
+            self.thread.state.borrow_mut().used = used;
             self.emit(Event::Usage {
                 usage,
-                used: usage.uncached_input + usage.cached_input + usage.output,
+                used,
                 turn_end: ends,
             });
             if !complete {
@@ -643,6 +728,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let end = Record::TurnEnd(TurnEnd {
             turn_id: self.id.clone(),
+            used: Some(self.thread.state.borrow().used),
             claude: None,
         });
         self.thread
@@ -689,19 +775,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
         }
-        let logged = thread.state.borrow().logged.clone();
-        let model = (logged.model.as_deref() != Some(&want.model)).then(|| want.model.clone());
-        let mode = (logged.mode != want.mode).then_some(want.mode);
-        if model.is_some() || mode.is_some() {
-            let config = raw(&ConfigBody {
-                model,
-                reasoning: None,
-                mode,
-            });
-            self.append(vec![Record::Config(config)], false).await?;
-            let mut state = thread.state.borrow_mut();
-            state.logged.model = Some(want.model.clone());
-            state.logged.mode = want.mode;
+        let config = thread.state.borrow_mut().logged.config_record(&want);
+        if let Some(config) = config {
+            self.append(vec![config], false).await?;
         }
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
@@ -711,21 +787,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Appends a `configuration_update` item when the thinking level changed since the log's
     /// last one. The prefix keeps the first level, so the cached front stays the same.
     async fn log_effort(&self) -> Result<(), Failure> {
-        let changed = {
-            let state = self.thread.state.borrow();
-            state
-                .want
-                .effort
-                .clone()
-                .filter(|effort| state.logged.effort.as_ref() != Some(effort))
+        let item = {
+            let state = &mut *self.thread.state.borrow_mut();
+            state.logged.effort_record(&state.want)
         };
-        let Some(effort) = changed else {
-            return Ok(());
-        };
-        let item = responses::configuration_update(&effort);
-        self.append(vec![Record::Config(item)], false).await?;
-        self.thread.state.borrow_mut().logged.effort = Some(effort);
-        Ok(())
+        match item {
+            Some(item) => self.append(vec![item], false).await,
+            None => Ok(()),
+        }
     }
 
     /// Adds a prompt to the next request's new input, followed by its held blocks. Its images
@@ -1076,8 +1145,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let asked = event_call(call, Some(tool), location);
         let permission = tokio::select! {
-            permission = self.sink.permission(&asked) => permission,
+            biased;
             () = self.cancel.cancelled() => Permission::Cancel,
+            permission = self.sink.permission(&asked) => permission,
+        };
+        // An allow read in the same batch as a cancel resolves before the cancel is seen.
+        let permission = match self.cancel.is_cancelled() {
+            true => Permission::Cancel,
+            false => permission,
         };
         match permission {
             Permission::Allow => None,

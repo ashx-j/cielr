@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use super::native::{Config, Native, NativeThread};
 use super::{
-    Engine, Event, Failure, Listen, NewThread, Part, Prompt, Settings, Steer, Stop, Thread, ToolSet,
+    Engine, Event, Failure, Listen, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
+    Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
@@ -915,6 +916,50 @@ fn an_interrupt_ends_steering_and_starts_no_later_call() {
         assert_eq!(server.seen().len(), 1);
         // The turn took no step after the interrupt: the level change waits for a request.
         assert!(!kinds(&scratch, thread.id()).contains(&"config"));
+    });
+}
+
+/// A sink whose answer to a permission request comes with an interrupt, so both are ready
+/// when the turn next looks.
+struct AllowWithCancel<'t> {
+    thread: &'t NativeThread<Account>,
+    seen: RefCell<Vec<Seen>>,
+}
+
+impl Sink for AllowWithCancel<'_> {
+    fn event(&self, event: Event<'_>) {
+        record(&self.seen, &event);
+    }
+
+    async fn permission(&self, _call: &super::ToolCall<'_>) -> Permission {
+        self.thread.interrupt();
+        Permission::Allow
+    }
+}
+
+#[test]
+fn an_allow_that_comes_with_a_cancel_never_starts_the_call() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[call(
+            "call_1",
+            "bash",
+            json!({"command": "touch ran"}),
+        )])])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = AllowWithCancel {
+            thread: &thread,
+            seen: RefCell::new(Vec::new()),
+        };
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::Cancelled));
+        let seen = sink.seen.into_inner();
+        assert!(!seen.contains(&Seen::Running("call_1".into())), "{seen:?}");
+        assert!(seen.contains(&Seen::Done("call_1".into())));
+        assert!(!scratch.file("ran").exists());
+        assert_eq!(server.seen().len(), 1);
     });
 }
 

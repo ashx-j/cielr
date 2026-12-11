@@ -18,7 +18,8 @@ pub enum Mode {
     /// Asks before every `bash`, `write` and `edit` call.
     #[default]
     Ask,
-    /// A reviewer decides. Until the reviewer is wired in, it asks like `Ask`.
+    /// A reviewer decides. Until the reviewer is wired in, it asks like `Ask`, and the ACP
+    /// layer marks each request as not approved by the reviewer.
     Auto,
     /// Every tool runs.
     Full,

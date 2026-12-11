@@ -116,6 +116,9 @@ pub struct ToolResult {
 #[serde(rename_all = "camelCase")]
 pub struct TurnEnd {
     pub turn_id: String,
+    /// The tokens in the context window after the turn's last model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
