@@ -688,18 +688,33 @@ fn question(header: &str, values: &[&str], multi_select: bool, allow_other: bool
         "multiSelect": multi_select, "allowOther": allow_other})
 }
 
+/// The fake model's replies: an `ask_user` call of `questions`, then "Thanks.".
+fn ask_user_replies(questions: Value) -> Vec<Reply> {
+    let call = json!({"calls": [{"name": "ask_user", "arguments": {"questions": questions}}],
+        "usage": [10, 0, 1, 0]});
+    vec![
+        reply(&serde_json::from_value(call).unwrap(), 0),
+        text_reply("Thanks."),
+    ]
+}
+
+/// The result of the `ask_user` call that request `index` carries.
+fn ask_user_output(server: &FakeServer, index: usize) -> String {
+    let body: Value = serde_json::from_slice(&server.seen()[index].body).unwrap();
+    (body["input"].as_array().unwrap().iter())
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the request holds the result")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// Runs a turn whose model asks `questions` with `ask_user`, answers the form with `answer`,
 /// and returns the form's params and the `ask_user` result the next model request carries.
 fn ask_user(questions: Value, answer: Value) -> (Value, String) {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let call = json!({"calls": [{"name": "ask_user", "arguments": {"questions": questions}}],
-            "usage": [10, 0, 1, 0]});
-        let replies = vec![
-            reply(&serde_json::from_value(call).unwrap(), 0),
-            text_reply("Thanks."),
-        ];
-        let server = FakeServer::start(replies).await;
+        let server = FakeServer::start(ask_user_replies(questions)).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let session = acp.new_session(&scratch).await;
         acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
@@ -719,14 +734,7 @@ fn ask_user(questions: Value, answer: Value) -> (Value, String) {
         let answered = acp.next_where(|line| line["id"] == 1073741826).await;
         assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
         acp.end().await;
-        let body: Value = serde_json::from_slice(&server.seen()[1].body).unwrap();
-        let output = (body["input"].as_array().unwrap().iter())
-            .find(|item| item["type"] == "function_call_output")
-            .expect("the request holds the result")["output"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (form["params"].clone(), output)
+        (form["params"].clone(), ask_user_output(&server, 1))
     })
 }
 
@@ -814,6 +822,72 @@ fn a_declined_form_reaches_the_model_as_not_answered_and_the_turn_goes_on() {
         json!({"action": "decline"}),
     );
     assert_eq!(output, "The user did not answer.");
+}
+
+#[test]
+fn a_field_cielr_cannot_read_leaves_only_its_question_unanswered() {
+    let (_, output) = ask_user(
+        json!([
+            question("Framework", &["vitest", "jest"], false, false),
+            question("Runner", &["ci", "local"], false, false),
+        ]),
+        json!({"action": "accept", "content": {"q1": 5, "q2": "ci"}}),
+    );
+    assert_eq!(output, "Framework: (no answer)\nRunner: ci");
+}
+
+#[test]
+fn a_client_without_forms_gets_no_form_and_the_model_reads_not_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
+        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.forms = false;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line["method"] == "elicitation/create"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
+        acp.end().await;
+        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+    });
+}
+
+#[test]
+fn a_cancel_while_a_form_waits_unanswered_ends_the_turn_and_the_question_unanswered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
+        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        acp.next_where(|line| line["method"] == "elicitation/create")
+            .await;
+        acp.send(&[cancel(&session)]).await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        let done = (lines.iter())
+            .find(|line| {
+                kind(line) == "tool_call_update"
+                    && line["params"]["update"]["status"] != "in_progress"
+            })
+            .expect("the call ended");
+        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
+        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "cancelled");
+        assert_eq!(server.seen().len(), 1);
+        let answered = acp.prompt(1073741827, &session, "Go on.").await;
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        acp.end().await;
+        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1283,6 +1357,8 @@ struct Acp {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: Lines<BufReader<ChildStdout>>,
+    /// `initialize` says the client shows forms.
+    forms: bool,
 }
 
 impl Acp {
@@ -1324,6 +1400,7 @@ impl Acp {
             child,
             stdin,
             stdout,
+            forms: true,
         }
     }
 
@@ -1395,9 +1472,13 @@ impl Acp {
     }
 
     async fn initialize(&mut self) {
+        let capabilities = match self.forms {
+            true => json!({"elicitation": {"form": {}}}),
+            false => json!({}),
+        };
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}}}),
+            "params": {"protocolVersion": 1, "clientCapabilities": capabilities}}),
         ])
         .await;
         assert_eq!(self.next().await["result"]["protocolVersion"], 1);

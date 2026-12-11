@@ -297,7 +297,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 ## ACP: plans and todos
 
 - **Todo list.** The model's `todo_write` tool replaces the thread's list. cielR sends a `plan` update with `entries: [{"content", "priority", "status"}]`, where status is `pending`, `in_progress` or `completed`. `priority` is always `"medium"`, because the schema requires it and the tool has none.
-- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose `plan` is `{"type": "markdown", "planId": "<id>", "content": "<markdown>"}` (`PlanUpdateContent` in the schema file), and then ends the turn itself with `end_turn`. It sends no further model request in that turn. When a steering message waits as the call ends, the message joins the turn and the turn goes on. Ciel reads this update although it does not advertise the `plan` capability (`packages/provider-acp/src/server/runtimeModel.ts:1494-1525`).
+- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose `plan` is `{"type": "markdown", "planId": "<id>", "content": "<markdown>"}` (`PlanUpdateContent` in the schema file), and then ends the turn itself with `end_turn`. It sends no further model request in that turn, and the calls after `propose_plan` in the same model answer fail without running or asking. When a steering message waits as the call ends, the message joins the turn and the turn goes on. Ciel reads this update although it does not advertise the `plan` capability (`packages/provider-acp/src/server/runtimeModel.ts:1494-1525`).
 
 ## ACP: background commands
 

@@ -306,7 +306,8 @@ pub enum Event<'a> {
     },
     /// `todo_write` replaced the todo list.
     Todos(&'a [Todo]),
-    /// `propose_plan` proposed this plan, in markdown. The turn ends after its round of calls.
+    /// `propose_plan` proposed this plan, in markdown. The turn ends after its round of calls,
+    /// unless a steering message waits then.
     PlanProposed {
         plan: &'a str,
     },

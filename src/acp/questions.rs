@@ -76,7 +76,8 @@ pub fn request<'a>(
 
 /// The answer to each question, from the client's answer to the form: a choice's value, the
 /// user's own text, or several values joined with `, `. `None` for a form the user declined
-/// or cancelled, and for an answer cielR cannot read.
+/// or cancelled, and for an answer cielR cannot read. A field cielR cannot read leaves only its
+/// question unanswered.
 pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Option<String>>> {
     let ElicitationResponse::Accept { content } = serde_json::from_str(answer.get()).ok()? else {
         return None;
@@ -86,6 +87,7 @@ pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Option<S
             let text = match content.get(&field_name(index))? {
                 Answer::One(text) => text.trim().to_owned(),
                 Answer::Several(values) => values.join(", "),
+                Answer::Unreadable(_) => return None,
             };
             (!text.is_empty()).then_some(text)
         })

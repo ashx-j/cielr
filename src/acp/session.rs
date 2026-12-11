@@ -547,16 +547,13 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Asks the user whether `call` may run, by the session's mode.
     async fn permission(&self, view: &View, call: &ToolCall<'_>) -> Permission {
-        let Some(tool) = call.tool else {
-            return Permission::Allow;
-        };
         if view.cancelled.get() {
             return Permission::Cancel;
         }
         match self
             .allowed
             .borrow()
-            .decide(self.mode.get(), tool, call.arguments)
+            .decide(self.mode.get(), call.tool, call.arguments)
         {
             Decision::Allow => return Permission::Allow,
             Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
@@ -599,7 +596,9 @@ impl<T: Thread + 'static> Session<T> {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
                 PermissionOptionKind::AllowAlways => {
-                    self.allowed.borrow_mut().allow_always(tool, call.arguments);
+                    if let Some(tool) = call.tool {
+                        self.allowed.borrow_mut().allow_always(tool, call.arguments);
+                    }
                     Permission::Allow
                 }
                 PermissionOptionKind::RejectOnce => Permission::Reject(rejected),

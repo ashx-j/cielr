@@ -321,13 +321,15 @@ pub enum ElicitationResponse {
     Cancel,
 }
 
-/// The answer to one question: a choice's value or free text, or several values.
+/// The answer to one question: a choice's value or free text, or several values. Anything
+/// else is `Unreadable`, which leaves only that question unanswered.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(untagged)]
 pub enum Answer {
     One(String),
     Several(Vec<String>),
+    Unreadable(serde_json::Value),
 }
 
 #[cfg(test)]

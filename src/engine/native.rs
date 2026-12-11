@@ -78,6 +78,9 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
 
+/// The result of a call that came after `propose_plan` in the same answer.
+const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
+
 /// Where the engine keeps its sessions and which provider it talks to.
 pub struct Config {
     /// cielR's folder (`identity::home`). Sessions live in its `sessions/`.
@@ -621,7 +624,8 @@ struct Turn<'t, C, S> {
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
-    /// A `propose_plan` call of the current round succeeded, so the turn ends after it.
+    /// A `propose_plan` call of the current round succeeded. The round's later calls fail
+    /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
 }
 
@@ -1125,6 +1129,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
+            Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {

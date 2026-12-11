@@ -101,8 +101,24 @@ pub static TOOLS: [Tool; 10] = [
     Tool {
         id: ToolId::AskUser,
         name: "ask_user",
-        description: "Ask the user 1 to 4 questions in one form and wait for the answers. Each question has 2 to 4 options, or none when it takes free text only. Ask only what you cannot find out yourself.",
-        parameters: r#"{"type":"object","properties":{"questions":{"type":"array","description":"1 to 4 questions, shown together","items":{"type":"object","properties":{"question":{"type":"string","description":"The full question"},"header":{"type":"string","description":"A label of at most 12 characters"},"options":{"type":"array","description":"2 to 4 choices, or none for a free-text question","items":{"type":"object","properties":{"label":{"type":"string","description":"What the user sees"},"value":{"type":"string","description":"What the answer holds"}},"required":["label","value"]}},"multiSelect":{"type":"boolean","description":"The user may pick several options"},"allowOther":{"type":"boolean","description":"The user may type an answer of their own"}},"required":["question","header","options","multiSelect","allowOther"]}}},"required":["questions"]}"#,
+        description: concat!(
+            "Ask the user 1 to ",
+            limits::ask_user_max_questions!(),
+            " questions in one form and wait for the answers. Each question has ",
+            limits::ask_user_min_options!(),
+            " to ",
+            limits::ask_user_max_options!(),
+            " options, or none when it takes free text only. Ask only what you cannot find out yourself."
+        ),
+        parameters: concat!(
+            r#"{"type":"object","properties":{"questions":{"type":"array","description":"1 to "#,
+            limits::ask_user_max_questions!(),
+            r#" questions, shown together","items":{"type":"object","properties":{"question":{"type":"string","description":"The full question"},"header":{"type":"string","description":"A label of at most 12 characters"},"options":{"type":"array","description":""#,
+            limits::ask_user_min_options!(),
+            " to ",
+            limits::ask_user_max_options!(),
+            r#" choices, or none for a free-text question","items":{"type":"object","properties":{"label":{"type":"string","description":"What the user sees"},"value":{"type":"string","description":"What the answer holds"}},"required":["label","value"]}},"multiSelect":{"type":"boolean","description":"The user may pick several options"},"allowOther":{"type":"boolean","description":"The user may type an answer of their own"}},"required":["question","header","options","multiSelect","allowOther"]}}},"required":["questions"]}"#
+        ),
         read_only: false,
         kind: "think",
     },

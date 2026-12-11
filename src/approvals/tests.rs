@@ -461,28 +461,39 @@ fn allow_always_covers_every_file_change_and_the_same_command_only() {
     );
     let mut allowed = Allowed::default();
     let test = r#"{"command":"cargo test"}"#;
-    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Ask, Some(edit), "{}"), Decision::Ask);
     allowed.allow_always(write, r#"{"path":"a"}"#);
-    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Allow);
+    assert_eq!(allowed.decide(Mode::Ask, Some(edit), "{}"), Decision::Allow);
     allowed.allow_always(bash, test);
-    assert_eq!(allowed.decide(Mode::Ask, bash, test), Decision::Allow);
+    assert_eq!(allowed.decide(Mode::Ask, Some(bash), test), Decision::Allow);
     let other = r#"{"command":"cargo test --all"}"#;
-    assert_eq!(allowed.decide(Mode::Ask, bash, other), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Ask, Some(bash), other), Decision::Ask);
 }
 
 #[test]
 fn plan_mode_refuses_file_changes_and_asks_for_commands() {
     let allowed = Allowed::default();
-    let write = find("write").unwrap();
     assert!(matches!(
-        allowed.decide(Mode::Plan, write, "{}"),
+        allowed.decide(Mode::Plan, find("write"), "{}"),
         Decision::Refuse(_)
     ));
-    let bash = find("bash").unwrap();
+    let bash = find("bash");
     assert_eq!(allowed.decide(Mode::Plan, bash, "{}"), Decision::Ask);
     assert_eq!(allowed.decide(Mode::Full, bash, "{}"), Decision::Allow);
     assert_eq!(
-        allowed.decide(Mode::Ask, find("read").unwrap(), "{}"),
+        allowed.decide(Mode::Ask, find("read"), "{}"),
         Decision::Allow
     );
+}
+
+#[test]
+fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() {
+    let allowed = Allowed::default();
+    assert!(matches!(
+        allowed.decide(Mode::Plan, None, "{}"),
+        Decision::Refuse(_)
+    ));
+    assert_eq!(allowed.decide(Mode::Ask, None, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Auto, None, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Full, None, "{}"), Decision::Allow);
 }

@@ -113,8 +113,16 @@ pub enum Decision {
 }
 
 impl Allowed {
-    /// Whether a call of `tool` with the model's `arguments` runs in `mode`.
-    pub fn decide(&self, mode: Mode, tool: &Tool, arguments: &str) -> Decision {
+    /// Whether a call of `tool` with the model's `arguments` runs in `mode`. `tool` is `None`
+    /// for a tool that is not cielR's, such as a user MCP tool.
+    pub fn decide(&self, mode: Mode, tool: Option<&Tool>, arguments: &str) -> Decision {
+        let Some(tool) = tool else {
+            return match mode {
+                Mode::Full => Decision::Allow,
+                Mode::Plan => Decision::Refuse(PLAN_REFUSAL),
+                Mode::Ask | Mode::Auto => Decision::Ask,
+            };
+        };
         let changes_files = matches!(tool.id, ToolId::Write | ToolId::Edit);
         match mode {
             _ if tool.read_only || tool.talks_to_user() => Decision::Allow,

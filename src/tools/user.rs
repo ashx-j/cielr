@@ -7,6 +7,7 @@ use serde::Deserialize;
 use super::{CancelSignal, Tool, ToolId, ToolOutput, failure, parse, text_output};
 use crate::approvals::Mode;
 use crate::engine::{Event, Sink};
+use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
 
 /// What the model reads after a form the user declined, cancelled or never saw.
 pub const NOT_ANSWERED: &str = "The user did not answer.";
@@ -75,7 +76,8 @@ struct PlanArgs {
 
 /// Runs one call of a tool that talks to the user, in the thread's `mode`. `ask_user` waits
 /// for the user's answers until `cancel`, which leaves its questions unanswered. A
-/// `propose_plan` that does not fail ends the turn: the engine sends no further request.
+/// `propose_plan` that does not fail ends the turn: the engine sends no further request, unless
+/// a steering message waits as the call ends.
 pub async fn run(
     tool: &Tool,
     call_id: &str,
@@ -122,20 +124,19 @@ pub async fn run(
     result.await.unwrap_or_else(failure)
 }
 
-/// Fails questions the contract's form cannot hold: 1 to 4 questions, each with 2 to 4 options
-/// or none.
+/// Fails questions the contract's form cannot hold, by the `ask_user` limits.
 fn check(questions: &[Question]) -> Result<(), String> {
-    if !(1..=4).contains(&questions.len()) {
+    if !(1..=ASK_USER_MAX_QUESTIONS).contains(&questions.len()) {
         return Err(format!(
-            "ask_user takes 1 to 4 questions, not {}.",
+            "ask_user takes 1 to {ASK_USER_MAX_QUESTIONS} questions, not {}.",
             questions.len()
         ));
     }
     for (index, question) in questions.iter().enumerate() {
         let options = question.options.len();
-        if options == 1 || options > 4 {
+        if options != 0 && !(ASK_USER_MIN_OPTIONS..=ASK_USER_MAX_OPTIONS).contains(&options) {
             return Err(format!(
-                "Question {} has {options} options. Give it 2 to 4, or none for a free-text question.",
+                "Question {} has {options} options. Give it {ASK_USER_MIN_OPTIONS} to {ASK_USER_MAX_OPTIONS}, or none for a free-text question.",
                 index + 1
             ));
         }

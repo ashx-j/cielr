@@ -27,6 +27,8 @@ use crate::model::{Credentials, ModelError};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
+use crate::tools::Content;
+use crate::tools::user::Question;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -1267,5 +1269,199 @@ fn a_read_only_thread_does_not_run_a_tool_its_prefix_does_not_offer() {
         assert!(!scratch.file("a.txt").exists());
         let result = output_of(&input(&server, 1), "call_1");
         assert_eq!(result["output"], "Tool cielr.write does not exist.");
+    });
+}
+
+fn in_mode(mode: Mode) -> Settings {
+    Settings {
+        mode,
+        ..settings(Some("medium"))
+    }
+}
+
+/// A sink that allows every call and answers each question of `ask_user` with "jest". It
+/// records the calls it was asked about and each call's result text. With `cancel`, an answer
+/// comes with an interrupt, so both are ready when the turn next looks.
+struct Answering<'t> {
+    thread: &'t NativeThread<Account>,
+    cancel: bool,
+    seen: RefCell<Vec<Seen>>,
+    asked: RefCell<Vec<String>>,
+    results: RefCell<HashMap<String, String>>,
+}
+
+impl<'t> Answering<'t> {
+    fn new(thread: &'t NativeThread<Account>, cancel: bool) -> Answering<'t> {
+        Answering {
+            thread,
+            cancel,
+            seen: RefCell::new(Vec::new()),
+            asked: RefCell::new(Vec::new()),
+            results: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl Sink for Answering<'_> {
+    fn event(&self, event: Event<'_>) {
+        if let Event::ToolDone { call_id, output } = &event {
+            let text = (output.content.iter())
+                .filter_map(|content| match content {
+                    Content::Text(text) => Some(text.as_str()),
+                    Content::Image { .. } => None,
+                })
+                .collect();
+            self.results
+                .borrow_mut()
+                .insert((*call_id).to_owned(), text);
+        }
+        record(&self.seen, &event);
+    }
+
+    async fn permission(&self, call: &super::ToolCall<'_>) -> Permission {
+        self.asked.borrow_mut().push(call.call_id.to_owned());
+        Permission::Allow
+    }
+
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+        if self.cancel {
+            self.thread.interrupt();
+        }
+        Some(questions.iter().map(|_| Some("jest".to_owned())).collect())
+    }
+}
+
+#[test]
+fn propose_plan_outside_plan_mode_fails_and_the_turn_goes_on() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "propose_plan", json!({"plan": "# Plan"}))]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, in_mode(Mode::Ask)).await;
+        let (result, _) = turn(&thread, "plan it").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let output = output_of(&input(&server, 1), "call_1");
+        assert_eq!(
+            output["output"],
+            "propose_plan works only in Plan mode. Carry on with the task."
+        );
+    });
+}
+
+#[test]
+fn a_steering_message_waiting_when_propose_plan_ends_keeps_the_turn_going() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "propose_plan", json!({"plan": "# Plan"}))]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, in_mode(Mode::Plan)).await;
+        let ended = thread
+            .turn(
+                prompt(1, "plan it"),
+                &Listen::new(|event| {
+                    if let Event::ToolRunning { call_id: "call_1" } = event {
+                        thread.steer(prompt(2, "and add tests")).unwrap();
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        let second = input(&server, 1);
+        assert_eq!(
+            second[second.len() - 1]["content"][0]["text"],
+            "and add tests"
+        );
+    });
+}
+
+#[test]
+fn bad_questions_and_an_empty_plan_fail_and_the_turn_goes_on() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let five = vec![json!({"question": "Why?", "header": "Why"}); 5];
+        let one_option = json!({"question": "Which?", "header": "Which",
+            "options": [{"label": "A", "value": "a"}]});
+        let server = FakeServer::start(vec![
+            answer(&[
+                call("call_1", "ask_user", json!({"questions": five})),
+                call("call_2", "ask_user", json!({"questions": [one_option]})),
+                call("call_3", "propose_plan", json!({"plan": " \n"})),
+            ]),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, in_mode(Mode::Plan)).await;
+        let (result, _) = turn(&thread, "ask me").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let second = input(&server, 1);
+        assert_eq!(
+            output_of(&second, "call_1")["output"],
+            "ask_user takes 1 to 4 questions, not 5."
+        );
+        assert_eq!(
+            output_of(&second, "call_2")["output"],
+            "Question 1 has 1 options. Give it 2 to 4, or none for a free-text question."
+        );
+        assert_eq!(output_of(&second, "call_3")["output"], "The plan is empty.");
+    });
+}
+
+#[test]
+fn answers_that_come_with_a_cancel_reach_the_model_as_not_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let question = json!({"question": "Which?", "header": "Framework",
+            "options": [{"label": "Jest", "value": "jest"}, {"label": "Vitest", "value": "vitest"}]});
+        let server = FakeServer::start(vec![answer(&[call(
+            "call_1",
+            "ask_user",
+            json!({"questions": [question]}),
+        )])])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Answering::new(&thread, true);
+        let ended = thread.turn(prompt(1, "ask me"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::Cancelled));
+        assert_eq!(sink.results.borrow()["call_1"], "The user did not answer.");
+        assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn calls_after_a_proposed_plan_in_the_same_answer_fail_without_running_or_asking() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[
+            call("call_1", "propose_plan", json!({"plan": "# Plan"})),
+            call("call_2", "bash", json!({"command": "touch ran"})),
+            call("call_3", "ls", json!({})),
+        ])])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, in_mode(Mode::Plan)).await;
+        let sink = Answering::new(&thread, false);
+        let ended = thread.turn(prompt(1, "plan it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(*sink.asked.borrow(), ["call_1"]);
+        let seen = sink.seen.into_inner();
+        for later in ["call_2", "call_3"] {
+            assert!(!seen.contains(&Seen::Running(later.into())), "{seen:?}");
+            assert_eq!(
+                sink.results.borrow()[later],
+                "The plan was proposed, so this call did not run."
+            );
+        }
+        assert!(!scratch.file("ran").exists());
+        assert_eq!(server.seen().len(), 1);
     });
 }
