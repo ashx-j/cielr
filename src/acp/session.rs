@@ -24,8 +24,9 @@ use tokio::sync::Notify;
 
 use super::agent::{
     self, AgentNotification, AgentRequest, ConfigCategory, ConfigKind, ConfigOption, ConfigValue,
-    ErrorData, PermissionOption, PermissionOptionKind, PromptMark, PromptResponse,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
+    ErrorData, PermissionOption, PermissionOptionKind, PlanEntry, PlanEntryStatus, PlanPriority,
+    PromptMark, PromptResponse, ProposedPlan, RequestPermissionRequest, SessionNotification,
+    SessionUpdate, StopReason, TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, RequestPermissionResponse};
@@ -34,12 +35,14 @@ use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
 use super::prompt::{self, Built};
+use super::questions;
 use crate::approvals::{Allowed, Decision, Mode};
 use crate::engine::{
-    Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall,
+    Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall, new_id,
 };
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
+use crate::tools::user::{Question, TodoStatus};
 
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
@@ -544,16 +547,13 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Asks the user whether `call` may run, by the session's mode.
     async fn permission(&self, view: &View, call: &ToolCall<'_>) -> Permission {
-        let Some(tool) = call.tool else {
-            return Permission::Allow;
-        };
         if view.cancelled.get() {
             return Permission::Cancel;
         }
         match self
             .allowed
             .borrow()
-            .decide(self.mode.get(), tool, call.arguments)
+            .decide(self.mode.get(), call.tool, call.arguments)
         {
             Decision::Allow => return Permission::Allow,
             Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
@@ -596,7 +596,9 @@ impl<T: Thread + 'static> Session<T> {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
                 PermissionOptionKind::AllowAlways => {
-                    self.allowed.borrow_mut().allow_always(tool, call.arguments);
+                    if let Some(tool) = call.tool {
+                        self.allowed.borrow_mut().allow_always(tool, call.arguments);
+                    }
                     Permission::Allow
                 }
                 PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
@@ -605,6 +607,22 @@ impl<T: Thread + 'static> Session<T> {
             // An error answer, or one cielR cannot read, refuses the call.
             None => Permission::Reject(rejected),
         }
+    }
+
+    /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
+    /// can show forms. A cancel of the turn ends the wait in the engine.
+    async fn ask(
+        &self,
+        view: &View,
+        call_id: &str,
+        questions: &[Question],
+    ) -> Option<Vec<Option<String>>> {
+        if view.cancelled.get() || !self.peer.forms.get() {
+            return None;
+        }
+        let form = questions::request(&self.id, call_id, questions);
+        let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
+        questions::answers(&answer, questions)
     }
 }
 
@@ -672,6 +690,27 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
                 session.update(view, done, false);
             }
+            Event::Todos(todos) => {
+                let entries = (todos.iter())
+                    .map(|todo| PlanEntry {
+                        content: todo.content.clone(),
+                        priority: PlanPriority::Medium,
+                        status: match todo.status {
+                            TodoStatus::Pending => PlanEntryStatus::Pending,
+                            TodoStatus::InProgress => PlanEntryStatus::InProgress,
+                            TodoStatus::Completed => PlanEntryStatus::Completed,
+                        },
+                    })
+                    .collect();
+                session.update(view, SessionUpdate::Plan { entries }, false);
+            }
+            Event::PlanProposed { plan } => {
+                let plan = ProposedPlan::Markdown {
+                    plan_id: new_id(),
+                    content: plan.to_owned(),
+                };
+                session.update(view, SessionUpdate::PlanUpdate { plan }, false);
+            }
             Event::Usage {
                 usage,
                 used,
@@ -690,5 +729,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
 
     async fn permission(&self, call: &ToolCall<'_>) -> Permission {
         self.session.permission(self.view, call).await
+    }
+
+    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+        self.session.ask(self.view, call_id, questions).await
     }
 }

@@ -9,7 +9,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "later slices of phase 2 send plans, questions, compactions and background commands"
+        reason = "later slices of phase 2 send compactions and background commands"
     )
 )]
 

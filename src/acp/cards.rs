@@ -109,8 +109,8 @@ fn raw_input(arguments: &str) -> Cow<'_, RawValue> {
 }
 
 /// What a card says the call does: `Read <path>`, `Write <path>`, `Edit <path>`, the command
-/// of `bash`, `<tool> <path or pattern>` for the search tools, and the name of a tool cielR does
-/// not offer.
+/// of `bash`, `<tool> <path or pattern>` for the search tools, a fixed title for the tools that
+/// talk to the user, and the name of a tool cielR does not offer.
 fn title(call: &engine::ToolCall<'_>) -> String {
     #[derive(Deserialize, Default)]
     #[serde(default)]
@@ -141,6 +141,9 @@ fn title(call: &engine::ToolCall<'_>) -> String {
         ToolId::Edit => joined(&["Edit", &path]),
         ToolId::Bash => args.command.unwrap_or_else(|| tool.name.to_owned()),
         ToolId::Ls => joined(&["ls", &path]),
+        ToolId::AskUser => "Ask the user".to_owned(),
+        ToolId::TodoWrite => "Update the todo list".to_owned(),
+        ToolId::ProposePlan => "Propose plan".to_owned(),
         ToolId::Grep | ToolId::Find => {
             joined(&[tool.name, args.pattern.as_deref().unwrap_or_default()])
         }

@@ -137,7 +137,8 @@ impl Agent {
     fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
         let agent = self.clone();
         match request {
-            ClientRequest::Initialize(_) => {
+            ClientRequest::Initialize(initialize) => {
+                (self.peer.forms).set(initialize.client_capabilities.forms());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();

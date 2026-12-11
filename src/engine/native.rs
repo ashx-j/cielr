@@ -66,7 +66,8 @@ use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
 use crate::session::{self, Paths, prune};
-use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolOutput};
+use crate::tools::user;
+use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
@@ -77,6 +78,9 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
+
+/// The result of a call that came after `propose_plan` in the same answer.
+const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
 /// Where the engine keeps its sessions and which provider it talks to.
 pub struct Config {
@@ -587,6 +591,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
             wrote: Cell::new(false),
+            proposed: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
@@ -762,6 +767,9 @@ struct Turn<'t, C, S> {
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
+    /// A `propose_plan` call of the current round succeeded. The round's later calls fail
+    /// without running, and the turn ends after the round unless a steering message waits.
+    proposed: Cell<bool>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -866,6 +874,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
                 self.run_tools(calls, resolved).await?;
+                // A proposed plan ends the turn, unless the user steered meanwhile.
+                if self.proposed.take()
+                    && !self.cancel.is_cancelled()
+                    && self.close_if_no_steering()
+                {
+                    return Ok(Stop::EndTurn);
+                }
             }
         }
     }
@@ -1264,20 +1279,32 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
+            Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {
                     self.emit(Event::ToolRunning {
                         call_id: &call.call_id,
                     });
-                    tools::run(
-                        tool,
-                        &call.call_id,
-                        &call.arguments,
-                        &self.thread.context,
-                        &self.cancel,
-                    )
-                    .await
+                    if tool.talks_to_user() {
+                        let mode = self.thread.state.borrow().want.mode;
+                        let (id, arguments) = (&call.call_id, &call.arguments);
+                        let output =
+                            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+                        if tool.id == ToolId::ProposePlan && !output.is_error {
+                            self.proposed.set(true);
+                        }
+                        output
+                    } else {
+                        tools::run(
+                            tool,
+                            &call.call_id,
+                            &call.arguments,
+                            &self.thread.context,
+                            &self.cancel,
+                        )
+                        .await
+                    }
                 }
             },
         };
