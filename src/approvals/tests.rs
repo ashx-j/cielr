@@ -60,6 +60,11 @@ fn reads_bookkeeping_ciel_tools_and_workspace_edits_skip_review() {
     assert!(!reviewed("write", json!({"path": at_path}), &project));
     assert!(!reviewed("todo_write", json!({"todos": []}), &project));
     assert!(!reviewed("ask_user", json!({}), &project));
+    assert!(!reviewed(
+        "propose_plan",
+        json!({"plan": "# Plan"}),
+        &project
+    ));
     let ciel = Call {
         owner: Owner::Ciel,
         name: "ciel.delegate_task",

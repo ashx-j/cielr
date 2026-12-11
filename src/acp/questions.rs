@@ -1,0 +1,98 @@
+//! The form of an `ask_user` call and its answers ("ACP: questions" in `reference/contract.md`).
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use serde_json::value::RawValue;
+
+use super::agent::{
+    Choice, Choices, ElicitationMode, ElicitationRequest, FormField, FormMeta, FormSchema,
+    SchemaKind,
+};
+use super::client::{Answer, ElicitationResponse};
+use super::common::{SessionId, ToolCallId};
+use crate::tools::user::Question;
+
+/// The `elicitation/create` that asks `questions` of tool call `call_id`: one field per
+/// question, `q1` to `q4`.
+pub fn request<'a>(
+    session_id: &'a str,
+    call_id: &'a str,
+    questions: &[Question],
+) -> ElicitationRequest<'a> {
+    let mut properties = BTreeMap::new();
+    let mut required = Vec::new();
+    for (index, question) in questions.iter().enumerate() {
+        let name = field_name(index);
+        let (title, description) = (question.header.clone(), question.question.clone());
+        let choices = || {
+            (question.options.iter())
+                .map(|option| Choice {
+                    value: option.value.clone(),
+                    title: option.label.clone(),
+                })
+                .collect()
+        };
+        let field = match (question.options.is_empty(), question.multi_select) {
+            (true, _) => FormField::String {
+                title,
+                description,
+                one_of: None,
+            },
+            (false, false) => FormField::String {
+                title,
+                description,
+                one_of: Some(choices()),
+            },
+            (false, true) => FormField::Array {
+                title,
+                description,
+                items: Choices { any_of: choices() },
+            },
+        };
+        // A required field left blank makes Ciel cancel the whole form.
+        if !question.options.is_empty() {
+            required.push(name.clone());
+        }
+        properties.insert(name, field);
+    }
+    let message = match questions.len() {
+        1 => "The agent has a question.".to_owned(),
+        count => format!("The agent has {count} questions."),
+    };
+    ElicitationRequest {
+        session_id: SessionId(Cow::Borrowed(session_id)),
+        tool_call_id: ToolCallId(Cow::Borrowed(call_id)),
+        mode: ElicitationMode::Form,
+        message,
+        requested_schema: FormSchema {
+            kind: SchemaKind::Object,
+            properties,
+            required,
+        },
+        meta: (questions.iter().any(Question::free_text)).then_some(FormMeta { allow_other: true }),
+    }
+}
+
+/// The answer to each question, from the client's answer to the form: a choice's value, the
+/// user's own text, or several values joined with `, `. `None` for a form the user declined
+/// or cancelled, and for an answer cielR cannot read.
+pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    let ElicitationResponse::Accept { content } = serde_json::from_str(answer.get()).ok()? else {
+        return None;
+    };
+    let answers = (0..questions.len())
+        .map(|index| {
+            let text = match content.get(&field_name(index))? {
+                Answer::One(text) => text.trim().to_owned(),
+                Answer::Several(values) => values.join(", "),
+            };
+            (!text.is_empty()).then_some(text)
+        })
+        .collect();
+    Some(answers)
+}
+
+fn field_name(index: usize) -> String {
+    format!("q{}", index + 1)
+}

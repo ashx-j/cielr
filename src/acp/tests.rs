@@ -122,6 +122,26 @@ fn replay_repeated_instructions() {
     replay("repeated-instructions");
 }
 
+#[test]
+fn replay_question() {
+    replay("question");
+}
+
+#[test]
+fn replay_question_stop() {
+    replay("question-stop");
+}
+
+#[test]
+fn replay_todo() {
+    replay("todo");
+}
+
+#[test]
+fn replay_plan_mode() {
+    replay("plan-mode");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
@@ -657,6 +677,143 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
         );
         acp.end().await;
     });
+}
+
+/// A question of `ask_user` with options of these values, labelled in capitals.
+fn question(header: &str, values: &[&str], multi_select: bool, allow_other: bool) -> Value {
+    let options: Vec<Value> = (values.iter())
+        .map(|value| json!({"label": value.to_uppercase(), "value": value}))
+        .collect();
+    json!({"question": format!("Which {header}?"), "header": header, "options": options,
+        "multiSelect": multi_select, "allowOther": allow_other})
+}
+
+/// Runs a turn whose model asks `questions` with `ask_user`, answers the form with `answer`,
+/// and returns the form's params and the `ask_user` result the next model request carries.
+fn ask_user(questions: Value, answer: Value) -> (Value, String) {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let call = json!({"calls": [{"name": "ask_user", "arguments": {"questions": questions}}],
+            "usage": [10, 0, 1, 0]});
+        let replies = vec![
+            reply(&serde_json::from_value(call).unwrap(), 0),
+            text_reply("Thanks."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        let form = acp
+            .next_where(|line| line["method"] == "elicitation/create")
+            .await;
+        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+            .await;
+        let done = acp
+            .next_where(|line| {
+                kind(line) == "tool_call_update"
+                    && line["params"]["update"]["status"] != "in_progress"
+            })
+            .await;
+        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
+        let answered = acp.next_where(|line| line["id"] == 1073741826).await;
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        acp.end().await;
+        let body: Value = serde_json::from_slice(&server.seen()[1].body).unwrap();
+        let output = (body["input"].as_array().unwrap().iter())
+            .find(|item| item["type"] == "function_call_output")
+            .expect("the request holds the result")["output"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (form["params"].clone(), output)
+    })
+}
+
+#[test]
+fn a_single_choice_question_is_a_required_string_field_with_its_choices() {
+    let (form, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, false)]),
+        json!({"action": "accept", "content": {"q1": "jest"}}),
+    );
+    assert_eq!(
+        form["requestedSchema"],
+        json!({"type": "object", "required": ["q1"], "properties": {"q1": {
+            "type": "string", "title": "Framework", "description": "Which Framework?",
+            "oneOf": [{"const": "vitest", "title": "VITEST"}, {"const": "jest", "title": "JEST"}]}}})
+    );
+    assert!(form.get("_meta").is_none(), "{form}");
+    assert_eq!(output, "Framework: jest");
+}
+
+#[test]
+fn a_question_that_allows_free_text_marks_the_form_and_takes_typed_text() {
+    let (form, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, true)]),
+        json!({"action": "accept", "content": {"q1": "node:test"}}),
+    );
+    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
+    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
+    assert!(form["requestedSchema"]["properties"]["q1"]["oneOf"].is_array());
+    assert_eq!(output, "Framework: node:test");
+}
+
+#[test]
+fn a_question_with_several_answers_is_an_array_field_without_an_item_type() {
+    let (form, output) = ask_user(
+        json!([question("Packages", &["server", "web", "cli"], true, false)]),
+        json!({"action": "accept", "content": {"q1": ["server", "cli"]}}),
+    );
+    assert_eq!(
+        form["requestedSchema"]["properties"]["q1"],
+        json!({"type": "array", "title": "Packages", "description": "Which Packages?",
+            "items": {"anyOf": [{"const": "server", "title": "SERVER"},
+                {"const": "web", "title": "WEB"}, {"const": "cli", "title": "CLI"}]}})
+    );
+    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
+    assert_eq!(output, "Packages: server, cli");
+}
+
+#[test]
+fn four_questions_at_once_are_one_form_of_fields_q1_to_q4() {
+    let (form, output) = ask_user(
+        json!([
+            question("Framework", &["vitest", "jest"], false, false),
+            question("Packages", &["server", "web"], true, false),
+            question("Runner", &["ci", "local", "both"], false, true),
+            question("Notes", &[], false, true),
+        ]),
+        json!({"action": "accept", "content": {"q1": "vitest", "q2": ["web"], "q3": "both"}}),
+    );
+    let fields = &form["requestedSchema"]["properties"];
+    let titles: Vec<&Value> = ["q1", "q2", "q3", "q4"]
+        .iter()
+        .map(|name| &fields[name]["title"])
+        .collect();
+    assert_eq!(titles, ["Framework", "Packages", "Runner", "Notes"]);
+    assert_eq!(fields.as_object().unwrap().len(), 4);
+    assert_eq!(
+        fields["q4"],
+        json!({"type": "string", "title": "Notes", "description": "Which Notes?"})
+    );
+    assert_eq!(
+        form["requestedSchema"]["required"],
+        json!(["q1", "q2", "q3"])
+    );
+    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
+    assert_eq!(
+        output,
+        "Framework: vitest\nPackages: web\nRunner: both\nNotes: (no answer)"
+    );
+}
+
+#[test]
+fn a_declined_form_reaches_the_model_as_not_answered_and_the_turn_goes_on() {
+    let (_, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, false)]),
+        json!({"action": "decline"}),
+    );
+    assert_eq!(output, "The user did not answer.");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1240,7 +1397,7 @@ impl Acp {
     async fn initialize(&mut self) {
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
-            "params": {"protocolVersion": 1}}),
+            "params": {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}}}),
         ])
         .await;
         assert_eq!(self.next().await["result"]["protocolVersion"], 1);

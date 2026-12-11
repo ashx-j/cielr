@@ -65,7 +65,8 @@ use crate::prompt::repeats::Latest;
 use crate::session::history::{History, LogWriter};
 use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
 use crate::session::{self, Paths};
-use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolOutput};
+use crate::tools::user;
+use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
@@ -464,6 +465,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
             wrote: Cell::new(false),
+            proposed: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
@@ -619,6 +621,8 @@ struct Turn<'t, C, S> {
     answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
+    /// A `propose_plan` call of the current round succeeded, so the turn ends after it.
+    proposed: Cell<bool>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -723,6 +727,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
                 self.run_tools(calls, resolved).await?;
+                // A proposed plan ends the turn, unless the user steered meanwhile.
+                if self.proposed.take()
+                    && !self.cancel.is_cancelled()
+                    && self.close_if_no_steering()
+                {
+                    return Ok(Stop::EndTurn);
+                }
             }
         }
     }
@@ -1120,14 +1131,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     self.emit(Event::ToolRunning {
                         call_id: &call.call_id,
                     });
-                    tools::run(
-                        tool,
-                        &call.call_id,
-                        &call.arguments,
-                        &self.thread.context,
-                        &self.cancel,
-                    )
-                    .await
+                    if tool.talks_to_user() {
+                        let mode = self.thread.state.borrow().want.mode;
+                        let (id, arguments) = (&call.call_id, &call.arguments);
+                        let output =
+                            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+                        if tool.id == ToolId::ProposePlan && !output.is_error {
+                            self.proposed.set(true);
+                        }
+                        output
+                    } else {
+                        tools::run(
+                            tool,
+                            &call.call_id,
+                            &call.arguments,
+                            &self.thread.context,
+                            &self.cancel,
+                        )
+                        .await
+                    }
                 }
             },
         };

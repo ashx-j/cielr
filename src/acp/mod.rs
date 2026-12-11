@@ -10,12 +10,13 @@
 //!   applies the contract's turn rules to its engine thread. `peer` sends cielR's lines and
 //!   matches the client's answers to cielR's own requests.
 //! - `prompt` turns a prompt's content into the engine's `Prompt`, `cards` turns tool calls
-//!   into tool cards, and `models` reads the route's models.
+//!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
+//!   and `models` reads the route's models.
 //!
 //! Left for later slices of phase 2, each answering as the contract wants a missing feature
 //! to: `session/fork` fails with `session_missing`, `/compact` fails with class `internal`,
 //! `_cielr/prewarm` does nothing, mode `auto` asks like mode `ask` until its reviewer is wired
-//! in, and mode `plan` refuses file changes but has no plan tools yet. The activation's MCP
+//! in. The activation's MCP
 //! servers are not connected yet.
 
 mod agent;
@@ -26,6 +27,7 @@ mod jsonrpc;
 mod models;
 mod peer;
 mod prompt;
+mod questions;
 mod server;
 mod session;
 mod stdio;

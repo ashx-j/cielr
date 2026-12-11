@@ -9,7 +9,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "later slices of phase 2 read forks, questions, capabilities and MCP servers"
+        reason = "later slices of phase 2 read forks, capabilities and MCP servers"
     )
 )]
 
@@ -126,10 +126,7 @@ struct ElicitationCapabilities {
     form: Option<Empty>,
 }
 
-#[expect(
-    dead_code,
-    reason = "later slices of phase 2 send compactions and questions"
-)]
+#[expect(dead_code, reason = "a later slice of phase 2 sends compactions")]
 impl ClientCapabilities {
     /// Whether cielR may send `compaction_update`.
     pub fn compaction(&self) -> bool {

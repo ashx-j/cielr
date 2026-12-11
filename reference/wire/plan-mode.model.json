@@ -1,0 +1,67 @@
+{
+  "files": {
+    "work/src/main.rs": "fn main() {\n    let args = Args::parse();\n    run(args);\n}\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "src/main.rs"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        50,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "src/main.rs",
+            "content": "fn main() {}\n"
+          }
+        }
+      ],
+      "usage": [
+        9690,
+        9650,
+        50,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "propose_plan",
+          "arguments": {
+            "plan": "# Add --verbose\n\n1. Add a `verbose` field to `Args`.\n2. Print debug lines in `run` when it is set.\n3. Document the flag in README.md.\n"
+          }
+        }
+      ],
+      "usage": [
+        9780,
+        9740,
+        100,
+        30
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 2,
+      "has": [
+        "\"output\":\"Plan mode does not allow this tool. Propose a plan instead.\""
+      ]
+    }
+  ],
+  "after": {
+    "work/src/main.rs": "fn main() {\n    let args = Args::parse();\n    run(args);\n}\n"
+  }
+}

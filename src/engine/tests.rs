@@ -191,7 +191,7 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
     let seen_event = match event {
         Event::TurnStarted { .. } => Seen::Started,
         Event::Text(text) => Seen::Text((*text).to_owned()),
-        Event::Thinking(_) => return,
+        Event::Thinking(_) | Event::Todos(_) | Event::PlanProposed { .. } => return,
         Event::Kept { prompt } => Seen::Kept(*prompt),
         Event::ToolCall(call) => Seen::Call(call.call_id.to_owned()),
         Event::ToolRunning { call_id } => Seen::Running((*call_id).to_owned()),

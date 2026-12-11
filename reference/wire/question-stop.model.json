@@ -1,0 +1,57 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "ask_user",
+          "arguments": {
+            "questions": [
+              {
+                "question": "Which CI provider should run the tests?",
+                "header": "CI",
+                "options": [
+                  {
+                    "label": "GitHub Actions",
+                    "value": "github"
+                  },
+                  {
+                    "label": "GitLab CI",
+                    "value": "gitlab"
+                  }
+                ],
+                "multiSelect": false,
+                "allowOther": false
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        70,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I'll set up GitHub Actions."
+      ],
+      "usage": [
+        9700,
+        9670,
+        10,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "\"output\":\"The user did not answer.\"",
+        "Use GitHub Actions."
+      ]
+    }
+  ]
+}
