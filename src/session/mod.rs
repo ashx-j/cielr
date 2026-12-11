@@ -7,14 +7,15 @@
 //! - `history::History::create` writes a new log, `History::load` reads one for a resume,
 //!   and `fork::fork` copies one. None of them takes the lock, so `session/new`,
 //!   `session/resume` and `session/fork` cannot fail with `session_busy`. `load` and `fork`
-//!   fail only with `Missing`.
+//!   fail only with `Missing`, and `fork` also with `NoTurn`. `history::read_header` reads a
+//!   source's header before a fork.
 //! - `History::lock` takes the lock at a thread's first prompt, or when a setting changes on a
 //!   thread that has one, and returns the `LogWriter`.
 //!   The engine then calls `LogWriter::append` for each finished item, which writes its line
 //!   and only then adds it to the `History`.
 //! - `prune::prune_if_due` runs when `cielr acp` starts, after it answered `initialize`, so
 //!   the answer stays within its 20 ms budget. `prune::delete` serves `cielr sessions delete`,
-//!   and the engine uses it to delete the header-only log of a `session/new` that a fork
+//!   and the ACP layer uses it to delete the header-only log of a `session/new` that a fork
 //!   replaced.
 //!
 //! Every function here does blocking file work, and `History::lock` sleeps while it waits.
@@ -42,9 +43,11 @@ use std::path::{Path, PathBuf};
 /// Why a session function failed. The ACP layer maps each variant to its error class.
 #[derive(Debug)]
 pub enum Error {
-    /// Class `session_missing`: no readable thread for the id, or the turn to fork from is not
-    /// in it. The message names the file.
+    /// Class `session_missing`: no readable thread for the id. The message names the file.
     Missing(String),
+    /// Class `session_missing`: the thread has no finished turn to fork from with the id, or
+    /// (`ForkCopy::TurnEnds`) a compaction follows it. The message names the file.
+    NoTurn(String),
     /// Class `session_busy`: another process held the lock for the whole wait.
     Busy,
     /// Class `internal`.
@@ -60,7 +63,7 @@ impl From<io::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Error::Missing(message) => f.write_str(message),
+            Error::Missing(message) | Error::NoTurn(message) => f.write_str(message),
             Error::Busy => f.write_str("another cielr process holds the session"),
             Error::Io(error) => error.fmt(f),
         }
