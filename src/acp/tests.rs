@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -113,6 +113,21 @@ fn replay_resume_missing() {
 }
 
 #[test]
+fn replay_fork() {
+    replay("fork");
+}
+
+#[test]
+fn replay_fork_from_turn() {
+    replay("fork-from-turn");
+}
+
+#[test]
+fn replay_fork_failed() {
+    replay("fork-failed");
+}
+
+#[test]
 fn replay_prompt_error() {
     replay("prompt-error");
 }
@@ -120,26 +135,6 @@ fn replay_prompt_error() {
 #[test]
 fn replay_repeated_instructions() {
     replay("repeated-instructions");
-}
-
-#[test]
-fn replay_question() {
-    replay("question");
-}
-
-#[test]
-fn replay_question_stop() {
-    replay("question-stop");
-}
-
-#[test]
-fn replay_todo() {
-    replay("todo");
-}
-
-#[test]
-fn replay_plan_mode() {
-    replay("plan-mode");
 }
 
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
@@ -300,8 +295,8 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741832,"error":{"code":-32602,"message":"The reasoning effort option does not offer ultra."}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741833,"method":"session/load","params":{}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741833,"error":{"code":-32601,"message":"<any>"}}}
-{"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:main>","cwd":"<any>","mcpServers":[]}}}
-{"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR cannot fork a thread yet.","data":{"class":"session_missing","message":"cielR cannot fork a thread yet.","retryable":false}}}}"#,
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:gone>","cwd":"<any>","mcpServers":[]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741834,"error":{"code":-32000,"message":"cielR has no readable thread with this id<any>","data":{"class":"session_missing","message":"cielR has no readable thread with this id<any>","retryable":false}}}}"#,
     ]);
     let refused = |status: u16, body: Value| json!({"status": status, "headers": {"retry-after-ms": "1"}, "body": body});
     let slow = || refused(429, json!({"error": {"message": "Slow down."}}));
@@ -679,215 +674,240 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
     });
 }
 
-/// A question of `ask_user` with options of these values, labelled in capitals.
-fn question(header: &str, values: &[&str], multi_select: bool, allow_other: bool) -> Value {
-    let options: Vec<Value> = (values.iter())
-        .map(|value| json!({"label": value.to_uppercase(), "value": value}))
-        .collect();
-    json!({"question": format!("Which {header}?"), "header": header, "options": options,
-        "multiSelect": multi_select, "allowOther": allow_other})
-}
-
-/// The fake model's replies: an `ask_user` call of `questions`, then "Thanks.".
-fn ask_user_replies(questions: Value) -> Vec<Reply> {
-    let call = json!({"calls": [{"name": "ask_user", "arguments": {"questions": questions}}],
-        "usage": [10, 0, 1, 0]});
-    vec![
-        reply(&serde_json::from_value(call).unwrap(), 0),
-        text_reply("Thanks."),
-    ]
-}
-
-/// The result of the `ask_user` call that request `index` carries.
-fn ask_user_output(server: &FakeServer, index: usize) -> String {
-    let body: Value = serde_json::from_slice(&server.seen()[index].body).unwrap();
-    (body["input"].as_array().unwrap().iter())
-        .find(|item| item["type"] == "function_call_output")
-        .expect("the request holds the result")["output"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-/// Runs a turn whose model asks `questions` with `ask_user`, answers the form with `answer`,
-/// and returns the form's params and the `ask_user` result the next model request carries.
-fn ask_user(questions: Value, answer: Value) -> (Value, String) {
+#[cfg(unix)]
+#[test]
+fn a_fork_while_the_source_runs_a_turn_in_another_process_holds_its_last_finished_turn() {
     let scratch = Scratch::new();
+    scratch.fifo("holds/test");
     run(LIMIT, async {
-        let server = FakeServer::start(ask_user_replies(questions)).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+        let server = FakeServer::start(vec![
+            text_reply("Noted: teal."),
+            call_reply("cargo test"),
+            text_reply("Only teal."),
+            text_reply("Tests pass."),
+            text_reply("Source goes on."),
+            text_reply("Fork goes on."),
+        ])
+        .await;
+        let mut source = Acp::start(&scratch, &server).await;
+        let src = source.new_session(&scratch).await;
+        source.set_option(1073741826, &src, "mode", "full").await;
+        source
+            .prompt(1073741827, &src, "Remember the word teal.")
             .await;
-        let form = acp
-            .next_where(|line| line["method"] == "elicitation/create")
+        source
+            .send(&[prompt_request(1073741828, &src, "Run the tests.")])
             .await;
-        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+        source
+            .next_where(|line| line["params"]["update"]["status"] == "in_progress")
             .await;
-        let done = acp
-            .next_where(|line| {
-                kind(line) == "tool_call_update"
-                    && line["params"]["update"]["status"] != "in_progress"
-            })
-            .await;
-        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
-        let answered = acp.next_where(|line| line["id"] == 1073741826).await;
-        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
-        acp.end().await;
-        (form["params"].clone(), ask_user_output(&server, 1))
-    })
-}
 
-#[test]
-fn a_single_choice_question_is_a_required_string_field_with_its_choices() {
-    let (form, output) = ask_user(
-        json!([question("Framework", &["vitest", "jest"], false, false)]),
-        json!({"action": "accept", "content": {"q1": "jest"}}),
-    );
-    assert_eq!(
-        form["requestedSchema"],
-        json!({"type": "object", "required": ["q1"], "properties": {"q1": {
-            "type": "string", "title": "Framework", "description": "Which Framework?",
-            "oneOf": [{"const": "vitest", "title": "VITEST"}, {"const": "jest", "title": "JEST"}]}}})
-    );
-    assert!(form.get("_meta").is_none(), "{form}");
-    assert_eq!(output, "Framework: jest");
-}
+        let mut fork = Acp::start(&scratch, &server).await;
+        let answer = fork.fork(&scratch, &src, &scratch.work(), None).await;
+        let forked = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        fork.prompt(1073741827, &forked, "What do you know?").await;
+        scratch.release("holds/test").await;
+        source.next_where(|line| line["id"] == 1073741828).await;
+        source.prompt(1073741829, &src, "Source again.").await;
+        fork.prompt(1073741828, &forked, "Fork again.").await;
+        source.end().await;
+        fork.end().await;
 
-#[test]
-fn a_question_that_allows_free_text_marks_the_form_and_takes_typed_text() {
-    let (form, output) = ask_user(
-        json!([question("Framework", &["vitest", "jest"], false, true)]),
-        json!({"action": "accept", "content": {"q1": "node:test"}}),
-    );
-    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
-    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
-    assert!(form["requestedSchema"]["properties"]["q1"]["oneOf"].is_array());
-    assert_eq!(output, "Framework: node:test");
-}
-
-#[test]
-fn a_question_with_several_answers_is_an_array_field_without_an_item_type() {
-    let (form, output) = ask_user(
-        json!([question("Packages", &["server", "web", "cli"], true, false)]),
-        json!({"action": "accept", "content": {"q1": ["server", "cli"]}}),
-    );
-    assert_eq!(
-        form["requestedSchema"]["properties"]["q1"],
-        json!({"type": "array", "title": "Packages", "description": "Which Packages?",
-            "items": {"anyOf": [{"const": "server", "title": "SERVER"},
-                {"const": "web", "title": "WEB"}, {"const": "cli", "title": "CLI"}]}})
-    );
-    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
-    assert_eq!(output, "Packages: server, cli");
-}
-
-#[test]
-fn four_questions_at_once_are_one_form_of_fields_q1_to_q4() {
-    let (form, output) = ask_user(
-        json!([
-            question("Framework", &["vitest", "jest"], false, false),
-            question("Packages", &["server", "web"], true, false),
-            question("Runner", &["ci", "local", "both"], false, true),
-            question("Notes", &[], false, true),
-        ]),
-        json!({"action": "accept", "content": {"q1": "vitest", "q2": ["web"], "q3": "both"}}),
-    );
-    let fields = &form["requestedSchema"]["properties"];
-    let titles: Vec<&Value> = ["q1", "q2", "q3", "q4"]
-        .iter()
-        .map(|name| &fields[name]["title"])
-        .collect();
-    assert_eq!(titles, ["Framework", "Packages", "Runner", "Notes"]);
-    assert_eq!(fields.as_object().unwrap().len(), 4);
-    assert_eq!(
-        fields["q4"],
-        json!({"type": "string", "title": "Notes", "description": "Which Notes?"})
-    );
-    assert_eq!(
-        form["requestedSchema"]["required"],
-        json!(["q1", "q2", "q3"])
-    );
-    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
-    assert_eq!(
-        output,
-        "Framework: vitest\nPackages: web\nRunner: both\nNotes: (no answer)"
-    );
-}
-
-#[test]
-fn a_declined_form_reaches_the_model_as_not_answered_and_the_turn_goes_on() {
-    let (_, output) = ask_user(
-        json!([question("Framework", &["vitest", "jest"], false, false)]),
-        json!({"action": "decline"}),
-    );
-    assert_eq!(output, "The user did not answer.");
-}
-
-#[test]
-fn a_field_cielr_cannot_read_leaves_only_its_question_unanswered() {
-    let (_, output) = ask_user(
-        json!([
-            question("Framework", &["vitest", "jest"], false, false),
-            question("Runner", &["ci", "local"], false, false),
-        ]),
-        json!({"action": "accept", "content": {"q1": 5, "q2": "ci"}}),
-    );
-    assert_eq!(output, "Framework: (no answer)\nRunner: ci");
-}
-
-#[test]
-fn a_client_without_forms_gets_no_form_and_the_model_reads_not_answered() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
-        let server = FakeServer::start(ask_user_replies(questions)).await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        acp.forms = false;
-        let session = acp.new_session(&scratch).await;
-        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
-            .await;
-        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        let bodies = model_bodies(&server);
+        let [first_of_fork, source_after, fork_after] = [&bodies[2], &bodies[4], &bodies[5]];
+        assert!(first_of_fork.contains("Remember the word teal."));
+        assert!(!first_of_fork.contains("Run the tests."));
         assert!(
-            !lines
-                .iter()
-                .any(|line| line["method"] == "elicitation/create"),
-            "{lines:?}"
+            source_after.contains("Tests pass.") && !source_after.contains("What do you know?")
         );
-        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
-        acp.end().await;
-        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+        assert!(fork_after.contains("Only teal.") && !fork_after.contains("Run the tests."));
     });
 }
 
 #[test]
-fn a_cancel_while_a_form_waits_unanswered_ends_the_turn_and_the_question_unanswered() {
+fn a_fork_of_a_fork_starts_from_a_turn_it_inherited() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
-        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let server = FakeServer::start(vec![
+            text_reply("Noted: amber."),
+            text_reply("Noted: birch."),
+            text_reply("Noted: cedar."),
+            text_reply("Only amber."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        let first = acp.prompt(1073741826, &src, "Word one: amber.").await;
+        let amber = first["result"]["_meta"]["cielr"]["turnId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        acp.prompt(1073741827, &src, "Word two: birch.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &src, &scratch.work(), None).await;
+        let first_fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &first_fork, "Word three: cedar.")
+            .await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp
+            .fork(&scratch, &first_fork, &scratch.work(), Some(&amber))
+            .await;
+        let second_fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &second_fork, "Which words?").await;
+        acp.end().await;
+
+        let last = &model_bodies(&server)[3];
+        assert!(last.contains("Word one: amber.") && last.contains("Which words?"));
+        assert!(!last.contains("birch") && !last.contains("cedar"), "{last}");
+    });
+}
+
+#[test]
+fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
+    let scratch = Scratch::new();
+    scratch.write("work/AGENTS.md", "Indent with tabs.\n");
+    scratch.write("other/AGENTS.md", "Indent with spaces.\n");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Hi again.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        acp.end().await;
+
+        let other = scratch.dir.join("other");
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &src, &other, None).await;
+        let forked = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &forked, "Where are we?").await;
+        acp.end().await;
+
+        let bodies = model_bodies(&server);
+        assert!(bodies[0].contains("Indent with tabs."));
+        let fork = &bodies[1];
+        assert!(fork.contains("Indent with spaces.") && !fork.contains("Indent with tabs."));
+        assert!(fork.contains("Hello.") && fork.contains("Hi."));
+        // The environment item of the fork names its own cwd.
+        assert!(fork.contains(&format!("{}\\n", other.display())), "{fork}");
+    });
+}
+
+#[test]
+fn only_a_fork_that_worked_drops_the_unprompted_session() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Still here.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        acp.end().await;
+        let files = |id: &str| {
+            let dir = scratch.home().join("sessions");
+            dir.join(format!("{id}.jsonl")).exists()
+        };
+
+        // A failed fork leaves the session Ciel falls back to.
+        let mut acp = Acp::start(&scratch, &server).await;
+        let kept = acp.new_session(&scratch).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": [],
+            "_meta": {"cielr": {"turnId": new_id()}}}}),
+        ])
+        .await;
+        let answer = acp.next().await;
+        assert_eq!(
+            answer["error"]["data"]["class"], "session_missing",
+            "{answer}"
+        );
+        let prompt = acp.prompt(1073741827, &kept, "Hello?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+
+        // A fork that worked replaces the unprompted session.
+        let dropped = acp.new_session(&scratch).await;
+        assert!(files(&dropped));
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(1073741829, &dropped, "Hello?").await;
+        assert_eq!(prompt["error"]["data"]["class"], "internal", "{prompt}");
+        acp.end().await;
+        assert!(!files(&dropped));
+        assert!(files(&kept));
+        assert_eq!(server.seen().len(), 2);
+    });
+}
+
+#[test]
+fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &src, "mode", "full").await;
+        acp.prompt(1073741827, &src, "Hello.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741826).await;
+        let fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.next_where(|line| kind(line) == "available_commands_update")
+            .await;
+        // A kill, so the close does not log the fork's settings itself.
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(1073741825, &fork).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(mode["currentValue"], "ask", "{resumed}");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_prewarm_opens_the_connection_the_next_request_reuses() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let session = acp.new_session(&scratch).await;
-        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+        acp.send(&[json!({"jsonrpc": "2.0", "method": "_cielr/prewarm",
+            "params": {"sessionId": session}})])
             .await;
-        acp.next_where(|line| line["method"] == "elicitation/create")
-            .await;
-        acp.send(&[cancel(&session)]).await;
-        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
-        let done = (lines.iter())
-            .find(|line| {
-                kind(line) == "tool_call_update"
-                    && line["params"]["update"]["status"] != "in_progress"
-            })
-            .expect("the call ended");
-        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
-        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "cancelled");
-        assert_eq!(server.seen().len(), 1);
-        let answered = acp.prompt(1073741827, &session, "Go on.").await;
-        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        acp.prompt(1073741826, &session, "Hello.").await;
         acp.end().await;
-        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+
+        let seen: Vec<(String, usize)> = (server.seen().into_iter())
+            .map(|seen| (seen.method, seen.connection))
+            .collect();
+        assert_eq!(seen, [("HEAD".to_owned(), 0), ("POST".to_owned(), 0)]);
+        assert!(server.seen()[0].header("authorization").is_none());
     });
+}
+
+/// The body of each model request the server read, as text.
+fn model_bodies(server: &FakeServer) -> Vec<String> {
+    (server.seen().iter())
+        .map(|seen| String::from_utf8_lossy(&seen.body).into_owned())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1470,6 +1490,30 @@ impl Acp {
         .await;
         self.next().await
     }
+    /// `initialize`, `session/new`, then `session/fork` of `source` into `cwd`, from `turn`
+    /// when given. Returns the fork's answer, after its commands on success.
+    async fn fork(
+        &mut self,
+        scratch: &Scratch,
+        source: &str,
+        cwd: &Path,
+        turn: Option<&str>,
+    ) -> Value {
+        self.new_session(scratch).await;
+        let mut params = json!({"sessionId": source, "cwd": cwd, "mcpServers": []});
+        if let Some(turn) = turn {
+            params["_meta"] = json!({"cielr": {"turnId": turn}});
+        }
+        self.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork", "params": params}),
+        ])
+        .await;
+        let answer = self.next().await;
+        if answer.get("result").is_some() {
+            self.next().await;
+        }
+        answer
+    }
 
     async fn initialize(&mut self) {
         let capabilities = match self.forms {
@@ -1548,3 +1592,238 @@ impl Acp {
         assert_eq!(self.next().await["result"], json!({}));
     }
 }
+
+#[test]
+fn replay_question() {
+    replay("question");
+}
+
+#[test]
+fn replay_question_stop() {
+    replay("question-stop");
+}
+
+#[test]
+fn replay_todo() {
+    replay("todo");
+}
+
+#[test]
+fn replay_plan_mode() {
+    replay("plan-mode");
+}
+
+/// A question of `ask_user` with options of these values, labelled in capitals.
+fn question(header: &str, values: &[&str], multi_select: bool, allow_other: bool) -> Value {
+    let options: Vec<Value> = (values.iter())
+        .map(|value| json!({"label": value.to_uppercase(), "value": value}))
+        .collect();
+    json!({"question": format!("Which {header}?"), "header": header, "options": options,
+        "multiSelect": multi_select, "allowOther": allow_other})
+}
+
+/// The fake model's replies: an `ask_user` call of `questions`, then "Thanks.".
+fn ask_user_replies(questions: Value) -> Vec<Reply> {
+    let call = json!({"calls": [{"name": "ask_user", "arguments": {"questions": questions}}],
+        "usage": [10, 0, 1, 0]});
+    vec![
+        reply(&serde_json::from_value(call).unwrap(), 0),
+        text_reply("Thanks."),
+    ]
+}
+
+/// The result of the `ask_user` call that request `index` carries.
+fn ask_user_output(server: &FakeServer, index: usize) -> String {
+    let body: Value = serde_json::from_slice(&server.seen()[index].body).unwrap();
+    (body["input"].as_array().unwrap().iter())
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the request holds the result")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Runs a turn whose model asks `questions` with `ask_user`, answers the form with `answer`,
+/// and returns the form's params and the `ask_user` result the next model request carries.
+fn ask_user(questions: Value, answer: Value) -> (Value, String) {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        let form = acp
+            .next_where(|line| line["method"] == "elicitation/create")
+            .await;
+        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+            .await;
+        let done = acp
+            .next_where(|line| {
+                kind(line) == "tool_call_update"
+                    && line["params"]["update"]["status"] != "in_progress"
+            })
+            .await;
+        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
+        let answered = acp.next_where(|line| line["id"] == 1073741826).await;
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        acp.end().await;
+        (form["params"].clone(), ask_user_output(&server, 1))
+    })
+}
+
+#[test]
+fn a_single_choice_question_is_a_required_string_field_with_its_choices() {
+    let (form, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, false)]),
+        json!({"action": "accept", "content": {"q1": "jest"}}),
+    );
+    assert_eq!(
+        form["requestedSchema"],
+        json!({"type": "object", "required": ["q1"], "properties": {"q1": {
+            "type": "string", "title": "Framework", "description": "Which Framework?",
+            "oneOf": [{"const": "vitest", "title": "VITEST"}, {"const": "jest", "title": "JEST"}]}}})
+    );
+    assert!(form.get("_meta").is_none(), "{form}");
+    assert_eq!(output, "Framework: jest");
+}
+
+#[test]
+fn a_question_that_allows_free_text_marks_the_form_and_takes_typed_text() {
+    let (form, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, true)]),
+        json!({"action": "accept", "content": {"q1": "node:test"}}),
+    );
+    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
+    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
+    assert!(form["requestedSchema"]["properties"]["q1"]["oneOf"].is_array());
+    assert_eq!(output, "Framework: node:test");
+}
+
+#[test]
+fn a_question_with_several_answers_is_an_array_field_without_an_item_type() {
+    let (form, output) = ask_user(
+        json!([question("Packages", &["server", "web", "cli"], true, false)]),
+        json!({"action": "accept", "content": {"q1": ["server", "cli"]}}),
+    );
+    assert_eq!(
+        form["requestedSchema"]["properties"]["q1"],
+        json!({"type": "array", "title": "Packages", "description": "Which Packages?",
+            "items": {"anyOf": [{"const": "server", "title": "SERVER"},
+                {"const": "web", "title": "WEB"}, {"const": "cli", "title": "CLI"}]}})
+    );
+    assert_eq!(form["requestedSchema"]["required"], json!(["q1"]));
+    assert_eq!(output, "Packages: server, cli");
+}
+
+#[test]
+fn four_questions_at_once_are_one_form_of_fields_q1_to_q4() {
+    let (form, output) = ask_user(
+        json!([
+            question("Framework", &["vitest", "jest"], false, false),
+            question("Packages", &["server", "web"], true, false),
+            question("Runner", &["ci", "local", "both"], false, true),
+            question("Notes", &[], false, true),
+        ]),
+        json!({"action": "accept", "content": {"q1": "vitest", "q2": ["web"], "q3": "both"}}),
+    );
+    let fields = &form["requestedSchema"]["properties"];
+    let titles: Vec<&Value> = ["q1", "q2", "q3", "q4"]
+        .iter()
+        .map(|name| &fields[name]["title"])
+        .collect();
+    assert_eq!(titles, ["Framework", "Packages", "Runner", "Notes"]);
+    assert_eq!(fields.as_object().unwrap().len(), 4);
+    assert_eq!(
+        fields["q4"],
+        json!({"type": "string", "title": "Notes", "description": "Which Notes?"})
+    );
+    assert_eq!(
+        form["requestedSchema"]["required"],
+        json!(["q1", "q2", "q3"])
+    );
+    assert_eq!(form["_meta"], json!({"cognition.ai/allowOther": true}));
+    assert_eq!(
+        output,
+        "Framework: vitest\nPackages: web\nRunner: both\nNotes: (no answer)"
+    );
+}
+
+#[test]
+fn a_declined_form_reaches_the_model_as_not_answered_and_the_turn_goes_on() {
+    let (_, output) = ask_user(
+        json!([question("Framework", &["vitest", "jest"], false, false)]),
+        json!({"action": "decline"}),
+    );
+    assert_eq!(output, "The user did not answer.");
+}
+
+#[test]
+fn a_field_cielr_cannot_read_leaves_only_its_question_unanswered() {
+    let (_, output) = ask_user(
+        json!([
+            question("Framework", &["vitest", "jest"], false, false),
+            question("Runner", &["ci", "local"], false, false),
+        ]),
+        json!({"action": "accept", "content": {"q1": 5, "q2": "ci"}}),
+    );
+    assert_eq!(output, "Framework: (no answer)\nRunner: ci");
+}
+
+#[test]
+fn a_client_without_forms_gets_no_form_and_the_model_reads_not_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
+        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.forms = false;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line["method"] == "elicitation/create"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "end_turn");
+        acp.end().await;
+        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+    });
+}
+
+#[test]
+fn a_cancel_while_a_form_waits_unanswered_ends_the_turn_and_the_question_unanswered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let questions = json!([question("Framework", &["vitest", "jest"], false, false)]);
+        let server = FakeServer::start(ask_user_replies(questions)).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Ask me.")])
+            .await;
+        acp.next_where(|line| line["method"] == "elicitation/create")
+            .await;
+        acp.send(&[cancel(&session)]).await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        let done = (lines.iter())
+            .find(|line| {
+                kind(line) == "tool_call_update"
+                    && line["params"]["update"]["status"] != "in_progress"
+            })
+            .expect("the call ended");
+        assert_eq!(done["params"]["update"]["status"], "completed", "{done}");
+        assert_eq!(lines.last().unwrap()["result"]["stopReason"], "cancelled");
+        assert_eq!(server.seen().len(), 1);
+        let answered = acp.prompt(1073741827, &session, "Go on.").await;
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        acp.end().await;
+        assert_eq!(ask_user_output(&server, 1), "The user did not answer.");
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay
+// ---------------------------------------------------------------------------------------------

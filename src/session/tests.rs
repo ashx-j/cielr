@@ -613,7 +613,7 @@ fn a_fork_from_an_earlier_turn_stops_at_that_turn() {
             ForkCopy::History,
             interrupted,
         );
-        assert!(matches!(gone, Err(Error::Missing(_))));
+        assert!(matches!(gone, Err(Error::NoTurn(_))));
         assert!(!Paths::new(&home, "fk2").unwrap().log().exists());
     });
 }
@@ -723,7 +723,7 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
 
         assert!(matches!(
             claude_fork("src", "f0", Some("t1")),
-            Err(Error::Missing(_))
+            Err(Error::NoTurn(_))
         ));
         assert!(!Paths::new(&home, "f0").unwrap().log().exists());
 
@@ -737,7 +737,7 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
         assert_eq!(kinds, [true, false]);
         assert!(matches!(
             claude_fork("f1", "f2", Some("t1")),
-            Err(Error::Missing(_))
+            Err(Error::NoTurn(_))
         ));
         let second = claude_fork("f1", "f3", Some("t2")).unwrap();
         assert_eq!(summary(&second), ["end t2"]);
@@ -765,7 +765,7 @@ fn a_claude_fork_fails_when_a_compaction_follows_the_last_finished_turn() {
             ForkCopy::TurnEnds,
             interrupted,
         );
-        assert!(matches!(forked, Err(Error::Missing(_))));
+        assert!(matches!(forked, Err(Error::NoTurn(_))));
         assert!(!Paths::new(&home, "fk").unwrap().log().exists());
     });
 }

@@ -38,6 +38,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
+use crate::identity::DISPLAY_NAME;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::Latest;
 use crate::session;
@@ -59,8 +60,9 @@ pub trait Engine {
     async fn resume(&self, id: &str, fallback: Settings) -> Result<Self::Thread, Failure>;
 
     /// A new thread holding `source`'s history up to the end of `turn`, or of its last finished
-    /// turn (`session/fork`). `thread` names the new id and cwd.
-    #[expect(dead_code, reason = "a later slice of phase 2 builds forks")]
+    /// turn (`session/fork`). `thread` names the new id and cwd, and its settings are those of
+    /// a source that never had a prompt. The fork takes the source's model and thinking level,
+    /// and its mode is `thread`'s. A failed fork leaves no files and the source unchanged.
     async fn fork(
         &self,
         source: &str,
@@ -382,15 +384,22 @@ impl From<ModelError> for Failure {
 
 impl From<session::Error> for Failure {
     fn from(error: session::Error) -> Failure {
-        let class = match error {
-            session::Error::Missing(_) => ErrorClass::SessionMissing,
-            session::Error::Busy => ErrorClass::SessionBusy,
-            session::Error::Io(_) => ErrorClass::Internal,
+        let (class, message) = match error {
+            session::Error::Missing(detail) => (
+                ErrorClass::SessionMissing,
+                format!("{DISPLAY_NAME} has no readable thread with this id ({detail})."),
+            ),
+            session::Error::NoTurn(_) => (
+                ErrorClass::SessionMissing,
+                "The thread has no turn with this id.".to_owned(),
+            ),
+            session::Error::Busy => (ErrorClass::SessionBusy, error.to_string()),
+            session::Error::Io(_) => (ErrorClass::Internal, error.to_string()),
         };
         Failure {
             class,
             retryable: class == ErrorClass::SessionBusy,
-            message: error.to_string(),
+            message,
             reset_at: None,
         }
     }

@@ -185,7 +185,6 @@ struct ForkFrom {
     turn_id: TurnId<'static>,
 }
 
-#[expect(dead_code, reason = "a later slice of phase 2 builds forks")]
 impl ForkSessionRequest {
     /// The turn the fork ends at, or `None` for the source's last finished turn.
     pub fn turn_id(&self) -> Option<&TurnId<'static>> {

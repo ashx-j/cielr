@@ -62,9 +62,10 @@ use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
-use crate::session::history::{History, LogWriter};
+use crate::session::fork::{self, ForkCopy};
+use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
-use crate::session::{self, Paths};
+use crate::session::{self, Paths, prune};
 use crate::tools::user;
 use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
 
@@ -165,6 +166,7 @@ impl<C: Credentials> Native<C> {
                 turn: None,
             }),
             turn_ended: Notify::new(),
+            warming: RefCell::new(None),
         }
     }
 }
@@ -202,14 +204,89 @@ impl<C: Credentials> Engine for Native<C> {
         Ok(self.open(history, want))
     }
 
-    /// Phase 2 (`session/fork` and its tests).
     async fn fork(
         &self,
-        _source: &str,
-        _turn: Option<&str>,
-        _thread: NewThread,
+        source: &str,
+        turn: Option<&str>,
+        thread: NewThread,
     ) -> Result<NativeThread<C>, Failure> {
-        Err(Failure::not_built("forking a native thread"))
+        let config = &self.shared.config;
+        let (home, homes) = (config.home.clone(), config.homes.clone());
+        let (route, source, turn) = (
+            config.route.clone(),
+            source.to_owned(),
+            turn.map(str::to_owned),
+        );
+        let NewThread {
+            id,
+            cwd,
+            registration,
+            settings,
+        } = thread;
+        let mode = settings.mode;
+        let history = blocking(move || {
+            let from = history::read_header(&home, &source)?;
+            if from.route != route {
+                return Err(session::Error::Missing(format!(
+                    "session {source} is a thread of route {}, which a {route} process cannot fork",
+                    from.route
+                )));
+            }
+            let header = Header {
+                version: LOG_VERSION,
+                session_id: id.clone(),
+                cwd,
+                route,
+                // The copied reasoning items belong to the source's account.
+                registration: from.registration.or(registration),
+                parent: Some(source.clone()),
+            };
+            let mut history = fork::fork(
+                &home,
+                &source,
+                header,
+                turn.as_deref(),
+                ForkCopy::History,
+                interrupted_result,
+            )?;
+            let written = fork_records(&history, &from.cwd, mode, &homes).and_then(|records| {
+                if records.is_empty() {
+                    return Ok(());
+                }
+                let mut writer = history.lock()?;
+                for record in records {
+                    writer.append(&mut history, record)?;
+                }
+                Ok(writer.sync()?)
+            });
+            match written {
+                Ok(()) => Ok(history),
+                Err(error) => {
+                    let log = history.paths().log();
+                    drop(history);
+                    let _ = prune::delete(&home, &id);
+                    Err(match error {
+                        session::Error::Io(error) => session::Error::Missing(format!(
+                            "cannot write the fork's log {}: {error}",
+                            log.display()
+                        )),
+                        other => other,
+                    })
+                }
+            }
+        })
+        .await?;
+        let logged = Logged::read(&history);
+        let want = match logged.model {
+            Some(model) => Settings {
+                model,
+                effort: logged.effort,
+                tools: settings.tools,
+                mode,
+            },
+            None => settings,
+        };
+        Ok(self.open(history, want))
     }
 }
 
@@ -226,6 +303,8 @@ pub struct NativeThread<C> {
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
+    /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
+    warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
@@ -351,6 +430,50 @@ fn last_used(history: &History) -> u64 {
             _ => None,
         })
         .unwrap_or(0)
+}
+
+/// What a fork appends to the history it copied: its own mode where the source's differs, and,
+/// in a cwd other than the source's, a prefix with the system prompt read there and the
+/// environment item. The rebuilt prefix starts from the source's current model and thinking
+/// level and the fork's own cache key, since the parent's cached front no longer matches.
+fn fork_records(
+    history: &History,
+    source_cwd: &str,
+    mode: Mode,
+    homes: &Homes,
+) -> Result<Vec<Record>, session::Error> {
+    let logged = Logged::read(history);
+    let mut records = Vec::new();
+    let header = history.header();
+    if header.cwd != source_cwd
+        && let Some(prefix) = history.prefix()
+    {
+        let mut body: PrefixBody = serde_json::from_str(prefix.get()).map_err(|error| {
+            session::Error::Missing(format!("the source's prefix is malformed: {error}"))
+        })?;
+        let cwd = Path::new(&header.cwd);
+        let prompt = SystemPrompt::read(cwd, homes);
+        body.system_prompt = Cow::Borrowed(prompt.as_str());
+        body.prompt_cache_key = Some(Cow::Borrowed(&header.session_id));
+        if let Some(model) = &logged.model {
+            body.model = Cow::Borrowed(model);
+        }
+        body.effort = logged.effort.as_deref().map(Cow::Borrowed);
+        records.push(Record::Prefix(raw(&body)));
+        let text = environment(cwd, tools::shell(), SystemTime::now());
+        records.push(Record::User(message_body(
+            "developer",
+            &[PartBody::text(&text)],
+        )));
+    }
+    if logged.mode != mode {
+        records.push(Record::Config(raw(&ConfigBody {
+            model: None,
+            reasoning: None,
+            mode: Some(mode),
+        })));
+    }
+    Ok(records)
 }
 
 /// The latest block of each name the `Held` records of `history` name.
@@ -585,8 +708,28 @@ impl<C: Credentials> Thread for NativeThread<C> {
         Err(Failure::not_built("Compaction"))
     }
 
-    /// Phase 2: opens the provider connection ahead of the prompt. Nothing sends a prewarm yet.
-    fn prewarm(&self) {}
+    /// Opens a connection to the provider in the process's pool with a `HEAD` of the endpoint,
+    /// which carries no credentials. Does nothing while a turn runs or an earlier prewarm still
+    /// connects.
+    fn prewarm(&self) {
+        if self.state.borrow().turn.is_some() {
+            return;
+        }
+        let mut warming = self.warming.borrow_mut();
+        if warming.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let config = &self.shared.config;
+        let head = (self.shared.http.head(&config.url))
+            .timeout(config.timing.connect)
+            .send();
+        *warming = Some(tokio::spawn(async move {
+            // The connection goes back to the pool once its answer is read to the end.
+            if let Ok(answer) = head.await {
+                let _ = answer.bytes().await;
+            }
+        }));
+    }
 
     async fn close(&self) -> Result<(), Failure> {
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
@@ -906,6 +1049,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
     async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
+        let warming = self.thread.warming.borrow_mut().take();
+        if let Some(warming) = warming {
+            tokio::select! {
+                _ = warming => {}
+                () = self.cancel.cancelled() => return Ok(None),
+            }
+        }
         let output_began = Cell::new(false);
         let result = {
             let lent = Lent::new(&self.thread.log, &self.thread.paths, &self.pending.borrow())?;
@@ -1444,8 +1594,8 @@ struct PrefixBody<'a> {
     /// thread keeps its first model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<Cow<'a, str>>,
-    /// The session id the thread was made under. A fork keeps its parent's until its first
-    /// compaction, so its first request can read the parent's cached front.
+    /// The session id the thread was made under. A fork in its parent's cwd keeps its parent's
+    /// until its first compaction, so its first request can read the parent's cached front.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<Cow<'a, str>>,
     #[serde(borrow)]

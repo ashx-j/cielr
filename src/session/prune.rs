@@ -63,7 +63,7 @@ pub fn prune(home: &Path, now: SystemTime) -> io::Result<Pruned> {
                 continue;
             }
             Err(Error::Io(error)) => return Err(error),
-            Err(Error::Missing(_)) => continue,
+            Err(Error::Missing(_) | Error::NoTurn(_)) => continue,
         };
         // A resume may have used it between the listing and the lock.
         let used_since = fs::metadata(paths.log())

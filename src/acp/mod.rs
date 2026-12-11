@@ -14,10 +14,8 @@
 //!   and `models` reads the route's models.
 //!
 //! Left for later slices of phase 2, each answering as the contract wants a missing feature
-//! to: `session/fork` fails with `session_missing`, `/compact` fails with class `internal`,
-//! `_cielr/prewarm` does nothing, mode `auto` asks like mode `ask` until its reviewer is wired
-//! in. The activation's MCP
-//! servers are not connected yet.
+//! to: `/compact` fails with class `internal`, and mode `auto` asks like mode `ask` until its
+//! reviewer is wired in. The activation's MCP servers are not connected yet.
 
 mod agent;
 mod cards;
