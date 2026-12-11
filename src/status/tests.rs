@@ -180,7 +180,7 @@ fn a_refresh_builds_a_ready_document() {
             doc["usageLimits"]["externalUsage"],
             json!({"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"})
         );
-        // The usage reading is taken before the model list, so it can be a second older.
+        // The usage reading is taken before the model list, so it can be older.
         let usage_checked = doc["usageLimits"]["checkedAt"].as_str().unwrap();
         assert!(usage_checked <= doc["checkedAt"].as_str().unwrap(), "{doc}");
 
@@ -405,13 +405,25 @@ fn two_refreshes_at_once_make_one_request() {
     let home = scratch.path("home");
     sign_in(&home, PLAN_USE);
     run(LIMIT, async {
-        // The answer takes 300 ms, so the second refresh starts while the first holds the lock.
+        // The second refresh starts once the first has sent its request, so it holds the lock.
         let body = json!({ "models": [listed("gpt-6-luna")] }).to_string();
         let slow = Reply::Sse(vec![
-            Part::Delay(Duration::from_millis(300)),
+            Part::Delay(Duration::from_millis(500)),
             Part::Bytes(body.into_bytes()),
         ]);
         let server = FakeServer::start(vec![slow, models_answer(vec![listed("gpt-5.5")])]).await;
+        let later = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            refresh_route(
+                &home,
+                Route::ChatGpt,
+                ClaudeEnv::default(),
+                sources(&server),
+            )
+            .await
+        };
         let (first, second) = tokio::join!(
             refresh_route(
                 &home,
@@ -419,12 +431,7 @@ fn two_refreshes_at_once_make_one_request() {
                 ClaudeEnv::default(),
                 sources(&server)
             ),
-            refresh_route(
-                &home,
-                Route::ChatGpt,
-                ClaudeEnv::default(),
-                sources(&server)
-            ),
+            later,
         );
         assert_eq!(server.seen().len(), 1);
         assert_eq!(first, second);
