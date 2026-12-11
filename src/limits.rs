@@ -238,6 +238,10 @@ pub const REVIEW_ACTION_MAX_CHARS: usize = 6000;
 /// start and end.
 pub const REVIEW_INSTRUCTIONS_MAX_CHARS: usize = 4000;
 
+/// Characters of a block reason, the reviewer's or a failed request's. It lands in the
+/// permission title and the session log, and a longer one is cut.
+pub const REVIEW_REASON_MAX_CHARS: usize = 300;
+
 /// One Auto review, from send to the end of the answer, retries included. Past it the call
 /// counts as not approved.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);

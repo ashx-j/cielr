@@ -23,12 +23,12 @@ use std::time::Duration;
 
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::limits::{
     REVIEW_ACTION_MAX_CHARS, REVIEW_EARLIER_ACTION_MAX_CHARS, REVIEW_EARLIER_ACTIONS,
-    REVIEW_INSTRUCTIONS_MAX_CHARS, REVIEW_TIMEOUT, REVIEW_USER_MESSAGE_MAX_CHARS,
-    REVIEW_USER_MESSAGES,
+    REVIEW_INSTRUCTIONS_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_TIMEOUT,
+    REVIEW_USER_MESSAGE_MAX_CHARS, REVIEW_USER_MESSAGES,
 };
 use crate::model::catalog::ModelInfo;
 use crate::model::responses::{self, Client, Content, InputItem, ItemView, Prefix, Request, Role};
@@ -105,7 +105,8 @@ fn is_ordinary_workspace_file(path: &Path, workspace: &Path) -> bool {
 }
 
 /// `path` with its symlinks resolved, for a file that may not exist yet: its longest existing
-/// ancestor resolved, then the rest of the path. `None` when that rest holds a `..`.
+/// ancestor resolved, then the rest of the path. `None` when that rest holds a `..`, or when a
+/// part of the path is a symlink that cannot be resolved, since a write follows it anywhere.
 fn real_path(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut existing = path;
@@ -113,6 +114,9 @@ fn real_path(path: &Path) -> Option<PathBuf> {
         if let Ok(mut real) = std::fs::canonicalize(existing) {
             real.extend(missing.iter().rev());
             return Some(real);
+        }
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return None;
         }
         // `file_name` is `None` for a path that ends in `..`.
         missing.push(existing.file_name()?);
@@ -207,7 +211,7 @@ fn review_text(input: &ReviewInput<'_>) -> String {
                 ""
             };
             let text = clip(message.text.trim(), REVIEW_USER_MESSAGE_MAX_CHARS);
-            format!("{}. {label}{text}", index + 1)
+            format!("{}. {label}{}", index + 1, json_string(&text))
         })
         .collect();
     let asked = if asked.is_empty() {
@@ -224,7 +228,8 @@ fn review_text(input: &ReviewInput<'_>) -> String {
         let lines: Vec<String> = input.earlier_actions[skip..]
             .iter()
             .map(|call| {
-                let arguments = clip(call.arguments, REVIEW_EARLIER_ACTION_MAX_CHARS);
+                let arguments =
+                    arguments_text(call.arguments, REVIEW_EARLIER_ACTION_MAX_CHARS, false);
                 format!("- {} {arguments}", call.name)
             })
             .collect();
@@ -237,10 +242,7 @@ fn review_text(input: &ReviewInput<'_>) -> String {
     let mut pending = format!(
         "Pending action:\n{} {}",
         action.name,
-        clip(
-            &leading_fields_first(action.arguments),
-            REVIEW_ACTION_MAX_CHARS
-        )
+        arguments_text(action.arguments, REVIEW_ACTION_MAX_CHARS, true)
     );
     if action.owner == Owner::Cielr && action.name == "bash" && sets_variable(&command(&action)) {
         pending.push_str("\n\nThe command sets an environment variable at the start of a segment (NAME=value). Such a variable can make a harmless-looking command run code, as GIT_EXTERNAL_DIFF, PAGER or LD_PRELOAD do.");
@@ -260,18 +262,26 @@ fn command(call: &Call<'_>) -> String {
         .unwrap_or_default()
 }
 
-/// The arguments as indented JSON with `LEADING_FIELDS` first. Arguments that are not a JSON
-/// object stay as they are.
-fn leading_fields_first(arguments: &str) -> String {
-    struct Ordered<'a>(&'a Map<String, Value>);
+/// `text` as a JSON string, so a line break in it cannot start a line of the reviewer's text.
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string always serializes")
+}
+
+/// The arguments as JSON with `LEADING_FIELDS` first, clipped to `max` characters, indented
+/// or on one line. Every string in it is escaped, so no argument can start a line of the
+/// reviewer's text. Arguments that are not JSON become one JSON string.
+fn arguments_text(arguments: &str, max: usize, indent: bool) -> String {
+    struct Ordered<'a>(&'a Value);
     impl Serialize for Ordered<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            let Value::Object(fields) = self.0 else {
+                return self.0.serialize(serializer);
+            };
+            let mut map = serializer.serialize_map(Some(fields.len()))?;
             let leading = LEADING_FIELDS
                 .iter()
-                .filter_map(|key| self.0.get_key_value(*key));
-            let rest = self
-                .0
+                .filter_map(|key| fields.get_key_value(*key));
+            let rest = fields
                 .iter()
                 .filter(|(key, _)| !LEADING_FIELDS.contains(&key.as_str()));
             for (key, value) in leading.chain(rest) {
@@ -280,15 +290,36 @@ fn leading_fields_first(arguments: &str) -> String {
             map.end()
         }
     }
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(Value::Object(object)) => serde_json::to_string_pretty(&Ordered(&object))
-            .expect("a JSON object always serializes"),
-        _ => arguments.to_owned(),
+    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else {
+        return json_string(&clip(arguments, max));
+    };
+    // Clipping each string first keeps a multi-MB `write` from being serialized whole.
+    clip_strings(&mut value, max);
+    let serialized = if indent {
+        serde_json::to_string_pretty(&Ordered(&value))
+    } else {
+        serde_json::to_string(&Ordered(&value))
+    }
+    .expect("a JSON value always serializes");
+    clip(&serialized, max).into_owned()
+}
+
+fn clip_strings(value: &mut Value, max: usize) {
+    match value {
+        Value::String(text) => {
+            if let Cow::Owned(clipped) = clip(text, max) {
+                *text = clipped;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| clip_strings(item, max)),
+        Value::Object(fields) => fields.values_mut().for_each(|item| clip_strings(item, max)),
+        _ => {}
     }
 }
 
 /// `text` cut to `max` characters when longer: its first 60% and its end, around a marker
-/// that says how many characters were left out, so a long input cannot hide its tail.
+/// that says how many characters were left out, so a long input cannot hide its tail. The
+/// marker adds no line break, so the kept end cannot start a line of its own.
 fn clip(text: &str, max: usize) -> Cow<'_, str> {
     let len = text.chars().count();
     if len <= max {
@@ -302,7 +333,7 @@ fn clip(text: &str, max: usize) -> Cow<'_, str> {
             .map_or(text.len(), |(i, _)| i)
     };
     Cow::Owned(format!(
-        "{}\n…[{} characters omitted]…\n{}",
+        "{}…[{} characters omitted]…{}",
         &text[..at(head)],
         len - max,
         &text[at(len - tail)..]
@@ -333,25 +364,34 @@ impl Verdict {
         }
     }
 
+    /// A block whose reason is cut to `REVIEW_REASON_MAX_CHARS`.
     fn block(reason: impl Into<String>) -> Self {
-        Verdict::Block {
-            reason: reason.into(),
+        let mut reason = reason.into();
+        if let Some((at, _)) = reason.char_indices().nth(REVIEW_REASON_MAX_CHARS) {
+            reason.truncate(at);
         }
+        Verdict::Block { reason }
     }
 }
 
 /// Reads `{"decision":"allow"}` or `{"decision":"block","reason":"..."}` from the reviewer's
-/// text, also with words around it. Anything else is no decision.
+/// text, also with words around it. Anything else, a field given twice included, is no
+/// decision.
 fn parse_verdict(text: &str) -> Option<Verdict> {
+    #[derive(Deserialize)]
+    struct Answer {
+        decision: String,
+        reason: Option<String>,
+    }
     let (start, end) = (text.find('{')?, text.rfind('}')?);
     if end <= start {
         return None;
     }
-    let answer: Value = serde_json::from_str(&text[start..=end]).ok()?;
-    match answer["decision"].as_str()? {
+    let answer: Answer = serde_json::from_str(&text[start..=end]).ok()?;
+    match answer.decision.as_str() {
         "allow" => Some(Verdict::Allow),
         "block" => {
-            let reason = answer["reason"].as_str().map(str::trim).unwrap_or("");
+            let reason = answer.reason.as_deref().map(str::trim).unwrap_or("");
             Some(Verdict::block(if reason.is_empty() {
                 "No reason given."
             } else {
