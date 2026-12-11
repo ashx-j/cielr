@@ -26,6 +26,7 @@ mod private;
 mod read;
 mod registry;
 mod truncate;
+pub mod user;
 mod write;
 
 use std::path::{Path, PathBuf};
@@ -108,7 +109,8 @@ impl CancelSignal {
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails, including
 /// one with arguments that do not parse, returns a [`ToolOutput`] with `is_error` set and the
 /// reason as text. On `cancel` a read-only call stops at once, `bash` kills its process group,
-/// and `write` and `edit` finish the change they started.
+/// and `write` and `edit` finish the change they started. The tools that talk to the user run
+/// through [`user::run`] instead.
 pub async fn run(
     tool: &Tool,
     call_id: &str,
@@ -124,6 +126,9 @@ pub async fn run(
             ToolId::Bash => bash::run(parse(tool, arguments)?, call_id, ctx, cancel).await,
             ToolId::Write => write::run(parse(tool, arguments)?, ctx).await,
             ToolId::Edit => edit::run(parse(tool, arguments)?, ctx).await,
+            ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => {
+                Err(format!("{} runs through `user::run`", tool.name))
+            }
             ToolId::Read | ToolId::Grep | ToolId::Find | ToolId::Ls => {
                 let search = async {
                     match tool.id {
@@ -144,7 +149,7 @@ pub async fn run(
 }
 
 /// The absolute path a call works on, for the ACP tool call's `locations`: the file for `read`,
-/// `write` and `edit`, the folder searched for `grep`, `find` and `ls`, none for `bash`.
+/// `write` and `edit`, the folder searched for `grep`, `find` and `ls`, none for the others.
 pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
     #[derive(serde::Deserialize)]
     struct PathArg {
@@ -152,7 +157,7 @@ pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
     }
     let path = serde_json::from_str::<PathArg>(arguments).ok()?.path;
     match tool.id {
-        ToolId::Bash => None,
+        ToolId::Bash | ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => None,
         ToolId::Read | ToolId::Write | ToolId::Edit => Some(resolve(cwd, &path?)),
         ToolId::Grep | ToolId::Find | ToolId::Ls => {
             Some(resolve(cwd, path.as_deref().unwrap_or(".")))

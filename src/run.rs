@@ -518,7 +518,11 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             usage.output,
             usage.reasoning
         ),
-        Event::Kept { .. } | Event::Text(_) | Event::Thinking(_) => return None,
+        Event::Kept { .. }
+        | Event::Text(_)
+        | Event::Thinking(_)
+        | Event::Todos(_)
+        | Event::PlanProposed { .. } => return None,
     })
 }
 

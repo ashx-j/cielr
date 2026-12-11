@@ -19,6 +19,9 @@ pub enum ToolId {
     Grep,
     Find,
     Ls,
+    AskUser,
+    TodoWrite,
+    ProposePlan,
 }
 
 /// One of cielR's own tools, as the model sees it.
@@ -38,7 +41,7 @@ pub struct Tool {
 
 /// Every tool, in the fixed order requests list them. The numbers in the descriptions are the
 /// constants in `limits.rs`.
-pub static TOOLS: [Tool; 7] = [
+pub static TOOLS: [Tool; 10] = [
     Tool {
         id: ToolId::Read,
         name: "read",
@@ -95,7 +98,58 @@ pub static TOOLS: [Tool; 7] = [
         read_only: true,
         kind: "search",
     },
+    Tool {
+        id: ToolId::AskUser,
+        name: "ask_user",
+        description: concat!(
+            "Ask the user 1 to ",
+            limits::ask_user_max_questions!(),
+            " questions in one form and wait for the answers. Each question has ",
+            limits::ask_user_min_options!(),
+            " to ",
+            limits::ask_user_max_options!(),
+            " options, or none when it takes free text only. Ask only what you cannot find out yourself."
+        ),
+        parameters: concat!(
+            r#"{"type":"object","properties":{"questions":{"type":"array","description":"1 to "#,
+            limits::ask_user_max_questions!(),
+            r#" questions, shown together","items":{"type":"object","properties":{"question":{"type":"string","description":"The full question"},"header":{"type":"string","description":"A label of at most 12 characters"},"options":{"type":"array","description":""#,
+            limits::ask_user_min_options!(),
+            " to ",
+            limits::ask_user_max_options!(),
+            r#" choices, or none for a free-text question","items":{"type":"object","properties":{"label":{"type":"string","description":"What the user sees"},"value":{"type":"string","description":"What the answer holds"}},"required":["label","value"]}},"multiSelect":{"type":"boolean","description":"The user may pick several options"},"allowOther":{"type":"boolean","description":"The user may type an answer of their own"}},"required":["question","header","options","multiSelect","allowOther"]}}},"required":["questions"]}"#
+        ),
+        read_only: false,
+        kind: "think",
+    },
+    Tool {
+        id: ToolId::TodoWrite,
+        name: "todo_write",
+        description: "Replace the todo list the user sees with this one. Send the whole list each time; an empty list clears it. Keep at most one item in_progress.",
+        parameters: r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string","description":"What to do, in one line"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["content","status"]}}},"required":["todos"]}"#,
+        read_only: false,
+        kind: "think",
+    },
+    Tool {
+        id: ToolId::ProposePlan,
+        name: "propose_plan",
+        description: "In Plan mode only: show the user your finished implementation plan, in markdown. This ends your turn; the user answers in their next message.",
+        parameters: r#"{"type":"object","properties":{"plan":{"type":"string","description":"The plan, in markdown"}},"required":["plan"]}"#,
+        read_only: false,
+        kind: "think",
+    },
 ];
+
+impl Tool {
+    /// `ask_user`, `todo_write` and `propose_plan`, which only talk to the user. They run in
+    /// every mode without asking or a review.
+    pub fn talks_to_user(&self) -> bool {
+        matches!(
+            self.id,
+            ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan
+        )
+    }
+}
 
 /// The tool named `name`, if cielR has one.
 pub fn find(name: &str) -> Option<&'static Tool> {

@@ -20,6 +20,8 @@ pub struct Peer {
     next_id: Cell<i64>,
     /// cielR's requests that wait for their answer: the result, or `None` for an error.
     waiting: RefCell<HashMap<i64, oneshot::Sender<Option<Box<RawValue>>>>>,
+    /// The client's `initialize` offered `elicitation.form`, so cielR may ask questions.
+    pub forms: Cell<bool>,
 }
 
 impl Peer {
@@ -28,6 +30,7 @@ impl Peer {
             out,
             next_id: Cell::new(0),
             waiting: RefCell::new(HashMap::new()),
+            forms: Cell::new(false),
         }
     }
 

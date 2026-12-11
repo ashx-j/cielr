@@ -55,8 +55,8 @@ pub enum Mode {
     Auto,
     /// Every tool runs.
     Full,
-    /// File changes are refused without asking, and `bash` asks. `propose_plan` comes with the
-    /// plan tools.
+    /// File changes are refused without asking, and `bash` asks. `propose_plan` works only
+    /// here.
     Plan,
 }
 
@@ -89,6 +89,9 @@ impl Mode {
     }
 }
 
+/// The result of a call that mode `plan` refuses.
+const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
+
 /// What `allow_always` allowed for the rest of a session: every file change after one for
 /// `write` or `edit`, and the same command text for `bash`.
 #[derive(Debug, Default)]
@@ -108,13 +111,21 @@ pub enum Decision {
 }
 
 impl Allowed {
-    /// Whether a call of `tool` with the model's `arguments` runs in `mode`.
-    pub fn decide(&self, mode: Mode, tool: &Tool, arguments: &str) -> Decision {
+    /// Whether a call of `tool` with the model's `arguments` runs in `mode`. `tool` is `None`
+    /// for a tool that is not cielR's, such as a user MCP tool.
+    pub fn decide(&self, mode: Mode, tool: Option<&Tool>, arguments: &str) -> Decision {
+        let Some(tool) = tool else {
+            return match mode {
+                Mode::Full => Decision::Allow,
+                Mode::Plan => Decision::Refuse(PLAN_REFUSAL),
+                Mode::Ask | Mode::Auto => Decision::Ask,
+            };
+        };
         let changes_files = matches!(tool.id, ToolId::Write | ToolId::Edit);
         match mode {
-            _ if tool.read_only => Decision::Allow,
+            _ if tool.read_only || tool.talks_to_user() => Decision::Allow,
             Mode::Full => Decision::Allow,
-            Mode::Plan if changes_files => Decision::Refuse("Plan mode does not change files."),
+            Mode::Plan if changes_files => Decision::Refuse(PLAN_REFUSAL),
             Mode::Ask | Mode::Auto | Mode::Plan => {
                 let allowed = match tool.id {
                     ToolId::Write | ToolId::Edit => self.files,
@@ -161,7 +172,7 @@ fn command(arguments: &str) -> Option<String> {
     )
 )]
 pub enum Owner {
-    /// One of cielR's own tools, `tools::TOOLS` and the phase 2 ones such as `todo_write`.
+    /// One of cielR's own tools.
     Cielr,
     /// A tool of Ciel's MCP server. Never reviewed.
     Ciel,
@@ -179,13 +190,9 @@ pub struct Call<'a> {
     pub arguments: &'a str,
 }
 
-/// cielR's tools that only update the thread's own state, so a review would cost a request
-/// for nothing. Read-only tools are free through their registry flag.
-const REVIEW_FREE: [&str; 2] = ["todo_write", "ask_user"];
-
 /// Whether `call` goes to the reviewer before it runs in mode `auto`, per the contract: the
-/// read-only tools, `todo_write`, `ask_user`, Ciel's tools and a `write` or `edit` of an
-/// ordinary file inside `workspace` run without review. Everything else is reviewed, every
+/// read-only tools, the tools that only talk to the user (`Tool::talks_to_user`), Ciel's
+/// tools and a `write` or `edit` of an ordinary file inside `workspace` run without review. Everything else is reviewed, every
 /// `bash` call included, also a cielR tool this module does not know.
 ///
 /// It resolves a file path the way `write` and `edit` do and follows symlinks, so it reads
@@ -194,9 +201,9 @@ pub fn needs_review(call: &Call<'_>, workspace: &Path) -> bool {
     match call.owner {
         Owner::Ciel => false,
         Owner::UserMcp => true,
-        Owner::Cielr if REVIEW_FREE.contains(&call.name) => false,
         Owner::Cielr => match tools::find(call.name) {
             None => true,
+            Some(tool) if tool.talks_to_user() => false,
             Some(tool) if matches!(tool.id, ToolId::Write | ToolId::Edit) => {
                 !tools::location(tool, call.arguments, workspace)
                     .is_some_and(|path| is_ordinary_workspace_file(&path, workspace))

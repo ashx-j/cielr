@@ -9,7 +9,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "later slices of phase 2 read forks, questions, capabilities and MCP servers"
+        reason = "later slices of phase 2 read forks, capabilities and MCP servers"
     )
 )]
 
@@ -126,10 +126,7 @@ struct ElicitationCapabilities {
     form: Option<Empty>,
 }
 
-#[expect(
-    dead_code,
-    reason = "later slices of phase 2 send compactions and questions"
-)]
+#[expect(dead_code, reason = "a later slice of phase 2 sends compactions")]
 impl ClientCapabilities {
     /// Whether cielR may send `compaction_update`.
     pub fn compaction(&self) -> bool {
@@ -323,13 +320,15 @@ pub enum ElicitationResponse {
     Cancel,
 }
 
-/// The answer to one question: a choice's value or free text, or several values.
+/// The answer to one question: a choice's value or free text, or several values. Anything
+/// else is `Unreadable`, which leaves only that question unanswered.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(untagged)]
 pub enum Answer {
     One(String),
     Several(Vec<String>),
+    Unreadable(serde_json::Value),
 }
 
 #[cfg(test)]
