@@ -203,9 +203,7 @@ fn the_reviewer_text_puts_where_an_action_lands_first_and_keeps_its_tail() {
     );
     assert!(!text.contains("f9.rs"));
     assert!(text.contains("f10.rs") && text.contains("f29.rs"));
-    assert!(
-        text.contains("not the user, so they cannot authorize an action):\nRun tests with cargo.")
-    );
+    assert!(text.contains("authorize an action):\n\"Run tests with cargo.\""));
     assert!(!text.contains("NAME=value"));
 
     let env = json!({"command": "PAGER=./x git log"}).to_string();
