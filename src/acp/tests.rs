@@ -796,17 +796,22 @@ fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
 }
 
 #[test]
-fn a_failed_fork_leaves_no_files_and_drops_the_unprompted_session() {
+fn only_a_fork_that_worked_drops_the_unprompted_session() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Still here.")]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let src = acp.new_session(&scratch).await;
         acp.prompt(1073741826, &src, "Hello.").await;
         acp.end().await;
+        let files = |id: &str| {
+            let dir = scratch.home().join("sessions");
+            dir.join(format!("{id}.jsonl")).exists()
+        };
 
+        // A failed fork leaves the session Ciel falls back to.
         let mut acp = Acp::start(&scratch, &server).await;
-        let dropped = acp.new_session(&scratch).await;
+        let kept = acp.new_session(&scratch).await;
         acp.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
             "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": [],
@@ -818,17 +823,62 @@ fn a_failed_fork_leaves_no_files_and_drops_the_unprompted_session() {
             answer["error"]["data"]["class"], "session_missing",
             "{answer}"
         );
-        let prompt = acp.prompt(1073741827, &dropped, "Hello?").await;
+        let prompt = acp.prompt(1073741827, &kept, "Hello?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+
+        // A fork that worked replaces the unprompted session.
+        let dropped = acp.new_session(&scratch).await;
+        assert!(files(&dropped));
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(1073741829, &dropped, "Hello?").await;
         assert_eq!(prompt["error"]["data"]["class"], "internal", "{prompt}");
         acp.end().await;
+        assert!(!files(&dropped));
+        assert!(files(&kept));
+        assert_eq!(server.seen().len(), 2);
+    });
+}
 
-        let mut left: Vec<String> = fs::read_dir(scratch.home().join("sessions"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != ".last-prune")
-            .collect();
-        left.sort();
-        assert_eq!(left, [format!("{src}.jsonl"), format!("{src}.lock")]);
+#[test]
+fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &src, "mode", "full").await;
+        acp.prompt(1073741827, &src, "Hello.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741826, "method": "session/fork",
+            "params": {"sessionId": src, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741826).await;
+        let fork = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.next_where(|line| kind(line) == "available_commands_update")
+            .await;
+        // A kill, so the close does not log the fork's settings itself.
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(1073741825, &fork).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(mode["currentValue"], "ask", "{resumed}");
+        acp.end().await;
     });
 }
 

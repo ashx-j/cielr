@@ -255,7 +255,6 @@ impl Agent {
     /// `session/fork`, which Ciel sends in place of the first prompt of a `session/new`. The
     /// unprompted sessions are dropped first, whether the fork succeeds or not.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
-        self.drop_unprompted().await;
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
         let registration = self.chatgpt.current_registration().await.ok();
         let thread = NewThread {
@@ -266,7 +265,9 @@ impl Agent {
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
         match self.engine.fork(&fork.session_id.0, turn, thread).await {
+            // Only a fork that worked replaces the unprompted session, which Ciel falls back to.
             Ok(thread) => {
+                self.drop_unprompted().await;
                 let session = self.open(thread, models, catalog);
                 self.answer_new(request, &session);
             }
