@@ -914,8 +914,8 @@ fn an_interrupt_ends_steering_and_starts_no_later_call() {
         assert!(seen.contains(&Seen::Done("call_2".into())));
         assert!(!scratch.file("two").exists());
         assert_eq!(server.seen().len(), 1);
-        // The turn took no step after the interrupt: the level change waits for a request.
-        assert!(!kinds(&scratch, thread.id()).contains(&"config"));
+        // The turn took no step after the interrupt, and logged the level change once it ended.
+        assert!(kinds(&scratch, thread.id()).ends_with(&["turn_end", "config"]));
     });
 }
 
