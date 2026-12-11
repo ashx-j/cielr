@@ -176,13 +176,13 @@ In mode `auto` on a native route, cielR asks a model whether a risky tool call m
 Port `packages/coding-agent/src/core/compaction/compaction.ts` at lunR `4b03013b`: `shouldCompact`, `findCutPoint` and `SUMMARIZATION_PROMPT` with its update variant.
 
 - Count the context from the last request's reported usage plus an estimate of 1 token per 4 bytes for items added since.
-- Compact when the context passes the smaller of `window - reserve` and a soft ceiling of 300,000 tokens. On a 1,000,000 token window the ceiling keeps every later request about 3 times smaller. The ceiling is a setting.
+- Compact when the context passes the smaller of `window - reserve` and a soft ceiling of 300,000 tokens. On a 1,000,000 token window the ceiling keeps every later request about 3 times smaller. The ceiling is the constant `COMPACTION_CEILING_TOKENS` in `src/limits.rs` for now.
 - The reserve is 16,384 tokens and the kept tail about 20,000, each capped at a share of small windows the way lunR master caps them (`compaction.ts:181`).
 - Never split a tool call from its result.
 - Also compact when the provider reports a context overflow, then retry the request once. If the summary request itself overflows, summarize the older half first.
 - The summary is one request on the thread's model with no tools. In its input, a tool result longer than 2,000 characters is cut to its first and last 1,000.
 - After a compaction the history is: the rebuilt system prompt, the found tools the thread still offers, the summary as a user item, the thread's current thinking level if it was changed, then the kept tail. On the Responses routes the found tools are one `additional_tools` item and the thinking level one `configuration_update` item. Reasoning items from before the cut are dropped.
-- A single item too large to keep, such as a 50 KB tool result in the tail, is cut to its first and last 1,000 characters there too.
+- A tool result in the kept tail larger than 20 KB (`COMPACTION_TAIL_RESULT_MAX_BYTES` in `src/limits.rs`), such as a 50 KB one, is cut to its first and last 1,000 characters there too.
 - Instructions (`AGENTS.md`, skills) are read again at a compaction, the same moment Claude Code refreshes its frozen prompt.
 
 The Claude subscription route does not use this. Claude Code compacts its own threads.

@@ -57,7 +57,7 @@ use tokio::sync::Notify;
 use super::compaction::{self, Plan};
 use super::{
     CompactionState, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings,
-    Sink, Steer, Stop, Thread, ToolCall, ToolSet, new_id,
+    Sink, Steer, Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
@@ -73,7 +73,7 @@ use crate::model::{Credentials, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
-use crate::prompt::repeats::Latest;
+use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
@@ -820,6 +820,9 @@ struct Turn<'t, C, S> {
 struct Pending {
     record: Record,
     prompt: Option<u64>,
+    /// The blocks the repeat check took out of a prompt's message that the thread still held
+    /// when it was staged, to put back after a compaction.
+    dropped: Vec<(usize, Dropped)>,
 }
 
 /// A function call of a finished response, copied out of its item.
@@ -877,6 +880,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.pending.borrow_mut().push(Pending {
                 record: Record::User(message_body("developer", &[PartBody::text(&text)])),
                 prompt: None,
+                dropped: Vec::new(),
             });
         }
         let mut retried = false;
@@ -912,6 +916,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
+            retried = false;
             let Finished {
                 items,
                 usage,
@@ -1031,7 +1036,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         self.emit(Event::Compaction { id: &id, state });
         Ok(match result? {
-            Some((_, front)) => Compacted::Done(front),
+            Some((_, front)) => {
+                self.restore_staged()?;
+                Compacted::Done(front)
+            }
             None => Compacted::Cancelled,
         })
     }
@@ -1277,6 +1285,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
+        let dropped = mem::take(&mut prompt.dropped);
         let body = self
             .thread
             .with_log(move |log| {
@@ -1296,12 +1305,64 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         pending.push(Pending {
             record: Record::User(body),
             prompt: Some(id),
+            dropped,
         });
         if !held.is_empty() {
             pending.push(Pending {
                 record: Record::Held(Held { blocks: held }),
                 prompt: None,
+                dropped: Vec::new(),
             });
+        }
+        Ok(())
+    }
+
+    /// Puts back into each staged prompt the dropped blocks the thread no longer holds after a
+    /// compaction, and holds them, as `stage` does.
+    fn restore_staged(&self) -> Result<(), Failure> {
+        let latest = &self.thread.state.borrow().latest;
+        let pending = &mut *self.pending.borrow_mut();
+        let mut index = 0;
+        while index < pending.len() {
+            let entry = &mut pending[index];
+            index += 1;
+            let Record::User(body) = &mut entry.record else {
+                continue;
+            };
+            if entry.dropped.is_empty() {
+                continue;
+            }
+            let source = body.clone();
+            let mut message: StoredMessage = serde_json::from_str(source.get())
+                .map_err(|error| Failure::internal(format!("a staged message: {error}")))?;
+            let restored =
+                restore(
+                    &mut entry.dropped,
+                    latest,
+                    &mut message.content,
+                    |part| match part {
+                        PartBody::InputText { text } => Some(text.to_mut()),
+                        PartBody::InputImage { .. } => None,
+                    },
+                );
+            if restored.is_empty() {
+                continue;
+            }
+            *body = message_body("user", &message.content);
+            // `stage` puts a prompt's held blocks right after its message.
+            match pending.get_mut(index).map(|next| &mut next.record) {
+                Some(Record::Held(held)) => {
+                    held.blocks.splice(0..0, restored);
+                }
+                _ => pending.insert(
+                    index,
+                    Pending {
+                        record: Record::Held(Held { blocks: restored }),
+                        prompt: None,
+                        dropped: Vec::new(),
+                    },
+                ),
+            }
         }
         Ok(())
     }
@@ -1652,7 +1713,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 /// and offered tools are written anew in front of the tail.
 fn kept(record: &Record) -> Option<Record> {
     match record {
-        Record::Prefix(_) | Record::Compaction(_) | Record::ToolsOffered(_) => None,
+        // A `turn_end`'s `used` counts the history before the compaction.
+        Record::Prefix(_)
+        | Record::Compaction(_)
+        | Record::ToolsOffered(_)
+        | Record::TurnEnd(_) => None,
         Record::ToolResult(result)
             if result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES =>
         {
@@ -1710,8 +1775,11 @@ fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
     ))
 }
 
-/// The text of a finished answer's messages, which must have some.
+/// The text of a finished answer's messages, which must have some and be complete.
 fn answer_text(finished: &Finished) -> Result<String, Failure> {
+    if finished.status != Status::Completed {
+        return Err(Failure::internal("The summary request ended incomplete."));
+    }
     let mut texts = Vec::new();
     for item in &finished.items {
         if let ItemView::Message { text } = responses::view(item)? {
@@ -2070,6 +2138,13 @@ impl<'a> PartBody<'a> {
             mime: Cow::Owned(mime.to_owned()),
         })
     }
+}
+
+/// The parts of a message `message_body` wrote.
+#[derive(Deserialize)]
+struct StoredMessage<'a> {
+    #[serde(borrow)]
+    content: Vec<PartBody<'a>>,
 }
 
 /// A user or developer message: `{"type":"message","role":...,"content":[...]}`. Without

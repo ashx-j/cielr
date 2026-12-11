@@ -192,6 +192,35 @@ pub struct Prompt {
     pub dropped: Vec<(usize, Dropped)>,
 }
 
+/// Puts each block of `dropped` that `latest` no longer holds back into the text of its part,
+/// and returns those blocks in order. The others stay in `dropped`, their places moved past the
+/// text put back before them, for a later call.
+fn restore<P>(
+    dropped: &mut Vec<(usize, Dropped)>,
+    latest: &Latest,
+    parts: &mut [P],
+    text: impl for<'p> Fn(&'p mut P) -> Option<&'p mut String>,
+) -> Vec<HeldBlock> {
+    let mut restored = Vec::new();
+    let mut shift = (usize::MAX, 0);
+    for (index, mut block) in mem::take(dropped) {
+        if shift.0 != index {
+            shift = (index, 0);
+        }
+        block.at += shift.1;
+        if latest.get(&block.block.name) == Some(&block.block.hash) {
+            dropped.push((index, block));
+            continue;
+        }
+        if let Some(text) = parts.get_mut(index).and_then(&text) {
+            text.insert_str(block.at, &block.text);
+            shift.1 += block.text.len();
+            restored.push(block.block);
+        }
+    }
+    restored
+}
+
 #[derive(Debug)]
 pub enum Part {
     Text(String),
@@ -207,17 +236,15 @@ impl Prompt {
     /// Puts back each dropped block that `latest`, the thread's blocks when the prompt is sent,
     /// no longer holds, and holds it. So the repeat check sees a compaction that ran after it.
     fn restore(&mut self, latest: &Latest) {
-        let mut restored = Vec::new();
-        for (index, dropped) in mem::take(&mut self.dropped).into_iter().rev() {
-            if latest.get(&dropped.block.name) == Some(&dropped.block.hash) {
-                continue;
-            }
-            if let Some(Part::Text(text)) = self.parts.get_mut(index) {
-                text.insert_str(dropped.at, &dropped.text);
-                restored.push(dropped.block);
-            }
-        }
-        restored.reverse();
+        let mut restored = restore(
+            &mut self.dropped,
+            latest,
+            &mut self.parts,
+            |part| match part {
+                Part::Text(text) => Some(text),
+                Part::Image { .. } => None,
+            },
+        );
         restored.append(&mut self.held);
         self.held = restored;
     }
