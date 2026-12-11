@@ -1,5 +1,4 @@
 {
-  "stopBefore": 44,
   "replies": [
     {
       "text": [
@@ -55,6 +54,28 @@
         5,
         0
       ]
+    },
+    {
+      "text": [
+        "The user asked me to remember the word teal."
+      ],
+      "usage": [
+        9910,
+        9905,
+        150,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Teal."
+      ],
+      "usage": [
+        11100,
+        9600,
+        5,
+        0
+      ]
     }
   ],
   "requests": [
@@ -89,6 +110,23 @@
         "interaction mode: Default": 2,
         "interaction mode: Plan": 1
       }
+    },
+    {
+      "index": 6,
+      "count": {
+        "interaction mode: Default": 1
+      }
+    },
+    {
+      "index": 6,
+      "has": [
+        "The user asked me to remember the word teal.",
+        "Which word did I ask you to remember?"
+      ]
     }
+  ],
+  "estimates": [
+    46,
+    48
   ]
 }

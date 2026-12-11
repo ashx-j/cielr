@@ -122,6 +122,11 @@ fn replay_repeated_instructions() {
     replay("repeated-instructions");
 }
 
+#[test]
+fn replay_compaction() {
+    replay("compaction");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
@@ -691,6 +696,10 @@ struct Sidecar {
     /// Files and their text after the run.
     #[serde(default)]
     after: BTreeMap<String, String>,
+    /// Fixture lines, counted from 1, whose `usage_update` reports cielR's estimate of a
+    /// compacted context. Any number matches their `used`.
+    #[serde(default)]
+    estimates: Vec<usize>,
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
@@ -774,6 +783,16 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
                 // Client lines written one after another go out in one write, as Ciel's would.
                 current.send(&std::mem::take(&mut waiting)).await;
                 let actual = current.next().await;
+                let mut message = message.clone();
+                if sidecar.estimates.contains(&number)
+                    && let Some(used) = message.pointer_mut("/params/update/used")
+                    && actual
+                        .pointer("/params/update/used")
+                        .is_some_and(Value::is_u64)
+                {
+                    *used = actual["params"]["update"]["used"].clone();
+                }
+                let message = &message;
                 if let Err(error) = fill.bindings.check(message, &actual) {
                     panic!("line {number}: {error}\nexpected {message}\ngot      {actual}");
                 }

@@ -4,7 +4,8 @@
 //! **Prompts reach the engine one at a time, in the order they arrived** (`Session::prompt`).
 //! A prompt that arrives while a turn takes steering joins it with `Thread::steer`. Otherwise it
 //! starts a turn, and the next prompt waits until that turn started, so it steers into it
-//! rather than racing it for the thread.
+//! rather than racing it for the thread. A `/compact` prompt takes no steering: it waits until
+//! every turn finished, and starts a turn of its own.
 //!
 //! **Each turn has a `View`**: what the ACP side knows of it. Its `Sink` sends the engine's
 //! events as `session/update`s with the turn's id, answers a steered prompt once its message is
@@ -23,9 +24,10 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use super::agent::{
-    self, AgentNotification, AgentRequest, ConfigCategory, ConfigKind, ConfigOption, ConfigValue,
-    ErrorData, PermissionOption, PermissionOptionKind, PromptMark, PromptResponse,
-    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
+    self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
+    ConfigOption, ConfigValue, ErrorData, PermissionOption, PermissionOptionKind, PromptMark,
+    PromptResponse, RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason,
+    TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, RequestPermissionResponse};
@@ -36,7 +38,7 @@ use super::peer::Peer;
 use super::prompt::{self, Built};
 use crate::approvals::{Allowed, Decision, Mode};
 use crate::engine::{
-    Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall,
+    CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall,
 };
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
@@ -53,6 +55,8 @@ pub struct Session<T> {
     pub thread: T,
     catalog: Arc<Catalog>,
     models: Models,
+    /// The client takes `compaction_update`.
+    compaction: bool,
     mode: Cell<Mode>,
     allowed: RefCell<Allowed>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
@@ -66,6 +70,13 @@ pub struct Session<T> {
     live: RefCell<Vec<Rc<View>>>,
     /// Signalled when the last live turn finished.
     idle: Notify,
+}
+
+/// What a turn the ACP side starts does.
+enum Work {
+    Prompt(Prompt),
+    /// `/compact`, with the instructions for the summary.
+    Compact(Option<String>),
 }
 
 /// The ACP side of one engine turn.
@@ -174,6 +185,8 @@ pub struct Activation<T> {
     pub thread: T,
     pub catalog: Arc<Catalog>,
     pub models: Models,
+    /// The client offered the `session.compaction` capability.
+    pub compaction: bool,
 }
 
 impl<T: Thread + 'static> Session<T> {
@@ -183,6 +196,7 @@ impl<T: Thread + 'static> Session<T> {
             thread,
             catalog,
             mut models,
+            compaction,
         } = activation;
         let settings = thread.settings();
         models.include(&settings.model);
@@ -191,6 +205,7 @@ impl<T: Thread + 'static> Session<T> {
             id: thread.id().to_owned(),
             catalog,
             models,
+            compaction,
             mode: Cell::new(settings.mode),
             thread,
             allowed: RefCell::new(Allowed::default()),
@@ -341,9 +356,8 @@ impl<T: Thread + 'static> Session<T> {
         }
         let prompt = match built {
             Ok(Built::Prompt(prompt)) => prompt,
-            Ok(Built::Compact) => {
-                let failure = Failure::not_built("Compaction");
-                return self.answer(request, Err(&failure), Tokens::default(), false, None);
+            Ok(Built::Compact(instructions)) => {
+                return self.compact(request, id, instructions, cancels).await;
             }
             Err(failure) => {
                 return self.answer(request, Err(&failure), Tokens::default(), false, None);
@@ -360,19 +374,44 @@ impl<T: Thread + 'static> Session<T> {
                 Err(Steer::NoTurn(prompt)) => prompt,
             },
         };
+        let view = self.open_view(request, id);
+        tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Prompt(prompt)));
+        view.wait_started().await;
+    }
+
+    /// A `/compact` prompt: its turn takes no steering, so it starts once every running turn
+    /// has ended. The prompts after it wait.
+    async fn compact(
+        self: &Rc<Self>,
+        request: RequestId,
+        prompt: u64,
+        instructions: Option<String>,
+        cancels: u64,
+    ) {
+        self.wait_idle().await;
+        if self.cancels.get() != cancels {
+            return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
+        }
+        let view = self.open_view(request, prompt);
+        let work = Work::Compact(instructions);
+        tokio::task::spawn_local(self.clone().run_turn(view.clone(), work));
+        view.wait_started().await;
+    }
+
+    /// The view of a new turn for prompt `prompt`, the turn a later prompt steers into.
+    fn open_view(&self, request: RequestId, prompt: u64) -> Rc<View> {
         let size = (self.models.get(&self.thread.settings().model))
             .and_then(|model| model.context_window)
             .unwrap_or(0);
         let view = Rc::new(View::new(size));
         view.open.borrow_mut().push(Open {
             request,
-            prompt: id,
+            prompt,
             early: false,
         });
         *self.current.borrow_mut() = Some(view.clone());
         self.live.borrow_mut().push(view.clone());
-        tokio::task::spawn_local(self.clone().run_turn(view.clone(), prompt));
-        view.wait_started().await;
+        view
     }
 
     /// A prompt `steer` took into `view`'s turn: every earlier open prompt is answered once it
@@ -416,12 +455,17 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    async fn run_turn(self: Rc<Self>, view: Rc<View>, prompt: Prompt) {
+    async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
         let sink = TurnSink {
             session: &self,
             view: &view,
         };
-        let ended = self.thread.turn(prompt, &sink).await;
+        let ended = match work {
+            Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
+            Work::Compact(instructions) => {
+                self.thread.compact(instructions.as_deref(), &sink).await
+            }
+        };
         self.finish(&view, ended);
     }
 
@@ -476,6 +520,11 @@ impl<T: Thread + 'static> Session<T> {
     /// of the process.
     pub async fn stop_turns(&self) {
         self.cancel();
+        self.wait_idle().await;
+    }
+
+    /// Waits until every turn has finished.
+    async fn wait_idle(&self) {
         loop {
             let idle = self.idle.notified();
             if self.live.borrow().is_empty() {
@@ -685,10 +734,36 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 };
                 session.update(view, update, turn_end);
             }
+            Event::Compaction { id, state } => {
+                if !session.compaction {
+                    return;
+                }
+                let (status, summary, error) = match state {
+                    CompactionState::InProgress => (CompactionStatus::InProgress, None, None),
+                    CompactionState::Completed { summary } => {
+                        (CompactionStatus::Completed, Some(vec![text(summary)]), None)
+                    }
+                    CompactionState::Failed { error } => {
+                        (CompactionStatus::Failed, None, Some(error.to_owned()))
+                    }
+                    CompactionState::Cancelled => (CompactionStatus::Cancelled, None, None),
+                };
+                let update = SessionUpdate::CompactionUpdate {
+                    compaction_id: id.to_owned(),
+                    status,
+                    summary,
+                    error,
+                };
+                session.update(view, update, false);
+            }
         }
     }
 
     async fn permission(&self, call: &ToolCall<'_>) -> Permission {
         self.session.permission(self.view, call).await
+    }
+
+    fn window(&self) -> u64 {
+        self.view.size
     }
 }

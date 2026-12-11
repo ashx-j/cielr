@@ -26,6 +26,19 @@ pub struct Checked<'a> {
     pub text: Cow<'a, str>,
     /// Every leading block the text still holds, for the `Held` record.
     pub held: Vec<HeldBlock>,
+    /// The blocks taken out, in order.
+    pub dropped: Vec<Dropped>,
+}
+
+/// A block `drop_repeats` took out of a text, to put back if the thread no longer holds it when
+/// the prompt is sent, such as after a compaction.
+#[derive(Debug, Clone)]
+pub struct Dropped {
+    /// Where in the returned text the block was.
+    pub at: usize,
+    /// The block and the whitespace after it.
+    pub text: String,
+    pub block: HeldBlock,
 }
 
 /// Per tag name, the hash of the latest block the thread holds.
@@ -84,6 +97,7 @@ pub fn drop_repeats<'t>(text: &'t str, latest: &mut Latest) -> Checked<'t> {
     let mut kept = String::new();
     let mut copied_to = 0;
     let mut held = Vec::new();
+    let mut dropped = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let whole = &text[block.start..block.end];
         let hash = hash(whole);
@@ -92,6 +106,14 @@ pub fn drop_repeats<'t>(text: &'t str, latest: &mut Latest) -> Checked<'t> {
             kept.push_str(&text[copied_to..block.start]);
             let after = &text[block.end..];
             copied_to = block.end + (after.len() - after.trim_start().len());
+            dropped.push(Dropped {
+                at: kept.len(),
+                text: text[block.start..copied_to].to_owned(),
+                block: HeldBlock {
+                    name: block.name.to_owned(),
+                    hash,
+                },
+            });
         } else {
             latest.insert(block.name.to_owned(), hash.clone());
             held.push(HeldBlock {
@@ -106,5 +128,9 @@ pub fn drop_repeats<'t>(text: &'t str, latest: &mut Latest) -> Checked<'t> {
         kept.push_str(&text[copied_to..]);
         Cow::Owned(kept)
     };
-    Checked { text, held }
+    Checked {
+        text,
+        held,
+        dropped,
+    }
 }

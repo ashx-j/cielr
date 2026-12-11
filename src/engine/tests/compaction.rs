@@ -1,0 +1,615 @@
+//! Compaction on the native route (`PLAN.md` phase 2), against the fake Responses server.
+
+use std::cell::RefCell;
+use std::fs;
+
+use serde_json::{Value, json};
+
+use super::{
+    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, prompt, settings,
+};
+use crate::acp::ErrorClass;
+use crate::engine::native::NativeThread;
+use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
+use crate::engine::{Thread, ToolCall};
+use crate::model::testkit::{FakeServer, Reply, run};
+use crate::prompt::repeats::drop_repeats;
+
+use super::Account;
+
+/// A sink that keeps each event as a line and tells the turn a context window.
+struct Recorder {
+    window: u64,
+    events: RefCell<Vec<String>>,
+}
+
+impl Recorder {
+    fn new(window: u64) -> Recorder {
+        Recorder {
+            window,
+            events: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The events since the last call.
+    fn take(&self) -> Vec<String> {
+        self.events.take()
+    }
+}
+
+impl Sink for Recorder {
+    fn event(&self, event: Event<'_>) {
+        let line = match event {
+            Event::TurnStarted { .. } => "started".to_owned(),
+            Event::Text(text) => format!("text {text}"),
+            Event::Thinking(_) => return,
+            Event::Kept { prompt } => format!("kept {prompt}"),
+            Event::ToolCall(call) => format!("call {}", call.name),
+            Event::ToolRunning { .. } | Event::ToolDone { .. } => return,
+            Event::Usage { used, turn_end, .. } => format!("usage {used} {turn_end}"),
+            Event::Compaction { id, state } => {
+                let state = match state {
+                    CompactionState::InProgress => "in_progress".to_owned(),
+                    CompactionState::Completed { summary } => format!("completed {summary}"),
+                    CompactionState::Failed { error } => format!("failed {error}"),
+                    CompactionState::Cancelled => "cancelled".to_owned(),
+                };
+                format!("compaction {id} {state}")
+            }
+        };
+        self.events.borrow_mut().push(line);
+    }
+
+    async fn permission(&self, _call: &ToolCall<'_>) -> Permission {
+        Permission::Allow
+    }
+
+    fn window(&self) -> u64 {
+        self.window
+    }
+}
+
+/// The states of the compactions among `events`, checking that each id goes from
+/// `in_progress` to its end.
+fn compactions(events: &[String]) -> Vec<String> {
+    let lines: Vec<(&str, &str)> = (events.iter())
+        .filter_map(|line| line.strip_prefix("compaction "))
+        .map(|rest| rest.split_once(' ').unwrap())
+        .collect();
+    let mut states = Vec::new();
+    for pair in lines.chunks(2) {
+        let [(start_id, start), (end_id, end)] = pair else {
+            panic!("a compaction did not end: {events:?}");
+        };
+        assert_eq!(start_id, end_id, "{events:?}");
+        assert_eq!(*start, "in_progress", "{events:?}");
+        states.push(end.split(' ').next().unwrap().to_owned());
+    }
+    states
+}
+
+/// An answer with `text` whose request read `input` tokens and wrote 5.
+fn answer(text: &str, input: u64) -> Reply {
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1",
+        "status": "completed", "usage": {"input_tokens": input,
+        "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5,
+        "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": input + 5}}})
+    .to_string();
+    Reply::sse(&[CREATED, &done(&message(text)), &completed])
+}
+
+/// A call of `name` with `arguments`, whose request read 100 tokens.
+fn call_answer(call_id: &str, name: &str, arguments: Value) -> Reply {
+    let item = super::call(call_id, name, arguments);
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1",
+        "status": "completed", "usage": {"input_tokens": 100, "output_tokens": 5}}})
+    .to_string();
+    Reply::sse(&[CREATED, &done(&item), &completed])
+}
+
+fn overflow() -> Reply {
+    let body = r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window."}}"#;
+    Reply::status(400, &[], body)
+}
+
+async fn turn_with(
+    thread: &NativeThread<Account>,
+    prompt: Prompt,
+    sink: &Recorder,
+) -> Result<Stop, Failure> {
+    thread.turn(prompt, sink).await.result
+}
+
+async fn say(thread: &NativeThread<Account>, text: &str, sink: &Recorder) -> Result<Stop, Failure> {
+    turn_with(thread, prompt(1, text), sink).await
+}
+
+fn text_of(server: &FakeServer, index: usize) -> String {
+    String::from_utf8(body(server, index)).unwrap()
+}
+
+/// The text of the summary request's user message.
+fn summary_request(server: &FakeServer, index: usize) -> String {
+    let body: Value = serde_json::from_slice(&body(server, index)).unwrap();
+    assert!(
+        body.get("tools").is_none(),
+        "a summary request sends no tools"
+    );
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    let system = input[0]["content"].as_str().unwrap();
+    assert!(system.starts_with("You are a context summarization assistant."));
+    input[1]["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_thread_past_the_ceiling_compacts_on_a_1_000_000_token_window() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Noted.", 299_000),
+            answer("Still here.", 300_100),
+            answer("SUMMARY: the user said teal.", 1_000),
+            answer("Teal.", 2_000),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(1_000_000);
+        assert_eq!(
+            say(&thread, "Remember teal.", &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        // 299,005 tokens are below the ceiling.
+        assert_eq!(say(&thread, "Still there?", &sink).await, Ok(Stop::EndTurn));
+        assert!(compactions(&sink.take()).is_empty());
+        assert_eq!(server.seen().len(), 2);
+
+        assert_eq!(say(&thread, "Which word?", &sink).await, Ok(Stop::EndTurn));
+        let events = sink.take();
+        assert_eq!(compactions(&events), ["completed"]);
+        assert_eq!(events[0], "started");
+        assert!(events[1].ends_with(" in_progress"), "{events:?}");
+        assert!(events[2].starts_with("usage ") && events[2].ends_with(" false"));
+        assert!(events[3].ends_with(" completed SUMMARY: the user said teal."));
+        assert_eq!(events[4..], ["kept 1", "usage 2005 true"]);
+
+        let summarized = summary_request(&server, 2);
+        assert!(
+            summarized.contains("[User]: Remember teal."),
+            "{summarized}"
+        );
+        assert!(summarized.contains("[Assistant]: Noted."));
+        assert!(!summarized.contains("<previous-summary>"));
+        let after = text_of(&server, 3);
+        assert!(after.contains("SUMMARY: the user said teal."));
+        assert!(
+            !after.contains("Remember teal."),
+            "the summarized prompt is gone"
+        );
+        assert!(after.contains("Still here."), "the kept tail");
+        assert!(after.contains("Which word?"));
+    });
+}
+
+#[test]
+fn a_context_overflow_compacts_and_retries_once() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Noted.", 100),
+            overflow(),
+            answer("SUMMARY-1", 100),
+            answer("Retried.", 100),
+            overflow(),
+            answer("SUMMARY-2", 100),
+            overflow(),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(
+            say(&thread, "Remember teal.", &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        sink.take();
+
+        assert_eq!(say(&thread, "Second.", &sink).await, Ok(Stop::EndTurn));
+        let events = sink.take();
+        assert_eq!(compactions(&events), ["completed"]);
+        assert!(events.contains(&"kept 1".to_owned()));
+        let retried = text_of(&server, 3);
+        assert!(retried.contains("SUMMARY-1") && retried.contains("Second."));
+        assert!(!retried.contains("Remember teal."));
+
+        // An overflow after the retry fails the turn, and its prompt is not kept.
+        let failure = say(&thread, "Third.", &sink).await.unwrap_err();
+        assert_eq!(failure.class, ErrorClass::ContextOverflow);
+        let events = sink.take();
+        assert_eq!(compactions(&events), ["completed"]);
+        assert!(!events.iter().any(|e| e.starts_with("kept")), "{events:?}");
+        assert_eq!(server.seen().len(), 7);
+    });
+}
+
+#[test]
+fn compact_passes_its_instructions_to_the_summary_and_the_thread_continues() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("SUMMARY", 100),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(
+            say(&thread, "test_alpha fails", &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        assert_eq!(
+            say(&thread, "test_beta fails", &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        sink.take();
+
+        let ended = thread.compact(Some("keep the test names"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(ended.turn_id.is_some());
+        let events = sink.take();
+        assert_eq!(compactions(&events), ["completed"]);
+        assert!(!events.iter().any(|e| e.starts_with("kept")), "{events:?}");
+
+        let summarized = summary_request(&server, 2);
+        assert!(summarized.ends_with("\n\nAdditional focus: keep the test names"));
+        assert!(summarized.contains("test_alpha fails") && summarized.contains("test_beta fails"));
+
+        assert_eq!(say(&thread, "Go on.", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 3);
+        assert!(after.contains("SUMMARY") && after.contains("Two.") && after.contains("Go on."));
+        assert!(!after.contains("test_alpha fails"));
+    });
+}
+
+#[test]
+fn a_failed_compaction_leaves_the_history() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            Reply::status(
+                400,
+                &[],
+                r#"{"error":{"code":"invalid_value","message":"no"}}"#,
+            ),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        sink.take();
+
+        assert!(thread.compact(None, &sink).await.result.is_err());
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 3);
+        assert!(after.contains("first") && after.contains("One.") && after.contains("second"));
+        assert!(
+            super::kinds(&scratch, thread.id())
+                .iter()
+                .all(|kind| *kind != "other")
+        );
+    });
+}
+
+#[test]
+fn an_overflowing_summary_request_summarizes_the_older_half_first() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("Three.", 100),
+            overflow(),
+            answer("OLDER", 100),
+            answer("NEWER", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", "second", "third"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        sink.take();
+
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        let events = sink.take();
+        assert!(
+            events.iter().any(|e| e.ends_with("completed NEWER")),
+            "{events:?}"
+        );
+        let (whole, older, newer) = (
+            summary_request(&server, 3),
+            summary_request(&server, 4),
+            summary_request(&server, 5),
+        );
+        assert!(whole.contains("[User]: first") && whole.contains("[User]: third"));
+        assert!(older.contains("[User]: first") && !older.contains("[User]: third"));
+        assert!(!newer.contains("[User]: first") && newer.contains("[User]: third"));
+        assert!(newer.contains("<previous-summary>\nOLDER\n</previous-summary>"));
+    });
+}
+
+#[test]
+fn a_found_tool_is_still_offered_after_a_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("SUMMARY", 100),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        let found = json!({"type": "additional_tools", "role": "developer", "tools": [
+            {"type": "namespace", "name": "ciel", "description": "Ciel's tools.", "tools": [
+                {"type": "function", "name": "open_pr", "description": "Opens a PR.",
+                    "parameters": {"type": "object"}, "strict": false}]}]});
+        append_records(&scratch, &id, &[("tools_offered", found.clone())]);
+
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+
+        let after = input(&server, 3);
+        assert_eq!(after[1], found, "the found tools follow the system prompt");
+        assert!(
+            after[2]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("SUMMARY")
+        );
+        assert_eq!(
+            after
+                .iter()
+                .filter(|item| item["type"] == "additional_tools")
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn instruction_blocks_a_compaction_summarized_are_kept_again() {
+    let scratch = Scratch::new();
+    let rules = format!("<rules>\n{}\n</rules>", "r".repeat(1100));
+    let text = |request: &str| format!("{rules}\n\n<user_request>\n{request}\n</user_request>");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Noted.", 300_100),
+            answer("SUMMARY", 100),
+            answer("Teal.", 100),
+            answer("Still teal.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(0);
+        let checked = |id: u64, request: &str| {
+            let text = text(request);
+            let mut latest = thread.latest();
+            let checked = drop_repeats(&text, &mut latest);
+            Prompt {
+                id,
+                parts: vec![crate::engine::Part::Text(checked.text.into_owned())],
+                held: checked.held,
+                dropped: checked
+                    .dropped
+                    .into_iter()
+                    .map(|block| (0, block))
+                    .collect(),
+            }
+        };
+        assert_eq!(
+            turn_with(&thread, checked(1, "Remember teal."), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        assert!(thread.latest().contains_key("rules"));
+
+        // The check drops the block, the compaction before the request takes the message that
+        // held it, and the block goes back in.
+        let second = checked(2, "Which word?");
+        assert_eq!(second.dropped.len(), 1);
+        assert_eq!(turn_with(&thread, second, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert_eq!(text_of(&server, 2).matches("<rules>").count(), 1);
+        assert!(thread.latest().contains_key("rules"));
+
+        // Now the thread holds it again, so a repeat is dropped.
+        let third = checked(3, "And now?");
+        assert_eq!(third.dropped.len(), 1);
+        assert_eq!(turn_with(&thread, third, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(text_of(&server, 3).matches("<rules>").count(), 1);
+    });
+}
+
+#[test]
+fn a_large_tool_result_in_the_kept_tail_keeps_its_start_and_end() {
+    let scratch = Scratch::new();
+    let big: String = (0..500)
+        .map(|n| format!("line {n:03} {}\n", "x".repeat(70)))
+        .collect();
+    fs::write(scratch.file("big.txt"), &big).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Hello.", 100),
+            answer("Ok.", 100),
+            call_answer("call_1", "read", json!({"path": "big.txt"})),
+            answer("Read.", 100),
+            answer("SUMMARY", 100),
+            answer("Done.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(0);
+        assert_eq!(say(&thread, "hi", &sink).await, Ok(Stop::EndTurn));
+        let long_prompt = "p".repeat(40_000);
+        assert_eq!(say(&thread, &long_prompt, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "read big.txt", &sink).await, Ok(Stop::EndTurn));
+        assert!(text_of(&server, 3).contains("line 250"));
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+
+        let after = input(&server, 5);
+        let result = super::output_of(&after, "call_1");
+        let output = result["output"].as_str().unwrap();
+        assert!(output.starts_with("line 000"), "{output}");
+        assert!(output.contains("characters cut"));
+        assert!(output.chars().count() < 2_100);
+        assert!(!output.contains("line 250"));
+        assert!(
+            text_of(&server, 5).contains(&long_prompt),
+            "other items stay whole"
+        );
+        assert!(
+            !text_of(&server, 5).contains("\"hi\""),
+            "the oldest turn is summarized"
+        );
+    });
+}
+
+#[test]
+fn the_fixture_thread_compacts_and_continues_with_the_summary_and_the_kept_tail() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Started.", 100),
+            answer("SUMMARY of 100 rounds", 4_000),
+            answer("Continuing.", 25_000),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "start", &sink).await, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        sink.take();
+        let bytes = write_fixture_thread(&scratch, &id);
+        assert!(
+            (560_000..700_000).contains(&bytes),
+            "about 150,000 tokens: {bytes}"
+        );
+
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        let events = sink.take();
+        assert_eq!(compactions(&events), ["completed"]);
+        let used: u64 = (events.iter())
+            .find_map(|e| e.strip_prefix("usage "))
+            .and_then(|rest| rest.split(' ').next()?.parse().ok())
+            .unwrap();
+        assert!(
+            (5_000..40_000).contains(&used),
+            "the compacted context: {used}"
+        );
+
+        let summarized = summary_request(&server, 1);
+        assert!(summarized.contains("[User]: question 0 "));
+        assert!(
+            summarized.contains("characters cut"),
+            "long results are cut"
+        );
+        assert!(summarized.len() < 300_000, "{}", summarized.len());
+
+        assert_eq!(say(&thread, "continue", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 2);
+        assert!(after.contains("SUMMARY of 100 rounds"));
+        assert!(after.contains("answer 99 "), "the kept tail");
+        assert!(!after.contains("question 0 "));
+        assert!(!after.contains("input_image"), "the images were summarized");
+        assert!(after.len() < 200_000, "{}", after.len());
+    });
+}
+
+/// Appends records, each a kind and a body, to a closed thread's log.
+fn append_records(scratch: &Scratch, thread: &str, records: &[(&str, Value)]) -> usize {
+    let path = scratch
+        .home()
+        .join("sessions")
+        .join(format!("{thread}.jsonl"));
+    let mut log = fs::read_to_string(&path).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let mut seq = last["seq"].as_u64().unwrap();
+    let before = log.len();
+    for (kind, body) in records {
+        seq += 1;
+        log.push_str(&format!("{{\"seq\":{seq},\"{kind}\":{body}}}\n"));
+    }
+    fs::write(&path, &log).unwrap();
+    log.len() - before
+}
+
+/// Writes the shape of `PLAN.md`'s fixture thread after a thread's first turn: 400 items in 100
+/// rounds of question, `read` call, result and answer, about 150,000 tokens, results up to
+/// 50 KB, and 2 images of 1 MiB. Returns the bytes added.
+fn write_fixture_thread(scratch: &Scratch, thread: &str) -> usize {
+    let blobs = scratch
+        .home()
+        .join("sessions")
+        .join(format!("{thread}.blobs"));
+    fs::create_dir_all(&blobs).unwrap();
+    for name in ["1.png", "2.png"] {
+        fs::write(blobs.join(name), vec![7u8; 1024 * 1024]).unwrap();
+    }
+    let mut records = Vec::new();
+    for round in 0..100 {
+        let mut content = vec![
+            json!({"type": "input_text", "text": format!("question {round} {}", "q".repeat(150))}),
+        ];
+        if round == 10 || round == 60 {
+            let blob = if round == 10 { "1.png" } else { "2.png" };
+            content.push(json!({"type": "input_image", "blob": blob, "mime": "image/png"}));
+        }
+        records.push((
+            "user",
+            json!({"type": "message", "role": "user", "content": content}),
+        ));
+        let call_id = format!("call_{round}");
+        let item = json!({"type": "function_call", "id": format!("fc_{round}"), "call_id": call_id,
+            "namespace": "cielr", "name": "read", "arguments": "{\"path\":\"src/lib.rs\"}",
+            "status": "completed"});
+        records.push((
+            "tool_call",
+            json!({"callId": call_id, "name": "read", "item": item}),
+        ));
+        let size = if round % 15 == 5 { 50_000 } else { 1_400 };
+        let output = format!("result {round} {}", "o".repeat(size));
+        let result = json!({"type": "function_call_output", "call_id": call_id,
+            "namespace": "cielr", "name": "read", "output": output});
+        records.push(("tool_result", json!({"callId": call_id, "item": result})));
+        let text = format!("answer {round} {}", "a".repeat(250));
+        let answer = json!({"type": "message", "id": format!("msg_{round}"), "role": "assistant",
+            "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]});
+        records.push(("assistant", answer));
+    }
+    append_records(scratch, thread, &records)
+}

@@ -1,0 +1,606 @@
+//! What compaction on the native routes decides from a thread's history: when to compact,
+//! where to cut, and the text of the summary request ("Compaction" in
+//! `reference/native-routes.md`). A port of `shouldCompact`, `findCutPoint` and the summary
+//! prompts of lunR's `compaction.ts` at `4b03013b`. `native` sends the request and writes the
+//! compaction.
+
+use std::borrow::Cow;
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::limits::{
+    COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
+    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+};
+use crate::model::responses::{self, Function, ItemView, Namespace};
+use crate::session::record::{Entry, Record};
+
+/// The estimate of one image, lunR's.
+pub const IMAGE_TOKENS: u64 = 1_200;
+
+/// The system prompt of the summary request.
+pub const SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+const PROMPT: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+const UPDATE_PROMPT: &str = r#"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+/// What the history's summary item says before the summary.
+const SUMMARY_LEAD: &str =
+    "The conversation history before this point was compacted into the following summary:";
+
+/// The reserve below the window and the tail to keep, for a model's window. 0 is a window
+/// cielR does not know, which keeps the defaults.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub reserve: u64,
+    pub keep: u64,
+}
+
+pub fn budget(window: u64) -> Budget {
+    let capped = |tokens: u64, percent: u64| match window {
+        0 => tokens,
+        window => tokens.min(window * percent / 100),
+    };
+    Budget {
+        reserve: capped(COMPACTION_RESERVE_TOKENS, COMPACTION_RESERVE_MAX_PERCENT),
+        keep: capped(COMPACTION_KEEP_TOKENS, COMPACTION_KEEP_MAX_PERCENT),
+    }
+}
+
+/// Whether a context of `context` tokens on a model with `window` must compact: past the
+/// window less the reserve, or past the ceiling.
+pub fn due(context: u64, window: u64) -> bool {
+    let limit = match window {
+        0 => COMPACTION_CEILING_TOKENS,
+        window => (window - budget(window).reserve).min(COMPACTION_CEILING_TOKENS),
+    };
+    context > limit
+}
+
+/// Tokens a record adds to a request, estimated as 1 per 4 bytes and 1,200 per image.
+pub fn estimate(record: &Record) -> u64 {
+    let Some(body) = body(record) else {
+        return 0;
+    };
+    let text = body.get();
+    let images = text.matches("\"blob\":").count() as u64;
+    text.len() as u64 / 4 + images * IMAGE_TOKENS
+}
+
+fn body(record: &Record) -> Option<&RawValue> {
+    match record {
+        Record::User(body)
+        | Record::Assistant(body)
+        | Record::Thinking(body)
+        | Record::Config(body)
+        | Record::ToolsOffered(body) => Some(body),
+        Record::ToolCall(call) => Some(&call.item),
+        Record::ToolResult(result) => Some(&result.item),
+        Record::Prefix(_)
+        | Record::TurnEnd(_)
+        | Record::Compaction(_)
+        | Record::Held(_)
+        | Record::BackgroundExit(_)
+        | Record::Review(_) => None,
+    }
+}
+
+/// A compaction to make: the history before `cut` becomes the summary, and the entries from
+/// `cut` on are kept.
+#[derive(Debug)]
+pub struct Plan {
+    pub cut: usize,
+    /// The summary of the thread's last compaction, which the new one updates.
+    pub previous: Option<String>,
+    /// The summarized items as text, one per item, oldest first.
+    pub parts: Vec<String>,
+}
+
+/// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
+/// `None` when nothing before a possible cut can be summarized.
+///
+/// Walks back from the newest entry until the kept entries reach `keep`, then cuts at the next
+/// possible cut, as lunR does. When the whole history stays under `keep`, which happens when the
+/// provider counts far more tokens than the bytes suggest, it cuts at the last possible cut
+/// instead of keeping everything, so the compaction still makes room.
+pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
+    let (start, previous) = match previous_summary(entries) {
+        Some((index, summary)) => (index + 1, Some(summary)),
+        None => (0, None),
+    };
+    let valid = cut_points(entries);
+    let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
+    let mut cut = *candidates.last()?;
+    let mut kept = 0;
+    for index in (start..entries.len()).rev() {
+        kept += estimate(&entries[index].record);
+        if kept >= keep {
+            let after = candidates.iter().find(|&&c| c >= index);
+            let before = candidates.iter().rev().find(|&&c| c <= index);
+            cut = *after.or(before).expect("there is a candidate");
+            break;
+        }
+    }
+    let parts: Vec<String> = (entries[start..cut].iter())
+        .filter_map(|entry| serialize(&entry.record))
+        .collect();
+    (!parts.is_empty()).then_some(Plan {
+        cut,
+        previous,
+        parts,
+    })
+}
+
+/// Which entries a kept tail may start at: a user message, or the first item of a model
+/// answer, where no earlier tool call waits for its result. So a call and its result, and a
+/// reasoning item and the items it led to, stay together.
+fn cut_points(entries: &[Entry]) -> Vec<bool> {
+    let mut open: Vec<&str> = Vec::new();
+    let mut after_output = false;
+    entries
+        .iter()
+        .map(|entry| {
+            let output = matches!(
+                entry.record,
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
+            );
+            let starts = match entry.record {
+                Record::User(_) => true,
+                _ => output && !after_output,
+            };
+            let valid = starts && open.is_empty();
+            match &entry.record {
+                Record::ToolCall(call) => open.push(&call.call_id),
+                Record::ToolResult(result) => open.retain(|id| *id != result.call_id),
+                _ => {}
+            }
+            after_output = output;
+            valid
+        })
+        .collect()
+}
+
+/// The summary item of the compaction that starts `entries`, by its index, and its summary.
+fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
+    let first = entries
+        .first()
+        .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
+    let (index, body) = (entries.iter().enumerate().skip(1))
+        .take_while(|(_, entry)| entry.seq == first.seq)
+        .find_map(|(index, entry)| match &entry.record {
+            Record::User(body) => Some((index, body)),
+            _ => None,
+        })?;
+    let text = message_text(body)?;
+    let summary = text
+        .strip_prefix(SUMMARY_LEAD)?
+        .strip_prefix("\n\n<summary>\n")?
+        .strip_suffix("\n</summary>")?;
+    Some((index, summary.to_owned()))
+}
+
+/// The text of the history's summary item.
+pub fn summary_message(summary: &str) -> String {
+    format!("{SUMMARY_LEAD}\n\n<summary>\n{summary}\n</summary>")
+}
+
+/// The user message of a summary request.
+pub fn request_text(
+    parts: &[String],
+    previous: Option<&str>,
+    instructions: Option<&str>,
+) -> String {
+    let mut text = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        parts.join("\n\n")
+    );
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+        ));
+    }
+    text.push_str(match previous {
+        Some(_) => UPDATE_PROMPT,
+        None => PROMPT,
+    });
+    if let Some(instructions) = instructions {
+        text.push_str(&format!("\n\nAdditional focus: {instructions}"));
+    }
+    text
+}
+
+/// An item as the summary request shows it, or `None` for one the summary leaves out, such as
+/// a developer message or a reasoning item without a summary.
+fn serialize(record: &Record) -> Option<String> {
+    let (label, text) = match record {
+        Record::User(body) => {
+            let item: TextItem = serde_json::from_str(body.get()).ok()?;
+            if item.role.as_deref() == Some("developer") {
+                return None;
+            }
+            ("User", join(item.content.unwrap_or_default(), ""))
+        }
+        Record::Assistant(body) => match responses::view(body) {
+            Ok(ItemView::Message { text }) => ("Assistant", text),
+            _ => return None,
+        },
+        Record::Thinking(body) => {
+            let item: TextItem = serde_json::from_str(body.get()).ok()?;
+            (
+                "Assistant thinking",
+                join(item.summary.unwrap_or_default(), "\n"),
+            )
+        }
+        Record::ToolCall(call) => match responses::view(&call.item) {
+            Ok(ItemView::FunctionCall {
+                name, arguments, ..
+            }) => ("Assistant tool call", format!("{name}({arguments})")),
+            _ => return None,
+        },
+        Record::ToolResult(result) => {
+            let text = output_text(&result.item)?;
+            let text = cut_middle(&text, COMPACTION_SUMMARY_RESULT_MAX_CHARS).into_owned();
+            ("Tool result", text)
+        }
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| format!("[{label}]: {text}"))
+}
+
+/// The text of a tool result's output, its text parts joined.
+fn output_text(item: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Result<'a> {
+        #[serde(borrow)]
+        output: Output<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Output<'a> {
+        Text(Cow<'a, str>),
+        Parts(#[serde(borrow)] Vec<TextPart<'a>>),
+    }
+    let result: Result = serde_json::from_str(item.get()).ok()?;
+    Some(match result.output {
+        Output::Text(text) => text.into_owned(),
+        Output::Parts(parts) => join(parts, ""),
+    })
+}
+
+/// The text of a message item, its parts joined.
+fn message_text(item: &RawValue) -> Option<String> {
+    let item: TextItem = serde_json::from_str(item.get()).ok()?;
+    Some(join(item.content?, ""))
+}
+
+/// The fields of a message or reasoning item that hold text.
+#[derive(Deserialize)]
+struct TextItem<'a> {
+    #[serde(default, borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<Vec<TextPart<'a>>>,
+    #[serde(default, borrow)]
+    summary: Option<Vec<TextPart<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct TextPart<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+fn join(parts: Vec<TextPart>, separator: &str) -> String {
+    let texts: Vec<Cow<str>> = parts.into_iter().filter_map(|part| part.text).collect();
+    texts.join(separator)
+}
+
+/// `text` with at most `max` characters: its first and last `max / 2`, around a line that says
+/// how many were cut.
+pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= max {
+        return Cow::Borrowed(text);
+    }
+    let half = max / 2;
+    let byte = |chars: usize| {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(i, _)| i)
+    };
+    Cow::Owned(format!(
+        "{}\n[... {} characters cut ...]\n{}",
+        &text[..byte(half)],
+        count - 2 * half,
+        &text[byte(count - half)..]
+    ))
+}
+
+/// Every tool the `tools_offered` records of `entries` offer, as one `additional_tools` item. A
+/// tool offered twice keeps its latest definition in its first place.
+pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
+    #[derive(Deserialize)]
+    struct Offered<'a> {
+        #[serde(borrow)]
+        tools: Vec<OfferedNamespace<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct OfferedNamespace<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(default, borrow)]
+        description: Cow<'a, str>,
+        #[serde(default, borrow)]
+        tools: Vec<OfferedFunction<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct OfferedFunction<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(default, borrow)]
+        description: Cow<'a, str>,
+        #[serde(borrow)]
+        parameters: &'a RawValue,
+    }
+    let mut merged: Vec<OfferedNamespace> = Vec::new();
+    for entry in entries {
+        let Record::ToolsOffered(body) = &entry.record else {
+            continue;
+        };
+        let Ok(offered) = serde_json::from_str::<Offered>(body.get()) else {
+            continue;
+        };
+        for namespace in offered.tools {
+            let Some(known) = merged.iter_mut().find(|n| n.name == namespace.name) else {
+                merged.push(namespace);
+                continue;
+            };
+            for function in namespace.tools {
+                match known.tools.iter_mut().find(|f| f.name == function.name) {
+                    Some(slot) => *slot = function,
+                    None => known.tools.push(function),
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    let functions: Vec<Vec<Function>> = (merged.iter())
+        .map(|namespace| {
+            (namespace.tools.iter())
+                .map(|function| Function {
+                    name: &function.name,
+                    description: &function.description,
+                    parameters: function.parameters,
+                })
+                .collect()
+        })
+        .collect();
+    let namespaces: Vec<Namespace> = (merged.iter().zip(&functions))
+        .map(|(namespace, tools)| Namespace {
+            name: &namespace.name,
+            description: &namespace.description,
+            tools,
+        })
+        .collect();
+    Some(responses::additional_tools(&namespaces))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::value::RawValue;
+
+    use super::{Budget, budget, cut_middle, cut_points, due, plan};
+    use crate::limits::{
+        COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
+        COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    };
+    use crate::session::record::{Entry, Record, ToolCall, ToolResult};
+
+    fn raw(json: &str) -> Box<RawValue> {
+        RawValue::from_string(json.to_owned()).unwrap()
+    }
+
+    fn entries(records: Vec<Record>) -> Vec<Entry> {
+        (records.into_iter().enumerate())
+            .map(|(seq, record)| Entry {
+                seq: seq as u64 + 1,
+                record,
+            })
+            .collect()
+    }
+
+    fn user(text: &str) -> Record {
+        Record::User(raw(&format!(
+            r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}"#
+        )))
+    }
+
+    fn call(id: &str) -> Record {
+        Record::ToolCall(ToolCall {
+            call_id: id.to_owned(),
+            name: "read".to_owned(),
+            item: raw(&format!(
+                r#"{{"type":"function_call","call_id":"{id}","namespace":"cielr","name":"read","arguments":"{{}}"}}"#
+            )),
+        })
+    }
+
+    fn result(id: &str, size: usize) -> Record {
+        Record::ToolResult(ToolResult {
+            call_id: id.to_owned(),
+            item: raw(&format!(
+                r#"{{"type":"function_call_output","call_id":"{id}","name":"read","output":"{}"}}"#,
+                "o".repeat(size)
+            )),
+            interrupted: false,
+        })
+    }
+
+    fn assistant(text: &str) -> Record {
+        Record::Assistant(raw(&format!(
+            r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{text}"}}]}}"#
+        )))
+    }
+
+    #[test]
+    fn the_reserve_and_the_kept_tail_are_capped_on_small_windows() {
+        let defaults = Budget {
+            reserve: COMPACTION_RESERVE_TOKENS,
+            keep: COMPACTION_KEEP_TOKENS,
+        };
+        assert_eq!(budget(272_000), defaults);
+        assert_eq!(budget(0), defaults, "an unknown window keeps the defaults");
+        assert_eq!(
+            budget(32_000),
+            Budget {
+                reserve: 8_000,
+                keep: 12_800
+            }
+        );
+    }
+
+    #[test]
+    fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
+        assert!(!due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000));
+        assert!(due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000));
+        assert!(!due(COMPACTION_CEILING_TOKENS, 1_000_000));
+        assert!(due(COMPACTION_CEILING_TOKENS + 1, 1_000_000));
+        assert!(due(COMPACTION_CEILING_TOKENS + 1, 0));
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_first_and_last_half_of_the_limit() {
+        let max = COMPACTION_SUMMARY_RESULT_MAX_CHARS;
+        let fits = "é".repeat(max);
+        assert_eq!(cut_middle(&fits, max), fits);
+        let long = format!(
+            "{}{}{}",
+            "a".repeat(max / 2),
+            "é".repeat(10),
+            "z".repeat(max / 2)
+        );
+        let cut = cut_middle(&long, max);
+        assert_eq!(
+            cut,
+            format!(
+                "{}\n[... 10 characters cut ...]\n{}",
+                "a".repeat(max / 2),
+                "z".repeat(max / 2)
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_call_from_its_result_or_an_answer_from_its_reasoning() {
+        let history = entries(vec![
+            Record::Prefix(raw("{}")),
+            user("hi"),
+            call("a"),
+            call("b"),
+            result("a", 10),
+            result("b", 10),
+            Record::Thinking(raw(r#"{"type":"reasoning","summary":[]}"#)),
+            assistant("done"),
+        ]);
+        assert_eq!(
+            cut_points(&history),
+            [false, true, true, false, false, false, true, false]
+        );
+        // The kept tokens pass the budget inside the calls' results, so the cut comes after them.
+        let plan = plan(&history, 1).unwrap();
+        assert_eq!(plan.cut, 6);
+        assert_eq!(plan.parts.len(), 5);
+    }
+
+    #[test]
+    fn a_history_under_the_kept_budget_keeps_its_last_answer() {
+        let history = entries(vec![
+            Record::Prefix(raw("{}")),
+            user("hi"),
+            assistant("hello"),
+            user("again"),
+            assistant("hello again"),
+        ]);
+        let plan = plan(&history, COMPACTION_KEEP_TOKENS).unwrap();
+        assert_eq!(plan.cut, 4);
+        assert_eq!(
+            plan.parts,
+            ["[User]: hi", "[Assistant]: hello", "[User]: again"]
+        );
+        assert!(super::plan(&history[..2], COMPACTION_KEEP_TOKENS).is_none());
+    }
+}

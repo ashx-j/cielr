@@ -13,8 +13,7 @@
 //!   into tool cards, and `models` reads the route's models.
 //!
 //! Left for later slices of phase 2, each answering as the contract wants a missing feature
-//! to: `session/fork` fails with `session_missing`, `/compact` fails with class `internal`,
-//! `_cielr/prewarm` does nothing, mode `auto` asks like mode `ask` until its reviewer is wired
+//! to: `session/fork` fails with `session_missing`, `_cielr/prewarm` does nothing, mode `auto` asks like mode `ask` until its reviewer is wired
 //! in, and mode `plan` refuses file changes but has no plan tools yet. The activation's MCP
 //! servers are not connected yet.
 

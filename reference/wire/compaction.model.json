@@ -1,0 +1,141 @@
+{
+  "files": {
+    "work/build.log": "warning: unused variable `a`\n --> src/main.rs:2:9\nwarning: unused variable `b`\n --> src/main.rs:3:9\nwarning: unused variable `c`\n --> src/main.rs:4:9\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "read",
+          "arguments": {
+            "path": "build.log"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        40,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Noted: teal. The log shows 3 warnings."
+      ],
+      "usage": [
+        249640,
+        9600,
+        6060,
+        6000
+      ]
+    },
+    {
+      "text": [
+        "The user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs."
+      ],
+      "usage": [
+        255730,
+        255600,
+        1490,
+        0
+      ]
+    },
+    {
+      "text": [
+        "3 unused-variable warnings in src/main.rs."
+      ],
+      "usage": [
+        13200,
+        9600,
+        25,
+        0
+      ]
+    },
+    {
+      "text": [
+        "src/main.rs."
+      ],
+      "usage": [
+        13600,
+        13225,
+        5,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs."
+      ],
+      "usage": [
+        13700,
+        13600,
+        300,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Teal."
+      ],
+      "usage": [
+        10800,
+        9600,
+        5,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 2,
+      "has": [
+        "You are a context summarization assistant",
+        "[User]: <t3_code_instructions>",
+        "Read build.log and remember the word teal.",
+        "[Tool result]: warning: unused variable"
+      ],
+      "lacks": [
+        "\"tools\":[",
+        "<previous-summary>"
+      ]
+    },
+    {
+      "index": 3,
+      "has": [
+        "The user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs.",
+        "Noted: teal. The log shows 3 warnings.",
+        "Which warnings were they?"
+      ],
+      "lacks": [
+        "Read build.log and remember"
+      ]
+    },
+    {
+      "index": 5,
+      "has": [
+        "<previous-summary>\\nThe user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs.\\n</previous-summary>",
+        "Which file had them?"
+      ],
+      "lacks": [
+        "\"tools\":["
+      ]
+    },
+    {
+      "index": 6,
+      "has": [
+        "The user asked me to remember the word teal. build.log has 3 unused-variable warnings in src/main.rs.",
+        "src/main.rs.",
+        "Which word did I ask you to remember?"
+      ],
+      "lacks": [
+        "Which warnings were they?"
+      ]
+    }
+  ],
+  "estimates": [
+    16,
+    27,
+    29
+  ]
+}

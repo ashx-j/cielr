@@ -40,7 +40,7 @@ pub struct Header {
 /// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
 /// Bodies typed `Box<RawValue>` are the engine's own JSON: provider items as the provider sent
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Record {
     /// The exact system prompt and tool list. Written at the first prompt. After a compaction
@@ -70,19 +70,20 @@ pub enum Record {
 /// stays until the new one is complete.
 ///
 /// `start` holds, in request order, every record the thread needs from before the cut:
-/// - the rebuilt `Prefix`, and `ToolsOffered` with the found tools the thread still offers,
-/// - the summary, as the provider's item,
-/// - a `Config` for each setting changed from the prefix, such as the thinking level,
-/// - the kept tail,
-/// - a `Held` with the instruction blocks of the kept tail's messages, so the repeat check
-///   still sees them,
+/// - the rebuilt `Prefix`, with the thread's model and thinking level at the compaction, and
+///   one `ToolsOffered` with every found tool the thread offered,
+/// - the summary, as a user message,
+/// - a new environment item,
+/// - a `Config` with the mode, unless it is `ask`,
+/// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
+///   their blocks,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
 /// `start` holds only what cielR's own records need. In memory the records of `start` follow
 /// the compaction's entry as entries of their own, with its sequence number, and the
 /// compaction keeps an empty `start` (see `History::entries`).
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Compaction {
     /// The engine's own JSON about the compaction, such as its id and what started it.
@@ -92,7 +93,7 @@ pub struct Compaction {
 
 /// A tool call as the model made it. Written, and synced when the tool is not read-only,
 /// before the tool runs.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub call_id: String,
@@ -102,7 +103,7 @@ pub struct ToolCall {
 
 /// A tool's result, written before the next model request. `interrupted` marks the result
 /// loading made for a call that had none (see `INTERRUPTED`).
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub call_id: String,
@@ -134,12 +135,12 @@ pub struct ClaudeTurn {
 }
 
 /// Instruction blocks of a kept message, by tag name and a hash of the whole block.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Held {
     pub blocks: Vec<HeldBlock>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HeldBlock {
     pub name: String,
     pub hash: String,
@@ -147,7 +148,7 @@ pub struct HeldBlock {
 
 /// A background command's exit, and whether the model has been told. Written again with
 /// `told: true` once it has.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundExit {
     pub command_id: String,
@@ -156,7 +157,7 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     pub call_id: String,

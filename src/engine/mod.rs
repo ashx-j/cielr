@@ -24,14 +24,20 @@
 //!
 //! Turn end: when a turn's last step was a model request that finished, that request's
 //! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
-//! request or a tool, a failure) sends none, and the ACP layer sends the marker itself with
-//! `Thread::used`.
+//! request or a tool, a failure, a `/compact` turn) sends none, and the ACP layer sends the
+//! marker itself with `Thread::used`.
+//!
+//! Compaction: a native turn compacts its history when the context grows past its limit or the
+//! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
+//! compaction sends `Event::Compaction` when it starts and when it ends.
 mod claude_code;
+mod compaction;
 pub mod native;
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
+use std::mem;
 use std::path::Path;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -39,7 +45,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
 use crate::model::{ModelError, Usage};
-use crate::prompt::repeats::Latest;
+use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::HeldBlock;
 use crate::tools::{Tool, ToolOutput};
@@ -124,9 +130,10 @@ pub trait Thread {
     /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.
     fn latest(&self) -> Latest;
 
-    /// Compacts the history, with the user's instructions for the summary (`/compact`).
-    #[expect(dead_code, reason = "a later slice of phase 2 builds compaction")]
-    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Result<(), Failure>;
+    /// Runs a turn that compacts the history, with the user's instructions for the summary
+    /// (`/compact`). It waits for a running turn to end first, and reports like `turn`, with
+    /// no `Event::Kept`. A thread with nothing to compact fails with class `internal`.
+    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended;
 
     /// A prompt is likely soon (`_cielr/prewarm`): open the provider connection, or start
     /// Claude Code.
@@ -179,6 +186,8 @@ pub struct Prompt {
     /// The instruction blocks its text holds after the repeat check (`repeats::drop_repeats`).
     /// They are logged with the message once it is kept, and join `Thread::latest`.
     pub held: Vec<HeldBlock>,
+    /// The blocks the repeat check took out, with the index of their part.
+    pub dropped: Vec<(usize, Dropped)>,
 }
 
 #[derive(Debug)]
@@ -193,6 +202,35 @@ pub enum Part {
 }
 
 impl Prompt {
+    /// Puts back each dropped block that `latest`, the thread's blocks when the prompt is sent,
+    /// no longer holds, and holds it. So the repeat check sees a compaction that ran after it.
+    fn restore(&mut self, latest: &Latest) {
+        let mut restored = Vec::new();
+        for (index, dropped) in mem::take(&mut self.dropped).into_iter().rev() {
+            if latest.get(&dropped.block.name) == Some(&dropped.block.hash) {
+                continue;
+            }
+            if let Some(Part::Text(text)) = self.parts.get_mut(index) {
+                text.insert_str(dropped.at, &dropped.text);
+                restored.push(dropped.block);
+            }
+        }
+        restored.reverse();
+        restored.append(&mut self.held);
+        self.held = restored;
+    }
+
+    /// Tokens the prompt adds to a request, estimated as `compaction::estimate` does.
+    fn estimate(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.len() as u64 / 4,
+                Part::Image { .. } => compaction::IMAGE_TOKENS,
+            })
+            .sum()
+    }
+
     /// Bytes the prompt holds, for the steering queue's limit.
     fn size(&self) -> usize {
         self.parts
@@ -238,6 +276,12 @@ pub trait Sink {
     /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
     /// wait as `Permission::Cancel`.
     async fn permission(&self, call: &ToolCall<'_>) -> Permission;
+
+    /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
+    /// below it.
+    fn window(&self) -> u64 {
+        0
+    }
 }
 
 /// The answer to `Sink::permission`.
@@ -297,12 +341,27 @@ pub enum Event<'a> {
         output: &'a ToolOutput,
     },
     /// A model request's stream ended. `used` is the tokens in the context window after it.
-    /// `turn_end` marks the turn's last update.
+    /// `turn_end` marks the turn's last update. After a compaction's summary requests, one
+    /// event carries their usage together, and `used` is the estimated size of the compacted
+    /// context.
     Usage {
         usage: Usage,
         used: u64,
         turn_end: bool,
     },
+    /// A compaction started, then ended. Every compaction sends both, automatic ones too.
+    Compaction {
+        id: &'a str,
+        state: CompactionState<'a>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionState<'a> {
+    InProgress,
+    Completed { summary: &'a str },
+    Failed { error: &'a str },
+    Cancelled,
 }
 
 #[derive(Debug)]

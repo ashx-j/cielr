@@ -27,6 +27,13 @@
 //! without a result the result "interrupted", as loading does: a turn dropped midway, or one
 //! that failed to write its results, leaves such calls behind.
 //!
+//! Compaction ("Compaction" in `reference/native-routes.md`, `compaction` for its decisions): a
+//! turn compacts before its first request, and before each later one, when the context passes
+//! the model's window less the reserve or the ceiling, and once when the provider reports an
+//! overflow, which it then retries. `/compact` runs a turn that only compacts. The summary
+//! request goes out first, and only a written `compaction` record replaces the history, so a
+//! failure leaves the old one.
+//!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
 //! one at a time in the order they were asked for, also when their caller was dropped, so a
@@ -47,17 +54,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
+use super::compaction::{self, Plan};
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id,
+    CompactionState, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings,
+    Sink, Steer, Stop, Thread, ToolCall, ToolSet, new_id,
 };
+use crate::acp::ErrorClass;
 use crate::approvals::Mode;
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
-use crate::model::Credentials;
+use crate::limits::{
+    COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_TAIL_RESULT_MAX_BYTES,
+    STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+};
 use crate::model::responses::{
     self, Client, Content, Finished, Function, InputItem, ItemView, Namespace, Request, Status,
     StreamEvent, Timing,
 };
+use crate::model::{Credentials, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
@@ -139,7 +151,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let used = last_used(&history);
+        let (used, used_seq) = last_used(&history);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -158,6 +170,7 @@ impl<C: Credentials> Native<C> {
                 logged,
                 latest,
                 used,
+                used_seq,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -257,6 +270,9 @@ struct State {
     latest: Latest,
     /// The tokens in the context window after the last model request.
     used: u64,
+    /// The sequence number of the last record `used` counts. Compaction estimates the records
+    /// after it.
+    used_seq: u64,
     turn: Option<Running>,
 }
 
@@ -339,14 +355,15 @@ impl Logged {
     }
 }
 
-/// The `used` of the last `turn_end` record that has one, or 0.
-fn last_used(history: &History) -> u64 {
+/// The `used` of the last `turn_end` record that has one, and that record's sequence number,
+/// or 0 and 0.
+fn last_used(history: &History) -> (u64, u64) {
     (history.entries().iter().rev())
         .find_map(|entry| match &entry.record {
-            Record::TurnEnd(end) => end.used,
+            Record::TurnEnd(end) => end.used.map(|used| (used, entry.seq)),
             _ => None,
         })
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
 }
 
 /// The latest block of each name the `Held` records of `history` name.
@@ -402,6 +419,76 @@ impl<C: Credentials> NativeThread<C> {
         Ok(())
     }
 
+    /// Runs one turn of `work`: a prompt's, or a compaction's, which takes no steering and waits
+    /// for a running turn to end.
+    async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
+        let id = new_id();
+        let steerable = matches!(work, Work::Prompt(_));
+        let cancel = loop {
+            // Made before the check, so a slot freed right after it still wakes this call.
+            let freed = self.turn_ended.notified();
+            {
+                let mut state = self.state.borrow_mut();
+                match &state.turn {
+                    Some(running) if running.open && steerable => {
+                        return Ended {
+                            turn_id: None,
+                            result: Err(Failure::internal(
+                                "a turn is already running on this thread",
+                            )),
+                        };
+                    }
+                    // Interrupted, failed or ending: it takes no more prompts.
+                    Some(_) => {}
+                    None => {
+                        let cancel = CancelSignal::default();
+                        state.turn = Some(Running {
+                            id: id.clone(),
+                            cancel: cancel.clone(),
+                            queue: VecDeque::new(),
+                            queued_bytes: 0,
+                            open: steerable,
+                        });
+                        break cancel;
+                    }
+                }
+            }
+            freed.await;
+        };
+        let running = TurnSlot(self);
+        let turn = Turn {
+            thread: self,
+            id,
+            cancel,
+            sink,
+            pending: RefCell::new(Vec::new()),
+            answered: Cell::new(false),
+            wrote: Cell::new(false),
+        };
+        turn.emit(Event::TurnStarted { turn_id: &turn.id });
+        let stop = match work {
+            Work::Prompt(prompt) => turn.run(prompt).await,
+            Work::Compact(instructions) => turn.run_compact(instructions).await,
+        };
+        // Ended, failed or interrupted: a steer from here on starts a new turn.
+        if let Some(running) = &mut self.state.borrow_mut().turn {
+            running.open = false;
+        }
+        let committed = if turn.answered.get() {
+            turn.commit(Vec::new(), false).await
+        } else {
+            Ok(())
+        };
+        let ended = turn.end().await;
+        drop(running);
+        // A model or mode change made during the turn is logged only once the turn is over.
+        let _ = self.log_settings().await;
+        Ended {
+            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
+            turn_id: Some(turn.id),
+        }
+    }
+
     /// Makes every later log write fail, the way a full disk does.
     #[cfg(test)]
     pub(super) fn break_log(&self) {
@@ -423,67 +510,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
-        let id = new_id();
-        let cancel = loop {
-            // Made before the check, so a slot freed right after it still wakes this call.
-            let freed = self.turn_ended.notified();
-            {
-                let mut state = self.state.borrow_mut();
-                match &state.turn {
-                    Some(running) if running.open => {
-                        return Ended {
-                            turn_id: None,
-                            result: Err(Failure::internal(
-                                "a turn is already running on this thread",
-                            )),
-                        };
-                    }
-                    // Interrupted, failed or ending: it takes no more prompts.
-                    Some(_) => {}
-                    None => {
-                        let cancel = CancelSignal::default();
-                        state.turn = Some(Running {
-                            id: id.clone(),
-                            cancel: cancel.clone(),
-                            queue: VecDeque::new(),
-                            queued_bytes: 0,
-                            open: true,
-                        });
-                        break cancel;
-                    }
-                }
-            }
-            freed.await;
-        };
-        let running = TurnSlot(self);
-        let turn = Turn {
-            thread: self,
-            id,
-            cancel,
-            sink,
-            pending: RefCell::new(Vec::new()),
-            answered: Cell::new(false),
-            wrote: Cell::new(false),
-        };
-        turn.emit(Event::TurnStarted { turn_id: &turn.id });
-        let stop = turn.run(prompt).await;
-        // Ended, failed or interrupted: a steer from here on starts a new turn.
-        if let Some(running) = &mut self.state.borrow_mut().turn {
-            running.open = false;
-        }
-        let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false).await
-        } else {
-            Ok(())
-        };
-        let ended = turn.end().await;
-        drop(running);
-        // A model or mode change made during the turn is logged only once the turn is over.
-        let _ = self.log_settings().await;
-        Ended {
-            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
-            turn_id: Some(turn.id),
-        }
+        self.run_turn(Work::Prompt(prompt), sink).await
     }
 
     fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
@@ -575,9 +602,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().latest.clone()
     }
 
-    /// Phase 2 ("Compaction" in `reference/native-routes.md`).
-    async fn compact(&self, _instructions: Option<&str>, _sink: &impl Sink) -> Result<(), Failure> {
-        Err(Failure::not_built("Compaction"))
+    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
+        self.run_turn(Work::Compact(instructions), sink).await
     }
 
     /// Phase 2: opens the provider connection ahead of the prompt. Nothing sends a prewarm yet.
@@ -593,6 +619,32 @@ impl<C: Credentials> Thread for NativeThread<C> {
         .await
         .map_err(log_failure)
     }
+}
+
+/// What a turn does.
+enum Work<'a> {
+    Prompt(Prompt),
+    /// `/compact`, with the user's instructions for the summary.
+    Compact(Option<&'a str>),
+}
+
+/// How a compaction ended, when it did not fail.
+enum Compacted {
+    /// The history is replaced. The turn's requests use this front from now on.
+    Done(Front),
+    Cancelled,
+    /// The history holds nothing a summary could replace.
+    Nothing,
+}
+
+/// The engine's own JSON about a compaction, in its record's `info`.
+#[derive(Serialize)]
+struct CompactionInfo<'a> {
+    id: &'a str,
+    /// `auto`, `overflow` or `request`.
+    reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
 }
 
 /// Clears the thread's running turn when the turn's future ends or is dropped, and wakes a
@@ -660,12 +712,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let thread = self.thread;
         thread.lock_log().await?;
         self.answer_open_calls().await?;
-        let front = self.front().await?;
+        let mut front = self.front().await?;
         let first = !lock(&thread.log)
             .history
             .entries()
             .iter()
             .any(|entry| matches!(entry.record, Record::User(_)));
+        // Before the prompt is staged, so its repeat check sees the compacted thread.
+        if self.due(prompt.estimate()) {
+            match self.compact("auto", None).await? {
+                Compacted::Done(compacted) => front = compacted,
+                Compacted::Cancelled => return Ok(Stop::Cancelled),
+                Compacted::Nothing => {}
+            }
+        }
         self.stage(prompt).await?;
         if first {
             let cwd = thread.context.cwd.clone();
@@ -676,13 +736,37 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prompt: None,
             });
         }
+        let mut retried = false;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            let Some(finished) = self.request(&front.bytes).await? else {
+            if self.due(0) {
+                match self.compact("auto", None).await? {
+                    Compacted::Done(compacted) => front = compacted,
+                    Compacted::Cancelled => return Ok(Stop::Cancelled),
+                    Compacted::Nothing => {}
+                }
+            }
+            let finished = match self.request(&front.bytes).await {
+                Err(failure)
+                    if failure.class == ErrorClass::ContextOverflow
+                        && !retried
+                        && !self.answered.get() =>
+                {
+                    retried = true;
+                    match self.compact("overflow", None).await? {
+                        Compacted::Done(compacted) => front = compacted,
+                        Compacted::Cancelled => return Ok(Stop::Cancelled),
+                        Compacted::Nothing => return Err(failure),
+                    }
+                    continue;
+                }
+                result => result?,
+            };
+            let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
             let Finished {
@@ -699,7 +783,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 false => Vec::new(),
             };
             let used = usage.uncached_input + usage.cached_input + usage.output;
-            self.thread.state.borrow_mut().used = used;
+            let used_seq = last_seq(&lock(&self.thread.log).history);
+            {
+                let mut state = self.thread.state.borrow_mut();
+                (state.used, state.used_seq) = (used, used_seq);
+            }
             self.emit(Event::Usage {
                 usage,
                 used,
@@ -725,6 +813,242 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 self.run_tools(calls, resolved).await?;
             }
         }
+    }
+
+    /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
+    async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
+        let thread = self.thread;
+        thread.lock_log().await?;
+        if lock(&thread.log).history.prefix().is_none() {
+            return Err(nothing_to_compact());
+        }
+        self.answer_open_calls().await?;
+        self.front().await?;
+        match self.compact("request", instructions).await? {
+            Compacted::Done(_) => Ok(Stop::EndTurn),
+            Compacted::Cancelled => Ok(Stop::Cancelled),
+            Compacted::Nothing => Err(nothing_to_compact()),
+        }
+    }
+
+    /// Whether the context passes the compaction limit of the turn's model: the last request's
+    /// reported usage, the estimate of the records written and staged since, and `extra`.
+    fn due(&self, extra: u64) -> bool {
+        let (used, used_seq) = {
+            let state = self.thread.state.borrow();
+            (state.used, state.used_seq)
+        };
+        let since: u64 = (lock(&self.thread.log).history.entries().iter())
+            .filter(|entry| entry.seq > used_seq)
+            .map(|entry| compaction::estimate(&entry.record))
+            .sum();
+        let staged: u64 = (self.pending.borrow().iter())
+            .map(|pending| compaction::estimate(&pending.record))
+            .sum();
+        compaction::due(used + since + staged + extra, self.sink.window())
+    }
+
+    /// Replaces the history before a cut with a summary, and reports it with
+    /// `Event::Compaction`. The new input the turn staged stays staged. `reason` goes into the
+    /// record.
+    async fn compact(
+        &self,
+        reason: &str,
+        instructions: Option<&str>,
+    ) -> Result<Compacted, Failure> {
+        let keep = compaction::budget(self.sink.window()).keep;
+        let plan = compaction::plan(lock(&self.thread.log).history.entries(), keep);
+        let Some(plan) = plan else {
+            return Ok(Compacted::Nothing);
+        };
+        let id = new_id();
+        let state = CompactionState::InProgress;
+        self.emit(Event::Compaction { id: &id, state });
+        let usage = Cell::new(None);
+        let info = CompactionInfo {
+            id: &id,
+            reason,
+            instructions,
+        };
+        let result = self.replace_history(plan, info, &usage).await;
+        if let Some(usage) = usage.get() {
+            let used = self.thread.state.borrow().used;
+            self.emit(Event::Usage {
+                usage,
+                used,
+                turn_end: false,
+            });
+        }
+        let state = match &result {
+            Ok(Some((summary, _))) => CompactionState::Completed { summary },
+            Ok(None) => CompactionState::Cancelled,
+            Err(failure) => CompactionState::Failed {
+                error: &failure.message,
+            },
+        };
+        self.emit(Event::Compaction { id: &id, state });
+        Ok(match result? {
+            Some((_, front)) => Compacted::Done(front),
+            None => Compacted::Cancelled,
+        })
+    }
+
+    /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
+    /// rebuilt prefix with the instruction files read again, the found tools, the summary, a new
+    /// environment item, the mode, and the kept tail. Returns the summary and the new front, or
+    /// `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    async fn replace_history(
+        &self,
+        plan: Plan,
+        info: CompactionInfo<'_>,
+        usage: &Cell<Option<Usage>>,
+    ) -> Result<Option<(String, Front)>, Failure> {
+        let thread = self.thread;
+        let (model, effort, mode, tools) = {
+            let state = thread.state.borrow();
+            // The turn's model: a model change takes effect at the next turn.
+            let model = state.logged.model.clone();
+            let model = model.unwrap_or_else(|| state.want.model.clone());
+            (
+                model,
+                state.want.effort.clone(),
+                state.logged.mode,
+                state.want.tools,
+            )
+        };
+        let summary = self
+            .summarize(&plan, &model, effort.as_deref(), info.instructions, usage)
+            .await?;
+        let Some(summary) = summary else {
+            return Ok(None);
+        };
+        let (cwd, homes) = (
+            thread.context.cwd.clone(),
+            thread.shared.config.homes.clone(),
+        );
+        let (system_prompt, environment) = blocking(move || {
+            let prompt = match tools {
+                ToolSet::None => SystemPrompt::plain(),
+                ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
+            };
+            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
+        })
+        .await?;
+        let settings = Settings {
+            model,
+            effort,
+            tools,
+            mode,
+        };
+        let prefix = prefix_body(&settings, system_prompt.as_str(), thread.paths.id());
+        let summary_text = compaction::summary_message(&summary);
+        let summary_item = message_body("user", &[PartBody::text(&summary_text)]);
+        let environment_item = message_body("developer", &[PartBody::text(&environment)]);
+        let mode_record = (mode != Mode::default()).then(|| {
+            Record::Config(raw(&ConfigBody {
+                model: None,
+                reasoning: None,
+                mode: Some(mode),
+            }))
+        });
+        let info = raw(&info);
+        let cut = plan.cut;
+        thread
+            .with_log(move |log| {
+                let entries = log.history.entries();
+                let mut start = vec![Record::Prefix(prefix)];
+                start.extend(compaction::offered_tools(entries).map(Record::ToolsOffered));
+                start.push(Record::User(summary_item));
+                start.push(Record::User(environment_item));
+                start.extend(mode_record);
+                start.extend(
+                    entries[cut..]
+                        .iter()
+                        .filter_map(|entry| kept(&entry.record)),
+                );
+                let compaction = record::Compaction { info, start };
+                log.append(vec![Record::Compaction(compaction)], true)
+            })
+            .await
+            .map_err(log_failure)?;
+        self.wrote.set(true);
+
+        let (logged, latest) = {
+            let log = lock(&thread.log);
+            (Logged::read(&log.history), held_blocks(&log.history))
+        };
+        let state = &mut *thread.state.borrow_mut();
+        state.logged = logged;
+        state.latest = latest;
+        let front = self.refront(state)?;
+        let log = lock(&thread.log);
+        let items: u64 = (log.history.entries().iter())
+            .map(|entry| compaction::estimate(&entry.record))
+            .sum();
+        state.used = front.bytes.len() as u64 / 4 + items;
+        state.used_seq = last_seq(&log.history);
+        Ok(Some((summary, front)))
+    }
+
+    /// The summary of `plan`'s items, in one request on the turn's model with no tools. When a
+    /// request overflows, its older half is summarized first and the newer half updates that
+    /// summary. `None` when the user interrupted.
+    async fn summarize(
+        &self,
+        plan: &Plan,
+        model: &str,
+        effort: Option<&str>,
+        instructions: Option<&str>,
+        usage: &Cell<Option<Usage>>,
+    ) -> Result<Option<String>, Failure> {
+        let front = responses::encode_prefix(&responses::Prefix {
+            model,
+            effort,
+            prompt_cache_key: None,
+            system_prompt: compaction::SYSTEM_PROMPT,
+            tools: &[],
+        });
+        let mut previous = plan.previous.clone();
+        // The next chunk to summarize is the last.
+        let mut chunks = vec![&plan.parts[..]];
+        while let Some(chunk) = chunks.pop() {
+            let text = compaction::request_text(chunk, previous.as_deref(), instructions);
+            let items = [InputItem::Message {
+                role: responses::Role::User,
+                content: vec![Content::Text(text.into())],
+            }];
+            let request = Request {
+                prefix: &front,
+                items: &items,
+            };
+            let result = tokio::select! {
+                result = self.thread.client.send(&request, |_| {}) => result,
+                () = self.cancel.cancelled() => return Ok(None),
+            };
+            match result {
+                Ok(finished) => {
+                    usage.set(Some(add(usage.get().unwrap_or_default(), finished.usage)));
+                    previous = Some(answer_text(&finished)?);
+                }
+                Err(error) if error.class == ErrorClass::ContextOverflow && chunk.len() > 1 => {
+                    let (older, newer) = chunk.split_at(chunk.len() / 2);
+                    chunks.extend([newer, older]);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(previous)
+    }
+
+    /// The front of the turn's requests from the history's prefix, with the turn's model.
+    fn refront(&self, state: &State) -> Result<Front, Failure> {
+        let mut want = state.want.clone();
+        if let Some(model) = &state.logged.model {
+            want.model = model.clone();
+        }
+        let log = lock(&self.thread.log);
+        let prefix = log.history.prefix().expect("a compaction writes a prefix");
+        encode_front(prefix, &want)
     }
 
     /// Appends the turn's `turn_end` and syncs, when the turn wrote anything.
@@ -803,9 +1127,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Adds a prompt to the next request's new input, followed by its held blocks. Its images
-    /// are written to the session's image folder now. An unsent image file costs disk only.
+    /// Adds a prompt to the next request's new input, followed by its held blocks. A block the
+    /// repeat check dropped goes back in when the thread no longer holds it. Its images are
+    /// written to the session's image folder now. An unsent image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
+        prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let body = self
@@ -1169,6 +1495,102 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
         }
     }
+}
+
+/// A record of the tail a compaction keeps, as it keeps it. A tool result past
+/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts. The prefix
+/// and offered tools are written anew in front of the tail.
+fn kept(record: &Record) -> Option<Record> {
+    match record {
+        Record::Prefix(_) | Record::Compaction(_) | Record::ToolsOffered(_) => None,
+        Record::ToolResult(result)
+            if result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES =>
+        {
+            let item = shortened(&result.item).unwrap_or_else(|| result.item.clone());
+            Some(Record::ToolResult(ToolResult {
+                item,
+                ..result.clone()
+            }))
+        }
+        record => Some(record.clone()),
+    }
+}
+
+/// A stored tool result whose texts keep only their first and last
+/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters.
+fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
+    #[derive(Deserialize)]
+    struct Stored<'a> {
+        #[serde(borrow)]
+        call_id: Cow<'a, str>,
+        #[serde(default, borrow)]
+        namespace: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        name: Cow<'a, str>,
+        #[serde(borrow)]
+        output: StoredOutput<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredOutput<'a> {
+        Text(String),
+        Parts(#[serde(borrow)] Vec<PartBody<'a>>),
+    }
+    let cut = |text: &str| {
+        let text = compaction::cut_middle(text, COMPACTION_SUMMARY_RESULT_MAX_CHARS);
+        PartBody::InputText {
+            text: Cow::Owned(text.into_owned()),
+        }
+    };
+    let stored: Stored = serde_json::from_str(item.get()).ok()?;
+    let parts: Vec<PartBody> = match stored.output {
+        StoredOutput::Text(text) => vec![cut(&text)],
+        StoredOutput::Parts(parts) => (parts.into_iter())
+            .map(|part| match part {
+                PartBody::InputText { text } => cut(&text),
+                image => image,
+            })
+            .collect(),
+    };
+    Some(output_body(
+        &stored.call_id,
+        stored.namespace.as_deref(),
+        &stored.name,
+        &parts,
+    ))
+}
+
+/// The text of a finished answer's messages, which must have some.
+fn answer_text(finished: &Finished) -> Result<String, Failure> {
+    let mut texts = Vec::new();
+    for item in &finished.items {
+        if let ItemView::Message { text } = responses::view(item)? {
+            texts.push(text);
+        }
+    }
+    let text = texts.join("\n");
+    match text.trim().is_empty() {
+        true => Err(Failure::internal("The summary request returned no text.")),
+        false => Ok(text),
+    }
+}
+
+fn add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        uncached_input: a.uncached_input + b.uncached_input,
+        cached_input: a.cached_input + b.cached_input,
+        output: a.output + b.output,
+        reasoning: a.reasoning + b.reasoning,
+    }
+}
+
+/// The sequence number of the history's last record, or 0.
+fn last_seq(history: &History) -> u64 {
+    history.entries().last().map_or(0, |entry| entry.seq)
+}
+
+fn nothing_to_compact() -> Failure {
+    Failure::internal("The thread has nothing to compact yet.")
 }
 
 /// A call's tool, if cielR offers it, and the path it works on.

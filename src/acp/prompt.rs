@@ -23,8 +23,8 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 pub enum Built {
     /// A message for the model.
     Prompt(Prompt),
-    /// `/compact`. The compaction slice of phase 2 passes its instructions on.
-    Compact,
+    /// `/compact`, with the user's instructions for the summary.
+    Compact(Option<String>),
 }
 
 /// Builds prompt `id` from `content`. `latest` is a copy of the thread's held blocks. A prompt
@@ -41,6 +41,7 @@ pub fn build(
         .any(|block| !matches!(block, ContentBlock::Text { .. }));
     let mut parts = Vec::with_capacity(content.len());
     let mut held = Vec::new();
+    let mut dropped = Vec::new();
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
     for block in content {
@@ -49,6 +50,12 @@ pub fn build(
                 let one_block = is_one_block(&text);
                 let checked = repeats::drop_repeats(&text, &mut latest);
                 held.extend(checked.held);
+                dropped.extend(
+                    checked
+                        .dropped
+                        .into_iter()
+                        .map(|block| (parts.len(), block)),
+                );
                 if command_block.is_none() && !one_block {
                     command_block = Some(parts.len());
                 }
@@ -64,7 +71,10 @@ pub fn build(
     {
         match catalog.expand(command) {
             Expanded::Plain => {}
-            Expanded::Compact(_) if !attachments => return Ok(Built::Compact),
+            Expanded::Compact(instructions) if !attachments => {
+                let instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
+                return Ok(Built::Compact(instructions));
+            }
             Expanded::Compact(_) => {}
             Expanded::Text(expanded) => {
                 text.truncate(start);
@@ -72,7 +82,12 @@ pub fn build(
             }
         }
     }
-    Ok(Built::Prompt(Prompt { id, parts, held }))
+    Ok(Built::Prompt(Prompt {
+        id,
+        parts,
+        held,
+        dropped,
+    }))
 }
 
 /// Whether `text`, trimmed, is exactly 1 leading tagged block, such as Ciel's runtime
@@ -215,7 +230,7 @@ mod tests {
             Latest::new(),
             &catalog,
         );
-        assert!(matches!(built, Ok(Built::Compact)));
+        assert!(matches!(built, Ok(Built::Compact(Some(text))) if text == "keep names"));
     }
 
     #[test]

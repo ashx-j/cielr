@@ -8,7 +8,7 @@
 //! session is closed, a token refresh still running is awaited so a rotated token is saved,
 //! and the process exits. Without such a refresh it is gone within 1 s.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -51,6 +51,8 @@ pub struct Agent {
     homes: Homes,
     route: Route,
     sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
+    /// The client offered the `session.compaction` capability in `initialize`.
+    compaction: Cell<bool>,
 }
 
 impl Agent {
@@ -69,6 +71,7 @@ impl Agent {
             homes,
             route,
             sessions: RefCell::new(HashMap::new()),
+            compaction: Cell::new(false),
         }
     }
 
@@ -135,7 +138,8 @@ impl Agent {
     fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
         let agent = self.clone();
         match request {
-            ClientRequest::Initialize(_) => {
+            ClientRequest::Initialize(initialize) => {
+                (self.compaction).set(initialize.client_capabilities.compaction());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
@@ -338,6 +342,7 @@ impl Agent {
             thread,
             catalog,
             models,
+            compaction: self.compaction.get(),
         }));
         self.sessions
             .borrow_mut()

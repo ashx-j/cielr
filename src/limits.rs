@@ -270,3 +270,29 @@ pub const REVIEW_REASON_MAX_CHARS: usize = 300;
 /// One Auto review, from send to the end of the answer, retries included. Past it the call
 /// counts as not approved.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tokens a compaction keeps free below a model's context window: a thread compacts when its
+/// context passes the window less this. At most `COMPACTION_RESERVE_MAX_PERCENT` of the window.
+pub const COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+
+/// The largest share of a small context window, in percent, that the compaction reserve takes.
+pub const COMPACTION_RESERVE_MAX_PERCENT: u64 = 25;
+
+/// Tokens of the newest history a compaction keeps as it is, about. At most
+/// `COMPACTION_KEEP_MAX_PERCENT` of the window.
+pub const COMPACTION_KEEP_TOKENS: u64 = 20_000;
+
+/// The largest share of a small context window, in percent, that a compaction keeps.
+pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
+
+/// The context past which a thread compacts whatever its model's window, so a 1,000,000 token
+/// window does not make every later request 3 times larger.
+pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
+
+/// Characters of one tool result in a summary request. A longer one keeps its first and last
+/// half of this.
+pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
+
+/// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
+/// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.
+pub const COMPACTION_TAIL_RESULT_MAX_BYTES: usize = 20 * KIB;
