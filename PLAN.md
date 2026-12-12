@@ -202,7 +202,6 @@ lunR is the reference for behavior. Port the behavior, not the TypeScript struct
 - **cielR never reads `~/.claude/.credentials.json` or `~/.codex/auth.json`**, and never sets `ANTHROPIC_BASE_URL` outside a test.
 - **Tests are focused.** One test per behavior that can break. Each test in a phase's list is its own test, with its own time limit.
 - **A test that needs the `claude` binary fails when the binary is missing**, unless `CIELR_SKIP_CLAUDE_TESTS=1` is set. Such a test runs Claude Code with a scratch `CIELR_CLAUDE_CONFIG_DIR`, never against Ash's sign-in or transcripts.
-- **Comments** say how a function or type is used, above its definition, and stay current.
 - **Heavy commands** go through `agent-build <command>` when it exists on the host.
 - **Ash's live T3 Code and its data stay untouched.** Never run a `t3` command.
 - **The Ciel agent uses `dist/`.** At the end of each phase, run `scripts/release.sh` and tell Ash the phase is done. The script builds every target into a temp folder and then renames the results into place, so `dist/` never holds a half-written file:
