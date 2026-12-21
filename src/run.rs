@@ -279,6 +279,7 @@ async fn run_turn(
         route: options.route.clone(),
         url: responses::url().map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
+        review_limit: limits::REVIEW_TIMEOUT,
     };
     let signed_in = chatgpt.clone();
     let engine = Native::new(config, http, move |registration| {
@@ -518,9 +519,12 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             usage.output,
             usage.reasoning
         ),
-        Event::Kept { .. } | Event::Text(_) | Event::Thinking(_) | Event::Compaction { .. } => {
-            return None;
-        }
+        Event::Kept { .. }
+        | Event::Text(_)
+        | Event::Thinking(_)
+        | Event::Todos(_)
+        | Event::PlanProposed { .. }
+        | Event::Compaction { .. } => return None,
     })
 }
 

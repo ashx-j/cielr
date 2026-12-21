@@ -1,0 +1,81 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "todo_write",
+          "arguments": {
+            "todos": [
+              {
+                "content": "Add the --verbose flag",
+                "status": "in_progress"
+              },
+              {
+                "content": "Print debug lines when it is set",
+                "status": "pending"
+              },
+              {
+                "content": "Document the flag in README.md",
+                "status": "pending"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        120,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "todo_write",
+          "arguments": {
+            "todos": [
+              {
+                "content": "Add the --verbose flag",
+                "status": "completed"
+              },
+              {
+                "content": "Print debug lines when it is set",
+                "status": "completed"
+              },
+              {
+                "content": "Document the flag in README.md",
+                "status": "completed"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9770,
+        9730,
+        80,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Added --verbose and documented it in README.md."
+      ],
+      "usage": [
+        9840,
+        9840,
+        60,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "\"output\":\"Todo list updated.\""
+      ]
+    }
+  ]
+}

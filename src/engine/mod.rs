@@ -10,8 +10,8 @@
 //!    write error), as the contract wants of an activation.
 //! 2. `Thread::turn` runs one turn to its end and reports it to its `Sink`: `Event::TurnStarted`
 //!    first, then text, thinking, tool calls and one `Event::Usage` per model request. Before a
-//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`. It
-//!    returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
+//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`, which
+//!    may call the turn's review step in mode `auto`. It returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
 //!    `Listen` is the sink of a caller that only listens and allows every call.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
@@ -43,12 +43,13 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{Mode, ReviewModel, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::HeldBlock;
+use crate::tools::user::{Question, Todo};
 use crate::tools::{Tool, ToolOutput};
 
 /// Starts, resumes and forks threads on one route.
@@ -303,8 +304,20 @@ pub trait Sink {
 
     /// Whether `call` may run. The turn asks before every call of a tool that is not read-only,
     /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
-    /// wait as `Permission::Cancel`.
-    async fn permission(&self, call: &ToolCall<'_>) -> Permission;
+    /// wait as `Permission::Cancel`. `review` asks the Auto reviewer with that model, and
+    /// allows a call that needs no review.
+    async fn permission(
+        &self,
+        call: &ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission;
+
+    /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
+    /// per question, `None` for a question left blank. `None` when the user declined or
+    /// cancelled the form, or no user can see it.
+    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Option<String>>> {
+        None
+    }
 
     /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
     /// below it.
@@ -338,7 +351,11 @@ impl<F: FnMut(Event<'_>)> Sink for Listen<F> {
         (self.0.borrow_mut())(event);
     }
 
-    async fn permission(&self, _call: &ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        _call: &ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         Permission::Allow
     }
 }
@@ -368,6 +385,13 @@ pub enum Event<'a> {
     ToolDone {
         call_id: &'a str,
         output: &'a ToolOutput,
+    },
+    /// `todo_write` replaced the todo list.
+    Todos(&'a [Todo]),
+    /// `propose_plan` proposed this plan, in markdown. The turn ends after its round of calls,
+    /// unless a steering message waits then.
+    PlanProposed {
+        plan: &'a str,
     },
     /// A model request's stream ended. `used` is the tokens in the context window after it.
     /// `turn_end` marks the turn's last update. After a compaction's summary requests, one

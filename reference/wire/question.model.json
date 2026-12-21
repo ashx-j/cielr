@@ -1,0 +1,130 @@
+{
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "ask_user",
+          "arguments": {
+            "questions": [
+              {
+                "question": "Which test framework should I use?",
+                "header": "Framework",
+                "options": [
+                  {
+                    "label": "Vitest",
+                    "value": "vitest"
+                  },
+                  {
+                    "label": "Jest",
+                    "value": "jest"
+                  }
+                ],
+                "multiSelect": false,
+                "allowOther": false
+              },
+              {
+                "question": "Which packages should get tests?",
+                "header": "Packages",
+                "options": [
+                  {
+                    "label": "Server",
+                    "value": "server"
+                  },
+                  {
+                    "label": "Web",
+                    "value": "web"
+                  }
+                ],
+                "multiSelect": true,
+                "allowOther": false
+              },
+              {
+                "question": "Anything else I should know?",
+                "header": "Notes",
+                "options": [],
+                "multiSelect": false,
+                "allowOther": true
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        200,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I'll set up node:test for the server and web packages."
+      ],
+      "usage": [
+        9830,
+        9800,
+        30,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "ask_user",
+          "arguments": {
+            "questions": [
+              {
+                "question": "Which CI provider should run the tests?",
+                "header": "CI",
+                "options": [
+                  {
+                    "label": "GitHub Actions",
+                    "value": "github"
+                  },
+                  {
+                    "label": "GitLab CI",
+                    "value": "gitlab"
+                  }
+                ],
+                "multiSelect": false,
+                "allowOther": false
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9900,
+        9860,
+        50,
+        0
+      ]
+    },
+    {
+      "text": [
+        "You did not pick a CI provider, so I'll leave CI out for now."
+      ],
+      "usage": [
+        9950,
+        9950,
+        50,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Framework: node:test\\nPackages: server, web\\nNotes: Keep them fast."
+      ]
+    },
+    {
+      "index": 3,
+      "has": [
+        "\"output\":\"The user did not answer.\"",
+        "Also ask me which CI provider to use."
+      ]
+    }
+  ]
+}

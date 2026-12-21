@@ -265,13 +265,13 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `full` | Every tool runs. cielR asks nothing. |
 | `ask` | cielR sends `session/request_permission` before every `bash`, `bash_stop`, `write` and `edit` call and before every call to a user MCP server, with the tool call's `kind` and `locations` and the options `allow_once`, `allow_always` and `reject_once`. The read-only tools, web search, and Ciel's own MCP tools never ask. A rejected call reaches the model as a failed tool result. |
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
-| `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. `bash` asks, as in `ask`. The model gets the `propose_plan` tool. |
+| `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
 
 `allow_always` lasts for the session: for `write` and `edit` it covers every later file change, and for `bash` the same command text.
 
 **Auto.** Ciel's Auto mode "uses the provider's automatic review to approve routine actions and ask about others" (`docs/user/permission-modes.md`). On cielR:
 
-- These run without review: the read-only tools, `todo_write`, `ask_user`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
+- These run without review: the read-only tools, `todo_write`, `ask_user`, `propose_plan`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
 - An approved call runs at once. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
 - A reviewer that fails, times out after 30 s or answers something cielR cannot read counts as "not approved".
@@ -292,12 +292,12 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 - When any question allows free text, cielR puts `"_meta": {"cognition.ai/allowOther": true}` on the `elicitation/create` params. Ciel reads it there and then allows the user's own text on every single-choice field of that form (`adapter.ts:7855-7857`, `elicitationForm.ts:235, 256-261`). Because the flag is form-wide, cielR accepts typed text as the answer to any single-choice question.
 - Choice fields, single and several answers, are listed in `required`. Free-text fields are not, because a required field with a blank answer makes Ciel answer the whole form `cancel` (`elicitationForm.ts:240-243, 265`, `adapter.ts:7866-7870`). Ciel still lets a several-answers field be answered with none.
 
-The answers become the tool's result. A declined or cancelled form reaches the model as "the user did not answer".
+The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, `. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
 
 ## ACP: plans and todos
 
 - **Todo list.** The model's `todo_write` tool replaces the thread's list. cielR sends a `plan` update with `entries: [{"content", "priority", "status"}]`, where status is `pending`, `in_progress` or `completed`. `priority` is always `"medium"`, because the schema requires it and the tool has none.
-- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose `plan` is `{"type": "markdown", "planId": "<id>", "content": "<markdown>"}` (`PlanUpdateContent` in the schema file), and then ends the turn itself with `end_turn`. It sends no further model request in that turn. Ciel reads this update although it does not advertise the `plan` capability (`packages/provider-acp/src/server/runtimeModel.ts:1494-1525`).
+- **Proposed plan.** In mode `plan`, the model ends its work by calling `propose_plan` with markdown. cielR sends a `plan_update` whose `plan` is `{"type": "markdown", "planId": "<id>", "content": "<markdown>"}` (`PlanUpdateContent` in the schema file), and then ends the turn itself with `end_turn`. It sends no further model request in that turn, and the calls after `propose_plan` in the same model answer fail without running or asking. When a steering message waits as the call ends, the message joins the turn and the turn goes on. Ciel reads this update although it does not advertise the `plan` capability (`packages/provider-acp/src/server/runtimeModel.ts:1494-1525`).
 
 ## ACP: background commands
 

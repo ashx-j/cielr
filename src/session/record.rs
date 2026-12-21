@@ -164,6 +164,9 @@ pub struct Review {
     pub decision: ReviewDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// How long the review's 1 request took, so a live check can report what a review adds.
+    #[serde(default)]
+    pub ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

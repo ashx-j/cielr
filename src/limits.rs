@@ -296,3 +296,30 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.
 pub const COMPACTION_TAIL_RESULT_MAX_BYTES: usize = 20 * KIB;
+
+// The `ask_user` numbers are macros as well, so `concat!` can put them in the tool's description.
+macro_rules! ask_user_max_questions {
+    () => {
+        4
+    };
+}
+macro_rules! ask_user_min_options {
+    () => {
+        2
+    };
+}
+macro_rules! ask_user_max_options {
+    () => {
+        4
+    };
+}
+pub(crate) use {ask_user_max_options, ask_user_max_questions, ask_user_min_options};
+
+/// Questions of one `ask_user` call, from 1. More fail the call.
+pub const ASK_USER_MAX_QUESTIONS: usize = ask_user_max_questions!();
+
+/// The fewest options of an `ask_user` question that has any. Fewer fail the call.
+pub const ASK_USER_MIN_OPTIONS: usize = ask_user_min_options!();
+
+/// Options of one `ask_user` question. More fail the call.
+pub const ASK_USER_MAX_OPTIONS: usize = ask_user_max_options!();

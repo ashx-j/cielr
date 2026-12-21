@@ -142,6 +142,7 @@ impl Agent {
         match request {
             ClientRequest::Initialize(initialize) => {
                 (self.compaction).set(initialize.client_capabilities.compaction());
+                (self.peer.forms).set(initialize.client_capabilities.forms());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();

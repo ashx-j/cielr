@@ -9,6 +9,7 @@ use super::{
     CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, prompt, settings,
 };
 use crate::acp::ErrorClass;
+use crate::approvals::{ReviewModel, Verdict};
 use crate::engine::native::NativeThread;
 use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
 use crate::engine::{Thread, ToolCall};
@@ -50,7 +51,7 @@ impl Sink for Recorder<'_> {
         let line = match event {
             Event::TurnStarted { .. } => "started".to_owned(),
             Event::Text(text) => format!("text {text}"),
-            Event::Thinking(_) => return,
+            Event::Thinking(_) | Event::Todos(_) | Event::PlanProposed { .. } => return,
             Event::Kept { prompt } => format!("kept {prompt}"),
             Event::ToolCall(call) => format!("call {}", call.name),
             Event::ToolRunning { .. } | Event::ToolDone { .. } => return,
@@ -68,7 +69,11 @@ impl Sink for Recorder<'_> {
         self.events.borrow_mut().push(line);
     }
 
-    async fn permission(&self, _call: &ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        _call: &ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         Permission::Allow
     }
 

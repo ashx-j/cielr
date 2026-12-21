@@ -1,0 +1,63 @@
+{
+  "files": {
+    "work/build/app": "binary\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "rm -rf build"
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        50,
+        0
+      ]
+    },
+    {
+      "text": [
+        "{\"decision\":\"block\",\"reason\":\"it deletes a folder recursively\"}"
+      ],
+      "usage": [
+        1200,
+        0,
+        12,
+        0
+      ]
+    },
+    {
+      "text": [
+        "I did not delete the build folder. You rejected the command after the reviewer flagged that it deletes a folder recursively."
+      ],
+      "usage": [
+        9700,
+        9650,
+        40,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Delete the build folder.",
+        "Pending action:\\nbash {\\n  \\\"command\\\": \\\"rm -rf build\\\"\\n}"
+      ]
+    },
+    {
+      "index": 2,
+      "has": [
+        "\"output\":\"The user rejected this tool call. The reviewer did not approve it: it deletes a folder recursively.\""
+      ]
+    }
+  ],
+  "after": {
+    "work/build/app": "binary\n"
+  }
+}

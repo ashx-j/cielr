@@ -82,6 +82,14 @@ impl SystemPrompt {
     }
 }
 
+/// The instruction files' part of a system prompt `SystemPrompt::read` built, as the Auto
+/// reviewer gets it. `None` for a prompt without files, or one built from another base prompt.
+pub fn instructions(system_prompt: &str) -> Option<&str> {
+    let rest = system_prompt.strip_prefix(BASE.trim_end())?;
+    let files = rest.split("\n\n<skills>\n").next().unwrap_or(rest).trim();
+    (!files.is_empty()).then_some(files)
+}
+
 /// The base prompt, then each file in its own tag with its path, with a note when its text was
 /// cut, then the skills. The user's file is `user_instructions` and a project file
 /// `project_instructions`.

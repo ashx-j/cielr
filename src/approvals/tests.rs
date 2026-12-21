@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::limits::REVIEW_TIMEOUT;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 use crate::tools::find;
@@ -60,6 +61,11 @@ fn reads_bookkeeping_ciel_tools_and_workspace_edits_skip_review() {
     assert!(!reviewed("write", json!({"path": at_path}), &project));
     assert!(!reviewed("todo_write", json!({"todos": []}), &project));
     assert!(!reviewed("ask_user", json!({}), &project));
+    assert!(!reviewed(
+        "propose_plan",
+        json!({"plan": "# Plan"}),
+        &project
+    ));
     let ciel = Call {
         owner: Owner::Ciel,
         name: "ciel.delegate_task",
@@ -354,7 +360,7 @@ async fn review_once(reply: Reply, limit: Duration) -> (Verdict, Option<Value>) 
         earlier_actions: &[own("read", r#"{"path":"Cargo.toml"}"#)],
         action: own("bash", r#"{"command":"rm -rf dist"}"#),
     };
-    let verdict = review_within(&client, &reviewer, &input, limit).await;
+    let verdict = review(&client, &reviewer, &input, limit).await;
     let body = server
         .seen()
         .first()
@@ -395,17 +401,21 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
         let (verdict, _) = review_once(answer(words), REVIEW_TIMEOUT).await;
         let reason = "Deletes build output nobody asked to remove.";
         assert_eq!(verdict, Verdict::block(reason));
-        let record = serde_json::to_value(verdict.record("call_1")).unwrap();
+        let record =
+            serde_json::to_value(verdict.record("call_1", Duration::from_millis(1500))).unwrap();
         assert_eq!(
             record,
-            json!({"callId": "call_1", "decision": "block", "reason": reason})
+            json!({"callId": "call_1", "decision": "block", "reason": reason, "ms": 1500})
         );
         let Verdict::Block { reason } = Verdict::block("é".repeat(400)) else {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
-        let allow = serde_json::to_value(Verdict::Allow.record("call_2")).unwrap();
-        assert_eq!(allow, json!({"callId": "call_2", "decision": "allow"}));
+        let allow = serde_json::to_value(Verdict::Allow.record("call_2", Duration::ZERO)).unwrap();
+        assert_eq!(
+            allow,
+            json!({"callId": "call_2", "decision": "allow", "ms": 0})
+        );
     });
 }
 
@@ -456,28 +466,39 @@ fn allow_always_covers_every_file_change_and_the_same_command_only() {
     );
     let mut allowed = Allowed::default();
     let test = r#"{"command":"cargo test"}"#;
-    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Ask, Some(edit), "{}"), Decision::Ask);
     allowed.allow_always(write, r#"{"path":"a"}"#);
-    assert_eq!(allowed.decide(Mode::Ask, edit, "{}"), Decision::Allow);
+    assert_eq!(allowed.decide(Mode::Ask, Some(edit), "{}"), Decision::Allow);
     allowed.allow_always(bash, test);
-    assert_eq!(allowed.decide(Mode::Ask, bash, test), Decision::Allow);
+    assert_eq!(allowed.decide(Mode::Ask, Some(bash), test), Decision::Allow);
     let other = r#"{"command":"cargo test --all"}"#;
-    assert_eq!(allowed.decide(Mode::Ask, bash, other), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Ask, Some(bash), other), Decision::Ask);
 }
 
 #[test]
 fn plan_mode_refuses_file_changes_and_asks_for_commands() {
     let allowed = Allowed::default();
-    let write = find("write").unwrap();
     assert!(matches!(
-        allowed.decide(Mode::Plan, write, "{}"),
+        allowed.decide(Mode::Plan, find("write"), "{}"),
         Decision::Refuse(_)
     ));
-    let bash = find("bash").unwrap();
+    let bash = find("bash");
     assert_eq!(allowed.decide(Mode::Plan, bash, "{}"), Decision::Ask);
     assert_eq!(allowed.decide(Mode::Full, bash, "{}"), Decision::Allow);
     assert_eq!(
-        allowed.decide(Mode::Ask, find("read").unwrap(), "{}"),
+        allowed.decide(Mode::Ask, find("read"), "{}"),
         Decision::Allow
     );
+}
+
+#[test]
+fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() {
+    let allowed = Allowed::default();
+    assert!(matches!(
+        allowed.decide(Mode::Plan, None, "{}"),
+        Decision::Refuse(_)
+    ));
+    assert_eq!(allowed.decide(Mode::Ask, None, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Auto, None, "{}"), Decision::Ask);
+    assert_eq!(allowed.decide(Mode::Full, None, "{}"), Decision::Allow);
 }
