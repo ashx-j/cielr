@@ -531,20 +531,27 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings and
     /// held blocks again, because the lock reloads a log another process appended to since it
-    /// was read.
+    /// was read. `used` counts a history that a compaction there replaced, so then it is read
+    /// again too.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let (logged, latest) = self
-            .with_log(|log| {
+        let used_seq = self.state.borrow().used_seq;
+        let (logged, latest, used) = self
+            .with_log(move |log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
                 let history = &log.history;
-                Ok::<_, session::Error>((Logged::read(history), held_blocks(history)))
+                let replaced = (history.entries().first()).is_some_and(|e| e.seq > used_seq);
+                let used = replaced.then(|| last_used(history));
+                Ok::<_, session::Error>((Logged::read(history), held_blocks(history), used))
             })
             .await?;
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
+        if let Some((used, used_seq)) = used {
+            (state.used, state.used_seq) = (used, used_seq);
+        }
         Ok(())
     }
 
@@ -869,15 +876,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         let mut retried = false;
+        // Set by a compaction before a request, so a request compacts at most once before it
+        // goes out.
+        let mut compacted = false;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            if self.due(0) {
+            if !compacted && self.due(0) {
                 match self.compact("auto", None).await? {
-                    Compacted::Done(compacted) => front = compacted,
+                    Compacted::Done(new) => {
+                        front = new;
+                        compacted = true;
+                        // Takes the steering messages that came while the summary was made.
+                        continue;
+                    }
                     Compacted::Cancelled => return Ok(Stop::Cancelled),
                     Compacted::Nothing => {}
                 }
@@ -901,7 +916,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
-            retried = false;
+            (retried, compacted) = (false, false);
             let Finished {
                 items,
                 usage,
@@ -1171,15 +1186,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(results, false).await
     }
 
+    /// Waits for the connection `prewarm` opens, so the next request reuses it. Returns false
+    /// when the user interrupted.
+    async fn warmed(&self) -> bool {
+        let warming = self.thread.warming.borrow_mut().take();
+        let Some(warming) = warming else {
+            return true;
+        };
+        tokio::select! {
+            _ = warming => true,
+            () = self.cancel.cancelled() => false,
+        }
+    }
+
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
     async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
-        let warming = self.thread.warming.borrow_mut().take();
-        if let Some(warming) = warming {
-            tokio::select! {
-                _ = warming => {}
-                () = self.cancel.cancelled() => return Ok(None),
-            }
+        if !self.warmed().await {
+            return Ok(None);
         }
         let output_began = Cell::new(false);
         let result = {

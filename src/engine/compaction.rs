@@ -205,7 +205,8 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
 
 /// Which entries a kept tail may start at: a user message, or the first item of a model
 /// answer, where no earlier tool call waits for its result. So a call and its result, and a
-/// reasoning item and the items it led to, stay together.
+/// reasoning item and the items it led to, stay together. An environment item is no such start:
+/// a fork into another cwd ends with one, and a tail of only that would lose the last answer.
 fn cut_points(entries: &[Entry]) -> Vec<bool> {
     let mut open: Vec<&str> = Vec::new();
     let mut after_output = false;
@@ -217,7 +218,7 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
                 Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
             );
             let starts = match entry.record {
-                Record::User(_) => true,
+                Record::User(ref body) => !is_developer(body),
                 _ => output && !after_output,
             };
             let valid = starts && open.is_empty();
@@ -230,6 +231,12 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
             valid
         })
         .collect()
+}
+
+/// Whether a message is cielR's own to the model, such as an environment item.
+fn is_developer(message: &RawValue) -> bool {
+    serde_json::from_str::<TextItem>(message.get())
+        .is_ok_and(|item| item.role.as_deref() == Some("developer"))
 }
 
 /// The summary item of the compaction that starts `entries`, by its index, and its summary.

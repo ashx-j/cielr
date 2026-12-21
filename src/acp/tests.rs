@@ -822,6 +822,52 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
     });
 }
 
+#[test]
+fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Noted: teal."),
+            text_reply("Noted: amber."),
+            Reply::Hang,
+            text_reply("Teal and amber."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &session, "Remember teal.").await;
+        acp.prompt(1073741827, &session, "Remember amber.").await;
+        acp.send(&[prompt_request(1073741828, &session, "/compact")])
+            .await;
+        while server.seen().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        acp.set_option(1073741829, &session, "mode", "plan").await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741830, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741830).await;
+        let answer = (lines.iter())
+            .find(|line| line["id"] == 1073741828)
+            .unwrap_or_else(|| panic!("the prompt is answered first: {lines:?}"));
+        assert_eq!(answer["result"]["stopReason"], "cancelled");
+
+        // The lock is free and the log whole while the first process still runs.
+        let mut next = Acp::start(&scratch, &server).await;
+        let resumed = next.resume(1073741825, &session).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options.iter().find(|option| option["id"] == "mode");
+        assert_eq!(mode.unwrap()["currentValue"], "plan");
+        next.prompt(1073741826, &session, "Which words?").await;
+        next.end().await;
+        acp.end().await;
+        let last = &model_bodies(&server)[3];
+        assert!(last.contains("Remember teal.") && last.contains("Remember amber."));
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn a_fork_while_the_source_runs_a_turn_in_another_process_holds_its_last_finished_turn() {

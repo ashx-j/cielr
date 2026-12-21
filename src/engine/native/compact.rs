@@ -54,8 +54,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.answer_open_calls().await?;
         self.front().await?;
         match self.compact("request", instructions).await? {
-            Compacted::Done(_) => Ok(Stop::EndTurn),
-            Compacted::Cancelled => Ok(Stop::Cancelled),
+            Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
+            Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
             Compacted::Nothing => Err(nothing_to_compact()),
         }
     }
@@ -240,6 +240,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
         });
+        if !self.warmed().await {
+            return Ok(None);
+        }
         let mut previous = plan.previous.clone();
         // The next chunk to summarize is the last.
         let mut chunks = vec![&plan.parts[..]];
