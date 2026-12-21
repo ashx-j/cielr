@@ -64,9 +64,9 @@ Measured on Ash's server on 2026-12-01.
 
 ## Budgets
 
-Measure at the end of phases 2, 3, 5 and 6 with `scripts/measure.sh`, on a standalone cielR driven by a script, and report the numbers. If one is missed, report it with the cause. The budgets are Ash's to change. No budget assumes a prewarm notification, because nothing sends one yet.
+Measure at the end of phases 2, 3, 5 and 6 with `scripts/judge.sh --budgets`, on a standalone cielR driven by a script, and report the numbers. If one is missed, report it with the cause. The budgets are Ash's to change. No budget assumes a prewarm notification, because nothing sends one yet.
 
-The fixture thread is `tests/fixtures/thread-150k.jsonl`: 150,000 tokens since its last compaction, 400 items, tool results up to 50 KB, and 2 images of 1 MiB each.
+The fixture thread comes from `thread_150k` in `scripts/judge/chatgpt.py`: 150,000 tokens since its last compaction, 400 items, tool results up to 50 KB, and 2 images of 1 MiB each.
 
 Memory of the cielR process, read from `/proc/<pid>/smaps_rollup`, in MiB of private memory:
 

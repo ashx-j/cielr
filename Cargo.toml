@@ -5,6 +5,12 @@ edition = "2024"
 rust-version = "1.99.1"
 publish = false
 
+[features]
+# For scripts/judge.sh only: reads the Responses endpoint from CIELR_TEST_RESPONSES_URL and
+# reaches no OpenAI server. It would send a real token to that address, so
+# scripts/release.sh refuses a binary built with it.
+fake-endpoint = []
+
 [dependencies]
 base64 = "=0.23.1"
 bytes = "=1.12.2"

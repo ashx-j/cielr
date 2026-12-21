@@ -223,8 +223,11 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            chatgpt_models: CHATGPT_MODELS_URL.to_owned(),
-            oauth: Endpoints::default(),
+            chatgpt_models: match cfg!(feature = "fake-endpoint") {
+                true => identity::CLOSED_ENDPOINT.to_owned(),
+                false => CHATGPT_MODELS_URL.to_owned(),
+            },
+            oauth: Endpoints::of_build(),
         }
     }
 }

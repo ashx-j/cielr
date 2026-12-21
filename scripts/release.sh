@@ -32,6 +32,7 @@ trap 'rm -rf "$tmp"' EXIT
 for entry in "${targets[@]}"; do
   read -r triple platform file <<<"$entry"
   cargo build --release --locked --target "$triple"
+  scripts/check-endpoint.sh "target/$triple/release/$file"
   mkdir -p "$tmp/release/$platform"
   cp "target/$triple/release/$file" "$tmp/release/$platform/$file"
 done
