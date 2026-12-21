@@ -2,7 +2,7 @@
 //! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
-//! How a thread's history becomes a request:
+//! How a thread's history becomes a request (`bodies`):
 //!
 //! - The log's `prefix` record holds the system prompt, the tool list, and the thread's first
 //!   model, thinking level and cache key (`PrefixBody`). Each turn encodes the front of its
@@ -27,17 +27,21 @@
 //! without a result the result "interrupted", as loading does: a turn dropped midway, or one
 //! that failed to write its results, leaves such calls behind.
 //!
-//! Compaction ("Compaction" in `reference/native-routes.md`, `compaction` for its decisions): a
-//! turn compacts before its first request, and before each later one, when the context passes
-//! the model's window less the reserve or the ceiling, and once when the provider reports an
-//! overflow, which it then retries. `/compact` runs a turn that only compacts. The summary
-//! request goes out first, and only a written `compaction` record replaces the history, so a
-//! failure leaves the old one.
+//! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
+//! `engine::compaction` for its decisions): a turn compacts before its first request, and
+//! before each later one, when the context passes the model's window less the reserve or the
+//! ceiling, and once when the provider reports an overflow, which it then retries. `/compact`
+//! runs a turn that only compacts. The summary request goes out first, and only a written
+//! `compaction` record replaces the history, so a failure leaves the old one.
 //!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
 //! one at a time in the order they were asked for, also when their caller was dropped, so a
 //! dropped turn's last write ends before the next turn reads the history.
+
+mod bodies;
+mod compact;
+mod review;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -47,48 +51,42 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
-use super::compaction::{self, Plan};
+use self::bodies::{
+    ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
+    message_body, output_record, prefix_body, result_record,
+};
+use self::compact::Compacted;
 use super::{
-    CompactionState, Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings,
-    Sink, Steer, Stop, Thread, ToolCall, ToolSet, new_id, restore,
+    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
+    Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{
-    self, Mode, Owner, ReviewInput, ReviewModel, UserMessage, Verdict, needs_review,
-};
-use crate::limits::{
-    COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_TAIL_RESULT_MAX_BYTES, REVIEW_EARLIER_ACTIONS,
-    REVIEW_USER_MESSAGES, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
-};
+use crate::approvals::{Mode, ReviewModel};
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::model::Credentials;
 use crate::model::responses::{
-    self, Client, Content, Finished, Function, InputItem, ItemView, Namespace, Request, Status,
-    StreamEvent, Timing,
+    self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
-use crate::model::{Credentials, Usage};
+use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
-use crate::prompt::{self, SystemPrompt};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{self, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
+use crate::tools::{self, CancelSignal, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
 const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
-
-/// The image types a stored item may name. A request needs the type as a `&'static str`.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
@@ -780,25 +778,6 @@ enum Work<'a> {
     Compact(Option<&'a str>),
 }
 
-/// How a compaction ended, when it did not fail.
-enum Compacted {
-    /// The history is replaced. The turn's requests use this front from now on.
-    Done(Front),
-    Cancelled,
-    /// The history holds nothing a summary could replace.
-    Nothing,
-}
-
-/// The engine's own JSON about a compaction, in its record's `info`.
-#[derive(Serialize)]
-struct CompactionInfo<'a> {
-    id: &'a str,
-    /// `auto`, `overflow` or `request`.
-    reason: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<&'a str>,
-}
-
 /// Clears the thread's running turn when the turn's future ends or is dropped, and wakes a
 /// `turn` call that waits for it.
 struct TurnSlot<'s, C>(&'s NativeThread<C>);
@@ -852,12 +831,6 @@ struct Round {
     calls: Vec<Call>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
-}
-
-/// The front of a turn's requests and the cielR tools its prefix offers.
-struct Front {
-    bytes: Vec<u8>,
-    offered: Vec<&'static Tool>,
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -980,245 +953,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             }
         }
-    }
-
-    /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
-    async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
-        let thread = self.thread;
-        thread.lock_log().await?;
-        if lock(&thread.log).history.prefix().is_none() {
-            return Err(nothing_to_compact());
-        }
-        self.answer_open_calls().await?;
-        self.front().await?;
-        match self.compact("request", instructions).await? {
-            Compacted::Done(_) => Ok(Stop::EndTurn),
-            Compacted::Cancelled => Ok(Stop::Cancelled),
-            Compacted::Nothing => Err(nothing_to_compact()),
-        }
-    }
-
-    /// Whether the context passes the compaction limit of the turn's model: the last request's
-    /// reported usage, the estimate of the records written and staged since, and `extra`.
-    fn due(&self, extra: u64) -> bool {
-        let (used, used_seq) = {
-            let state = self.thread.state.borrow();
-            (state.used, state.used_seq)
-        };
-        let since: u64 = (lock(&self.thread.log).history.entries().iter())
-            .filter(|entry| entry.seq > used_seq)
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
-        let staged: u64 = (self.pending.borrow().iter())
-            .map(|pending| compaction::estimate(&pending.record))
-            .sum();
-        compaction::due(used + since + staged + extra, self.sink.window())
-    }
-
-    /// Replaces the history before a cut with a summary, and reports it with
-    /// `Event::Compaction`. The new input the turn staged stays staged. `reason` goes into the
-    /// record.
-    async fn compact(
-        &self,
-        reason: &str,
-        instructions: Option<&str>,
-    ) -> Result<Compacted, Failure> {
-        let keep = compaction::budget(self.sink.window()).keep;
-        let plan = compaction::plan(lock(&self.thread.log).history.entries(), keep);
-        let Some(plan) = plan else {
-            return Ok(Compacted::Nothing);
-        };
-        let id = new_id();
-        let state = CompactionState::InProgress;
-        self.emit(Event::Compaction { id: &id, state });
-        let usage = Cell::new(None);
-        let info = CompactionInfo {
-            id: &id,
-            reason,
-            instructions,
-        };
-        let result = self.replace_history(plan, info, &usage).await;
-        if let Some(usage) = usage.get() {
-            let used = self.thread.state.borrow().used;
-            self.emit(Event::Usage {
-                usage,
-                used,
-                turn_end: false,
-            });
-        }
-        let state = match &result {
-            Ok(Some((summary, _))) => CompactionState::Completed { summary },
-            Ok(None) => CompactionState::Cancelled,
-            Err(failure) => CompactionState::Failed {
-                error: &failure.message,
-            },
-        };
-        self.emit(Event::Compaction { id: &id, state });
-        Ok(match result? {
-            Some((_, front)) => {
-                self.restore_staged()?;
-                Compacted::Done(front)
-            }
-            None => Compacted::Cancelled,
-        })
-    }
-
-    /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
-    /// rebuilt prefix with the instruction files read again, the found tools, the summary, a new
-    /// environment item, the mode, and the kept tail. Returns the summary and the new front, or
-    /// `None` when the user interrupted. Adds the summary requests' usage to `usage`.
-    async fn replace_history(
-        &self,
-        plan: Plan,
-        info: CompactionInfo<'_>,
-        usage: &Cell<Option<Usage>>,
-    ) -> Result<Option<(String, Front)>, Failure> {
-        let thread = self.thread;
-        let (model, effort, mode, tools) = {
-            let state = thread.state.borrow();
-            // The turn's model: a model change takes effect at the next turn.
-            let model = state.logged.model.clone();
-            let model = model.unwrap_or_else(|| state.want.model.clone());
-            (
-                model,
-                state.want.effort.clone(),
-                state.logged.mode,
-                state.want.tools,
-            )
-        };
-        let summary = self
-            .summarize(&plan, &model, effort.as_deref(), info.instructions, usage)
-            .await?;
-        let Some(summary) = summary else {
-            return Ok(None);
-        };
-        let (cwd, homes) = (
-            thread.context.cwd.clone(),
-            thread.shared.config.homes.clone(),
-        );
-        let (system_prompt, environment) = blocking(move || {
-            let prompt = match tools {
-                ToolSet::None => SystemPrompt::plain(),
-                ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
-            };
-            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
-        })
-        .await?;
-        let settings = Settings {
-            model,
-            effort,
-            tools,
-            mode,
-        };
-        let prefix = prefix_body(&settings, system_prompt.as_str(), thread.paths.id());
-        let summary_text = compaction::summary_message(&summary);
-        let summary_item = message_body("user", &[PartBody::text(&summary_text)]);
-        let environment_item = message_body("developer", &[PartBody::text(&environment)]);
-        let mode_record = (mode != Mode::default()).then(|| {
-            Record::Config(raw(&ConfigBody {
-                model: None,
-                reasoning: None,
-                mode: Some(mode),
-            }))
-        });
-        let info = raw(&info);
-        let cut = plan.cut;
-        thread
-            .with_log(move |log| {
-                let entries = log.history.entries();
-                let mut start = vec![Record::Prefix(prefix)];
-                start.extend(compaction::offered_tools(entries).map(Record::ToolsOffered));
-                start.push(Record::User(summary_item));
-                start.push(Record::User(environment_item));
-                start.extend(mode_record);
-                start.extend(
-                    entries[cut..]
-                        .iter()
-                        .filter_map(|entry| kept(&entry.record)),
-                );
-                let compaction = record::Compaction { info, start };
-                log.append(vec![Record::Compaction(compaction)], true)
-            })
-            .await
-            .map_err(log_failure)?;
-        self.wrote.set(true);
-
-        let (logged, latest) = {
-            let log = lock(&thread.log);
-            (Logged::read(&log.history), held_blocks(&log.history))
-        };
-        let state = &mut *thread.state.borrow_mut();
-        state.logged = logged;
-        state.latest = latest;
-        let front = self.refront(state)?;
-        let log = lock(&thread.log);
-        let items: u64 = (log.history.entries().iter())
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
-        state.used = front.bytes.len() as u64 / 4 + items;
-        state.used_seq = last_seq(&log.history);
-        Ok(Some((summary, front)))
-    }
-
-    /// The summary of `plan`'s items, in one request on the turn's model with no tools. When a
-    /// request overflows, its older half is summarized first and the newer half updates that
-    /// summary. `None` when the user interrupted.
-    async fn summarize(
-        &self,
-        plan: &Plan,
-        model: &str,
-        effort: Option<&str>,
-        instructions: Option<&str>,
-        usage: &Cell<Option<Usage>>,
-    ) -> Result<Option<String>, Failure> {
-        let front = responses::encode_prefix(&responses::Prefix {
-            model,
-            effort,
-            prompt_cache_key: None,
-            system_prompt: compaction::SYSTEM_PROMPT,
-            tools: &[],
-        });
-        let mut previous = plan.previous.clone();
-        // The next chunk to summarize is the last.
-        let mut chunks = vec![&plan.parts[..]];
-        while let Some(chunk) = chunks.pop() {
-            let text = compaction::request_text(chunk, previous.as_deref(), instructions);
-            let items = [InputItem::Message {
-                role: responses::Role::User,
-                content: vec![Content::Text(text.into())],
-            }];
-            let request = Request {
-                prefix: &front,
-                items: &items,
-            };
-            let result = tokio::select! {
-                result = self.thread.client.send(&request, |_| {}) => result,
-                () = self.cancel.cancelled() => return Ok(None),
-            };
-            match result {
-                Ok(finished) => {
-                    usage.set(Some(add(usage.get().unwrap_or_default(), finished.usage)));
-                    previous = Some(answer_text(&finished)?);
-                }
-                Err(error) if error.class == ErrorClass::ContextOverflow && chunk.len() > 1 => {
-                    let (older, newer) = chunk.split_at(chunk.len() / 2);
-                    chunks.extend([newer, older]);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(previous)
-    }
-
-    /// The front of the turn's requests from the history's prefix, with the turn's model.
-    fn refront(&self, state: &State) -> Result<Front, Failure> {
-        let mut want = state.want.clone();
-        if let Some(model) = &state.logged.model {
-            want.model = model.clone();
-        }
-        let log = lock(&self.thread.log);
-        let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        encode_front(prefix, &want)
     }
 
     /// Appends the turn's `turn_end` and syncs, when the turn wrote anything.
@@ -1706,60 +1440,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    /// The Auto reviewer's verdict on `call` of one of cielR's tools, asked right before it
-    /// runs, so `needs_review` sees what the answer's earlier calls changed. A call that needs
-    /// no review is allowed. The decision is logged with the time the review took.
-    async fn review(&self, call: &Call, model: &ReviewModel) -> Verdict {
-        let thread = self.thread;
-        let workspace = thread.context.cwd.clone();
-        let (name, arguments) = (call.name.clone(), call.arguments.clone());
-        let reviewed = blocking(move || {
-            let call = approvals::Call {
-                owner: Owner::Cielr,
-                name: &name,
-                arguments: &arguments,
-            };
-            Ok::<_, session::Error>(needs_review(&call, &workspace))
-        })
-        .await;
-        if matches!(reviewed, Ok(false)) {
-            return Verdict::Allow;
-        }
-        let seen = ReviewContext::read(&lock(&thread.log).history, &call.call_id);
-        let messages: Vec<UserMessage> = (seen.messages.iter())
-            .map(|text| UserMessage {
-                text,
-                from_feature: false,
-            })
-            .collect();
-        let earlier: Vec<approvals::Call> = (seen.actions.iter())
-            .map(|(name, arguments)| approvals::Call {
-                owner: Owner::Cielr,
-                name,
-                arguments,
-            })
-            .collect();
-        let input = ReviewInput {
-            workspace: &thread.context.cwd,
-            instructions: seen.instructions.as_deref(),
-            user_messages: &messages,
-            earlier_actions: &earlier,
-            action: approvals::Call {
-                owner: Owner::Cielr,
-                name: &call.name,
-                arguments: &call.arguments,
-            },
-        };
-        let started = Instant::now();
-        let limit = thread.shared.config.review_limit;
-        let verdict = approvals::review(&thread.client, model, &input, limit).await;
-        let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
-        match self.append(vec![record], false).await {
-            Ok(()) => verdict,
-            Err(_) => Verdict::block("cielR could not write the review to the session log."),
-        }
-    }
-
     /// Asks the sink whether a call that is not read-only may run. Returns the failed result
     /// of a call that may not. A cancelled permission request interrupts the turn.
     async fn refusal(
@@ -1794,180 +1474,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 }
 
-/// A record of the tail a compaction keeps, as it keeps it. A tool result past
-/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts. The prefix
-/// and offered tools are written anew in front of the tail.
-fn kept(record: &Record) -> Option<Record> {
-    match record {
-        // A `turn_end`'s `used` counts the history before the compaction.
-        Record::Prefix(_)
-        | Record::Compaction(_)
-        | Record::ToolsOffered(_)
-        | Record::TurnEnd(_) => None,
-        Record::ToolResult(result)
-            if result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES =>
-        {
-            let item = shortened(&result.item).unwrap_or_else(|| result.item.clone());
-            Some(Record::ToolResult(ToolResult {
-                item,
-                ..result.clone()
-            }))
-        }
-        record => Some(record.clone()),
-    }
-}
-
-/// A stored tool result whose texts keep only their first and last
-/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters.
-fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Stored<'a> {
-        #[serde(borrow)]
-        call_id: Cow<'a, str>,
-        #[serde(default, borrow)]
-        namespace: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        name: Cow<'a, str>,
-        #[serde(borrow)]
-        output: StoredOutput<'a>,
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StoredOutput<'a> {
-        Text(String),
-        Parts(#[serde(borrow)] Vec<PartBody<'a>>),
-    }
-    let cut = |text: &str| {
-        let text = compaction::cut_middle(text, COMPACTION_SUMMARY_RESULT_MAX_CHARS);
-        PartBody::InputText {
-            text: Cow::Owned(text.into_owned()),
-        }
-    };
-    let stored: Stored = serde_json::from_str(item.get()).ok()?;
-    let parts: Vec<PartBody> = match stored.output {
-        StoredOutput::Text(text) => vec![cut(&text)],
-        StoredOutput::Parts(parts) => (parts.into_iter())
-            .map(|part| match part {
-                PartBody::InputText { text } => cut(&text),
-                image => image,
-            })
-            .collect(),
-    };
-    Some(output_body(
-        &stored.call_id,
-        stored.namespace.as_deref(),
-        &stored.name,
-        &parts,
-    ))
-}
-
-/// The text of a finished answer's messages, which must have some and be complete.
-fn answer_text(finished: &Finished) -> Result<String, Failure> {
-    if finished.status != Status::Completed {
-        return Err(Failure::internal("The summary request ended incomplete."));
-    }
-    let mut texts = Vec::new();
-    for item in &finished.items {
-        if let ItemView::Message { text } = responses::view(item)? {
-            texts.push(text);
-        }
-    }
-    let text = texts.join("\n");
-    match text.trim().is_empty() {
-        true => Err(Failure::internal("The summary request returned no text.")),
-        false => Ok(text),
-    }
-}
-
-fn add(a: Usage, b: Usage) -> Usage {
-    Usage {
-        uncached_input: a.uncached_input + b.uncached_input,
-        cached_input: a.cached_input + b.cached_input,
-        output: a.output + b.output,
-        reasoning: a.reasoning + b.reasoning,
-    }
-}
-
 /// The sequence number of the history's last record, or 0.
 fn last_seq(history: &History) -> u64 {
     history.entries().last().map_or(0, |entry| entry.seq)
-}
-
-fn nothing_to_compact() -> Failure {
-    Failure::internal("The thread has nothing to compact yet.")
-}
-
-/// What the Auto reviewer sees of a thread, copied out of its history: the instruction files,
-/// the user's last messages and the running turn's other calls, oldest first.
-struct ReviewContext {
-    instructions: Option<String>,
-    messages: Vec<String>,
-    /// Each call's name and arguments.
-    actions: Vec<(String, String)>,
-}
-
-impl ReviewContext {
-    /// Reads `history` for a review of call `call_id`. Tool results are never read.
-    fn read(history: &History, call_id: &str) -> ReviewContext {
-        #[derive(Deserialize)]
-        struct Message<'a> {
-            #[serde(borrow)]
-            role: Cow<'a, str>,
-            #[serde(borrow)]
-            content: Vec<PartBody<'a>>,
-        }
-        let instructions = history
-            .prefix()
-            .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
-            .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = history.entries();
-        let mut messages: Vec<String> = (entries.iter().rev())
-            .filter_map(|entry| match &entry.record {
-                Record::User(body) => serde_json::from_str::<Message>(body.get()).ok(),
-                _ => None,
-            })
-            .filter(|message| message.role == "user")
-            .map(|message| {
-                let texts = message.content.into_iter().filter_map(|part| match part {
-                    PartBody::InputText { text } => Some(text),
-                    PartBody::InputImage { .. } => None,
-                });
-                texts.collect::<Vec<_>>().join("\n")
-            })
-            .take(REVIEW_USER_MESSAGES)
-            .collect();
-        messages.reverse();
-        let mut actions: Vec<(String, String)> = (entries.iter().rev())
-            .take_while(|entry| !matches!(entry.record, Record::TurnEnd(_)))
-            .filter_map(|entry| match &entry.record {
-                Record::ToolCall(call) if call.call_id != call_id => {
-                    match responses::view(&call.item) {
-                        Ok(ItemView::FunctionCall {
-                            namespace,
-                            name,
-                            arguments,
-                            ..
-                        }) => {
-                            let name = match namespace.as_deref() {
-                                Some(NAMESPACE) | None => name.into_owned(),
-                                Some(namespace) => format!("{namespace}.{name}"),
-                            };
-                            Some((name, arguments.into_owned()))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .take(REVIEW_EARLIER_ACTIONS)
-            .collect();
-        actions.reverse();
-        ReviewContext {
-            instructions,
-            messages,
-            actions,
-        }
-    }
 }
 
 /// A call's tool, if cielR offers it, and the path it works on.
@@ -2017,506 +1526,6 @@ fn shown_name(call: &Call) -> String {
         None => call.name.clone(),
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Requests from the history
-// ---------------------------------------------------------------------------------------------
-
-/// The history's items lent to one request, followed by the new input. Dropping it puts every
-/// borrowed body back into its record.
-struct Lent<'l> {
-    log: &'l Mutex<Log>,
-    items: Vec<InputItem>,
-    /// For each item taken from a record: that record's index in the history.
-    from: Vec<Option<usize>>,
-}
-
-impl<'l> Lent<'l> {
-    fn new(log: &'l Mutex<Log>, paths: &Paths, pending: &[Pending]) -> Result<Lent<'l>, Failure> {
-        let blobs = paths.blobs();
-        let mut guard = lock(log);
-        let entries = guard.history.entries_mut();
-        let (mut items, mut from) = (Vec::new(), Vec::new());
-        for (index, entry) in entries.iter_mut().enumerate() {
-            let item = match request_body(&mut entry.record) {
-                None => continue,
-                Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
-                Some(body) => Ok((
-                    InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
-                    Some(index),
-                )),
-            };
-            match item {
-                Ok((item, index)) => {
-                    items.push(item);
-                    from.push(index);
-                }
-                Err(failure) => {
-                    give_back(entries, items, &from);
-                    return Err(failure);
-                }
-            }
-        }
-        for pending in pending {
-            // Held blocks are cielR's own record, not request input.
-            let Record::User(body) = &pending.record else {
-                continue;
-            };
-            let item = match has_blobs(body) {
-                false => InputItem::Raw(body.clone()),
-                true => match blob_item(body, &blobs) {
-                    Ok(item) => item,
-                    Err(failure) => {
-                        give_back(entries, items, &from);
-                        return Err(failure);
-                    }
-                },
-            };
-            items.push(item);
-            from.push(None);
-        }
-        drop(guard);
-        Ok(Lent { log, items, from })
-    }
-}
-
-impl Drop for Lent<'_> {
-    fn drop(&mut self) {
-        let mut log = lock(self.log);
-        give_back(
-            log.history.entries_mut(),
-            mem::take(&mut self.items),
-            &self.from,
-        );
-    }
-}
-
-/// Puts each lent body back into the record it came from. It goes by the record's kind only:
-/// the lent slot holds `null` now, which `request_body` cannot tell from a model change.
-fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>]) {
-    for (item, from) in items.into_iter().zip(from) {
-        if let (InputItem::Raw(body), Some(index)) = (item, from)
-            && let Some(slot) = item_body(&mut entries[*index].record)
-        {
-            *slot = body;
-        }
-    }
-}
-
-/// The body of a record that is a request item. `None` for a record the model never sees, and
-/// for a `config` record that is not a provider item, such as a model change.
-fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::Config(body) if !is_provider_item(body) => None,
-        record => item_body(record),
-    }
-}
-
-/// The body of a record of a kind that can be a request item.
-fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::User(body)
-        | Record::Assistant(body)
-        | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
-        Record::ToolCall(call) => Some(&mut call.item),
-        Record::ToolResult(result) => Some(&mut result.item),
-        Record::Prefix(_)
-        | Record::TurnEnd(_)
-        | Record::Compaction(_)
-        | Record::Held(_)
-        | Record::BackgroundExit(_)
-        | Record::Review(_) => None,
-    }
-}
-
-/// Whether a `config` body is an item for the provider, such as a `configuration_update`.
-fn is_provider_item(body: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Kind<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: Option<Cow<'a, str>>,
-    }
-    serde_json::from_str::<Kind>(body.get()).is_ok_and(|kind| kind.kind.is_some())
-}
-
-/// Whether a stored item names image files, and so needs `blob_item` before a request sends
-/// it. In JSON text, `"blob":` with its quotes unescaped can only be a key.
-fn has_blobs(body: &RawValue) -> bool {
-    body.get().contains("\"blob\":")
-}
-
-/// A stored message or tool result with images, as a request item that reads each image from
-/// its file.
-fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
-    #[derive(Deserialize)]
-    struct Stored<'a> {
-        #[serde(default, borrow)]
-        role: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        content: Option<Vec<PartBody<'a>>>,
-        #[serde(default, borrow)]
-        call_id: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        namespace: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        name: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        output: Option<Vec<PartBody<'a>>>,
-    }
-    let stored: Stored = serde_json::from_str(body.get())
-        .map_err(|error| Failure::internal(format!("a stored item is malformed: {error}")))?;
-    let content = |parts: Vec<PartBody>| {
-        parts
-            .into_iter()
-            .map(|part| match part {
-                PartBody::InputText { text } => Content::Text(text.into()),
-                PartBody::InputImage { blob, mime } => {
-                    match IMAGE_TYPES.into_iter().find(|known| *known == mime) {
-                        Some(mime) => Content::Image {
-                            path: blobs.join(&*blob),
-                            mime,
-                        },
-                        None => Content::Text(format!("[an image of type {mime}]").into()),
-                    }
-                }
-            })
-            .collect()
-    };
-    Ok(match (stored.call_id, stored.output) {
-        (Some(call_id), Some(output)) => InputItem::ToolOutput {
-            call_id: call_id.into(),
-            namespace: stored.namespace.map(Into::into),
-            name: stored.name.unwrap_or_default().into(),
-            output: content(output),
-        },
-        _ => InputItem::Message {
-            role: match stored.role.as_deref() {
-                Some("developer") => responses::Role::Developer,
-                _ => responses::Role::User,
-            },
-            content: content(stored.content.unwrap_or_default()),
-        },
-    })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Stored bodies
-// ---------------------------------------------------------------------------------------------
-
-/// The `prefix` record of a native thread. `tools` are kept in cielR's own shape and encoded
-/// into the provider's namespaces with each turn's front.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PrefixBody<'a> {
-    #[serde(borrow)]
-    model: Cow<'a, str>,
-    /// The thread's first thinking level. The request's top-level level stays at it while the
-    /// thread keeps its first model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<Cow<'a, str>>,
-    /// The session id the thread was made under. A fork in its parent's cwd keeps its parent's
-    /// until its first compaction, so its first request can read the parent's cached front.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_cache_key: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    system_prompt: Cow<'a, str>,
-    #[serde(borrow)]
-    tools: Vec<StoredNamespace<'a>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredNamespace<'a> {
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow)]
-    description: Cow<'a, str>,
-    #[serde(borrow)]
-    tools: Vec<StoredFunction<'a>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredFunction<'a> {
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow)]
-    description: Cow<'a, str>,
-    #[serde(borrow)]
-    parameters: &'a RawValue,
-}
-
-/// A `config` record that is not a provider item: a model or mode change. Read back from a
-/// `configuration_update` item too, for its thinking level.
-#[derive(Serialize, Deserialize)]
-struct ConfigBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(default, skip_serializing)]
-    reasoning: Option<ReasoningBody>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mode: Option<Mode>,
-}
-
-#[derive(Deserialize)]
-struct ReasoningBody {
-    effort: String,
-}
-
-/// A part of a stored message or tool result. Text is the provider's `input_text`. An image
-/// names its file in the session's image folder, and `blob_item` turns it into an
-/// `input_image` when a request is written.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum PartBody<'a> {
-    InputText {
-        #[serde(borrow)]
-        text: Cow<'a, str>,
-    },
-    InputImage {
-        #[serde(borrow)]
-        blob: Cow<'a, str>,
-        #[serde(borrow)]
-        mime: Cow<'a, str>,
-    },
-}
-
-impl<'a> PartBody<'a> {
-    fn text(text: &'a str) -> PartBody<'a> {
-        PartBody::InputText {
-            text: Cow::Borrowed(text),
-        }
-    }
-
-    /// Writes an image to the session's image folder and names it.
-    fn image(writer: &mut LogWriter, data: &[u8], mime: &str) -> io::Result<PartBody<'static>> {
-        let extension = mime.strip_prefix("image/").unwrap_or("bin");
-        let blob = writer.write_blob(data, extension)?;
-        Ok(PartBody::InputImage {
-            blob: Cow::Owned(blob),
-            mime: Cow::Owned(mime.to_owned()),
-        })
-    }
-}
-
-/// The parts of a message `message_body` wrote.
-#[derive(Deserialize)]
-struct StoredMessage<'a> {
-    #[serde(borrow)]
-    content: Vec<PartBody<'a>>,
-}
-
-/// A user or developer message: `{"type":"message","role":...,"content":[...]}`. Without
-/// images it is the exact item a request sends.
-fn message_body(role: &str, parts: &[PartBody]) -> Box<RawValue> {
-    #[derive(Serialize)]
-    struct Message<'a> {
-        r#type: &'static str,
-        role: &'a str,
-        content: &'a [PartBody<'a>],
-    }
-    raw(&Message {
-        r#type: "message",
-        role,
-        content: parts,
-    })
-}
-
-/// A tool result, `{"type":"function_call_output","call_id","namespace","name","output"}`, with
-/// the call's id, namespace and name. A text-only output is a plain string, as lunR sends it.
-fn output_body(
-    call_id: &str,
-    namespace: Option<&str>,
-    name: &str,
-    output: &[PartBody],
-) -> Box<RawValue> {
-    #[derive(Serialize)]
-    struct Output<'a> {
-        r#type: &'static str,
-        call_id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        namespace: Option<&'a str>,
-        name: &'a str,
-        output: OutputValue<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum OutputValue<'a> {
-        Text(&'a str),
-        Parts(&'a [PartBody<'a>]),
-    }
-    let output = match output {
-        [] => OutputValue::Text(""),
-        [PartBody::InputText { text }] => OutputValue::Text(text),
-        parts => OutputValue::Parts(parts),
-    };
-    raw(&Output {
-        r#type: "function_call_output",
-        call_id,
-        namespace,
-        name,
-        output,
-    })
-}
-
-/// A text-only result of `call`.
-fn result_record(call: &Call, text: &str) -> Record {
-    Record::ToolResult(ToolResult {
-        call_id: call.call_id.clone(),
-        item: output_body(
-            &call.call_id,
-            call.namespace.as_deref(),
-            &call.name,
-            &[PartBody::text(text)],
-        ),
-        interrupted: false,
-    })
-}
-
-/// A tool's output as its result record. Images go to the session's image folder.
-fn output_record(call: &Call, output: &ToolOutput, writer: &mut LogWriter) -> io::Result<Record> {
-    let mut parts = Vec::with_capacity(output.content.len());
-    for content in &output.content {
-        parts.push(match content {
-            tools::Content::Text(text) => PartBody::text(text),
-            tools::Content::Image { mime_type, data } => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(io::Error::other)?;
-                PartBody::image(writer, &bytes, mime_type)?
-            }
-        });
-    }
-    Ok(Record::ToolResult(ToolResult {
-        call_id: call.call_id.clone(),
-        item: output_body(&call.call_id, call.namespace.as_deref(), &call.name, &parts),
-        interrupted: false,
-    }))
-}
-
-/// The result loading gives a call the log holds no result for (`History::load`).
-fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
-    let namespace = match responses::view(&call.item) {
-        Ok(ItemView::FunctionCall { namespace, .. }) => namespace.map(Cow::into_owned),
-        _ => None,
-    };
-    output_body(
-        &call.call_id,
-        namespace.as_deref(),
-        &call.name,
-        &[PartBody::text(record::INTERRUPTED)],
-    )
-}
-
-/// The `prefix` record of a thread's first prompt.
-fn prefix_body(settings: &Settings, system_prompt: &str, cache_key: &str) -> Box<RawValue> {
-    let offered: Vec<StoredFunction> = TOOLS
-        .iter()
-        .filter(|tool| match settings.tools {
-            ToolSet::All => true,
-            ToolSet::ReadOnly => tool.read_only,
-            ToolSet::None => false,
-        })
-        .map(|tool| StoredFunction {
-            name: Cow::Borrowed(tool.name),
-            description: Cow::Borrowed(tool.description),
-            parameters: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
-        })
-        .collect();
-    let tools = match offered.is_empty() {
-        true => Vec::new(),
-        false => vec![StoredNamespace {
-            name: Cow::Borrowed(NAMESPACE),
-            description: Cow::Borrowed(NAMESPACE_DESCRIPTION),
-            tools: offered,
-        }],
-    };
-    raw(&PrefixBody {
-        model: Cow::Borrowed(&settings.model),
-        effort: settings.effort.as_deref().map(Cow::Borrowed),
-        prompt_cache_key: Some(Cow::Borrowed(cache_key)),
-        system_prompt: Cow::Borrowed(system_prompt),
-        tools,
-    })
-}
-
-/// Encodes the front of a turn's requests from the thread's `prefix` record and its current
-/// model. While the thread keeps its first model, the top-level thinking level stays the
-/// prefix's first one, so a level change keeps the cached front. Another model changes the
-/// front anyway, and sends the current level, which the new model may need. A model without
-/// levels sends none.
-fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
-    let body: PrefixBody = serde_json::from_str(prefix.get())
-        .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
-    let functions: Vec<Vec<Function>> = body
-        .tools
-        .iter()
-        .map(|namespace| {
-            namespace
-                .tools
-                .iter()
-                .map(|function| Function {
-                    name: &function.name,
-                    description: &function.description,
-                    parameters: function.parameters,
-                })
-                .collect()
-        })
-        .collect();
-    let namespaces: Vec<Namespace> = body
-        .tools
-        .iter()
-        .zip(&functions)
-        .map(|(namespace, tools)| Namespace {
-            name: &namespace.name,
-            description: &namespace.description,
-            tools,
-        })
-        .collect();
-    let offered = body
-        .tools
-        .iter()
-        .filter(|namespace| namespace.name == NAMESPACE)
-        .flat_map(|namespace| &namespace.tools)
-        .filter_map(|function| tools::find(&function.name))
-        .collect();
-    let bytes = responses::encode_prefix(&responses::Prefix {
-        model: &want.model,
-        effort: match want.model == body.model {
-            true => want.effort.as_ref().and(body.effort.as_deref()),
-            false => want.effort.as_deref(),
-        },
-        prompt_cache_key: body
-            .prompt_cache_key
-            .as_deref()
-            .filter(|_| sends_cache_key(&want.model)),
-        system_prompt: &body.system_prompt,
-        tools: &namespaces,
-    });
-    Ok(Front { bytes, offered })
-}
-
-/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
-/// on OpenAI routes by the prompt itself. Any other name sends none.
-fn sends_cache_key(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-") else {
-        return false;
-    };
-    let number = |text: &str| -> Option<u32> {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    let Some(major) = number(version) else {
-        return false;
-    };
-    let rest = &version[major.to_string().len()..];
-    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
-    (major, minor) < (5, 6)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------------------------
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")

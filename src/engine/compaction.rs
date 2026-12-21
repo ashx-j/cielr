@@ -1,8 +1,8 @@
 //! What compaction on the native routes decides from a thread's history: when to compact,
 //! where to cut, and the text of the summary request ("Compaction" in
 //! `reference/native-routes.md`). A port of `shouldCompact`, `findCutPoint` and the summary
-//! prompts of lunR's `compaction.ts` at `4b03013b`. `native` sends the request and writes the
-//! compaction.
+//! prompts of lunR's `compaction.ts` at `4b03013b`. `native::compact` sends the request and
+//! writes the compaction.
 
 use std::borrow::Cow;
 

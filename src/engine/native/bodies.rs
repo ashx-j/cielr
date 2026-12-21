@@ -1,0 +1,541 @@
+//! The JSON bodies a native thread's log stores, and how a request is made from them.
+
+use std::borrow::Cow;
+use std::io;
+use std::mem;
+use std::path::Path;
+use std::sync::Mutex;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
+use crate::approvals::Mode;
+use crate::engine::{Failure, Settings, ToolSet};
+use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
+use crate::session::Paths;
+use crate::session::history::LogWriter;
+use crate::session::record::{self, Entry, Record, ToolResult};
+use crate::tools::{self, TOOLS, Tool, ToolOutput};
+
+/// The image types a stored item may name. A request needs the type as a `&'static str`.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// The front of a turn's requests and the cielR tools its prefix offers.
+pub(super) struct Front {
+    pub(super) bytes: Vec<u8>,
+    pub(super) offered: Vec<&'static Tool>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests from the history
+// ---------------------------------------------------------------------------------------------
+
+/// The history's items lent to one request, followed by the new input. Dropping it puts every
+/// borrowed body back into its record.
+pub(super) struct Lent<'l> {
+    log: &'l Mutex<Log>,
+    pub(super) items: Vec<InputItem>,
+    /// For each item taken from a record: that record's index in the history.
+    from: Vec<Option<usize>>,
+}
+
+impl<'l> Lent<'l> {
+    pub(super) fn new(
+        log: &'l Mutex<Log>,
+        paths: &Paths,
+        pending: &[Pending],
+    ) -> Result<Lent<'l>, Failure> {
+        let blobs = paths.blobs();
+        let mut guard = lock(log);
+        let entries = guard.history.entries_mut();
+        let (mut items, mut from) = (Vec::new(), Vec::new());
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let item = match request_body(&mut entry.record) {
+                None => continue,
+                Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
+                Some(body) => Ok((
+                    InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
+                    Some(index),
+                )),
+            };
+            match item {
+                Ok((item, index)) => {
+                    items.push(item);
+                    from.push(index);
+                }
+                Err(failure) => {
+                    give_back(entries, items, &from);
+                    return Err(failure);
+                }
+            }
+        }
+        for pending in pending {
+            // Held blocks are cielR's own record, not request input.
+            let Record::User(body) = &pending.record else {
+                continue;
+            };
+            let item = match has_blobs(body) {
+                false => InputItem::Raw(body.clone()),
+                true => match blob_item(body, &blobs) {
+                    Ok(item) => item,
+                    Err(failure) => {
+                        give_back(entries, items, &from);
+                        return Err(failure);
+                    }
+                },
+            };
+            items.push(item);
+            from.push(None);
+        }
+        drop(guard);
+        Ok(Lent { log, items, from })
+    }
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let mut log = lock(self.log);
+        give_back(
+            log.history.entries_mut(),
+            mem::take(&mut self.items),
+            &self.from,
+        );
+    }
+}
+
+/// Puts each lent body back into the record it came from. It goes by the record's kind only:
+/// the lent slot holds `null` now, which `request_body` cannot tell from a model change.
+fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>]) {
+    for (item, from) in items.into_iter().zip(from) {
+        if let (InputItem::Raw(body), Some(index)) = (item, from)
+            && let Some(slot) = item_body(&mut entries[*index].record)
+        {
+            *slot = body;
+        }
+    }
+}
+
+/// The body of a record that is a request item. `None` for a record the model never sees, and
+/// for a `config` record that is not a provider item, such as a model change.
+fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
+    match record {
+        Record::Config(body) if !is_provider_item(body) => None,
+        record => item_body(record),
+    }
+}
+
+/// The body of a record of a kind that can be a request item.
+fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
+    match record {
+        Record::User(body)
+        | Record::Assistant(body)
+        | Record::Thinking(body)
+        | Record::Config(body)
+        | Record::ToolsOffered(body) => Some(body),
+        Record::ToolCall(call) => Some(&mut call.item),
+        Record::ToolResult(result) => Some(&mut result.item),
+        Record::Prefix(_)
+        | Record::TurnEnd(_)
+        | Record::Compaction(_)
+        | Record::Held(_)
+        | Record::BackgroundExit(_)
+        | Record::Review(_) => None,
+    }
+}
+
+/// Whether a `config` body is an item for the provider, such as a `configuration_update`.
+fn is_provider_item(body: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Option<Cow<'a, str>>,
+    }
+    serde_json::from_str::<Kind>(body.get()).is_ok_and(|kind| kind.kind.is_some())
+}
+
+/// Whether a stored item names image files, and so needs `blob_item` before a request sends
+/// it. In JSON text, `"blob":` with its quotes unescaped can only be a key.
+fn has_blobs(body: &RawValue) -> bool {
+    body.get().contains("\"blob\":")
+}
+
+/// A stored message or tool result with images, as a request item that reads each image from
+/// its file.
+fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
+    #[derive(Deserialize)]
+    struct Stored<'a> {
+        #[serde(default, borrow)]
+        role: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        content: Option<Vec<PartBody<'a>>>,
+        #[serde(default, borrow)]
+        call_id: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        namespace: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        name: Option<Cow<'a, str>>,
+        #[serde(default, borrow)]
+        output: Option<Vec<PartBody<'a>>>,
+    }
+    let stored: Stored = serde_json::from_str(body.get())
+        .map_err(|error| Failure::internal(format!("a stored item is malformed: {error}")))?;
+    let content = |parts: Vec<PartBody>| {
+        parts
+            .into_iter()
+            .map(|part| match part {
+                PartBody::InputText { text } => Content::Text(text.into()),
+                PartBody::InputImage { blob, mime } => {
+                    match IMAGE_TYPES.into_iter().find(|known| *known == mime) {
+                        Some(mime) => Content::Image {
+                            path: blobs.join(&*blob),
+                            mime,
+                        },
+                        None => Content::Text(format!("[an image of type {mime}]").into()),
+                    }
+                }
+            })
+            .collect()
+    };
+    Ok(match (stored.call_id, stored.output) {
+        (Some(call_id), Some(output)) => InputItem::ToolOutput {
+            call_id: call_id.into(),
+            namespace: stored.namespace.map(Into::into),
+            name: stored.name.unwrap_or_default().into(),
+            output: content(output),
+        },
+        _ => InputItem::Message {
+            role: match stored.role.as_deref() {
+                Some("developer") => responses::Role::Developer,
+                _ => responses::Role::User,
+            },
+            content: content(stored.content.unwrap_or_default()),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stored bodies
+// ---------------------------------------------------------------------------------------------
+
+/// The `prefix` record of a native thread. `tools` are kept in cielR's own shape and encoded
+/// into the provider's namespaces with each turn's front.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PrefixBody<'a> {
+    #[serde(borrow)]
+    pub(super) model: Cow<'a, str>,
+    /// The thread's first thinking level. The request's top-level level stays at it while the
+    /// thread keeps its first model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort: Option<Cow<'a, str>>,
+    /// The session id the thread was made under. A fork in its parent's cwd keeps its parent's
+    /// until its first compaction, so its first request can read the parent's cached front.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) prompt_cache_key: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub(super) system_prompt: Cow<'a, str>,
+    #[serde(borrow)]
+    tools: Vec<StoredNamespace<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredNamespace<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    description: Cow<'a, str>,
+    #[serde(borrow)]
+    tools: Vec<StoredFunction<'a>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredFunction<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    description: Cow<'a, str>,
+    #[serde(borrow)]
+    parameters: &'a RawValue,
+}
+
+/// A `config` record that is not a provider item: a model or mode change. Read back from a
+/// `configuration_update` item too, for its thinking level.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ConfigBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(super) reasoning: Option<ReasoningBody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) mode: Option<Mode>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReasoningBody {
+    pub(super) effort: String,
+}
+
+/// A part of a stored message or tool result. Text is the provider's `input_text`. An image
+/// names its file in the session's image folder, and `blob_item` turns it into an
+/// `input_image` when a request is written.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum PartBody<'a> {
+    InputText {
+        #[serde(borrow)]
+        text: Cow<'a, str>,
+    },
+    InputImage {
+        #[serde(borrow)]
+        blob: Cow<'a, str>,
+        #[serde(borrow)]
+        mime: Cow<'a, str>,
+    },
+}
+
+impl<'a> PartBody<'a> {
+    pub(super) fn text(text: &'a str) -> PartBody<'a> {
+        PartBody::InputText {
+            text: Cow::Borrowed(text),
+        }
+    }
+
+    /// Writes an image to the session's image folder and names it.
+    pub(super) fn image(
+        writer: &mut LogWriter,
+        data: &[u8],
+        mime: &str,
+    ) -> io::Result<PartBody<'static>> {
+        let extension = mime.strip_prefix("image/").unwrap_or("bin");
+        let blob = writer.write_blob(data, extension)?;
+        Ok(PartBody::InputImage {
+            blob: Cow::Owned(blob),
+            mime: Cow::Owned(mime.to_owned()),
+        })
+    }
+}
+
+/// The parts of a message `message_body` wrote.
+#[derive(Deserialize)]
+pub(super) struct StoredMessage<'a> {
+    #[serde(borrow)]
+    pub(super) content: Vec<PartBody<'a>>,
+}
+
+/// A user or developer message: `{"type":"message","role":...,"content":[...]}`. Without
+/// images it is the exact item a request sends.
+pub(super) fn message_body(role: &str, parts: &[PartBody]) -> Box<RawValue> {
+    #[derive(Serialize)]
+    struct Message<'a> {
+        r#type: &'static str,
+        role: &'a str,
+        content: &'a [PartBody<'a>],
+    }
+    raw(&Message {
+        r#type: "message",
+        role,
+        content: parts,
+    })
+}
+
+/// A tool result, `{"type":"function_call_output","call_id","namespace","name","output"}`, with
+/// the call's id, namespace and name. A text-only output is a plain string, as lunR sends it.
+pub(super) fn output_body(
+    call_id: &str,
+    namespace: Option<&str>,
+    name: &str,
+    output: &[PartBody],
+) -> Box<RawValue> {
+    #[derive(Serialize)]
+    struct Output<'a> {
+        r#type: &'static str,
+        call_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<&'a str>,
+        name: &'a str,
+        output: OutputValue<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum OutputValue<'a> {
+        Text(&'a str),
+        Parts(&'a [PartBody<'a>]),
+    }
+    let output = match output {
+        [] => OutputValue::Text(""),
+        [PartBody::InputText { text }] => OutputValue::Text(text),
+        parts => OutputValue::Parts(parts),
+    };
+    raw(&Output {
+        r#type: "function_call_output",
+        call_id,
+        namespace,
+        name,
+        output,
+    })
+}
+
+/// A text-only result of `call`.
+pub(super) fn result_record(call: &Call, text: &str) -> Record {
+    Record::ToolResult(ToolResult {
+        call_id: call.call_id.clone(),
+        item: output_body(
+            &call.call_id,
+            call.namespace.as_deref(),
+            &call.name,
+            &[PartBody::text(text)],
+        ),
+        interrupted: false,
+    })
+}
+
+/// A tool's output as its result record. Images go to the session's image folder.
+pub(super) fn output_record(
+    call: &Call,
+    output: &ToolOutput,
+    writer: &mut LogWriter,
+) -> io::Result<Record> {
+    let mut parts = Vec::with_capacity(output.content.len());
+    for content in &output.content {
+        parts.push(match content {
+            tools::Content::Text(text) => PartBody::text(text),
+            tools::Content::Image { mime_type, data } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(io::Error::other)?;
+                PartBody::image(writer, &bytes, mime_type)?
+            }
+        });
+    }
+    Ok(Record::ToolResult(ToolResult {
+        call_id: call.call_id.clone(),
+        item: output_body(&call.call_id, call.namespace.as_deref(), &call.name, &parts),
+        interrupted: false,
+    }))
+}
+
+/// The result loading gives a call the log holds no result for (`History::load`).
+pub(super) fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
+    let namespace = match responses::view(&call.item) {
+        Ok(ItemView::FunctionCall { namespace, .. }) => namespace.map(Cow::into_owned),
+        _ => None,
+    };
+    output_body(
+        &call.call_id,
+        namespace.as_deref(),
+        &call.name,
+        &[PartBody::text(record::INTERRUPTED)],
+    )
+}
+
+/// The `prefix` record of a thread's first prompt.
+pub(super) fn prefix_body(
+    settings: &Settings,
+    system_prompt: &str,
+    cache_key: &str,
+) -> Box<RawValue> {
+    let offered: Vec<StoredFunction> = TOOLS
+        .iter()
+        .filter(|tool| match settings.tools {
+            ToolSet::All => true,
+            ToolSet::ReadOnly => tool.read_only,
+            ToolSet::None => false,
+        })
+        .map(|tool| StoredFunction {
+            name: Cow::Borrowed(tool.name),
+            description: Cow::Borrowed(tool.description),
+            parameters: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+        })
+        .collect();
+    let tools = match offered.is_empty() {
+        true => Vec::new(),
+        false => vec![StoredNamespace {
+            name: Cow::Borrowed(NAMESPACE),
+            description: Cow::Borrowed(NAMESPACE_DESCRIPTION),
+            tools: offered,
+        }],
+    };
+    raw(&PrefixBody {
+        model: Cow::Borrowed(&settings.model),
+        effort: settings.effort.as_deref().map(Cow::Borrowed),
+        prompt_cache_key: Some(Cow::Borrowed(cache_key)),
+        system_prompt: Cow::Borrowed(system_prompt),
+        tools,
+    })
+}
+
+/// Encodes the front of a turn's requests from the thread's `prefix` record and its current
+/// model. While the thread keeps its first model, the top-level thinking level stays the
+/// prefix's first one, so a level change keeps the cached front. Another model changes the
+/// front anyway, and sends the current level, which the new model may need. A model without
+/// levels sends none.
+pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
+    let body: PrefixBody = serde_json::from_str(prefix.get())
+        .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
+    let functions: Vec<Vec<Function>> = body
+        .tools
+        .iter()
+        .map(|namespace| {
+            namespace
+                .tools
+                .iter()
+                .map(|function| Function {
+                    name: &function.name,
+                    description: &function.description,
+                    parameters: function.parameters,
+                })
+                .collect()
+        })
+        .collect();
+    let namespaces: Vec<Namespace> = body
+        .tools
+        .iter()
+        .zip(&functions)
+        .map(|(namespace, tools)| Namespace {
+            name: &namespace.name,
+            description: &namespace.description,
+            tools,
+        })
+        .collect();
+    let offered = body
+        .tools
+        .iter()
+        .filter(|namespace| namespace.name == NAMESPACE)
+        .flat_map(|namespace| &namespace.tools)
+        .filter_map(|function| tools::find(&function.name))
+        .collect();
+    let bytes = responses::encode_prefix(&responses::Prefix {
+        model: &want.model,
+        effort: match want.model == body.model {
+            true => want.effort.as_ref().and(body.effort.as_deref()),
+            false => want.effort.as_deref(),
+        },
+        prompt_cache_key: body
+            .prompt_cache_key
+            .as_deref()
+            .filter(|_| sends_cache_key(&want.model)),
+        system_prompt: &body.system_prompt,
+        tools: &namespaces,
+    });
+    Ok(Front { bytes, offered })
+}
+
+/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
+/// on OpenAI routes by the prompt itself. Any other name sends none.
+fn sends_cache_key(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let number = |text: &str| -> Option<u32> {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let Some(major) = number(version) else {
+        return false;
+    };
+    let rest = &version[major.to_string().len()..];
+    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
+    (major, minor) < (5, 6)
+}
