@@ -11,7 +11,6 @@
 
 mod compaction;
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,7 +511,7 @@ fn two_read_only_calls_overlap() {
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "List both.");
         cielr.acp.send(&[prompt]).await;
-        let started = Cell::new(0);
+        let started = std::cell::Cell::new(0);
         let both_run = |line: &Value| {
             let calls = ["toolu_a", "toolu_b"];
             let starts = calls
