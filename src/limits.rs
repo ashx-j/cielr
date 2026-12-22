@@ -40,6 +40,20 @@ pub const STEERING_QUEUE_MAX_BYTES: usize = 8 * MIB;
 /// Background commands per thread. The next call fails with a tool error.
 pub const BACKGROUND_COMMANDS_PER_THREAD: usize = 8;
 
+/// Bytes of a background command's last output in its final ACP update and in the model's notice.
+pub const BACKGROUND_EXIT_OUTPUT_BYTES: usize = 2 * KIB;
+
+/// How long after a background command ended cielR wakes an idle thread, so commands that end
+/// close together start 1 turn.
+pub const BACKGROUND_WAKE_WAIT: Duration = Duration::from_secs(1);
+
+/// Characters of a background command's text in a notice to the model. A longer one is cut.
+pub const BACKGROUND_NOTICE_COMMAND_MAX_CHARS: usize = 200;
+
+/// Ended background commands of a thread whose output `bash_output` still finds, the latest
+/// ones, besides those the model has not been told of.
+pub const BACKGROUND_ENDED_KEPT: usize = 8;
+
 /// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 

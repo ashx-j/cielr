@@ -5,7 +5,7 @@
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
 //! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
-//! session is closed, a token refresh still running is awaited so a rotated token is saved,
+//! session is closed, which kills its background commands, a token refresh still running is awaited so a rotated token is saved,
 //! and the process exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
@@ -98,7 +98,7 @@ impl Agent {
         }
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
-            session.stop_turns().await;
+            session.stop().await;
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
@@ -308,6 +308,7 @@ impl Agent {
         for id in ids {
             let session = self.sessions.borrow_mut().remove(&id);
             if let Some(session) = session {
+                session.stop().await;
                 let _ = session.thread.close().await;
             }
             let home = self.home.clone();
@@ -355,7 +356,8 @@ impl Agent {
         self.unprompted.borrow_mut().remove(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
-            session.stop_turns().await;
+            session.stop().await;
+            session.stop_commands().await;
             if let Err(failure) = session.thread.close().await {
                 return self
                     .peer
@@ -391,6 +393,7 @@ impl Agent {
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
+        spawn(session.clone().wake_turns());
         session
     }
 }

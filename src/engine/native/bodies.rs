@@ -21,7 +21,7 @@ use crate::model::schema;
 use crate::session::Paths;
 use crate::session::history::{History, LogWriter};
 use crate::session::record::{self, Entry, Record, ToolResult, ToolsOffered};
-use crate::tools::{self, TOOLS, Tool, ToolOutput};
+use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -144,6 +144,7 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::TurnEnd(_)
         | Record::Compaction(_)
         | Record::Held(_)
+        | Record::BackgroundStart(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
         | Record::Rejection(_)
@@ -585,7 +586,8 @@ pub(super) fn prefix_body(
         .iter()
         .filter(|tool| match settings.tools {
             ToolSet::All => true,
-            ToolSet::ReadOnly => tool.read_only,
+            // `bash_output` has nothing to read without `bash`.
+            ToolSet::ReadOnly => tool.read_only && tool.id != ToolId::BashOutput,
             ToolSet::None => false,
         })
         .map(|tool| StoredFunction {

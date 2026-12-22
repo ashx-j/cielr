@@ -12,6 +12,9 @@
 //! kept, and asks the user before a call runs. When the turn ends, `finish` sends the turn end
 //! marker if the engine sent none and the turn was seen, then answers the prompts still open.
 //!
+//! **A wake** is a turn no prompt started (`Session::wake_turns`): a background command ended
+//! while no turn ran. Its `View` has no prompt to answer until one steers into it.
+//!
 //! **A cancel** interrupts the thread and marks every turn not yet finished, so a turn that
 //! starts after the cancel interrupts itself at its first event. A prompt still waiting for its
 //! turn when the cancel arrives is answered `cancelled` without reaching the engine.
@@ -45,6 +48,7 @@ use crate::engine::{
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
+use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
 /// The result of a call the user rejected.
@@ -76,11 +80,15 @@ pub struct Session<T> {
     live: RefCell<Vec<Rc<View>>>,
     /// Signalled when the last live turn finished.
     idle: Notify,
+    /// The session is closing. Ends `wake_turns`.
+    stopped: CancelSignal,
 }
 
 /// What a turn the ACP side starts does.
 enum Work {
     Prompt(Prompt),
+    /// Tells the model of the background commands that ended.
+    Wake,
     /// `/compact`, with the instructions for the summary.
     Compact(Option<String>),
 }
@@ -265,6 +273,7 @@ impl<T: Thread + 'static> Session<T> {
             current: RefCell::new(None),
             live: RefCell::new(Vec::new()),
             idle: Notify::new(),
+            stopped: CancelSignal::default(),
         }
     }
 
@@ -434,7 +443,7 @@ impl<T: Thread + 'static> Session<T> {
                 Err(Steer::NoTurn(prompt)) => *prompt,
             },
         };
-        let view = self.open_view(request, id);
+        let view = self.open_view(Some((request, id)));
         tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Prompt(prompt)));
         drop(arrival);
         view.wait_started().await;
@@ -456,23 +465,48 @@ impl<T: Thread + 'static> Session<T> {
         if self.cancels.get() != cancels {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
-        let view = self.open_view(request, prompt);
+        let view = self.open_view(Some((request, prompt)));
         let work = Work::Compact(instructions);
         tokio::task::spawn_local(self.clone().run_turn(view.clone(), work));
         view.wait_started().await;
     }
 
-    /// The view of a new turn for prompt `prompt`, the turn a later prompt steers into.
-    fn open_view(&self, request: RequestId, prompt: u64) -> Rc<View> {
+    /// Starts a turn each time a background command ends while none runs, until the session is
+    /// stopped. It goes through `delivery` like a prompt, so it never races one for the thread:
+    /// a prompt that came first starts a turn that tells the model, and one that comes later
+    /// steers into the wake.
+    pub async fn wake_turns(self: Rc<Self>) {
+        loop {
+            tokio::select! {
+                () = self.stopped.cancelled() => return,
+                () = self.thread.wake_due() => {}
+            }
+            let _delivery = self.delivery.lock().await;
+            if !self.thread.wakes() {
+                continue;
+            }
+            self.wait_idle().await;
+            if self.stopped.is_cancelled() {
+                return;
+            }
+            let view = self.open_view(None);
+            tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Wake));
+            view.wait_started().await;
+        }
+    }
+
+    /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
+    /// for a wake.
+    fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
         let size = (self.models.get(&self.thread.settings().model))
             .and_then(|model| model.context_window)
             .unwrap_or(0);
         let view = Rc::new(View::new(size));
-        view.open.borrow_mut().push(Open {
+        (view.open.borrow_mut()).extend(prompt.map(|(request, prompt)| Open {
             request,
             prompt,
             early: false,
-        });
+        }));
         *self.current.borrow_mut() = Some(view.clone());
         self.live.borrow_mut().push(view.clone());
         view
@@ -526,6 +560,7 @@ impl<T: Thread + 'static> Session<T> {
         };
         let ended = match work {
             Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
+            Work::Wake => self.thread.wake(&sink).await,
             Work::Compact(instructions) => {
                 self.thread.compact(instructions.as_deref(), &sink).await
             }
@@ -581,10 +616,19 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     /// Cancels every turn and waits until all have finished, for `session/close` and the end
-    /// of the process.
-    pub async fn stop_turns(&self) {
+    /// of the process. No background command wakes the thread afterwards.
+    pub async fn stop(&self) {
+        self.stopped.cancel();
         self.cancel();
         self.wait_idle().await;
+    }
+
+    /// Stops the thread's background commands and sends their final updates, outside any turn.
+    pub async fn stop_commands(&self) {
+        for exit in self.thread.stop_commands().await {
+            let exited = cards::background_exited(&exit);
+            self.send(SessionUpdate::ToolCallUpdate(exited), None);
+        }
     }
 
     /// Waits until every turn has finished.
@@ -827,6 +871,14 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
             Event::ToolDone { call_id, output } => {
                 let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
                 session.update(view, done, false);
+            }
+            Event::BackgroundStarted { call_id, task_id } => {
+                let started = cards::background_started(call_id, task_id);
+                session.update(view, SessionUpdate::ToolCallUpdate(started), false);
+            }
+            Event::BackgroundExited(exit) => {
+                let exited = cards::background_exited(exit);
+                session.update(view, SessionUpdate::ToolCallUpdate(exited), false);
             }
             Event::Todos(todos) => {
                 let entries = (todos.iter())

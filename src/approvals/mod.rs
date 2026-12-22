@@ -189,7 +189,7 @@ impl Answers {
             return Decision::Allow;
         }
         let bash = call.tool.is_some_and(|tool| tool.id == ToolId::Bash);
-        if mode == Mode::Plan && !bash {
+        if mode == Mode::Plan && (!bash || call.input.is_background()) {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);

@@ -154,6 +154,18 @@ fn replay_compaction() {
     replay("compaction");
 }
 
+#[cfg(unix)]
+#[test]
+fn replay_background() {
+    replay("background");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_wake() {
+    replay("background-wake");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
@@ -1920,7 +1932,8 @@ fn model_bodies(server: &FakeServer) -> Vec<String> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Sidecar {
-    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`).
+    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`). One
+    /// in `bin/` is a command cielR's shell finds first.
     #[serde(default)]
     files: BTreeMap<String, String>,
     /// FIFOs to make before the run, by path under the scratch folder. A tool that opens one
@@ -1951,7 +1964,7 @@ struct Sidecar {
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct ReplySpec {
     thinking: Option<String>,
@@ -1967,12 +1980,33 @@ struct ReplySpec {
     body: Option<Value>,
 }
 
-#[derive(Deserialize)]
+impl ReplySpec {
+    /// Puts the task ids that the request `body` names into the calls that use them.
+    fn name_tasks(&mut self, body: &str) {
+        for (index, id) in started_tasks(body).enumerate() {
+            let placeholder = format!("<task:{index}>");
+            for call in &mut self.calls {
+                if call.arguments["taskId"] == *placeholder {
+                    call.arguments["taskId"] = id.into();
+                }
+            }
+        }
+    }
+}
+
+/// The ids of the background commands that results in the text of a request started.
+fn started_tasks(body: &str) -> impl Iterator<Item = &str> {
+    let results = body.split("Started background command ").skip(1);
+    results.map(|rest| &rest[..8])
+}
+
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CallSpec {
     #[serde(default = "own_namespace")]
     namespace: String,
     name: String,
+    /// `"<task:N>"` in it is the id of the thread's background command N, counted from 0.
     arguments: Value,
 }
 
@@ -2002,15 +2036,25 @@ fn replay_inline(lines: &str, sidecar: Value) {
 /// Plays `lines` against `cielr acp` processes, then checks the sidecar's requests and files.
 async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
     for (path, text) in &sidecar.files {
-        scratch.write(path, text);
+        match path.strip_prefix("bin/") {
+            Some(name) => scratch.command(name, text),
+            None => scratch.write(path, text),
+        }
     }
     for fifo in &sidecar.fifos {
         scratch.fifo(fifo);
     }
-    let replies = (sidecar.replies.iter().enumerate())
-        .map(|(index, spec)| reply(spec, index))
-        .collect();
-    let server = FakeServer::start(replies).await;
+    let replies = sidecar.replies.clone();
+    let mut sent = 0;
+    let server = FakeServer::answering(move |seen| {
+        let Some(mut spec) = replies.get(sent).cloned() else {
+            return Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+        };
+        spec.name_tasks(&String::from_utf8_lossy(&seen.body));
+        sent += 1;
+        reply(&spec, sent - 1)
+    })
+    .await;
     let mut fill = Fill::new(scratch);
     let mut processes: Vec<Acp> = Vec::new();
     let mut waiting: Vec<Value> = Vec::new();

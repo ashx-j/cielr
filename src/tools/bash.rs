@@ -12,41 +12,39 @@
 //! result keeps reading their output until it stays quiet for `PIPE_GRACE`, the pipes close, or
 //! the timeout or a cancel comes. A timeout or cancel then keeps the shell's exit code and adds
 //! a line saying the output was cut short.
+//!
+//! With `background` the command starts in [`super::background`] and the call returns at once.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::Instant;
 
+use super::output::{Counts, OutputFile, push_tail};
 use super::saved::output_path;
-use super::truncate::{self, format_size};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
-use crate::limits::{
-    BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT, COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES,
-    TOOL_RESULT_MAX_LINES,
-};
-use crate::{proc, session};
+use crate::limits::{BASH_DEFAULT_TIMEOUT, BASH_MAX_TIMEOUT};
+use crate::proc;
 
 /// How long the output may stay quiet after the shell exited before the result stops reading,
 /// when a process it started in the background still holds the pipes. Each chunk restarts it,
 /// as lunR does since pi#5303.
-const PIPE_GRACE: Duration = Duration::from_millis(200);
-
-/// Output kept in memory to build the result from.
-const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
+pub const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 /// What stopped the reading of a command's output before its pipes closed.
@@ -62,39 +60,20 @@ pub async fn run(
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
-    let timeout = match args.timeout.as_ref().and_then(Number::as_f64) {
-        None => BASH_DEFAULT_TIMEOUT,
-        Some(seconds) => Duration::try_from_secs_f64(seconds)
-            .ok()
-            .filter(|t| !t.is_zero() && *t <= BASH_MAX_TIMEOUT)
-            .ok_or_else(|| {
-                format!(
-                    "Invalid timeout: must be more than 0 and at most {} seconds",
-                    BASH_MAX_TIMEOUT.as_secs()
-                )
-            })?,
-    };
-    if !tokio::fs::metadata(&ctx.cwd)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        return Err(format!(
-            "Working directory does not exist: {}\nCannot execute bash commands.",
-            ctx.cwd.display()
-        ));
+    let timeout = time_limit(&args)?;
+    if args.background == Some(true) {
+        let commands = &ctx.commands;
+        return commands.start(&args.command, timeout, call_id, ctx).await;
     }
+    let timeout = timeout.unwrap_or(BASH_DEFAULT_TIMEOUT);
+    let command = command(&args.command, &ctx.cwd).await?;
     let output_path = output_path(&ctx.output_dir, call_id);
-    let mut sink = Sink::open(&ctx.output_dir, &output_path).await?;
-
-    let mut command = Command::new(shell());
-    command
-        .arg("-c")
-        .arg(&args.command)
-        .current_dir(&ctx.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = proc::spawn(command).map_err(|e| format!("Could not start bash: {e}"))?;
+    let mut sink = Sink {
+        file: OutputFile::open(&ctx.output_dir, &output_path).await?,
+        tail: VecDeque::new(),
+        counts: Counts::default(),
+    };
+    let mut child = proc::spawn(command).map_err(could_not_start)?;
     let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
     let (mut out_buffer, mut err_buffer) = (vec![0; 32 * 1024], vec![0; 32 * 1024]);
     let deadline = tokio::time::sleep(timeout);
@@ -135,12 +114,52 @@ pub async fn run(
     // shell exited by itself. On Linux they are not killed: the shell was reaped, so its group
     // id may already name another group. They keep running until they next write, when the
     // closed pipe ends them with SIGPIPE. On Windows dropping `child` closes its job, which ends
-    // them. PLAN phases 6 and 7 decide which way both platforms go.
+    // them. PLAN phase 7 decides which way both platforms go.
     if exited.is_none() {
         child.kill_group();
         let _ = child.wait().await;
     }
     Ok(sink.finish(exited, stop, &output_path).await)
+}
+
+/// The call's `timeout`, if it has one.
+fn time_limit(args: &Args) -> Result<Option<Duration>, String> {
+    let Some(seconds) = args.timeout.as_ref().and_then(Number::as_f64) else {
+        return Ok(None);
+    };
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|t| !t.is_zero() && *t <= BASH_MAX_TIMEOUT)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "Invalid timeout: must be more than 0 and at most {} seconds",
+                BASH_MAX_TIMEOUT.as_secs()
+            )
+        })
+}
+
+/// `script` as a shell command in `cwd`, with no input and its output piped.
+pub async fn command(script: &str, cwd: &Path) -> Result<Command, String> {
+    if !tokio::fs::metadata(cwd).await.is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "Working directory does not exist: {}\nCannot execute bash commands.",
+            cwd.display()
+        ));
+    }
+    let mut command = Command::new(shell());
+    command
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+pub fn could_not_start(error: std::io::Error) -> String {
+    format!("Could not start bash: {error}")
 }
 
 /// Reads from a pipe that is still open; 0 at its end or on an error.
@@ -164,129 +183,28 @@ pub fn shell() -> &'static str {
 
 /// Where a command's output goes: the output file, and the tail kept for the result.
 struct Sink {
-    file: tokio::fs::File,
-    saved: u64,
+    file: OutputFile,
     tail: VecDeque<u8>,
-    total: u64,
-    newlines: u64,
-    ends_with_newline: bool,
-    /// Bytes of the line not yet ended by a newline.
-    open_line: u64,
-    /// Bytes of the line the last newline ended.
-    ended_line: u64,
+    counts: Counts,
 }
 
 impl Sink {
-    /// Makes `dir` (mode 0700) and opens the output file at `path` (mode 0600).
-    async fn open(dir: &Path, path: &Path) -> Result<Sink, String> {
-        let fail = |e: std::io::Error| format!("Could not create {}: {e}", path.display());
-        let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || session::private_dir(&dir))
-            .await
-            .map_err(|e| fail(e.into()))?
-            .map_err(fail)?;
-        let mut options = tokio::fs::OpenOptions::from(session::private_file());
-        options.write(true).create(true).truncate(true);
-        Ok(Sink {
-            file: options.open(path).await.map_err(fail)?,
-            saved: 0,
-            tail: VecDeque::with_capacity(TAIL_BYTES),
-            total: 0,
-            newlines: 0,
-            ends_with_newline: false,
-            open_line: 0,
-            ended_line: 0,
-        })
-    }
-
     async fn push(&mut self, bytes: &[u8]) {
-        self.total += bytes.len() as u64;
-        self.newlines += bytes.iter().filter(|&&b| b == b'\n').count() as u64;
-        self.ends_with_newline = bytes.last() == Some(&b'\n');
-        match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(last) => {
-                self.ended_line = match bytes[..last].iter().rposition(|&b| b == b'\n') {
-                    Some(before) => (last - before - 1) as u64,
-                    None => self.open_line + last as u64,
-                };
-                self.open_line = (bytes.len() - last - 1) as u64;
-            }
-            None => self.open_line += bytes.len() as u64,
-        }
-        let room = COMMAND_OUTPUT_MAX_BYTES.saturating_sub(self.saved);
-        let keep = &bytes[..bytes.len().min(room as usize)];
-        if !keep.is_empty() && self.file.write_all(keep).await.is_ok() {
-            self.saved += keep.len() as u64;
-        }
-        self.tail.extend(bytes);
-        if self.tail.len() > TAIL_BYTES {
-            self.tail.drain(..self.tail.len() - TAIL_BYTES);
-        }
+        self.counts.add(bytes);
+        self.file.save(bytes).await;
+        push_tail(&mut self.tail, bytes);
     }
 
     /// Builds the result and removes the output file when nothing was cut. `exited` is the
     /// shell's status, `None` when it was killed; `stop` is what cut the reading short.
     async fn finish(
-        mut self,
+        self,
         exited: Option<ExitStatus>,
         stop: Option<Stop>,
         path: &Path,
     ) -> ToolOutput {
-        let _ = self.file.flush().await;
-        let tail = Vec::from(std::mem::take(&mut self.tail));
-        // When older output fell out of memory, start at the first whole line kept. When the
-        // last line alone fills memory, only its final newline (if any) is in the tail, and the
-        // whole tail is kept: the result shows only its last `TOOL_RESULT_MAX_BYTES`.
-        let lost_front = self.total > tail.len() as u64;
-        let start = if lost_front {
-            let body = &tail[..tail.len() - usize::from(self.ends_with_newline)];
-            body.iter()
-                .position(|&b| b == b'\n')
-                .map_or(0, |newline| newline + 1)
-        } else {
-            0
-        };
-        let decoded = String::from_utf8_lossy(&tail[start..]);
-        let cut = truncate::tail(&decoded, TOOL_RESULT_MAX_LINES, TOOL_RESULT_MAX_BYTES);
-        let total_lines = self.newlines + u64::from(self.total > 0 && !self.ends_with_newline);
-
-        let mut text = cut.text.strip_suffix('\n').unwrap_or(cut.text).to_owned();
-        let mut output_path = None;
-        if cut.truncated || lost_front {
-            let full = PathBuf::from(path);
-            let shown = full.display();
-            let first = total_lines + 1 - cut.output_lines as u64;
-            let notice = if cut.last_line_partial {
-                let line = if self.ends_with_newline {
-                    self.ended_line
-                } else {
-                    self.open_line
-                };
-                format!(
-                    "[Showing last {} of line {total_lines} (line is {}). Full output: {shown}]",
-                    format_size(cut.text.len()),
-                    format_size(line as usize)
-                )
-            } else if cut.by_bytes || (lost_front && !cut.truncated) {
-                format!(
-                    "[Showing lines {first}-{total_lines} of {total_lines} ({} limit). Full output: {shown}]",
-                    format_size(TOOL_RESULT_MAX_BYTES)
-                )
-            } else {
-                format!(
-                    "[Showing lines {first}-{total_lines} of {total_lines}. Full output: {shown}]"
-                )
-            };
-            text.push_str("\n\n");
-            text.push_str(&notice);
-            if self.total > COMMAND_OUTPUT_MAX_BYTES {
-                text.push_str(&format!(
-                    "\n[The file holds the first {} only.]",
-                    format_size(COMMAND_OUTPUT_MAX_BYTES as usize)
-                ));
-            }
-            output_path = Some(full);
-        } else {
+        let (mut text, cut) = self.counts.show(&Vec::from(self.tail), path);
+        if !cut {
             drop(self.file);
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -327,14 +245,14 @@ impl Sink {
             text = "(no output)".into();
         }
         let mut raw_output = serde_json::json!({ "exitCode": exit_code });
-        if let Some(path) = output_path {
+        if cut {
             raw_output["outputPath"] = path.display().to_string().into();
         }
         ToolOutput {
             content: vec![Content::Text(text)],
             is_error,
-            diff: None,
             raw_output: Some(raw_output),
+            ..ToolOutput::default()
         }
     }
 }
