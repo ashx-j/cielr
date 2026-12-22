@@ -458,7 +458,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - **The stop starts no turn.** The user ended the command and does not need the agent to react to it. The model hears that the user stopped it, with the running turn's next request or else with the next turn, so it does not start the command again unasked. A running turn goes on, and so do the other background commands.
 - **An ended command that still shows as running.** Between a command's end and its wake turn its call stays `in_progress` for 1 s to 5 minutes. A stop in that time works: cielR sends the held update at once, answers `{}`, and starts no turn for this command.
 - An id the thread does not have, or whose final update was already sent, fails with `-32602`. A client that gets this for a command it shows as running got its final update before the error, or the command belonged to an earlier cielR process. It does not run in either case.
-- 2 stops of one command at once are both answered `{}`, after 1 update.
+- 2 stops of one running command at once are both answered `{}`, after 1 update. When the command had already ended, the first sends the update, and the second fails with `-32602`.
 - A session that is not open fails like any other request for it.
 - On the Claude route no background command runs yet, so every id fails with `-32602`.
 
