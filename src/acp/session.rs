@@ -9,11 +9,12 @@
 //!
 //! **Each turn has a `View`**: what the ACP side knows of it. Its `Sink` sends the engine's
 //! events as `session/update`s with the turn's id, answers a steered prompt once its message is
-//! kept, and asks the user before a call runs. When the turn ends, `finish` sends the turn end
-//! marker if the engine sent none and the turn was seen, then answers the prompts still open.
+//! kept, and asks the user before a call runs. When the turn ends, `end` sends the turn end marker
+//! if the engine sent none and the turn was seen, then `finish` answers the prompts still open.
 //!
 //! **A wake** is a turn no prompt started (`Session::wake_turns`): a background command ended
-//! while no turn ran. Its `View` has no prompt to answer until one steers into it.
+//! while no turn ran. Its `View` has no prompt to answer until one steers into it. Its marker is
+//! always sent by `end`, which knows whether the turn failed.
 //!
 //! **A cancel** interrupts the thread and marks every turn not yet finished, so a turn that
 //! starts after the cancel interrupts itself at its first event. A prompt still waiting for its
@@ -142,12 +143,14 @@ impl Drop for Arrival {
 
 /// The ACP side of one engine turn.
 struct View {
+    /// No prompt started the turn, so its marker says when it failed.
+    wake: bool,
     /// The contract's turn id, from `Event::TurnStarted` or a steer that joined.
     id: RefCell<Option<String>>,
     /// An update of the turn was sent, or an answer named it. From then on the turn ends with
     /// its marker and every answer names it.
     named: Cell<bool>,
-    /// The engine's last `Event::Usage` carried `turn_end`.
+    /// The turn's marker was sent.
     ended: Cell<bool>,
     /// A cancel arrived while the turn had not finished.
     cancelled: Cell<bool>,
@@ -202,8 +205,9 @@ impl Tokens {
 }
 
 impl View {
-    fn new() -> View {
+    fn new(wake: bool) -> View {
         View {
+            wake,
             id: RefCell::new(None),
             named: Cell::new(false),
             ended: Cell::new(false),
@@ -525,7 +529,7 @@ impl<T: Thread + 'static> Session<T> {
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
     /// for a wake.
     fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
-        let view = Rc::new(View::new());
+        let view = Rc::new(View::new(prompt.is_none()));
         (view.open.borrow_mut()).extend(prompt.map(|(request, prompt)| Open {
             request,
             prompt,
@@ -592,19 +596,25 @@ impl<T: Thread + 'static> Session<T> {
         self.finish(&view, ended);
     }
 
-    /// Ends `view`'s turn: sends its marker when the engine sent none and the turn was seen,
-    /// then answers its open prompts with the turn's result.
-    fn finish(&self, view: &Rc<View>, ended: Ended) {
-        if view.id.borrow().is_none() {
-            *view.id.borrow_mut() = ended.turn_id;
-        }
-        if view.named.get() && !view.ended.get() {
+    /// Sends the marker of `view`'s turn when none was sent and the turn was seen or is a wake
+    /// that failed.
+    fn end(&self, view: &View, result: Result<Stop, &Failure>) {
+        let error = result.err().filter(|_| view.wake).map(error_data);
+        if (view.named.get() || error.is_some()) && !view.ended.get() {
             let marker = SessionUpdate::UsageUpdate {
                 used: self.thread.used(),
                 size: view.size(),
             };
-            self.update(view, marker, true);
+            self.send_marked(view, marker, true, error);
         }
+    }
+
+    /// Ends `view`'s turn, then answers its open prompts with the turn's result.
+    fn finish(&self, view: &Rc<View>, ended: Ended) {
+        if view.id.borrow().is_none() {
+            *view.id.borrow_mut() = ended.turn_id;
+        }
+        self.end(view, ended.result.as_ref().copied());
         let open = view.open.take();
         for open in open {
             let kept = view.kept.borrow().contains(&open.prompt);
@@ -640,12 +650,31 @@ impl<T: Thread + 'static> Session<T> {
         self.thread.interrupt();
     }
 
-    /// Cancels every turn and waits until all have finished, for `session/close` and the end
-    /// of the process. No background command wakes the thread afterwards.
+    /// Cancels every turn and waits until all have finished and every prompt is answered, for
+    /// `session/close` and the end of the process. No background command wakes the thread afterwards.
     pub async fn stop(&self) {
         self.stopped.cancel();
         self.cancel();
+        // The prompts that still wait for it came first, and each is answered `cancelled`.
+        drop(self.delivery.lock().await);
         self.wait_idle().await;
+    }
+
+    /// `_cielr/background_stop`: stops a command and sends its final update, unless the running
+    /// turn did.
+    pub async fn stop_command(&self, task_id: &str) -> Result<(), RpcError> {
+        let exit = self.thread.stop_command(task_id).await;
+        if let Some(exit) = exit.map_err(RpcError::InvalidParams)? {
+            let exited = SessionUpdate::ToolCallUpdate(cards::background_exited(&exit));
+            let running = (self.live.borrow().iter())
+                .find(|view| view.id.borrow().is_some() && !view.ended.get())
+                .cloned();
+            match running {
+                Some(view) => self.update(&view, exited),
+                None => self.send(exited, None),
+            }
+        }
+        Ok(())
     }
 
     /// Stops the thread's background commands and sends their final updates, outside any turn.
@@ -703,13 +732,26 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     /// Sends one update of `view`'s turn, which names the turn from now on.
-    fn update(&self, view: &View, update: SessionUpdate<'_>, turn_end: bool) {
+    fn update(&self, view: &View, update: SessionUpdate<'_>) {
+        self.send_marked(view, update, false, None);
+    }
+
+    /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed.
+    fn send_marked(
+        &self,
+        view: &View,
+        update: SessionUpdate<'_>,
+        turn_end: bool,
+        error: Option<ErrorData>,
+    ) {
         view.named.set(true);
+        view.ended.set(view.ended.get() || turn_end);
         let id = view.id.borrow();
         let mark = id.as_deref().map(|id| CielrMeta {
             cielr: TurnMark {
                 turn_id: TurnId(Cow::Borrowed(id)),
                 turn_end,
+                error,
             },
         });
         self.send(update, mark);
@@ -903,40 +945,36 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 let chunk = SessionUpdate::AgentMessageChunk {
                     content: text(delta),
                 };
-                session.update(view, chunk, false);
+                session.update(view, chunk);
             }
             Event::Thinking(delta) => {
                 let chunk = SessionUpdate::AgentThoughtChunk {
                     content: text(delta),
                 };
-                session.update(view, chunk, false);
+                session.update(view, chunk);
             }
             Event::Kept { prompt } => {
                 view.kept.borrow_mut().push(prompt);
                 session.answer_kept(view);
             }
             Event::ToolCall(call) => {
-                session.update(
-                    view,
-                    SessionUpdate::ToolCall(cards::tool_call(&call)),
-                    false,
-                );
+                session.update(view, SessionUpdate::ToolCall(cards::tool_call(&call)));
             }
             Event::ToolRunning { call_id } => {
                 let running = SessionUpdate::ToolCallUpdate(cards::running(call_id));
-                session.update(view, running, false);
+                session.update(view, running);
             }
             Event::ToolDone { call_id, output } => {
                 let done = SessionUpdate::ToolCallUpdate(cards::done(call_id, output));
-                session.update(view, done, false);
+                session.update(view, done);
             }
             Event::BackgroundStarted { call_id, task_id } => {
                 let started = cards::background_started(call_id, task_id);
-                session.update(view, SessionUpdate::ToolCallUpdate(started), false);
+                session.update(view, SessionUpdate::ToolCallUpdate(started));
             }
             Event::BackgroundExited(exit) => {
                 let exited = cards::background_exited(exit);
-                session.update(view, SessionUpdate::ToolCallUpdate(exited), false);
+                session.update(view, SessionUpdate::ToolCallUpdate(exited));
             }
             Event::Todos(todos) => {
                 let entries = (todos.iter())
@@ -950,14 +988,14 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                         },
                     })
                     .collect();
-                session.update(view, SessionUpdate::Plan { entries }, false);
+                session.update(view, SessionUpdate::Plan { entries });
             }
             Event::PlanProposed { plan } => {
                 let plan = ProposedPlan::Markdown {
                     plan_id: new_id(),
                     content: plan.to_owned(),
                 };
-                session.update(view, SessionUpdate::PlanUpdate { plan }, false);
+                session.update(view, SessionUpdate::PlanUpdate { plan });
             }
             Event::Usage {
                 usage,
@@ -965,12 +1003,15 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 turn_end,
             } => {
                 view.usage.set(view.usage.get().add(usage));
-                view.ended.set(turn_end);
+                if turn_end && view.wake {
+                    // `end` sends it, with the error if the turn fails after all.
+                    return view.named.set(true);
+                }
                 let update = SessionUpdate::UsageUpdate {
                     used,
                     size: view.size(),
                 };
-                session.update(view, update, turn_end);
+                session.send_marked(view, update, turn_end, None);
             }
             Event::Notice { title, description } => {
                 if !session.notices {
@@ -981,7 +1022,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     title: title.into(),
                     description: description.into(),
                 };
-                session.update(view, notice, false);
+                session.update(view, notice);
             }
             Event::Compaction { id, state } => {
                 if !session.compaction {
@@ -1003,9 +1044,13 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     summary,
                     error,
                 };
-                session.update(view, update, false);
+                session.update(view, update);
             }
         }
+    }
+
+    fn ended(&self, result: Result<Stop, &Failure>) {
+        self.session.end(self.view, result);
     }
 
     async fn permission(

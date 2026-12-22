@@ -177,6 +177,18 @@ fn replay_background_wake() {
     replay("background-wake");
 }
 
+#[cfg(unix)]
+#[test]
+fn replay_background_wake_error() {
+    replay("background-wake-error");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_stop() {
+    replay("background-stop");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
@@ -410,6 +422,35 @@ fn a_thread_another_process_holds_resumes_and_its_prompt_fails_busy_after_3_s() 
         other.end().await;
         holder.end().await;
         assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn a_close_answers_every_prompt_that_waits_before_the_close() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![Reply::Hang]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        wait_for_requests(&server, 1).await;
+        // The prompts behind a `/compact` wait with it for the turn's end.
+        let mut lines = vec![prompt_request(4, &session, "/compact")];
+        lines.extend((5..10).map(|id| prompt_request(id, &session, "And this.")));
+        acp.send(&lines).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 10, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        let answers = acp.lines_until(|line| line["id"] == 10).await;
+        let mut ids: Vec<u64> = (answers.iter())
+            .filter_map(|line| line["id"].as_u64())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, (3..=10).collect::<Vec<_>>());
+        acp.end().await;
     });
 }
 
