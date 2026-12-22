@@ -11,7 +11,6 @@
 //!
 //! The tests of route `claude` are in `claude`.
 
-#[cfg(target_os = "linux")]
 mod claude;
 
 use std::collections::{BTreeMap, HashMap};
