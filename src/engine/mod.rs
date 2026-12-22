@@ -33,6 +33,7 @@
 //! compaction sends `Event::Compaction` when it starts and when it ends.
 mod claude_code;
 mod compaction;
+mod log;
 pub mod native;
 #[cfg(test)]
 mod tests;

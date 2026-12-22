@@ -55,7 +55,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -68,6 +68,7 @@ use self::bodies::{
     tools_offered,
 };
 use self::compact::Compacted;
+use super::log::{LastUsed, Log, blocking, held_blocks, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
@@ -86,7 +87,7 @@ use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History, LogWriter};
+use crate::session::history::{self, History};
 use crate::session::record::{self, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
@@ -339,30 +340,6 @@ pub struct NativeThread<C> {
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// The history and, from the first prompt on, the writer that holds the session lock.
-struct Log {
-    history: History,
-    writer: Option<LogWriter>,
-}
-
-impl Log {
-    fn writer(&mut self) -> io::Result<&mut LogWriter> {
-        self.writer.as_mut().ok_or_else(not_locked)
-    }
-
-    /// Appends `records` in order, then syncs when `sync` is set.
-    fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
-        let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in records {
-            writer.append(&mut self.history, record)?;
-        }
-        if sync {
-            writer.sync()?;
-        }
-        Ok(())
-    }
-}
-
 struct State {
     /// The settings the next turn and request use.
     want: Settings,
@@ -474,38 +451,6 @@ impl Logged {
     }
 }
 
-/// The context size a history's last `turn_end` with one gives.
-struct LastUsed {
-    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
-    /// history, or 0.
-    at: u64,
-    used: u64,
-    /// The last record `used` counts.
-    used_seq: u64,
-}
-
-impl LastUsed {
-    fn read(history: &History) -> LastUsed {
-        let entries = history.entries();
-        (entries.iter().rev())
-            .find_map(|entry| match &entry.record {
-                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
-                    at: entry.seq,
-                    used,
-                    used_seq: end.used_seq.unwrap_or(entry.seq),
-                }),
-                _ => None,
-            })
-            .unwrap_or(LastUsed {
-                at: (entries.first())
-                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
-                    .map_or(0, |entry| entry.seq),
-                used: 0,
-                used_seq: 0,
-            })
-    }
-}
-
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
 /// in a cwd other than the source's, a prefix with the system prompt read there and the
 /// environment item. The rebuilt prefix starts from the source's current model and thinking
@@ -550,19 +495,6 @@ fn fork_records(
     Ok(records)
 }
 
-/// The latest block of each name the `Held` records of `history` name.
-fn held_blocks(history: &History) -> Latest {
-    let mut latest = Latest::new();
-    for entry in history.entries() {
-        if let Record::Held(held) = &entry.record {
-            for block in &held.blocks {
-                latest.insert(block.name.clone(), block.hash.clone());
-            }
-        }
-    }
-    latest
-}
-
 impl<C: Credentials> NativeThread<C> {
     /// Runs `work` on the log on the blocking pool. The log stays in its mutex, so a caller
     /// that is dropped while it waits loses nothing. Operations run in the order they were
@@ -572,16 +504,7 @@ impl<C: Credentials> NativeThread<C> {
         &self,
         work: impl FnOnce(&mut Log) -> R + Send + 'static,
     ) -> R {
-        let order = self.log_order.clone().lock_owned().await;
-        let log = self.log.clone();
-        let work = move || {
-            let _order = order;
-            work(&mut lock(&log))
-        };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        ordered(&self.log, &self.log_order, work).await
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
@@ -1733,26 +1656,4 @@ fn shown_name(call: &Call) -> String {
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")
-}
-
-fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
-    log.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn not_locked() -> io::Error {
-    io::Error::other("the session log is not locked")
-}
-
-fn log_failure(error: io::Error) -> Failure {
-    Failure::internal(format!("cannot write the session log: {error}"))
-}
-
-/// Runs file work on the blocking pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
-) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }
