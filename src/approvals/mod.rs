@@ -641,13 +641,17 @@ pub fn json_string(text: &str) -> String {
     escape_invisible(serde_json::to_string(text).expect("a string always serializes"))
 }
 
-/// `json` with escapes for characters that end a line, change the text direction or are
-/// invisible tags, so a person and the reviewer see that they are there.
+/// `json` with escapes for characters that end a line, change the text direction or show nothing,
+/// so a person and the reviewer see that they are there. These are the C1 controls, the line
+/// separators and Unicode's `Default_Ignorable_Code_Point`.
 fn escape_invisible(json: String) -> String {
     let hides = |c: char| {
         matches!(c,
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{e0000}'..='\u{e007f}')
+            '\u{80}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
     };
     if !json.contains(hides) {
         return json;
@@ -760,9 +764,12 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     let reason = answer.reason.as_deref().map(str::trim).unwrap_or("");
     let mut verdict = match answer.decision.as_str() {
         "allow" if reason.is_empty() && answer.files.is_empty() => {
-            let safe = (answer.per_file.into_iter()).filter(|judged| judged.block == Some(false));
+            let (mut safe, unsafe_files): (Vec<Judged>, Vec<Judged>) =
+                (answer.per_file.into_iter()).partition(|judged| judged.block == Some(false));
+            // 2 entries for 1 file can contradict each other.
+            safe.retain(|judged| unsafe_files.iter().all(|other| other.file != judged.file));
             return Some(Verdict::Allow {
-                safe: safe.map(|judged| judged.file).collect(),
+                safe: safe.into_iter().map(|judged| judged.file).collect(),
             });
         }
         // An allow needs neither, so one that has them may mean the opposite.

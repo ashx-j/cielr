@@ -363,8 +363,16 @@ impl ChangedFiles {
             .collect()
     }
 
+    /// The files the reviewer means by `paths`. A path that fits 2 files, as 2 long ones cut to the
+    /// same name, means neither.
     fn at(&self, paths: &[String]) -> impl Iterator<Item = &File> {
-        (self.0.iter()).filter(|file| paths.iter().any(|path| file.content.is_at(path)))
+        let fits = |path: &String| {
+            (self.0.iter())
+                .filter(|file| file.content.is_at(path))
+                .count()
+        };
+        let clear: Vec<&String> = (paths.iter()).filter(|path| fits(path) == 1).collect();
+        (self.0.iter()).filter(move |file| clear.iter().any(|path| file.content.is_at(path)))
     }
 }
 
@@ -835,6 +843,49 @@ mod tests {
         let cited = files.cited(&verdict);
         let names: Vec<&str> = cited.iter().map(|content| content.name.as_str()).collect();
         assert_eq!(names, [r#""src/b.sh""#]);
+    }
+
+    #[test]
+    fn two_files_with_one_name_in_the_review_are_never_taken_for_each_other() {
+        let scratch = Scratch::new();
+        // No file is on disk, since Windows takes no path of this length.
+        let deep = |middle: &str| {
+            let middle = format!("{}{middle}{}", "a".repeat(120), "b".repeat(79));
+            ["a".repeat(200), middle, "b".repeat(200), "x.sh".to_owned()]
+                .iter()
+                .collect::<PathBuf>()
+        };
+        let content = |path: &Path| Content {
+            path: path.to_owned(),
+            name: shown_path(path, &scratch.0),
+            hash: None,
+        };
+        let file = |path: &Path| File {
+            content: content(path),
+            shown: Shown::Whole,
+            text: String::new(),
+        };
+        let paths = [
+            deep("1"),
+            deep("2"),
+            "run.sh".into(),
+            "run\u{200b}.sh".into(),
+        ];
+        let files = ChangedFiles(paths.iter().map(|path| file(path)).collect());
+        let names: Vec<&str> = (files.0.iter())
+            .map(|file| file.content.name.as_str())
+            .collect();
+        assert_eq!(names[0], names[1]);
+        assert_eq!(names[2..], [r#""run.sh""#, r#""run\u200b.sh""#]);
+        let given = |name: &str| vec![serde_json::from_str::<String>(name).unwrap()];
+        assert!(files.judged_safe(&given(names[0])).is_empty());
+        for index in [2, 3] {
+            let block = Verdict::Block {
+                reason: "It is bad.".to_owned(),
+                files: given(names[index]),
+            };
+            assert_eq!(files.cited(&block), [content(&paths[index])]);
+        }
     }
 
     #[cfg(windows)]

@@ -726,3 +726,17 @@ fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() 
     assert_eq!(decide(Mode::Auto), Decision::Ask);
     assert_eq!(decide(Mode::Full), Decision::Allow);
 }
+
+#[test]
+fn a_file_with_contradicting_entries_is_not_safe() {
+    let answer = json!({"decision": "allow", "per_file": [
+        {"file": "a", "block": true}, {"file": "a", "block": false},
+        {"file": "b", "block": false}, {"file": "b"},
+        {"file": "c", "block": false},
+    ]});
+    let safe = vec!["c".to_owned()];
+    assert_eq!(
+        parse_verdict(&answer.to_string()),
+        Some(Verdict::Allow { safe })
+    );
+}
