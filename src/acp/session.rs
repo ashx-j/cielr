@@ -624,7 +624,8 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     /// `session/cancel`: interrupts the running turn, and marks every unfinished turn and
-    /// every prompt still on its way. Does nothing when no turn runs.
+    /// every prompt still on its way. When no turn runs, one that waits for its time to start by
+    /// itself sends no request.
     pub fn cancel(&self) {
         self.cancels.set(self.cancels.get() + 1);
         for view in self.live.borrow().iter() {

@@ -804,9 +804,15 @@ impl<C: Credentials> NativeThread<C> {
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let work = async {
             match work {
-                Work::Prompt(prompt) => turn.run(Some(prompt), None).await,
+                Work::Prompt(prompt) => {
+                    self.wakes.reset();
+                    turn.run(Some(prompt), None).await
+                }
                 Work::Wake => turn.run(None, self.wakes.begin()).await,
-                Work::Compact(instructions) => turn.run_compact(instructions).await,
+                Work::Compact(instructions) => {
+                    self.wakes.reset();
+                    turn.run_compact(instructions).await
+                }
             }
         };
         let stop = tokio::select! {
@@ -862,7 +868,6 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
-        self.wakes.reset();
         self.run_turn(Work::Prompt(prompt), sink).await
     }
 
@@ -889,6 +894,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if let Some(turn) = &mut self.state.borrow_mut().turn {
             turn.cancel.cancel();
             turn.open = false;
+        } else if self.context.commands.waking().is_some() {
+            self.wakes.hold();
+            // `wake_due` waits for this too.
+            self.turn_ended.notify_waiters();
         }
     }
 
@@ -955,7 +964,6 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
-        self.wakes.reset();
         self.run_turn(Work::Compact(instructions), sink).await
     }
 
@@ -1173,7 +1181,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if prompt.is_none() && (nothing || wake.is_none()) && self.close_if_no_steering() {
             thread.context.commands.quiet();
             if !nothing {
-                self.emit(Event::Text(&background::paused()));
+                if thread.wakes.used_up() {
+                    self.emit(Event::Text(&background::paused()));
+                }
                 // So the log has the end of a turn the user saw.
                 self.wrote.set(true);
             }
@@ -2029,6 +2039,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         if allowed {
             self.accept(cited.take()).await;
+            // So a message the user sent before the answer joins the next request.
+            self.sink.delivered().await;
         }
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.

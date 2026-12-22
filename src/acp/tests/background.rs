@@ -656,3 +656,41 @@ fn a_sigterm_kills_a_background_command_and_its_children() {
         }
     });
 }
+
+/// A model that starts a failing command again, and a user who stops it between 2 of its turns.
+#[test]
+fn a_stop_between_turns_in_a_row_holds_the_next_one_until_the_user_writes() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let failing = || json!([background("sleep 0.5; exit 7")]);
+        let replies = vec![
+            calls_reply(0, failing()),
+            text_reply("It runs."),
+            calls_reply(1, failing()),
+            text_reply("It runs again."),
+            calls_reply(2, failing()),
+            text_reply("Once more."),
+            text_reply("It failed."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &[], replies).await;
+        acp.prompt(3, &session, "Keep it up.").await;
+        acp.next_where(turn_end).await;
+        // The next turn would begin 4 s after the one before it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        acp.send(&[cancel(&session)]).await;
+        let stopped = Instant::now();
+        let lines = acp.lines_until(turn_end).await;
+        assert!(stopped.elapsed() < Duration::from_secs(1));
+        assert!(lines.len() == 2 && exited(&lines[0]), "{lines:?}");
+        assert_eq!(turn_id(&lines[0]), turn_id(&lines[1]));
+        let line = tokio::time::timeout(Duration::from_secs(4), acp.stdout.next_line()).await;
+        assert!(line.is_err(), "a line came: {line:?}");
+        assert_eq!(server.seen().len(), 4);
+
+        acp.prompt(4, &session, "Try it again.").await;
+        assert_eq!(notices(&server, 4), 2);
+        acp.next_where(turn_end).await;
+        acp.end().await;
+        assert_eq!(notices(&server, 6), 3);
+    });
+}

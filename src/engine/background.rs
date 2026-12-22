@@ -33,18 +33,31 @@ pub struct Wakes {
     row: Cell<u32>,
     /// When the last one began.
     began: Cell<Option<Instant>>,
+    held: Cell<bool>,
 }
 
 impl Wakes {
     /// The user wrote.
     pub fn reset(&self) {
         self.row.set(0);
+        self.held.set(false);
+    }
+
+    /// The user stopped the thread while it waited: the next turn is due at once and sends no
+    /// request.
+    pub fn hold(&self) {
+        self.held.set(true);
+    }
+
+    /// Whether the user has to write before another turn may send a request.
+    pub fn used_up(&self) -> bool {
+        self.row.get() == BACKGROUND_WAKES_IN_A_ROW
     }
 
     /// Counts a turn that begins now and returns its number, or `None` when it must send no
     /// request.
     pub fn begin(&self) -> Option<u32> {
-        if self.row.get() == BACKGROUND_WAKES_IN_A_ROW {
+        if self.held.take() || self.used_up() {
             return None;
         }
         self.row.set(self.row.get() + 1);
@@ -54,6 +67,9 @@ impl Wakes {
 
     /// When the next one may begin, for a command that ended at `ended`.
     fn due(&self, ended: Instant) -> Instant {
+        if self.held.get() {
+            return ended;
+        }
         let soonest = ended + BACKGROUND_WAKE_WAIT;
         match (self.row.get(), self.began.get()) {
             (1..BACKGROUND_WAKES_IN_A_ROW, Some(began)) => {

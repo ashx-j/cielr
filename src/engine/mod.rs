@@ -112,7 +112,8 @@ pub trait Thread {
     /// Stops the running turn: aborts its model request, and kills the commands its tools run.
     /// Background commands keep running.
     /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on gives
-    /// its prompt back for a new turn. Does nothing when no turn runs.
+    /// its prompt back for a new turn. When no turn runs and one would follow for a background
+    /// command that ended, `wake_due` completes at once and that `wake` sends no request.
     fn interrupt(&self);
 
     /// Sets the model from the next turn on.
@@ -339,7 +340,8 @@ pub trait Sink {
     ) -> Permission;
 
     /// Completes once every message of the user's that arrived is in the turn's steering queue,
-    /// for the Auto review, which must not miss one that is still on its way.
+    /// for the Auto review and the request after an allowed call, which must not miss one that is
+    /// still on its way.
     async fn delivered(&self) {}
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the
