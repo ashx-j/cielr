@@ -35,10 +35,10 @@ fn within(limit: Duration, test: impl FnOnce() + Send + 'static) {
 }
 
 /// A cielR home folder of its own, removed when dropped.
-struct TempHome(PathBuf);
+pub struct TempHome(PathBuf);
 
 impl TempHome {
-    fn new() -> TempHome {
+    pub fn new() -> TempHome {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "cielr-session-test-{}-{}",
@@ -121,6 +121,36 @@ fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) 
     (history, writer)
 }
 
+/// Loads a session both ways, with its request items in memory and in the log, checks that they hold
+/// the same, and returns the first.
+fn load(home: &Path, id: &str) -> Result<History, Error> {
+    fn records<B: Body + Clone>(history: &History<B>) -> Vec<String> {
+        let entries = history.entries().iter();
+        let read = |entry| history.read_record(entry).unwrap();
+        entries
+            .map(|entry| format!("{} {:?}", entry.seq, read(entry)))
+            .collect()
+    }
+    let in_memory = History::load(home, id, interrupted);
+    let in_log = History::<LogItem>::load(home, id, interrupted);
+    match (&in_memory, &in_log) {
+        (Ok(in_memory), Ok(in_log)) => assert_eq!(records(in_memory), records(in_log)),
+        (Err(in_memory), Err(in_log)) => {
+            assert_eq!(format!("{in_memory:?}"), format!("{in_log:?}"));
+        }
+        _ => panic!("only one of the two loads failed"),
+    }
+    in_memory
+}
+
+/// The history of a native thread with `records`, for tests of what the engine reads from one.
+pub fn history_of(records: Vec<Record>) -> (TempHome, History<LogItem>) {
+    let home = TempHome::new();
+    session(&home, "s1", records);
+    let history = History::load(&home, "s1", interrupted).unwrap();
+    (home, history)
+}
+
 fn append_raw(path: &Path, bytes: &[u8]) {
     OpenOptions::new()
         .append(true)
@@ -160,7 +190,7 @@ fn partial_last_line_is_cut_before_the_next_append() {
         partial.resize(200, b'x');
         append_raw(&log, &partial);
 
-        let mut history = History::load(&home, "s1", interrupted).unwrap();
+        let mut history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one", "end t1"]);
         let mut writer = history.lock().unwrap();
         writer.append(&mut history, user("two")).unwrap();
@@ -180,7 +210,7 @@ fn a_call_without_a_result_is_interrupted_and_never_run_again() {
         let (history, writer) = session(&home, "s1", vec![user("edit"), write_call("c1")]);
         drop((history, writer));
 
-        let mut history = History::load(&home, "s1", interrupted).unwrap();
+        let mut history = load(&home, "s1").unwrap();
         let Some(Record::ToolResult(result)) = history.entries().last().map(|e| &e.record) else {
             panic!("the call has no result");
         };
@@ -196,7 +226,7 @@ fn a_call_without_a_result_is_interrupted_and_never_run_again() {
         assert!(written.interrupted && written.call_id == "c1");
 
         // The made result is now in the log, so the next load makes no second one.
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         let results: Vec<_> = history
             .entries()
             .iter()
@@ -216,7 +246,7 @@ fn a_held_lock_fails_session_busy_after_3_s_and_leaves_the_log_untouched() {
         append_raw(&log, br#"{"seq":3,"#);
         let before = fs::read(&log).unwrap();
 
-        let mut second = History::load(&home, "s1", interrupted).unwrap();
+        let mut second = load(&home, "s1").unwrap();
         let started = Instant::now();
         assert!(matches!(second.lock(), Err(Error::Busy)));
         let waited = started.elapsed();
@@ -231,7 +261,7 @@ fn another_process_appending_since_load_is_read_again_under_the_lock() {
     within(LIMIT, || {
         let home = TempHome::new();
         let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
-        let mut stale = History::load(&home, "s1", interrupted).unwrap();
+        let mut stale = load(&home, "s1").unwrap();
         writer.append(&mut history, user("two")).unwrap();
         drop(writer);
 
@@ -252,7 +282,7 @@ fn a_repeated_sequence_number_is_dropped() {
             b"{\"seq\":1,\"user\":{\"role\":\"user\",\"content\":\"again\"}}\n",
         );
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one"]);
     });
 }
@@ -266,7 +296,7 @@ fn a_bad_line_before_the_last_fails_session_missing_naming_the_file() {
         let log = Paths::new(&home, "s1").unwrap().log();
         append_raw(&log, b"not json\n{\"seq\":3,\"user\":{}}\n");
 
-        let Err(Error::Missing(message)) = History::load(&home, "s1", interrupted) else {
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a bad line loaded");
         };
         assert!(message.contains(&log.display().to_string()), "{message}");
@@ -283,7 +313,7 @@ fn provider_items_keep_their_bytes() {
         let answer = Record::Assistant(raw(json!({"type": "message"})));
         drop(session(&home, "s1", vec![record, answer]));
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         let Record::Thinking(loaded) = &history.entries()[0].record else {
             panic!("not a thinking item");
         };
@@ -329,7 +359,7 @@ fn a_compaction_line_holds_the_whole_new_start() {
         assert_eq!(summary(&history), ["summary", "kept"]);
         drop((history, writer));
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["summary", "kept"]);
         assert_eq!(history.prefix().unwrap().get(), r#"{"instructions":"new"}"#);
         let kinds: Vec<_> = history
@@ -365,7 +395,7 @@ fn a_kill_while_the_compaction_line_is_written_keeps_the_old_history() {
         let log = Paths::new(&home, "s1").unwrap().log();
         append_raw(&log, &line.0[..line.0.len() - 2]);
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one", "end t1"]);
     });
 }
@@ -383,7 +413,7 @@ fn load_reads_no_record_before_the_last_compaction() {
             &Line::encode(3, &mut compaction(vec![user("summary")])).0,
         );
 
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["summary"]);
     });
 }
@@ -414,7 +444,7 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
         let mut expected = before;
         expected.extend_from_slice(&Line::encode(2, &mut user("three")).0);
         assert_eq!(fs::read(&log).unwrap(), expected);
-        let loaded = History::load(&home, "s1", interrupted).unwrap();
+        let loaded = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one", "three"]);
         assert_eq!(summary(&loaded), summary(&history));
     });
@@ -428,7 +458,7 @@ fn a_log_of_another_format_version_fails_session_missing() {
         newer.version = LOG_VERSION + 1;
         drop(History::create(&home, newer, interrupted).unwrap());
 
-        let Err(Error::Missing(message)) = History::load(&home, "s1", interrupted) else {
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a log of another version loaded");
         };
         assert!(message.contains("version"), "{message}");
@@ -444,9 +474,9 @@ fn a_stale_resume_never_cuts_lines_another_process_wrote() {
         let next = Line::encode(2, &mut user("from C"));
         let log = Paths::new(&home, "s1").unwrap().log();
         append_raw(&log, &vec![b'x'; next.0.len()]);
-        let mut stale = History::load(&home, "s1", interrupted).unwrap();
+        let mut stale = load(&home, "s1").unwrap();
 
-        let mut other = History::load(&home, "s1", interrupted).unwrap();
+        let mut other = load(&home, "s1").unwrap();
         let mut writer = other.lock().unwrap();
         writer.append(&mut other, user("from C")).unwrap();
         drop(writer);
@@ -454,7 +484,7 @@ fn a_stale_resume_never_cuts_lines_another_process_wrote() {
         let mut writer = stale.lock().unwrap();
         writer.append(&mut stale, user("from B")).unwrap();
         drop(writer);
-        let history = History::load(&home, "s1", interrupted).unwrap();
+        let history = load(&home, "s1").unwrap();
         assert_eq!(summary(&history), ["one", "from C", "from B"]);
     });
 }
@@ -467,7 +497,7 @@ fn memory_holds_the_bytes_the_log_does() {
         let (history, writer) = session(&home, "s1", vec![Record::Prefix(item)]);
         drop(writer);
 
-        let loaded = History::load(&home, "s1", interrupted).unwrap();
+        let loaded = load(&home, "s1").unwrap();
         assert_eq!(
             history.prefix().unwrap().get(),
             loaded.prefix().unwrap().get()
@@ -484,7 +514,7 @@ fn a_log_that_cannot_be_read_fails_session_missing_naming_the_file() {
         // A folder where the log should be: it opens, or not, but never reads.
         fs::create_dir_all(&log).unwrap();
 
-        let Err(Error::Missing(message)) = History::load(&home, "s1", interrupted) else {
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("an unreadable log loaded");
         };
         assert!(message.contains(&log.display().to_string()), "{message}");
@@ -542,7 +572,7 @@ fn a_fork_that_fails_to_load_leaves_no_files() {
             &log,
             &Line::encode(4, &mut compaction(vec![user("summary")])).0,
         );
-        assert!(History::load(&home, "src", interrupted).is_ok());
+        assert!(load(&home, "src").is_ok());
 
         let forked = fork(
             &home,
@@ -569,7 +599,7 @@ fn load_marks_the_session_used() {
             limits::SESSION_MAX_IDLE + Duration::from_secs(60),
         );
 
-        drop(History::load(&home, "s1", interrupted).unwrap());
+        drop(load(&home, "s1").unwrap());
         let log = Paths::new(&home, "s1").unwrap().log();
         let modified = fs::metadata(log).unwrap().modified().unwrap();
         let idle = SystemTime::now()

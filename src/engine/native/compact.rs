@@ -3,18 +3,22 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::io;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::bodies::{
-    ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
+    ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
-use super::images::{left_out, names};
+use super::images::{images_of, left_out};
 use super::review::acted_before;
-use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
+use super::{
+    Entry, History, Log, Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure,
+    raw, read_failure,
+};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
@@ -30,8 +34,7 @@ use crate::model::{Credentials, ModelError, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
-use crate::session::history::History;
-use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
+use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
 /// What takes the place of an image a compaction takes out of a tool result.
@@ -225,13 +228,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
         let keep = compaction::budget(self.window()).keep;
-        let plan = {
-            let log = lock(&self.thread.log);
-            let entries = log.history.entries();
-            let images = || reason == "request" && has_result_images(entries);
-            compaction::plan(entries, keep)
-                .or_else(|| images().then(|| compaction::keep_all(entries)))
+        let asked = reason == "request";
+        let plan = move |log: &mut Log| {
+            let history = &log.history;
+            match compaction::plan(history, keep)? {
+                None if asked && has_result_images(history.entries()) => {
+                    compaction::keep_all(history).map(Some)
+                }
+                plan => Ok(plan),
+            }
         };
+        let plan = self.thread.with_log(plan).await.map_err(read_failure)?;
         let Some(plan) = plan else {
             return Ok(Compacted::Failed(nothing_to_compact()));
         };
@@ -354,8 +361,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     false => last_round(entries),
                 };
                 let tail: Vec<Record> = (entries.iter().enumerate().skip(cut))
-                    .filter_map(|(index, entry)| kept(&entry.record, index >= last_round))
-                    .collect();
+                    .filter_map(|(index, entry)| {
+                        kept(&log.history, entry, index >= last_round).transpose()
+                    })
+                    .collect::<io::Result<_>>()?;
                 // The turn does not know of a change `log_settings` wrote since it started.
                 let logged = Logged::read(&log.history);
                 let mut around = vec![Record::User(environment_item)];
@@ -389,7 +398,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     names.sort();
                     start.push(Record::ImagesLeftOut(names));
                 }
-                start.extend(acted_before(entries, cut));
+                start.extend(acted_before(&log.history, cut)?);
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
                 start.extend(tail);
@@ -575,7 +584,7 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
 fn has_result_images(entries: &[Entry]) -> bool {
     let left_out = left_out(entries);
     let results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
-    (results.flat_map(|entry| names(&entry.record))).any(|name| !left_out.contains(&name))
+    (results.flat_map(images_of)).any(|name| !left_out.contains(name))
 }
 
 /// Where the results of the last round of tool calls start. The model may not have seen them yet.
@@ -589,8 +598,8 @@ fn last_round(entries: &[Entry]) -> usize {
 /// without `images` holds a line of text for each image. So an image the provider refuses does
 /// not stay in the thread. The prefix environment item, offered tools and images left out are
 /// written anew in front of the tail.
-fn kept(record: &Record, images: bool) -> Option<Record> {
-    match record {
+fn kept(history: &History, entry: &Entry, images: bool) -> io::Result<Option<Record>> {
+    Ok(match &entry.record {
         Record::Prefix(_)
         | Record::Compaction(_)
         | Record::ToolsOffered(_)
@@ -603,21 +612,22 @@ fn kept(record: &Record, images: bool) -> Option<Record> {
             used_seq: None,
             ..end.clone()
         })),
-        Record::User(body) if compaction::is_environment(body) => None,
+        Record::User(item) if item.environment => None,
         Record::ToolResult(result) => {
-            let long = result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES;
-            if !long && (images || !has_images(record)) {
-                return Some(record.clone());
-            }
-            let item = shortened(&result.item, long, images);
-            let item = item.unwrap_or_else(|| result.item.clone());
+            let long = result.item.bytes() > COMPACTION_TAIL_RESULT_MAX_BYTES;
+            let item = history.read(&result.item)?;
+            let short = match long || !(images || result.item.images.is_empty()) {
+                true => shortened(&item, long, images),
+                false => None,
+            };
             Some(Record::ToolResult(ToolResult {
-                item,
-                ..result.clone()
+                call_id: result.call_id.clone(),
+                item: short.unwrap_or(item),
+                interrupted: result.interrupted,
             }))
         }
-        record => Some(record.clone()),
-    }
+        _ => Some(history.read_record(entry)?),
+    })
 }
 
 /// A stored tool result whose texts keep only their first and last

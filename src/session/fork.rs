@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::value::RawValue;
 
 use super::history::{History, InterruptedResult, LogReader, write_new_log};
-use super::record::{Header, Kind, Line, Record};
+use super::record::{Body, Header, Kind, Line, Record};
 use super::{Error, Paths, ignore_missing, private_dir, prune, sync_dir};
 
 /// Where a fork may start, and what becomes of the `config` lines after that turn.
@@ -37,14 +37,14 @@ pub enum ForkCopy<'a> {
 /// file cannot be read, linked or written. Both name the file. A failed fork leaves no files behind and the source
 /// unchanged. The engine deletes the header-only log of the `session/new` the fork replaces,
 /// with `prune::delete`.
-pub fn fork(
+pub fn fork<B: Body>(
     home: &Path,
     source: &str,
     header: Header,
     turn: Option<&str>,
     copy: ForkCopy<'_>,
     interrupted: InterruptedResult,
-) -> Result<History, Error> {
+) -> Result<History<B>, Error> {
     let from = Paths::new(home, source)?;
     let to = Paths::new(home, &header.session_id)?;
     let (mut reader, _) = LogReader::open(&from)?;
@@ -79,11 +79,11 @@ pub fn fork(
 
 /// Appends the engine's own `records` to the fork `history`, which `fork` just made. When that
 /// fails, or they already did, no file of the fork stays.
-pub fn finish(
+pub fn finish<B: Body>(
     home: &Path,
-    mut history: History,
+    mut history: History<B>,
     records: Result<Vec<Record>, Error>,
-) -> Result<History, Error> {
+) -> Result<History<B>, Error> {
     let written = records.and_then(|records| {
         if records.is_empty() {
             return Ok(());

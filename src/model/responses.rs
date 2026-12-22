@@ -6,10 +6,10 @@
 //! 1. At a thread's start (and after a compaction) it encodes the front of every request once
 //!    with `encode_prefix`: settings, tools in namespaces, and the system prompt as the first
 //!    input item, with role `developer`. It keeps those bytes and reuses them on resume.
-//! 2. It keeps the thread's history as `InputItem`s: the provider's finished items as raw JSON,
-//!    and its own messages and tool results, whose images stay in files.
+//! 2. It keeps the thread's history in the session log: the provider's finished items as raw JSON,
+//!    and its own messages and tool results, whose images stay in files of their own.
 //! 3. For each model request it calls `Client::send` with the prefix and the items. The body is
-//!    written to the connection as it is built, images read from their files in pieces. Stream
+//!    written to the connection as it is built, log and images read in pieces. Stream
 //!    events come back through a callback, and `send` returns the finished items and the usage.
 //!
 //! The request and stream rules are "Request and stream rules for every Responses route" in
@@ -35,7 +35,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::anthropic::{self, Heard};
@@ -46,6 +46,7 @@ use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
+use crate::session::history::{LogFile, LogSlice};
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -99,9 +100,12 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
 
-/// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
-/// on its own.
-const IMAGE_PIECE: usize = 48 * 1024;
+/// The same once the body needed a file read on the blocking pool, since each such read costs a
+/// trip to another thread.
+const POOLED_PIECE: usize = 256 * 1024;
+
+/// A log read into less free space than this waits for the next piece.
+const LOG_READ_MIN: usize = 4 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -284,6 +288,8 @@ pub enum InputItem {
     /// Sent byte for byte: a finished item from `Finished::items` (reasoning items replay whole
     /// this way), or one made by `configuration_update` or `additional_tools`.
     Raw(Box<RawValue>),
+    /// The same in the session log, read when the request is sent.
+    Logged(LogSlice),
     /// A user message, or a developer one such as the environment item.
     Message { role: Role, content: Vec<Content> },
     /// A tool's result. It carries the call's `call_id`, `namespace` and `name`.
@@ -333,8 +339,96 @@ pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
 pub(super) enum Stop {
     /// The connection stopped reading. `send` reports why.
     Closed,
-    /// An image file could not be read. The request fails.
+    /// The session log or an image file could not be read. The request fails.
     Io(PathBuf, io::Error),
+}
+
+/// Reads the session log from `at` on into the free part of `buffer`: at least `need` bytes, and up
+/// to the end of a `piece` when `ahead` of them are of use. Returns how many. What the page cache
+/// lacks comes from the blocking pool, and then `piece` grows.
+async fn read_log(
+    log: &Arc<LogFile>,
+    at: u64,
+    buffer: &mut Buffer,
+    piece: &mut usize,
+    need: usize,
+    ahead: usize,
+) -> Result<usize, Stop> {
+    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
+    let len = most(*piece, buffer.filled);
+    let cached = log.read_cached(buffer.free(len), at);
+    if cached >= need {
+        return Ok(cached);
+    }
+    *piece = POOLED_PIECE;
+    let len = most(*piece, buffer.filled);
+    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
+    let read = pooled(move || {
+        from.read_exact_at(taken.free(len), at)?;
+        Ok(taken)
+    });
+    *buffer = (read.await).map_err(|error| Stop::Io(log.path().to_owned(), error))?;
+    Ok(len)
+}
+
+/// The start or the end of an item, as it came from the log. Every item is a JSON object, and a log
+/// that something else changed must not go out.
+fn check_item(log: &LogFile, starts: Option<&u8>, ends: Option<&u8>) -> Result<(), Stop> {
+    if starts.is_none_or(|byte| *byte == b'{') && ends.is_none_or(|byte| *byte == b'}') {
+        return Ok(());
+    }
+    let changed = io::Error::new(io::ErrorKind::InvalidData, "it was changed");
+    Err(Stop::Io(log.path().to_owned(), changed))
+}
+
+/// The part of the session log the `anthropic` route read last. Items mostly follow each other in
+/// the log, so a read brings the next ones along.
+pub(super) struct LogWindow {
+    start: u64,
+    /// How many bytes of `buffer` are the log's from `start` on.
+    len: usize,
+    buffer: Buffer,
+    piece: usize,
+    /// Where the request's last item ends. Nothing past it is read ahead.
+    end: u64,
+}
+
+impl LogWindow {
+    fn over(items: &[InputItem]) -> LogWindow {
+        let ends = items.iter().filter_map(|item| match item {
+            InputItem::Logged(slice) => Some(slice.at + slice.len as u64),
+            _ => None,
+        });
+        LogWindow {
+            start: 0,
+            len: 0,
+            buffer: Buffer::default(),
+            piece: BODY_PIECE,
+            end: ends.max().unwrap_or(0),
+        }
+    }
+
+    /// The JSON of a stored item, `None` for one with `Content`.
+    pub(super) async fn json<'w>(
+        &'w mut self,
+        item: &'w InputItem,
+    ) -> Result<Option<&'w [u8]>, Stop> {
+        let slice = match item {
+            InputItem::Raw(raw) => return Ok(Some(raw.get().as_bytes())),
+            InputItem::Logged(slice) => slice,
+            InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
+        };
+        if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
+            let (at, ahead) = (slice.at, (self.end - slice.at) as usize);
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            self.len = read_log(&slice.log, at, buffer, piece, slice.len, ahead).await?;
+            self.start = at;
+        }
+        let from = (slice.at - self.start) as usize;
+        let json = &self.buffer.bytes[from..from + slice.len];
+        check_item(&slice.log, json.first(), json.last())?;
+        Ok(Some(json))
+    }
 }
 
 /// What `write_body` hands the HTTP body.
@@ -345,22 +439,99 @@ enum Piece {
     End,
 }
 
-/// Writes a request body into a channel the HTTP body reads from, in pieces of about
-/// `BODY_PIECE` bytes, so the body is never whole in memory.
+/// Bytes on their way out. Those past `filled` are free, and hold what an earlier piece left there,
+/// so nothing clears them again.
+#[derive(Default)]
+struct Buffer {
+    bytes: Vec<u8>,
+    filled: usize,
+}
+
+impl Buffer {
+    /// The next `len` free bytes.
+    fn free(&mut self, len: usize) -> &mut [u8] {
+        let end = self.filled + len;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        &mut self.bytes[self.filled..end]
+    }
+}
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.free(bytes.len()).copy_from_slice(bytes);
+        self.filled += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A buffer the connection has. It goes back to the writer once the connection is done with it.
+struct Sent {
+    buffer: Buffer,
+    back: Option<oneshot::Sender<Buffer>>,
+}
+
+impl AsRef<[u8]> for Sent {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer.bytes[..self.buffer.filled]
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.filled = 0;
+        if let Some(back) = self.back.take() {
+            let _ = back.send(buffer);
+        }
+    }
+}
+
+/// Writes a request body into a channel the HTTP body reads from, in pieces of about `piece` bytes,
+/// so the body is never whole in memory. All pieces go out in one buffer, one after the other.
 pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
-    buf: Vec<u8>,
+    buffer: Buffer,
+    /// Brings the buffer back while the connection has it.
+    sent: Option<oneshot::Receiver<Buffer>>,
+    piece: usize,
 }
 
 impl BodyWriter {
+    fn new(tx: mpsc::Sender<Piece>) -> BodyWriter {
+        BodyWriter {
+            tx,
+            buffer: Buffer {
+                bytes: Vec::with_capacity(BODY_PIECE),
+                filled: 0,
+            },
+            sent: None,
+            piece: BODY_PIECE,
+        }
+    }
+
+    /// The buffer, which has less than `piece` bytes, once the connection is done with it.
+    async fn buffer(&mut self) -> Result<&mut Buffer, Stop> {
+        if let Some(sent) = &mut self.sent {
+            self.buffer = sent.await.map_err(|_| Stop::Closed)?;
+            self.sent = None;
+        }
+        Ok(&mut self.buffer)
+    }
+
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
-            let take = (BODY_PIECE - self.buf.len().min(BODY_PIECE)).min(bytes.len());
-            self.buf.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-            if self.buf.len() >= BODY_PIECE {
-                self.flush().await?;
-            }
+            let piece = self.piece;
+            let buffer = self.buffer().await?;
+            let (now, later) = bytes.split_at(bytes.len().min(piece - buffer.filled));
+            buffer.write_all(now).expect("memory takes it");
+            bytes = later;
+            self.flush_full().await?;
         }
         Ok(())
     }
@@ -369,20 +540,30 @@ impl BodyWriter {
         &mut self,
         value: &T,
     ) -> Result<(), Stop> {
-        serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
-        if self.buf.len() >= BODY_PIECE {
-            self.flush().await?;
+        let buffer = self.buffer().await?;
+        serde_json::to_writer(buffer, value).expect("the value has only string keys");
+        self.flush_full().await
+    }
+
+    async fn flush_full(&mut self) -> Result<(), Stop> {
+        match self.buffer.filled >= self.piece {
+            true => self.flush().await,
+            false => Ok(()),
         }
-        Ok(())
     }
 
     async fn flush(&mut self) -> Result<(), Stop> {
-        if self.buf.is_empty() {
+        if self.buffer.filled == 0 {
             return Ok(());
         }
-        let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        let piece = Piece::Data(piece.into());
-        self.tx.send(piece).await.map_err(|_| Stop::Closed)
+        let (back, sent) = oneshot::channel();
+        self.sent = Some(sent);
+        let piece = Bytes::from_owner(Sent {
+            buffer: std::mem::take(&mut self.buffer),
+            back: Some(back),
+        });
+        let sent = self.tx.send(Piece::Data(piece)).await;
+        sent.map_err(|_| Stop::Closed)
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -416,33 +597,107 @@ impl BodyWriter {
     /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
     /// take it, so a slow upload holds no thread of the pool.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        self.flush().await?;
         let fail = |error| Stop::Io(path.to_owned(), error);
         let from = path.to_owned();
         let mut file = pooled(move || std::fs::File::open(from))
             .await
             .map_err(fail)?;
+        self.piece = POOLED_PIECE;
+        let mut raw = Vec::new();
         loop {
+            let piece = self.piece;
+            // A multiple of 3 bytes, so each piece encodes to base64 on its own.
+            let len = (piece - self.buffer().await?.filled) / 4 * 3;
+            let mut buffer = std::mem::take(&mut self.buffer);
             let read = pooled(move || {
-                let mut piece = Vec::with_capacity(IMAGE_PIECE);
-                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
-                Ok((file, encoded, piece.len() < IMAGE_PIECE))
+                raw.clear();
+                (&file).take(len as u64).read_to_end(&mut raw)?;
+                let encoded = raw.len().div_ceil(3) * 4;
+                base64::engine::general_purpose::STANDARD
+                    .encode_slice(&raw, buffer.free(encoded))
+                    .map_err(io::Error::other)?;
+                buffer.filled += encoded;
+                Ok((file, raw, buffer))
             });
-            let (rest, encoded, last) = read.await.map_err(fail)?;
-            file = rest;
-            if !encoded.is_empty() {
-                let piece = Piece::Data(encoded.into());
-                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
+            (file, raw, self.buffer) = read.await.map_err(fail)?;
+            if raw.len() < len {
+                return self.flush_full().await;
             }
-            if last {
-                return Ok(());
-            }
+            self.flush().await?;
         }
+    }
+
+    /// Writes `,` and an item for each of `slices`, which are in the order of the log. A read fills
+    /// the rest of the buffer with the log as it is, and the items then move together over what the
+    /// log has between them.
+    async fn write_logged(&mut self, slices: &[&LogSlice]) -> Result<(), Stop> {
+        let Some(end) = slices.last().map(|last| last.at + last.len as u64) else {
+            return Ok(());
+        };
+        // The item to write next, and how many of its bytes are written.
+        let (mut index, mut written) = (0, 0);
+        while let Some(slice) = slices.get(index) {
+            if written == 0 {
+                self.write(b",").await?;
+            }
+            let at = slice.at + written as u64;
+            let ahead = (end - at) as usize;
+            if self.piece - self.buffer().await?.filled < LOG_READ_MIN.min(ahead) {
+                self.flush().await?;
+                self.buffer().await?;
+            }
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(&slice.log, at, buffer, piece, 1, ahead).await?;
+
+            let Buffer { bytes, filled } = &mut self.buffer;
+            let (start, end) = (*filled, *filled + read);
+            while let Some(slice) = slices.get(index) {
+                let place = slice.at + written as u64;
+                if place >= at + read as u64 {
+                    break;
+                }
+                let from = start + (place - at) as usize;
+                let len = (slice.len - written).min(end - from);
+                let starts = (written == 0).then(|| &bytes[from]);
+                let ends = (written + len == slice.len).then(|| &bytes[from + len - 1]);
+                check_item(&slice.log, starts, ends)?;
+                if from > start {
+                    // The log has more than this 1 byte between two items.
+                    bytes[*filled] = b',';
+                    *filled += 1;
+                }
+                bytes.copy_within(from..from + len, *filled);
+                *filled += len;
+                written += len;
+                if written < slice.len {
+                    break;
+                }
+                (index, written) = (index + 1, 0);
+            }
+            self.flush_full().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `,` and an item for each of `items`.
+    async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
+        let mut logged = Vec::new();
+        for item in items {
+            if let InputItem::Logged(slice) = item {
+                logged.push(slice);
+                continue;
+            }
+            self.write_logged(&logged).await?;
+            logged.clear();
+            self.write(b",").await?;
+            self.write_item(item).await?;
+        }
+        self.write_logged(&logged).await
     }
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
         match item {
+            InputItem::Logged(_) => unreachable!("`write_items` writes them"),
             InputItem::Raw(raw) => self.write(raw.get().as_bytes()).await,
             InputItem::Message { role, content } => {
                 self.write(match role {
@@ -492,18 +747,13 @@ async fn pooled<T: Send + 'static>(
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
 /// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
 async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
-    let mut writer = BodyWriter {
-        tx,
-        buf: Vec::with_capacity(BODY_PIECE),
-    };
+    let mut writer = BodyWriter::new(tx);
     writer.write(request.prefix).await?;
     if api == Api::Anthropic {
-        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
+        let mut log = LogWindow::over(request.items);
+        anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
     } else {
-        for item in request.items {
-            writer.write(b",").await?;
-            writer.write_item(item).await?;
-        }
+        writer.write_items(request.items).await?;
     }
     writer.write(b"]}").await?;
     writer.flush().await?;
@@ -1223,7 +1473,7 @@ struct Way<'a> {
 
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
-    /// An image file could not be read.
+    /// The session log or an image file could not be read.
     Body(PathBuf, io::Error),
     Http(reqwest::Error),
     Deadline(&'static str),
