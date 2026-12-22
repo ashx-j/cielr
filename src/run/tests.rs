@@ -17,6 +17,7 @@ use super::{EXIT_FAILED, EXIT_SIGNED_OUT, EXIT_USAGE};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::identity::{CLAUDE_CONFIG_DIR_ENV, HOME_ENV, TEST_RESPONSES_URL_ENV};
 use crate::model::testkit::{FakeServer, Reply, run};
+use crate::tools::test_support::link_folder;
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// The child's arguments after `run`, as a JSON array.
@@ -37,6 +38,12 @@ fn run_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // A process started in a group of its own ignores Ctrl-C, and so does everything under it.
+    // SAFETY: it changes only this process.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0)
+    };
     // What `main` does before it reads its arguments.
     let _ = rustls::crypto::ring::default_provider().install_default();
     print!("{STDOUT_MARK}");
@@ -170,7 +177,11 @@ async fn cielr_run(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt
 /// Starts `cielr run <args>` in the scratch working folder, writes `prompt` to its stdin and
 /// closes it. A child that exits before it read the whole prompt is no error here.
 async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &str) -> Child {
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    // A console of its own, so a Ctrl-C sent to it reaches no other process.
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = command
         .args([
             "run::tests::run_child",
             "--exact",
@@ -181,6 +192,7 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env(ARGS_ENV, json!(args).to_string())
         .env(HOME_ENV, scratch.home())
         .env("HOME", scratch.dir.join("user"))
+        .env("USERPROFILE", scratch.dir.join("user"))
         .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude-config"))
         .env("CODEX_HOME", scratch.dir.join("codex-home"))
         .env(TEST_RESPONSES_URL_ENV, server.url())
@@ -188,6 +200,7 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -447,7 +460,7 @@ fn a_run_prints_its_events_and_a_resume_continues_its_session() {
         assert!(ran.stdout.contains("\ntext Wrote it.\n  Done.\n"));
         assert!(
             ran.stdout
-                .contains("\ncall call_1 write {\"content\":\"one\\n\",\"path\":\"a.txt\"}\n")
+                .contains("\ncall call_1 write {\"path\":\"a.txt\",\"content\":\"one\\n\"}\n")
         );
         assert!(ran.stdout.contains("\ndone call_1 ok "));
         assert!(ran.stdout.ends_with("end end_turn\n"));
@@ -545,6 +558,8 @@ fn a_thread_without_a_readable_registration_is_signed_out() {
     });
 }
 
+/// Unix only: a Windows file name holds no line break.
+#[cfg(unix)]
 #[test]
 fn a_message_with_a_line_break_is_printed_on_one_line() {
     // The session's path, and so the message, holds a line break.
@@ -614,6 +629,60 @@ fn sigterm_interrupts_the_turn_and_deletes_the_print_folder() {
     assert_eq!(scratch.print_folder(), Vec::<String>::new());
 }
 
+/// The process `ctrl_c_child` sends a Ctrl-C to.
+#[cfg(windows)]
+const CTRL_C_ENV: &str = "CIELR_TEST_CTRL_C_PID";
+
+/// Run by `ctrl_c_interrupts_the_turn_and_deletes_the_print_folder` as a process of its own: it
+/// has to leave its console and join the other process's to press Ctrl-C there.
+#[cfg(windows)]
+#[test]
+#[ignore = "run only as the child of ctrl_c_interrupts_the_turn_and_deletes_the_print_folder"]
+fn ctrl_c_child() {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+    };
+    let Ok(pid) = std::env::var(CTRL_C_ENV) else {
+        return;
+    };
+    // SAFETY: plain Win32 calls that change only this process's console.
+    unsafe {
+        FreeConsole();
+        assert_ne!(AttachConsole(pid.parse().unwrap()), 0);
+        // Ctrl-C reaches every process of the console, and this one ignores it.
+        assert_ne!(SetConsoleCtrlHandler(None, 1), 0);
+        assert_ne!(GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0), 0);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_c_interrupts_the_turn_and_deletes_the_print_folder() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![Reply::Hang]).await;
+        let args = ["--print", "--route", "chatgpt", "--model", "gpt-6.2"];
+        let child = start(&scratch, &server, &args, "Write a title.").await;
+        while server.seen().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(scratch.print_folder().len(), 2);
+        let pressed = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["run::tests::ctrl_c_child", "--exact", "--ignored"])
+            .env(CTRL_C_ENV, child.id().unwrap().to_string())
+            .output()
+            .await
+            .unwrap();
+        assert!(pressed.status.success(), "{pressed:?}");
+        let ran = ran(child).await;
+        assert_eq!(ran.code, i32::from(EXIT_FAILED), "{ran:?}");
+        assert_eq!(ran.stdout, "");
+        assert_eq!(ran.stderr, "cielr run: stopped by a signal\n");
+    });
+    assert_eq!(scratch.print_folder(), Vec::<String>::new());
+}
+
 /// A second SIGTERM exits at once while the run waits for a token refresh, here one stuck on
 /// the sign-in lock this test holds. Linux only, because it reads `/proc/locks`.
 #[cfg(target_os = "linux")]
@@ -659,13 +728,12 @@ fn waits_for_a_lock(pid: u32) -> bool {
 }
 
 /// The cielR home is a symlink here, so a walk meets its folder under its real name.
-#[cfg(unix)]
 #[test]
 fn the_file_tools_never_open_private_data() {
     let scratch = Scratch::new();
     let real_home = scratch.dir.join("home-real");
     fs::rename(scratch.home(), &real_home).unwrap();
-    std::os::unix::fs::symlink(&real_home, scratch.home()).unwrap();
+    link_folder(&real_home, &scratch.home());
     scratch.sign_in();
     fs::create_dir_all(real_home.join("sessions")).unwrap();
     fs::write(real_home.join("sessions/other.jsonl"), "session-secret").unwrap();
@@ -678,9 +746,15 @@ fn the_file_tools_never_open_private_data() {
     fs::write(&claude_env, "claude-env-secret").unwrap();
     let codex_env = scratch.dir.join("codex-home/auth.json");
     fs::write(&codex_env, "codex-env-secret").unwrap();
-    std::os::unix::fs::symlink(scratch.home(), scratch.file("link")).unwrap();
+    link_folder(&scratch.home(), &scratch.file("link"));
     let planted = real_home.join("planted.json");
+    // On Windows a file link needs an administrator or Developer Mode, so this one is the path.
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&planted, scratch.file("dangling.txt")).unwrap();
+    let dangling = match cfg!(windows) {
+        true => "link/planted.json",
+        false => "dangling.txt",
+    };
     fs::write(scratch.file("ok.txt"), "fine\n").unwrap();
     let auth = scratch.home().join("auth.json");
     run(LIMIT, async {
@@ -695,7 +769,7 @@ fn the_file_tools_never_open_private_data() {
             read("up", "../home/auth.json"),
             read("link", "link/auth.json"),
             write("write", "link/new/../planted.txt"),
-            write("dangling", "dangling.txt"),
+            write("dangling", dangling),
             call(
                 "grep",
                 "grep",

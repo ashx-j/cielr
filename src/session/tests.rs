@@ -80,6 +80,7 @@ fn header(id: &str) -> Header {
         route: "chatgpt".to_owned(),
         registration: Some("reg-1".to_owned()),
         parent: None,
+        cache_session: None,
     }
 }
 
@@ -273,7 +274,9 @@ fn provider_items_keep_their_bytes() {
         let home = TempHome::new();
         let item = r#"{"type":"reasoning", "encrypted_content":"xéy" ,"summary":[ ]}"#;
         let record = Record::Thinking(RawValue::from_string(item.to_owned()).unwrap());
-        drop(session(&home, "s1", vec![record]));
+        // Loading drops a reasoning item that no answer follows.
+        let answer = Record::Assistant(raw(json!({"type": "message"})));
+        drop(session(&home, "s1", vec![record, answer]));
 
         let history = History::load(&home, "s1", interrupted).unwrap();
         let Record::Thinking(loaded) = &history.entries()[0].record else {
@@ -389,7 +392,14 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
         // Torn after more bytes than the next line has, so a line written over it in place
         // leaves its tail.
         let failed = compaction(vec![user(&"summary ".repeat(30))]);
-        assert!(writer.append_torn(&mut history, failed, 150).is_err());
+        assert!(writer.append_torn(&mut history, vec![failed], 150).is_err());
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert_eq!(summary(&history), ["one"]);
+
+        // Torn inside the 2nd line of 2 written together.
+        let failed = vec![user("two"), user("three")];
+        let first = Line::encode(2, &mut user("two")).0.len();
+        assert!(writer.append_torn(&mut history, failed, first + 5).is_err());
         assert_eq!(fs::read(&log).unwrap(), before);
         assert_eq!(summary(&history), ["one"]);
 
@@ -585,6 +595,39 @@ fn a_fork_of_a_running_source_stops_at_its_last_finished_turn() {
         .unwrap();
         assert_eq!(summary(&forked), ["one", "end t1"]);
         assert_eq!(forked.header().parent.as_deref(), Some("src"));
+    });
+}
+
+#[test]
+fn a_fork_of_the_whole_thread_has_the_settings_picked_after_its_last_turn() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let config = |model: &str| Record::Config(raw(json!({"model": model})));
+        let records = vec![
+            user("one"),
+            turn_end("t1"),
+            config("earlier"),
+            user("two"),
+            turn_end("t2"),
+            config("picked"),
+            user("three"),
+        ];
+        let (_source, _writer) = session(&home, "src", records);
+        let models = |id: &str, turn: Option<&str>| {
+            let copy = ForkCopy::History;
+            let forked = fork(&home, "src", header(id), turn, copy, interrupted).unwrap();
+            let entries = forked.entries().iter();
+            let bodies = entries.filter_map(|entry| match &entry.record {
+                Record::Config(body) => Some(body.get().to_owned()),
+                _ => None,
+            });
+            (summary(&forked), bodies.collect::<Vec<_>>())
+        };
+        let (earlier, picked) = (r#"{"model":"earlier"}"#, r#"{"model":"picked"}"#);
+        let (texts, configs) = models("fk1", None);
+        assert_eq!(texts, ["one", "end t1", "two", "end t2"]);
+        assert_eq!(configs, [earlier, picked]);
+        assert_eq!(models("fk2", Some("t2")).1, [earlier]);
     });
 }
 

@@ -9,3 +9,8 @@ pub mod testkit;
 #[cfg(test)]
 mod tests;
 pub mod toolbox;
+
+/// Tells the user, on stderr, about something a thread goes on without.
+pub fn warn(message: &impl std::fmt::Display) {
+    eprintln!("{}: {message}", crate::identity::NAME);
+}

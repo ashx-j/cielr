@@ -14,19 +14,42 @@ use crate::session::record::{Entry, Record};
 pub(super) struct Log {
     pub(super) history: History,
     pub(super) writer: Option<LogWriter>,
+    /// The highest `Asked::order` the log held when this process took its lock. What the client
+    /// sent comes after it in the order it arrived.
+    pub(super) order_base: u64,
 }
 
 impl Log {
+    /// Takes the session lock, unless this process holds it.
+    pub(super) fn lock(&mut self) -> Result<(), session::Error> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        self.writer = Some(self.history.lock()?);
+        #[cfg(windows)]
+        crate::tools::remove_command_files(&self.history.paths().out());
+        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some(asked.order),
+            _ => None,
+        });
+        self.order_base = orders.max().unwrap_or(0);
+        Ok(())
+    }
+
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }
 
-    /// Appends `records` in order, then syncs when `sync` is set.
-    pub(super) fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
+    /// Appends all of `records` in order or, when that fails, none, then syncs when `sync` is
+    /// set. Gives each `Asked` its place in the thread.
+    pub(super) fn append(&mut self, mut records: Vec<Record>, sync: bool) -> io::Result<()> {
         let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in records {
-            writer.append(&mut self.history, record)?;
+        for record in &mut records {
+            if let Record::Asked(asked) = record {
+                asked.order += self.order_base;
+            }
         }
+        writer.append_all(&mut self.history, records)?;
         if sync {
             writer.sync()?;
         }
@@ -55,38 +78,6 @@ pub(super) async fn ordered<R: Send + 'static>(
     }
 }
 
-/// The context size a history's last `turn_end` with one gives.
-pub(super) struct LastUsed {
-    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
-    /// history, or 0.
-    pub(super) at: u64,
-    pub(super) used: u64,
-    /// The last record `used` counts.
-    pub(super) used_seq: u64,
-}
-
-impl LastUsed {
-    pub(super) fn read(history: &History) -> LastUsed {
-        let entries = history.entries();
-        (entries.iter().rev())
-            .find_map(|entry| match &entry.record {
-                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
-                    at: entry.seq,
-                    used,
-                    used_seq: end.used_seq.unwrap_or(entry.seq),
-                }),
-                _ => None,
-            })
-            .unwrap_or(LastUsed {
-                at: (entries.first())
-                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
-                    .map_or(0, |entry| entry.seq),
-                used: 0,
-                used_seq: 0,
-            })
-    }
-}
-
 /// The latest block of each name the `Held` records of `history` name.
 pub(super) fn held_blocks(history: &History) -> Latest {
     blocks_in(history.entries())
@@ -95,13 +86,17 @@ pub(super) fn held_blocks(history: &History) -> Latest {
 pub(super) fn blocks_in(entries: &[Entry]) -> Latest {
     let mut latest = Latest::new();
     for entry in entries {
-        if let Record::Held(held) = &entry.record {
-            for block in &held.blocks {
-                latest.insert(block.name.clone(), block.hash.clone());
-            }
-        }
+        hold(&mut latest, &entry.record);
     }
     latest
+}
+
+/// Makes the blocks of a `Held` record the latest of their names.
+pub(super) fn hold(latest: &mut Latest, record: &Record) {
+    if let Record::Held(held) = record {
+        let blocks = held.blocks.iter();
+        latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
+    }
 }
 
 pub(super) fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {

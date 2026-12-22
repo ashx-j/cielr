@@ -9,35 +9,70 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::bodies::{
-    ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
+    ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
+use super::images::{left_out, names};
+use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode};
-use crate::engine::compaction::{self, Due, Plan};
+use crate::approvals::{LastAsked, Mode, Rejections, files};
+use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
-    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_ITEM_MIN_CHARS,
-    COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_TAIL_RESULT_MAX_BYTES,
+    COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_TAIL_RESULT_MAX_BYTES,
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
-use crate::model::{Credentials, Usage};
+use crate::model::{Credentials, ModelError, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
-use crate::session::record::{self, Entry, Record, ToolResult, TurnEnd};
+use crate::prompt::repeats::hash;
+use crate::session::history::History;
+use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
-/// How a compaction ended, when it did not fail.
-pub(super) enum Compacted {
-    /// The history is replaced. The turn's requests use this front from now on.
+/// What takes the place of an image a compaction takes out of a tool result.
+const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
+
+/// The summary of a compaction with nothing to summarize.
+const NO_SUMMARY: &str =
+    "Nothing was summarized. The compaction only removed the images from tool results.";
+
+/// What a turn did so far to make its next request fit. An answered request starts over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fit {
+    Unchecked,
+    /// The request may go out, compacted or not. Only the provider can say that it is too large.
+    Checked,
+    /// The provider refused it and the thread was compacted. A 2nd refusal is final.
+    Retried,
+}
+
+/// What `make_room` leaves a turn to do.
+pub(super) enum Room {
+    Send,
+    /// Take the steering messages that came meanwhile, and ask again. After a compaction with the
+    /// front that the turn's requests use from now on.
+    Again(Option<Front>),
+    Cancelled,
+}
+
+/// How a compaction ended, when the log could be written.
+enum Compacted {
     Done(Front),
     Cancelled,
-    /// The history holds nothing a summary could replace, or `compact_if_due` had no reason to.
-    Nothing,
     /// No summary could be had, so the thread keeps its old history.
     Failed(Failure),
+}
+
+/// What a compaction's summary requests did.
+#[derive(Default)]
+struct Requests {
+    /// At least one went out, so the client was told of the compaction.
+    sent: Cell<bool>,
+    usage: Cell<Option<Usage>>,
 }
 
 /// A history `replace_history` replaced.
@@ -67,6 +102,21 @@ struct CompactionInfo<'a> {
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+    /// A failed request's error for the user. When the thread sends images of tool results and
+    /// the provider refused the request for good, one of them may be why, and it would be in every
+    /// later request too.
+    pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
+        let refused = failure.class == ErrorClass::Internal && !failure.retryable;
+        if !refused || !has_result_images(lock(&self.thread.log).history.entries()) {
+            return failure;
+        }
+        let message = format!(
+            "{}. If an image in a tool result is the cause, /compact removes those images.",
+            failure.message.trim_end_matches('.')
+        );
+        Failure { message, ..failure }
+    }
+
     /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
     pub(super) async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
         let thread = self.thread;
@@ -74,43 +124,78 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }
-        self.answer_open_calls().await?;
+        self.repair_history().await?;
         self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
             Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
-            Compacted::Nothing => Err(nothing_to_compact()),
             Compacted::Failed(failure) => Err(failure),
         }
     }
 
-    /// Compacts when the context and `extra` pass a limit of the turn's model. `Failed` only
-    /// when the next request still fits the model's window. Then the next try waits until the
-    /// context grew by `COMPACTION_RETRY_TOKENS`.
-    pub(super) async fn compact_if_due(&self, extra: u64) -> Result<Compacted, Failure> {
-        let context = self.context(extra);
-        let due = compaction::due(context, self.sink.window());
-        let failed = self.thread.state.borrow().summary_failed;
-        let waits = failed.is_some_and(|at| context < at + COMPACTION_RETRY_TOKENS);
-        match due {
-            None => return Ok(Compacted::Nothing),
-            Some(Due::Ceiling) if waits => return Ok(Compacted::Nothing),
-            Some(_) => {}
-        }
-        let compacted = self.compact("auto", None).await?;
-        if let Compacted::Failed(failure) = compacted {
-            if due == Some(Due::Window) {
-                return Err(failure);
+    /// Decides whether the thread compacts before its next request, and does it. `refusal` is the
+    /// provider's answer that the last try of the request does not fit.
+    ///
+    /// An estimate compacts at most once per request, and the request goes out whatever came of
+    /// it. A refusal compacts once too. When that makes no room, the turn fails with the refusal.
+    pub(super) async fn make_room(
+        &self,
+        fit: &mut Fit,
+        refusal: Option<Failure>,
+    ) -> Result<Room, Failure> {
+        let thread = self.thread;
+        let model = thread.state.borrow().turn_settings().model;
+        let context = self.context();
+        let reason = match (&refusal, *fit) {
+            (Some(_), _) => {
+                let overflow = Recovery::Overflow { model, context };
+                self.recovery(overflow).await?;
+                "overflow"
             }
-            self.thread.state.borrow_mut().summary_failed = Some(context);
-            return Ok(Compacted::Failed(failure));
+            (None, Fit::Unchecked) => {
+                let (used, used_seq) = {
+                    let state = thread.state.borrow();
+                    (state.used, state.used_seq)
+                };
+                let size = Size {
+                    model: &model,
+                    window: self.sink.window(),
+                    context,
+                    used,
+                    used_seq,
+                };
+                if !Attempts::read(lock(&thread.log).history.entries()).due(&size) {
+                    return Ok(Room::Send);
+                }
+                "auto"
+            }
+            (None, _) => return Ok(Room::Send),
+        };
+        if let (Some(refusal), Fit::Retried) = (&refusal, *fit) {
+            return Err(refusal.clone());
         }
-        Ok(compacted)
+        *fit = match refusal {
+            Some(_) => Fit::Retried,
+            None => Fit::Checked,
+        };
+        match (self.compact(reason, None).await?, refusal) {
+            (Compacted::Done(front), _) => Ok(Room::Again(Some(front))),
+            (Compacted::Cancelled, _) => Ok(Room::Cancelled),
+            (Compacted::Failed(failure), Some(refusal)) => Err(Failure {
+                message: format!(
+                    "{}. Compacting the thread failed too: {}",
+                    refusal.message.trim_end_matches('.'),
+                    failure.message
+                ),
+                ..refusal
+            }),
+            (Compacted::Failed(_), None) => Ok(Room::Again(None)),
+        }
     }
 
-    /// The tokens of the next request: the last request's reported usage, the estimate of the
-    /// records written and staged since, and `extra`.
-    fn context(&self, extra: u64) -> u64 {
+    /// The tokens of the next request: the last request's reported usage and the estimate of the
+    /// records written and staged since.
+    fn context(&self) -> u64 {
         let (used, used_seq) = {
             let state = self.thread.state.borrow();
             (state.used, state.used_seq)
@@ -122,33 +207,37 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let staged: u64 = (self.pending.borrow().iter())
             .map(|pending| compaction::estimate(&pending.record))
             .sum();
-        used + since + staged + extra
+        used + since + staged
     }
 
     /// Replaces the history before a cut with a summary, and reports it with
     /// `Event::Compaction`. The new input the turn staged stays staged. `reason` goes into the
     /// record.
-    pub(super) async fn compact(
+    async fn compact(
         &self,
         reason: &str,
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
         let keep = compaction::budget(self.sink.window()).keep;
-        let plan = compaction::plan(lock(&self.thread.log).history.entries(), keep);
+        let plan = {
+            let log = lock(&self.thread.log);
+            let entries = log.history.entries();
+            let images = || reason == "request" && has_result_images(entries);
+            compaction::plan(entries, keep)
+                .or_else(|| images().then(|| compaction::keep_all(entries)))
+        };
         let Some(plan) = plan else {
-            return Ok(Compacted::Nothing);
+            return Ok(Compacted::Failed(nothing_to_compact()));
         };
         let id = new_id();
-        let state = CompactionState::InProgress;
-        self.emit(Event::Compaction { id: &id, state });
-        let usage = Cell::new(None);
+        let requests = Requests::default();
         let info = CompactionInfo {
             id: &id,
             reason,
             instructions,
         };
-        let result = self.replace_history(plan, info, &usage).await;
-        if let Some(usage) = usage.get() {
+        let result = self.replace_history(plan, info, &requests).await;
+        if let Some(usage) = requests.usage.get() {
             let used = self.thread.state.borrow().used;
             self.emit(Event::Usage {
                 usage,
@@ -165,7 +254,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             }
         };
-        self.emit(Event::Compaction { id: &id, state });
+        let completed = matches!(state, CompactionState::Completed { .. });
+        // Parts that earlier tries paid for can make a summary without a request.
+        if completed && !requests.sent.replace(true) {
+            let state = CompactionState::InProgress;
+            self.emit(Event::Compaction { id: &id, state });
+        }
+        if requests.sent.get() {
+            self.emit(Event::Compaction { id: &id, state });
+        }
         match result {
             Ok(Some(replaced)) => {
                 replaced.synced?;
@@ -178,15 +275,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
-    /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
-    /// the MCP tools offered since, the summary, a new environment item, the mode, and the kept
-    /// tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes
+    /// the `compaction` record: the rebuilt prefix with the instruction files read again and the
+    /// MCP tools the old one had, the MCP tools offered since, the summary, a new environment
+    /// item, the mode, and the kept tail without the images `kept` takes out. `None` when the user
+    /// interrupted. Adds the summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
         info: CompactionInfo<'_>,
-        usage: &Cell<Option<Usage>>,
+        requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
         let thread = self.thread;
         let settings = {
@@ -197,10 +295,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
         };
         let (mode, tools) = (settings.mode, settings.tools);
-        let summary = self
-            .summarize(&plan, &settings, info.instructions, usage)
-            .await
-            .map_err(Unreplaced::NoSummary)?;
+        let summary = match plan.parts.is_empty() {
+            true => Some((plan.previous.clone()).unwrap_or_else(|| NO_SUMMARY.to_owned())),
+            false => (self.summarize(&plan, &settings, &info, requests).await)
+                .map_err(Unreplaced::NoSummary)?,
+        };
         let Some(summary) = summary else {
             return Ok(None);
         };
@@ -238,6 +337,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 mode: Some(mode),
             }))
         });
+        let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
         let synced = thread
@@ -249,10 +349,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.push(Record::User(environment_item));
                 start.extend(mode_record);
                 start.extend(asked_before(entries, cut));
+                let rejections = Rejections::read(&entries[..cut]).into_records();
+                start.extend(rejections.into_iter().map(Record::Rejection));
+                let left_out = left_out(entries);
+                if !left_out.is_empty() {
+                    let mut names: Vec<String> = left_out.into_iter().collect();
+                    names.sort();
+                    start.push(Record::ImagesLeftOut(names));
+                }
+                start.extend(acted_before(entries, cut));
+                let changed = files::latest(&entries[..cut]).into_iter().cloned();
+                start.extend(changed.map(Record::Changed));
+                let last_round = match all_images {
+                    true => entries.len(),
+                    false => last_round(entries),
+                };
+                let tail = entries.iter().enumerate().skip(cut);
                 start.extend(
-                    entries[cut..]
-                        .iter()
-                        .filter_map(|entry| kept(&entry.record)),
+                    tail.filter_map(|(index, entry)| kept(&entry.record, index >= last_round)),
                 );
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)?;
@@ -269,13 +383,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let state = &mut *thread.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        state.summary_failed = None;
         let front = self.refront(state).map_err(Unreplaced::Log)?;
         let log = lock(&thread.log);
-        let items: u64 = (log.history.entries().iter())
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
-        state.used = front.bytes.len() as u64 / 4 + items;
+        state.used = estimated(&log.history, &front);
         state.used_seq = last_seq(&log.history);
         Ok(Some(Replaced {
             summary,
@@ -284,76 +394,149 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }))
     }
 
-    /// The summary of `plan`'s items, in one request on the turn's model with no tools. When a
-    /// request overflows, its older half is summarized first and the newer half updates that
-    /// summary. An item that overflows alone is shortened by half, down to
-    /// `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. `None` when the user interrupted.
+    /// The summary of `plan`'s items, in one request on the turn's model with no tools. A request
+    /// that overflows, or that the thread already sent, is asked for in smaller parts: its older
+    /// half first, and the newer half updates that summary. An item alone is shortened by half,
+    /// down to `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. When all of that was sent before, it starts
+    /// over once with the requests that got no answer. `None` when the user interrupted.
     async fn summarize(
         &self,
         plan: &Plan,
         settings: &Settings,
-        instructions: Option<&str>,
-        usage: &Cell<Option<Usage>>,
+        info: &CompactionInfo<'_>,
+        requests: &Requests,
     ) -> Result<Option<String>, Failure> {
+        let effort = settings.effort.as_deref();
         let front = responses::encode_prefix(&responses::Prefix {
             model: &settings.model,
-            effort: settings.effort.as_deref(),
+            effort,
             prompt_cache_key: None,
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
         });
-        if !self.warmed().await {
-            return Ok(None);
-        }
+        let context = self.context();
         let mut previous = plan.previous.clone();
         // Each with the most characters its items may have. The next one to summarize is the last.
-        let mut chunks = vec![(&plan.parts[..], usize::MAX)];
+        let whole = (&plan.parts[..], usize::MAX);
+        let mut chunks = vec![whole];
+        let mut started_over = false;
         while let Some((chunk, max)) = chunks.pop() {
             let parts: Vec<Cow<str>> = (chunk.iter())
                 .map(|part| compaction::cut_middle(part, max))
                 .collect();
-            let text = compaction::request_text(&parts, previous.as_deref(), instructions);
-            let items = [InputItem::Message {
-                role: responses::Role::User,
-                content: vec![Content::Text(text.into())],
-            }];
-            let request = Request {
-                prefix: &front,
-                items: &items,
+            let text = compaction::request_text(&parts, previous.as_deref(), info.instructions);
+            let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
+            let (sent_before, part) = {
+                let log = lock(&self.thread.log);
+                let attempts = Attempts::read(log.history.entries());
+                let part = attempts.part(&request).map(str::to_owned);
+                (attempts.requested(&request), part)
             };
-            let result = tokio::select! {
-                result = self.thread.client.send(&request, |_| {}) => result,
-                () = self.cancel.cancelled() => return Ok(None),
-            };
-            match result {
-                Ok(finished) => {
-                    usage.set(Some(add(usage.get().unwrap_or_default(), finished.usage)));
-                    previous = Some(answer_text(&finished)?);
+            if part.is_some() {
+                previous = part;
+                continue;
+            }
+            let overflow = if sent_before {
+                None
+            } else {
+                if !self.warmed().await || self.cancel.is_cancelled() {
+                    return Ok(None);
                 }
-                Err(error) if error.class == ErrorClass::ContextOverflow && chunk.len() > 1 => {
-                    let (older, newer) = chunk.split_at(chunk.len() / 2);
-                    chunks.extend([(newer, max), (older, max)]);
+                self.recovery(Recovery::Summary {
+                    request: request.clone(),
+                    context,
+                })
+                .await?;
+                // After the record, so the log has a turn for every compaction the client saw.
+                if !requests.sent.replace(true) {
+                    let state = CompactionState::InProgress;
+                    self.emit(Event::Compaction { id: info.id, state });
                 }
-                Err(error) if error.class == ErrorClass::ContextOverflow => {
-                    let sent = max.min(chunk[0].chars().count());
-                    if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
+                let items = [InputItem::Message {
+                    role: responses::Role::User,
+                    content: vec![Content::Text(text.into())],
+                }];
+                let output_began = Cell::new(false);
+                let sent = Request {
+                    prefix: &front,
+                    items: &items,
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Ok(None),
+                    result = self.thread.client.send(&sent, |_| output_began.set(true)) => result,
+                };
+                match result {
+                    Ok(finished) => {
+                        let usage = requests.usage.get().unwrap_or_default();
+                        requests.usage.set(Some(add(usage, finished.usage)));
+                        let summary = match answer_text(&finished) {
+                            Ok(summary) => summary,
+                            Err(failure) => {
+                                self.recovery(Recovery::Refused { request }).await?;
+                                return Err(failure);
+                            }
+                        };
+                        if !chunks.is_empty() {
+                            let summary = summary.clone();
+                            self.recovery(Recovery::Part { request, summary }).await?;
+                        }
+                        previous = Some(summary);
+                        continue;
+                    }
+                    Err(error) if error.class == ErrorClass::ContextOverflow => {
+                        self.recovery(Recovery::Refused { request }).await?;
+                        Some(error)
+                    }
+                    Err(error) => {
+                        if unpaid(&error, output_began.get()) {
+                            self.recovery(Recovery::Unpaid { request }).await?;
+                        }
                         return Err(error.into());
                     }
-                    let max = (sent / 2).max(COMPACTION_SUMMARY_ITEM_MIN_CHARS);
-                    chunks.push((chunk, max));
                 }
-                Err(error) => return Err(error.into()),
+            };
+            if chunk.len() > 1 {
+                let (older, newer) = chunk.split_at(chunk.len() / 2);
+                chunks.extend([(newer, max), (older, max)]);
+                continue;
             }
+            let sent = max.min(chunk[0].chars().count());
+            if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
+                let can_start_over =
+                    Attempts::read(lock(&self.thread.log).history.entries()).can_start_over();
+                if overflow.is_none() && can_start_over && !started_over {
+                    self.recovery(Recovery::StartOver).await?;
+                    started_over = true;
+                    previous = plan.previous.clone();
+                    chunks = vec![whole];
+                    continue;
+                }
+                return Err(overflow.map_or_else(already_asked, Failure::from));
+            }
+            chunks.push((chunk, (sent / 2).max(COMPACTION_SUMMARY_ITEM_MIN_CHARS)));
         }
         Ok(previous)
+    }
+
+    async fn recovery(&self, recovery: Recovery) -> Result<(), Failure> {
+        self.append(vec![Record::Recovery(recovery)], false).await
     }
 
     /// The front of the turn's requests from the history's prefix, with the turn's model.
     fn refront(&self, state: &State) -> Result<Front, Failure> {
         let log = lock(&self.thread.log);
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        encode_front(prefix, &state.turn_settings())
+        encode_front(prefix, &state.turn_settings(), self.sink.efforts())
     }
+}
+
+/// The tokens of a request with `front` and the whole `history`, for a history whose size no
+/// provider reported yet.
+pub(super) fn estimated(history: &History, front: &Front) -> u64 {
+    let items = history.entries().iter();
+    let items: u64 = items.map(|entry| compaction::estimate(&entry.record)).sum();
+    front.bytes.len() as u64 / 4 + items
 }
 
 /// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
@@ -371,24 +554,46 @@ fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     asked
 }
 
+/// Whether requests send an image of a tool result.
+fn has_result_images(entries: &[Entry]) -> bool {
+    let left_out = left_out(entries);
+    let results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
+    (results.flat_map(|entry| names(&entry.record))).any(|name| !left_out.contains(&name))
+}
+
+/// Where the results of the last round of tool calls start. The model may not have seen them yet.
+fn last_round(entries: &[Entry]) -> usize {
+    let last_call = (entries.iter()).rposition(|e| matches!(e.record, Record::ToolCall(_)));
+    last_call.map_or(0, |index| index + 1)
+}
+
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
-/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts. The prefix
-/// environment item and offered tools are written anew in front of the tail.
-fn kept(record: &Record) -> Option<Record> {
+/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts, and one
+/// without `images` holds a line of text for each image. So an image the provider refuses does
+/// not stay in the thread. The prefix environment item, offered tools and images left out are
+/// written anew in front of the tail.
+fn kept(record: &Record, images: bool) -> Option<Record> {
     match record {
-        Record::Prefix(_) | Record::Compaction(_) | Record::ToolsOffered(_) => None,
-        // The Auto reviewer finds the turn's first call by it. Its `used` counts the history
-        // before the compaction.
+        Record::Prefix(_)
+        | Record::Compaction(_)
+        | Record::ToolsOffered(_)
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
+        // The Auto reviewer finds the turn's first call by it. Its token counts are of the
+        // history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {
             used: None,
             used_seq: None,
             ..end.clone()
         })),
         Record::User(body) if compaction::is_environment(body) => None,
-        Record::ToolResult(result)
-            if result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES =>
-        {
-            let item = shortened(&result.item).unwrap_or_else(|| result.item.clone());
+        Record::ToolResult(result) => {
+            let long = result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES;
+            if !long && (images || !has_images(record)) {
+                return Some(record.clone());
+            }
+            let item = shortened(&result.item, long, images);
+            let item = item.unwrap_or_else(|| result.item.clone());
             Some(Record::ToolResult(ToolResult {
                 item,
                 ..result.clone()
@@ -399,8 +604,9 @@ fn kept(record: &Record) -> Option<Record> {
 }
 
 /// A stored tool result whose texts keep only their first and last
-/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters.
-fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
+/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters if it is `long`, and which keeps its
+/// images only with `images`.
+fn shortened(item: &RawValue, long: bool, images: bool) -> Option<Box<RawValue>> {
     #[derive(Deserialize)]
     struct Stored<'a> {
         #[serde(borrow)]
@@ -419,7 +625,11 @@ fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
         Parts(#[serde(borrow)] Vec<PartBody<'a>>),
     }
     let cut = |text: &str| {
-        let text = compaction::cut_middle(text, COMPACTION_SUMMARY_RESULT_MAX_CHARS);
+        let max = match long {
+            true => COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+            false => usize::MAX,
+        };
+        let text = compaction::cut_middle(text, max);
         PartBody::InputText {
             text: Cow::Owned(text.into_owned()),
         }
@@ -430,6 +640,7 @@ fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
         StoredOutput::Parts(parts) => (parts.into_iter())
             .map(|part| match part {
                 PartBody::InputText { text } => cut(&text),
+                PartBody::InputImage { .. } if !images => PartBody::text(IMAGE_REMOVED),
                 image => image,
             })
             .collect(),
@@ -471,6 +682,22 @@ fn add(a: Usage, b: Usage) -> Usage {
         output: a.output + b.output,
         reasoning: a.reasoning + b.reasoning,
     }
+}
+
+/// Whether a failed request cost nothing and may work later as it is: the provider got no
+/// request, or turned it away before it wrote anything because of the account or its own load.
+fn unpaid(error: &ModelError, output_began: bool) -> bool {
+    let turned_away = matches!(
+        error.class,
+        ErrorClass::Auth | ErrorClass::UsageLimit | ErrorClass::RateLimit | ErrorClass::Overloaded
+    );
+    !output_began && (turned_away || (error.before_stream && error.retryable))
+}
+
+fn already_asked() -> Failure {
+    Failure::internal(
+        "Every way to summarize this thread was tried and failed. Run /compact with instructions for another summary.",
+    )
 }
 
 fn nothing_to_compact() -> Failure {

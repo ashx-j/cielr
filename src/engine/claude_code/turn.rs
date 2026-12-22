@@ -21,7 +21,6 @@
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::mem;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -48,8 +47,8 @@ use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
 use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
 use crate::model::Usage;
 use crate::model::responses::iso_8601;
-use crate::session::record::{ClaudeTurn, Held, Record, TurnEnd};
-use crate::tools::{self, CancelSignal, Content, Lane, Tool, ToolOutput, failure, user};
+use crate::session::record::{ClaudeTurn, Held, Record, Rejection, Subject, TurnEnd};
+use crate::tools::{self, CancelSignal, Content, Input, Lane, Tool, ToolOutput, failure, user};
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
@@ -795,19 +794,19 @@ impl<S: Sink> Turn<'_, S> {
             return;
         }
         let own = name.strip_prefix(TOOL_PREFIX);
-        let arguments = match arguments.trim() {
-            "" => "{}",
-            arguments => arguments,
-        };
-        let (tool, location) = self.resolve(own, arguments);
+        let (tool, input) = resolve(own, arguments);
+        let location = input.location(&self.thread.context.cwd);
         self.emit(Event::ToolCall(ToolCall {
             call_id: id,
             namespace: own.map(|_| SERVER),
             name: own.unwrap_or(name),
-            arguments,
+            input: &input,
             tool,
             location: location.as_deref(),
             target: None,
+            rejected: false,
+            changed: &[],
+            writes: 0,
         }));
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
@@ -815,18 +814,6 @@ impl<S: Sink> Turn<'_, S> {
             built_in: own.is_none(),
             state: CardState::Announced,
         });
-    }
-
-    /// The cielR tool named `own`, and the path its call works on.
-    fn resolve(
-        &self,
-        own: Option<&str>,
-        arguments: &str,
-    ) -> (Option<&'static Tool>, Option<PathBuf>) {
-        let tool = own.and_then(tools::find);
-        let cwd = &self.thread.context.cwd;
-        let location = tool.and_then(|tool| tools::location(tool, arguments, cwd));
-        (tool, location)
     }
 
     /// The results Claude Code wrote into the history: those of its own tools, and of a call
@@ -927,20 +914,24 @@ impl<S: Sink> Turn<'_, S> {
         arguments: String,
         cancel: CancelSignal,
     ) -> ToolOutput {
-        let (tool, location) = self.resolve(Some(&name), &arguments);
+        let (tool, input) = resolve(Some(&name), &arguments);
         let output = match tool {
             None => failure(format!("Tool {name} does not exist.")),
             // A call that never runs is never `in_progress`.
             Some(_) if cancel.is_cancelled() => failure("Operation aborted".to_owned()),
             Some(tool) => {
+                let location = input.location(&self.thread.context.cwd);
                 let asked = ToolCall {
                     call_id: &call_id,
                     namespace: Some(SERVER),
                     name: &name,
-                    arguments: &arguments,
+                    input: &input,
                     tool: Some(tool),
                     location: location.as_deref(),
                     target: None,
+                    rejected: false,
+                    changed: &[],
+                    writes: 0,
                 };
                 self.run_tool(tool, &asked, &cancel).await
             }
@@ -959,13 +950,16 @@ impl<S: Sink> Turn<'_, S> {
         call: &ToolCall<'_>,
         cancel: &CancelSignal,
     ) -> ToolOutput {
-        let made = record::tool_call(call.call_id, call.name, call.arguments);
+        let made = record::tool_call(call.call_id, call.name, &call.input.json());
         if let Err(broken) = self.append(vec![made], !tool.read_only).await {
             let message = broken.message.clone();
             *self.broken.borrow_mut() = Some(broken);
             return failure(message);
         }
         let run = async {
+            if let Input::Invalid { error, .. } = call.input {
+                return failure(error.clone());
+            }
             if let Some(refused) = self.refusal(tool, call, cancel).await {
                 return refused;
             }
@@ -974,8 +968,8 @@ impl<S: Sink> Turn<'_, S> {
             });
             if tool.talks_to_user() {
                 let mode = self.thread.state.borrow().want.mode;
-                let (id, arguments) = (call.call_id, call.arguments);
-                let (output, asked) = user::run(tool, id, arguments, mode, self.sink, cancel).await;
+                let (id, input) = (call.call_id, call.input);
+                let (output, asked) = user::run(id, input, mode, self.sink, cancel).await;
                 let asked = asked.map(Record::Asked).into_iter().collect();
                 match self.append(asked, false).await {
                     Ok(()) => output,
@@ -983,7 +977,7 @@ impl<S: Sink> Turn<'_, S> {
                 }
             } else {
                 let context = &self.thread.context;
-                tools::run(tool, call.call_id, call.arguments, context, cancel).await
+                tools::run(call.input.clone(), call.call_id, context, cancel).await
             }
         };
         let lane = match tool.read_only {
@@ -1011,39 +1005,74 @@ impl<S: Sink> Turn<'_, S> {
         if tool.read_only {
             return None;
         }
-        let review = async |_: &_| Verdict::Block {
-            reason: NO_REVIEWER.to_owned(),
-        };
+        let review = async |_: &_| Verdict::block(NO_REVIEWER);
         let cwd = &self.thread.context.cwd;
-        let lands = lands_in(call.location, cwd).await;
-        let asked = ToolCall {
-            target: lands.as_ref(),
+        let target = match lands_in(call.location, cwd).await {
+            Ok(target) => target,
+            Err(reason) => return Some(failure(reason)),
+        };
+        let mut asked = ToolCall {
+            target: target.as_ref(),
             ..*call
         };
+        let subject = Subject::of(&asked);
+        asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
             permission = self.sink.permission(&asked, review) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
-            () = cancel.cancelled() => Permission::Reject(CANCELLED.to_owned()),
+            () = cancel.cancelled() => Permission::Refuse(CANCELLED.to_owned()),
         };
+        // Before the cancel below, which may have come together with the answer.
+        let (ended, allowed_once) = (
+            permission == Permission::AllowAlways,
+            permission == Permission::AllowOnce,
+        );
+        if matches!(permission, Permission::Reject(_))
+            || ((ended || allowed_once) && asked.rejected)
+        {
+            let rejection = Rejection {
+                subject,
+                ended,
+                allowed_once,
+            };
+            self.thread.state.borrow_mut().rejections.apply(&rejection);
+            // A log that takes no more lines fails the turn at the call's result.
+            let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+        }
+        let allowed =
+            ended || allowed_once || matches!(permission, Permission::Allow | Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
-        if permission == Permission::Allow && lands_in(call.location, cwd).await != lands {
-            permission = Permission::Reject(MOVED.to_owned());
+        if allowed && lands_in(call.location, cwd).await != Ok(target.clone()) {
+            permission = Permission::Refuse(MOVED.to_owned());
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
         if self.cancel.is_cancelled() {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow => None,
-            Permission::Reject(reason) => Some(failure(reason)),
+            Permission::Allow
+            | Permission::Covered
+            | Permission::AllowOnce
+            | Permission::AllowAlways => None,
+            Permission::Reject(reason) | Permission::Refuse(reason) => Some(failure(reason)),
             Permission::Cancel => {
                 self.thread.interrupt();
                 Some(failure(CANCELLED.to_owned()))
             }
         }
     }
+}
+
+/// The cielR tool named `own`, and what the call gives it.
+fn resolve(own: Option<&str>, arguments: &str) -> (Option<&'static Tool>, Input) {
+    let tool = own.and_then(tools::find);
+    let arguments = match arguments.trim() {
+        "" => "{}",
+        arguments => arguments,
+    };
+    (tool, Input::parse(tool, arguments))
 }
 
 /// The failure a `result` line reports, in the contract's classes.

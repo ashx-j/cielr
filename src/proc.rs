@@ -246,7 +246,7 @@ mod windows {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::process::Stdio;
     use std::time::Duration;
@@ -254,7 +254,9 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
-    use crate::tools::test_support::{dead, run_test};
+    #[cfg(target_os = "linux")]
+    use crate::tools::test_support::dead;
+    use crate::tools::test_support::run_test;
 
     #[test]
     fn provider_keys_do_not_reach_a_child() {
@@ -271,7 +273,8 @@ mod tests {
                 "CODEX_API_KEY",
                 "OPENAI_ACCESS_TOKEN",
             ];
-            let mut command = Command::new("env");
+            let mut command = Command::new(crate::tools::shell());
+            command.args(["-c", "env"]);
             for name in names {
                 command.env(name, "leaked");
             }

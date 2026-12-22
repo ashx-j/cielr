@@ -2,20 +2,23 @@
 
 mod toolbox;
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
 use tokio::time::Instant;
 
-use super::client::{Client, Content, Error, PROTOCOL_VERSION, Timing, Tool};
+use super::client::{Client, Content, Error, HttpClients, PROTOCOL_VERSION, Timing, Tool};
 use super::testkit::{FakeMcp, Reply, SERVER_VERSION, Seen, answer, standard};
 use crate::limits::{MCP_ANSWER_MAX_BYTES, SSE_EVENT_MAX_BYTES};
-use crate::model::responses::http_client;
 use crate::model::testkit::run;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
 const MIB: usize = 1024 * 1024;
+
+/// The URL of the MCP server `proxy_child` lists.
+const CHILD_URL_ENV: &str = "CIELR_TEST_MCP_URL";
 
 const TOOLS: &str =
     r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}}]"#;
@@ -27,10 +30,9 @@ const TIMING: Timing = Timing {
 };
 
 fn client(server: &FakeMcp, headers: &[(&str, &str)], timing: Timing) -> Client {
-    let http = http_client().expect("the HTTP client builds");
     Client::http(
-        http,
-        "t3-code",
+        &HttpClients::default(),
+        "ciel",
         &server.url(),
         headers.iter().copied(),
         timing,
@@ -151,7 +153,7 @@ fn a_call_answered_with_json() {
         let client = client(&server, &[], TIMING);
 
         let result = client
-            .call_tool("preview", &args(r#"{"url": "http://x"}"#))
+            .call_tool("preview", &args(r#"{"url": "http://x"}"#), &Cell::default())
             .await
             .unwrap();
         assert_eq!(text(&result.content), "ran preview");
@@ -183,22 +185,22 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
         .await;
         let client = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let result = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert!(result.is_error);
         let structured = result.structured_content.as_ref().map(|raw| raw.get());
         assert_eq!(structured, Some(r#"{"ok": true}"#));
         let [
             Content::Text(text),
-            Content::Image { data, mime_type },
+            Content::Image { data },
             Content::Other(link),
         ] = result.content.as_slice()
         else {
             panic!("unexpected content {:?}", result.content);
         };
-        assert_eq!(
-            (text.as_str(), data.as_str(), mime_type.as_str()),
-            ("done", "AAAA", "image/png")
-        );
+        assert_eq!((text.as_str(), data.as_str()), ("done", "AAAA"));
         assert_eq!(link.get(), r#"{"type":"resource_link","uri":"file:///x"}"#);
 
         let pong = wait_for(&server, |seen| seen.message["id"] == "server-1").await;
@@ -210,26 +212,51 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
 }
 
 #[test]
-fn a_call_answered_with_a_json_rpc_error_failed() {
+fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
     run(LIMIT, async {
-        let server = FakeMcp::start(|seen| match seen.method() {
-            "tools/call" => Reply::status(
-                200,
-                &format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32602,"message":"no tool run"}}}}"#,
-                    seen.message["id"]
-                ),
-            ),
-            _ => standard(seen, "s1", TOOLS),
+        let server = FakeMcp::start(|seen| {
+            let error = |code: i32| {
+                let (id, error) = (
+                    &seen.message["id"],
+                    format!(r#"{{"code":{code},"message":"why"}}"#),
+                );
+                Reply::status(
+                    200,
+                    &format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#),
+                )
+            };
+            match seen.message["params"]["name"].as_str() {
+                Some("bad arguments") => error(-32602),
+                Some("internal") => error(-32603),
+                Some("own code") => error(-32000),
+                Some("refused") => Reply::status(403, "why"),
+                Some("gateway") => Reply::status(502, "why"),
+                _ => standard(seen, "s1", TOOLS),
+            }
         })
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
-        let Error::Failed(message) = error else {
-            panic!("expected a failure, got {error:?}");
-        };
-        assert!(message.contains("-32602: no tool run"), "{message}");
+        for (name, may_have_run, words) in [
+            ("bad arguments", false, "-32602: why"),
+            ("internal", true, "-32603: why"),
+            ("own code", true, "-32000: why"),
+            ("refused", false, "403 Forbidden: why"),
+            ("gateway", true, "502 Bad Gateway: why"),
+        ] {
+            let error = client
+                .call_tool(name, &args("{}"), &Cell::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(error, Error::OutcomeUnknown(_)),
+                may_have_run,
+                "{error}"
+            );
+            assert!(error.to_string().contains(words), "{error}");
+        }
+        let calls = requests(&server).into_iter().filter(|m| m == "tools/call");
+        assert_eq!(calls.count(), 5, "none is sent again");
     });
 }
 
@@ -247,7 +274,10 @@ fn a_json_answer_past_its_size_limit_is_outcome_unknown() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
             panic!("expected an unknown outcome, got {error:?}");
         };
@@ -281,9 +311,15 @@ fn an_event_streams_size_limit_counts_its_answer_not_the_events_before_it() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let result = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(text(&result.content), "done");
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
             panic!("expected an unknown outcome, got {error:?}");
         };
@@ -292,7 +328,7 @@ fn an_event_streams_size_limit_counts_its_answer_not_the_events_before_it() {
 }
 
 #[test]
-fn an_expired_session_starts_a_new_one_and_sends_the_request_again() {
+fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again() {
     run(LIMIT, async {
         let mut sessions = 0;
         let server = FakeMcp::start(move |seen| match seen.method() {
@@ -300,62 +336,139 @@ fn an_expired_session_starts_a_new_one_and_sends_the_request_again() {
                 sessions += 1;
                 standard(seen, &format!("s{sessions}"), TOOLS)
             }
-            "tools/call" if seen.header("mcp-session-id") == Some("s1") => {
+            "tools/list" | "tools/call" if seen.header("mcp-session-id") != Some("s2") => {
                 Reply::status(404, r#"{"error":"session not found"}"#)
             }
             _ => standard(seen, "unused", TOOLS),
         })
         .await;
-        let client = client(&server, &[], TIMING);
-        client.list_tools().await.unwrap();
+        let first = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let error = first
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
+        let Error::OutcomeUnknown(message) = error else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        assert!(message.contains("its session ended"), "{message}");
+        let handshake = ["initialize", "notifications/initialized"];
+        let methods = [&handshake[..], &["tools/call"]].concat();
+        assert_eq!(server.methods(), methods);
+
+        let result = first
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(text(&result.content), "ran run");
-        assert_eq!(
-            server.methods(),
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/list",
-                "tools/call",
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-            ]
-        );
-        let seen = server.seen();
-        assert_eq!(seen[4].header("mcp-session-id"), None);
-        assert_eq!(seen[5].header("mcp-session-id"), Some("s2"));
-        assert_eq!(seen[6].header("mcp-session-id"), Some("s2"));
+        let methods = [&methods[..], &methods].concat();
+        assert_eq!(server.methods(), methods);
+        assert_eq!(server.seen()[3].header("mcp-session-id"), None);
+
+        // Its sessions are `s3` and `s4`.
+        let second = client(&server, &[], TIMING);
+        let error = second.list_tools().await.unwrap_err();
+        assert!(matches!(error, Error::Failed(_)), "{error:?}");
+        let list = [&handshake[..], &["tools/list"]].concat();
+        assert_eq!(server.methods()[6..], [&list[..], &list].concat());
     });
 }
 
 #[test]
-fn a_session_that_expires_again_right_away_fails_the_request() {
+fn a_redirect_is_not_followed() {
     run(LIMIT, async {
-        let server = FakeMcp::start(|seen| match seen.method() {
-            "tools/call" => Reply::status(404, r#"{"error":"session not found"}"#),
-            _ => standard(seen, "s1", TOOLS),
+        let other = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let location = other.url();
+        let server = FakeMcp::start(move |_| Reply::Json {
+            status: 307,
+            headers: vec![("location".to_owned(), location.clone())],
+            body: String::new(),
         })
         .await;
-        let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
-        let Error::Failed(message) = error else {
-            panic!("expected a failure, got {error:?}");
-        };
-        assert!(message.contains("forgot its session again"), "{message}");
-        assert_eq!(
-            server.methods(),
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-            ]
-        );
+        let error = client(&server, &[], TIMING).list_tools().await.unwrap_err();
+        assert!(error.to_string().contains("307"), "{error}");
+        assert!(other.seen().is_empty());
+    });
+}
+
+#[test]
+#[ignore = "the test below runs it with a proxy set"]
+fn proxy_child() {
+    let Ok(url) = std::env::var(CHILD_URL_ENV) else {
+        return;
+    };
+    run(LIMIT, async {
+        let client = Client::http(&HttpClients::default(), "ciel", &url, [], TIMING).unwrap();
+        client.list_tools().await.unwrap();
+    });
+}
+
+#[test]
+fn a_proxy_never_sees_a_request() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let proxy = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["mcp::tests::proxy_child", "--exact", "--ignored"])
+            .env(CHILD_URL_ENV, server.url())
+            .stdout(std::process::Stdio::null());
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, proxy.url());
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            child.env_remove(name);
+        }
+        assert!(child.status().await.unwrap().success());
+        assert!(proxy.seen().is_empty());
+        assert!(server.methods().contains(&"tools/list".to_owned()));
+    });
+}
+
+#[test]
+fn a_tool_that_cannot_be_read_leaves_the_others() {
+    run(LIMIT, async {
+        let tools = r#"[{"name":"a"},{"name":7,"inputSchema":{}},{"name":"b","inputSchema":{}}]"#;
+        let server = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let list = client(&server, &[], TIMING).list_tools().await.unwrap();
+        assert_eq!(names(&list), ["b"]);
+    });
+}
+
+#[test]
+fn a_tool_with_null_annotations_is_listed_as_one_that_may_change_something() {
+    run(LIMIT, async {
+        let tools = r#"[{"name":"a","inputSchema":{},"annotations":null},{"name":"b","inputSchema":{},"annotations":{"readOnlyHint":null}}]"#;
+        let server = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let list = client(&server, &[], TIMING).list_tools().await.unwrap();
+        assert_eq!(names(&list), ["a", "b"]);
+        assert!(list.iter().all(|tool| !tool.annotations.read_only_hint));
+    });
+}
+
+#[test]
+fn a_session_whose_handshake_failed_is_ended() {
+    run(LIMIT, async {
+        let mut sessions = 0;
+        let server = FakeMcp::start(move |seen| match seen.method() {
+            "initialize" => {
+                sessions += 1;
+                standard(seen, &format!("s{sessions}"), TOOLS)
+            }
+            "notifications/initialized" if seen.header("mcp-session-id") == Some("s1") => {
+                Reply::status(500, "{}")
+            }
+            _ => standard(seen, "unused", TOOLS),
+        })
+        .await;
+        let client = client(&server, &[("Authorization", "Bearer t")], TIMING);
+        client.list_tools().await.unwrap_err();
+        client.list_tools().await.unwrap();
+
+        let ended = wait_for(&server, |seen| seen.method() == "DELETE").await;
+        assert_eq!(ended.header("mcp-session-id"), Some("s1"));
+        assert_eq!(ended.header("authorization"), Some("Bearer t"));
     });
 }
 
@@ -382,7 +495,10 @@ fn a_call_whose_connection_drops_is_outcome_unknown_and_not_sent_again() {
         let client = client(&server, &[], TIMING);
 
         for _ in 0..2 {
-            let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+            let error = client
+                .call_tool("run", &args("{}"), &Cell::default())
+                .await
+                .unwrap_err();
             let Error::OutcomeUnknown(message) = error else {
                 panic!("expected an unknown outcome, got {error:?}");
             };
@@ -414,7 +530,10 @@ fn a_call_past_its_time_limit_is_outcome_unknown() {
         client.list_tools().await.unwrap();
 
         let start = Instant::now();
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
         assert!(start.elapsed() >= timing.call, "the call has its own limit");
         let call = server.seen().pop().unwrap();
@@ -436,7 +555,8 @@ fn a_call_dropped_while_it_runs_is_cancelled() {
         client.list_tools().await.unwrap();
 
         let arguments = args("{}");
-        let call = client.call_tool("run", &arguments);
+        let sent = Cell::default();
+        let call = client.call_tool("run", &arguments, &sent);
         let stopped = tokio::time::timeout(Duration::from_millis(300), call).await;
         assert!(stopped.is_err(), "the call still waited");
         let call = server.seen().pop().unwrap();
@@ -520,7 +640,10 @@ fn a_call_that_cannot_connect_failed_without_running() {
         server.stop();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::Failed(message) = error else {
             panic!("expected a failure, got {error:?}");
         };
@@ -541,7 +664,10 @@ fn the_activation_headers_go_out_unchanged_with_every_request() {
         ];
         let client = client(&server, &headers, TIMING);
         client.list_tools().await.unwrap();
-        client.call_tool("run", &args("{}")).await.unwrap();
+        client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
 
         let protocol = [
             "host",
@@ -590,7 +716,10 @@ fn a_failed_initialize_is_an_error_and_the_next_call_tries_again() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::Failed(message) = error else {
             panic!("expected a failure, got {error:?}");
         };

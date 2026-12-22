@@ -7,10 +7,14 @@
 //! too.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -35,6 +39,16 @@ pub struct Header {
     /// The session this one was forked from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The session whose prompt cache a fork reads: the first one in its line of forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_session: Option<String>,
+}
+
+impl Header {
+    /// The id the provider finds this thread's cached prompt by.
+    pub fn cache_session(&self) -> &str {
+        self.cache_session.as_deref().unwrap_or(&self.session_id)
+    }
 }
 
 /// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
@@ -57,15 +71,25 @@ pub enum Record {
     /// A change of model, effort or mode, and the provider item that announces it, if any.
     Config(Box<RawValue>),
     /// MCP tools the thread was offered after its prefix, such as tools found by `tool_search`.
-    ToolsOffered(Box<RawValue>),
+    ToolsOffered(ToolsOffered),
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
-    /// their answers to an `ask_user` call, written when they come.
+    /// the answers to an `ask_user` call, written when they come.
     Asked(Asked),
+    /// The user rejected a call, or allowed that call later.
+    Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
+    /// The agent is about to change a file without a review, or a review saw its changes.
+    Changed(Changed),
+    /// What the Auto reviewer sees of a call that did not run, or that a compaction cut away.
+    Acted(Acted),
+    /// A request that did not fit, or a summary request.
+    Recovery(Recovery),
+    /// Image files that requests leave out from here on, by the names the items hold.
+    ImagesLeftOut(Vec<String>),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -81,8 +105,16 @@ pub enum Record {
 /// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
 ///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
 ///   the user's words from nothing else,
+/// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
+///   for the session there, in order, since a rejected call asks the user again,
+/// - one `ImagesLeftOut` with every image left out so far, if any,
+/// - an `Acted` for each call of the running turn before the tail, up to the
+///   `limits::REVIEW_OTHER_ACTIONS` the Auto reviewer still sees,
+/// - the latest `Changed` of each file before the tail, in order, since a later command may run a
+///   file no review saw,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
-///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history,
+///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
+///   Its `Recovery` records go, since they are about the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -95,6 +127,16 @@ pub struct Compaction {
     /// The engine's own JSON about the compaction, such as its id and what started it.
     pub info: Box<RawValue>,
     pub start: Vec<Record>,
+}
+
+/// Offered MCP tools: the item that tells the model, and what else a resume needs of them.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsOffered {
+    pub item: Box<RawValue>,
+    /// The namespace and name of each tool that changes nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<(String, String)>,
 }
 
 /// A tool call as the model made it. Written, and synced when the tool is not read-only,
@@ -168,11 +210,16 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-/// The part of a prompt the Auto reviewer reads, or the user's answers to an `ask_user` call,
+/// The part of a prompt the Auto reviewer reads, or the answers to an `ask_user` call,
 /// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
 /// the model reads it, with text the user did not type, so the reviewer never reads that.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
+    /// Its place among what the client sent, from `arrived` until the log gives it a place after
+    /// every record it held when the process took its lock. The records of a thread are not
+    /// always in this order: a prompt sent while a form is open is kept after the form's answer.
+    #[serde(default, alias = "sent_at")]
+    pub order: u64,
     /// The user's own words, a command such as `/fix the parser` as they typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
@@ -180,13 +227,22 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
+    /// The client said that the user gave `answers`. Without it another agent may have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
     /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answered>,
 }
 
-/// A question the model asked and what the user answered. The model wrote `question` and
-/// `options`, and only `typed` is the user's own text.
+/// The number of the next message the client sent to this process, counted from 1.
+pub fn arrived() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// A question the model asked and how it was answered. The model wrote `question` and
+/// `options`, and `typed` is what the user, or another agent that answered for them, wrote.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Answered {
     pub question: String,
@@ -203,6 +259,112 @@ pub struct Answer {
     pub typed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+}
+
+/// What the user answered about one call, for later calls that match `subject`. The latest one
+/// about a subject counts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Rejection {
+    pub subject: Subject,
+    /// The user allowed the call for the session, which ends its rejection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// The user allowed the call once since. The same call still asks the user again, but the
+    /// reviewer no longer takes the action for an unwanted one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed_once: bool,
+}
+
+/// A call as the Auto reviewer sees it among the turn's other actions.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Acted {
+    pub call_id: String,
+    pub name: String,
+    /// The arguments the tool read, cut to `limits::REVIEW_OTHER_ACTION_MAX_CHARS`.
+    pub arguments: String,
+    /// The user or the mode refused the call, so it did not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
+}
+
+/// What the Auto reviewer knows of a file that the agent changed with `write` or `edit`. The
+/// latest one about a path counts. A file without one was changed by nobody, or with an approval.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Changed {
+    /// The file, symlinks followed.
+    #[serde(serialize_with = "as_text")]
+    pub path: PathBuf,
+    pub state: ChangeState,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeState {
+    /// Holds changes no review saw. Written before the first of them, so a crash loses none.
+    Unseen {
+        /// The lines it had before them. `None` when all of it counts as changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Lines>,
+    },
+    /// A review allowed the changes, or the user did when a request named the file.
+    Seen,
+    /// Holds no unseen change, since the call that was about to make the first one failed.
+    Unchanged,
+}
+
+/// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of
+/// their little-endian bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines(pub Box<[u64]>);
+
+impl Lines {
+    pub fn of(text: &str) -> Lines {
+        Lines(text.lines().map(line_hash).collect())
+    }
+}
+
+/// Cut from SHA-256, so the agent cannot write a line that passes for one the file had.
+fn line_hash(line: &str) -> u64 {
+    let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+    let (first, _) = digest.as_ref().split_first_chunk().expect("32 bytes");
+    u64::from_le_bytes(*first)
+}
+
+impl Serialize for Lines {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|line| line.to_le_bytes()).collect();
+        serializer.serialize_str(&BASE64.encode(bytes))
+    }
+}
+
+impl<'de> Deserialize<'de> for Lines {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Lines, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = BASE64.decode(text).map_err(de::Error::custom)?;
+        let (lines, _) = bytes.as_chunks();
+        Ok(Lines(
+            lines.iter().map(|line| u64::from_le_bytes(*line)).collect(),
+        ))
+    }
+}
+
+/// What a later call must match for the user's answer to an earlier one to count.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// The file a `write` or `edit` lands in, symlinks followed.
+    File(#[serde(serialize_with = "as_text")] PathBuf),
+    /// The command text of a `bash` call.
+    Command(String),
+    /// Any other call, as its tool's name and its arguments.
+    Other(String),
+}
+
+/// A log line is UTF-8, so a path that is not loses the bytes that are not.
+fn as_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -222,6 +384,31 @@ pub struct Review {
 pub enum ReviewDecision {
     Allow,
     Block,
+}
+
+/// What a native route's thread learned while it made room for a request. A compaction that
+/// succeeds drops these records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// The provider refused a request to `model` because it does not fit the window. `context` is
+    /// its size as cielR counts it.
+    Overflow { model: String, context: u64 },
+    /// A summary request, written before it goes out, so a thread that crashed asks another way
+    /// next, as long as there is one. `request` is a hash of all that sets its answer, and `context` the size of the
+    /// thread.
+    Summary { request: String, context: u64 },
+    /// The provider turned that summary request away before it wrote anything, which costs
+    /// nothing, so a later turn may send it again.
+    Unpaid { request: String },
+    /// The provider read that summary request and gave no summary, such as a refusal. It would
+    /// say the same again, so the request never goes out twice.
+    Refused { request: String },
+    /// The summary that request brought for a part of the history, for the next try when a later
+    /// part fails.
+    Part { request: String, summary: String },
+    /// Every way to ask was used up, some by a broken connection or a stop. Those count as new.
+    StartOver,
 }
 
 /// A record with its sequence number, as loading reads it and `History` keeps it.
@@ -265,8 +452,8 @@ impl Record {
             | Record::User(body)
             | Record::Assistant(body)
             | Record::Thinking(body)
-            | Record::Config(body)
-            | Record::ToolsOffered(body) => one_line(body),
+            | Record::Config(body) => one_line(body),
+            Record::ToolsOffered(offered) => one_line(&mut offered.item),
             Record::ToolCall(call) => one_line(&mut call.item),
             Record::ToolResult(result) => one_line(&mut result.item),
             Record::Compaction(compaction) => {
@@ -280,7 +467,12 @@ impl Record {
             | Record::Held(_)
             | Record::BackgroundExit(_)
             | Record::Asked(_)
-            | Record::Review(_) => {}
+            | Record::Rejection(_)
+            | Record::Review(_)
+            | Record::Changed(_)
+            | Record::Acted(_)
+            | Record::Recovery(_)
+            | Record::ImagesLeftOut(_) => {}
         }
     }
 }
@@ -304,6 +496,8 @@ pub(super) struct Peek {
 pub(super) enum Kind {
     Compaction,
     TurnEnd,
+    Config,
+    Changed,
     Other,
 }
 
@@ -330,6 +524,8 @@ impl<'de> Deserialize<'de> for Peek {
                 let kind = match kind {
                     "compaction" => Kind::Compaction,
                     "turn_end" => Kind::TurnEnd,
+                    "config" => Kind::Config,
+                    "changed" => Kind::Changed,
                     _ => Kind::Other,
                 };
                 Ok(Peek { seq, kind })

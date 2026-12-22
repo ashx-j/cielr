@@ -180,6 +180,17 @@ impl Logged {
     }
 }
 
+/// The tokens in the context window after `history`'s last model request. 0 is a turn that ended
+/// before its first answer.
+pub fn used(history: &History) -> u64 {
+    let entries = history.entries().iter().rev();
+    let mut reported = entries.filter_map(|entry| match &entry.record {
+        Record::TurnEnd(end) => end.used,
+        _ => None,
+    });
+    reported.find(|used| *used > 0).unwrap_or(0)
+}
+
 /// The `config` record of a line to go back to. It goes to the log right after the records of what
 /// the session holds up to that line.
 pub fn resume_at(line: &str) -> Record {

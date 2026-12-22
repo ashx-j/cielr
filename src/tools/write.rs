@@ -1,15 +1,15 @@
 //! `write`: a whole file, with missing parent folders created.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     FileDiff, Private, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    path: String,
-    content: String,
+    pub path: String,
+    pub content: String,
 }
 
 pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {

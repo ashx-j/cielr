@@ -40,13 +40,13 @@ use tokio::time::sleep;
 use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
-use super::log::{LastUsed, Log, blocking, lock, log_failure, ordered};
+use super::log::{Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
     new_id,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{Mode, Rejections};
 use crate::limits;
 use crate::mcp::sdk_server;
 use crate::mcp::toolbox::HttpServer;
@@ -137,7 +137,8 @@ impl ClaudeCode {
             want,
             logged: Logged::read(&history),
             latest: record::held(&history),
-            used: LastUsed::read(&history).used,
+            rejections: Rejections::read(history.entries()),
+            used: record::used(&history),
             prefix: None,
             in_step: false,
             resumed,
@@ -148,11 +149,13 @@ impl ClaudeCode {
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
+                parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
+                order_base: 0,
             })),
             log_order: Arc::default(),
             state: RefCell::new(state),
@@ -174,6 +177,7 @@ impl Engine for ClaudeCode {
             cwd: thread.cwd,
             route: Route::Claude.id().to_owned(),
             registration: None,
+            cache_session: None,
             parent: None,
         };
         let home = self.shared.config.home.clone();
@@ -249,6 +253,8 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages.
     latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
     /// The tokens in the context window after the last model request.
     used: u64,
     /// The thread's prefix, once a start needed it.
@@ -302,24 +308,24 @@ impl Inner {
     /// Returns whether another process ran turns since this one read the log: Claude Code's
     /// transcript grew too, so a Claude Code started before the lock lacks them.
     async fn lock_log(&self) -> Result<bool, Failure> {
-        let (logged, latest, used, moved) = self
+        let (logged, latest, rejections, used, moved) = self
             .with_log(|log| {
                 let last = |history: &History| history.entries().last().map(|entry| entry.seq);
                 let before = last(&log.history);
-                if log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
-                }
+                log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     record::held(history),
-                    LastUsed::read(history).used,
+                    Rejections::read(history.entries()),
+                    record::used(history),
                     last(history) != before,
                 ))
             })
             .await?;
         let mut state = self.state.borrow_mut();
         (state.logged, state.latest) = (logged, latest);
+        state.rejections = rejections;
         if moved {
             state.used = used;
         }
@@ -718,7 +724,7 @@ impl Thread for ClaudeThread {
                 }
                 let mut change = Logged::read(&log.history).change(&want);
                 if change.is_some() && log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
+                    log.lock()?;
                     change = Logged::read(&log.history).change(&want);
                 }
                 match change {

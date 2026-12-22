@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs cargo on a Windows PC, from Git Bash: `scripts/win-cargo test`. cargo cannot start the
+# shell scripts .cargo/config.toml names there, so this puts MinGW's gcc in their place.
+# "Build on Windows" in AGENTS.md says what to install.
+set -euo pipefail
+mingw="$(cygpath -m "${MINGW:-$LOCALAPPDATA/winlibs/mingw64}")/bin"
+[[ -x "$mingw/gcc.exe" ]] || { echo "win-cargo: no gcc.exe in $mingw" >&2; exit 1; }
+
+export PATH="$(cygpath "$USERPROFILE")/.cargo/bin:$(cygpath "$mingw"):$PATH"
+export RUSTC_WRAPPER=""
+# Set, even empty, this replaces the target's rustflags, whose `--target` only zig-cc understands.
+export RUSTFLAGS="${RUSTFLAGS:-}"
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$mingw/gcc.exe"
+export CC_x86_64_pc_windows_gnu="$mingw/gcc.exe"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+# Below normal priority, because someone works on the PC meanwhile.
+exec nice -n 10 cargo "$@"

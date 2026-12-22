@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{Entry, Header, Kind, LOG_VERSION, Line, Peek, Record, ToolCall, ToolResult};
 use super::{Error, Paths, private_dir, private_file, sync_dir};
+use crate::auth::store::rename_retrying;
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -32,6 +33,7 @@ pub struct History {
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
     interrupted: InterruptedResult,
+    parent_outputs: Vec<PathBuf>,
 }
 
 impl History {
@@ -53,12 +55,15 @@ impl History {
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
             interrupted,
+            parent_outputs: Vec::new(),
         })
     }
 
     /// Reads a session's log for `session/resume`, without the lock. Keeps the items from the
     /// last compaction on. Marks the session as used now, for pruning. Fails only with
     /// `Missing`, naming the file, as the contract wants of an activation.
+    ///
+    /// Reasoning items whose answer was cut off after them are left out.
     ///
     /// A tool call without a result gets one made by `interrupted`, which `lock` writes to
     /// the log. These results go at the end of the history, after any items that followed the
@@ -86,6 +91,7 @@ impl History {
         while reader.next()?.is_some() {
             add(&mut entries, reader.entry()?);
         }
+        drop_cut_reasoning(&mut entries);
 
         let mut open: Vec<&ToolCall> = Vec::new();
         for entry in &entries {
@@ -122,6 +128,7 @@ impl History {
         }
 
         Ok(History {
+            parent_outputs: parent_outputs(&paths, &header),
             header,
             entries,
             next_seq,
@@ -140,6 +147,12 @@ impl History {
         &self.paths
     }
 
+    /// The output folders of the threads this one was forked from, as far back as their logs are
+    /// still there, the nearest first.
+    pub fn parent_outputs(&self) -> &[PathBuf] {
+        &self.parent_outputs
+    }
+
     /// The items since the last compaction, in log order, the compaction first. The records of
     /// the compaction's `start` follow it as entries of their own, with its sequence number.
     pub fn entries(&self) -> &[Entry] {
@@ -150,6 +163,11 @@ impl History {
     /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
     pub fn entries_mut(&mut self) -> &mut [Entry] {
         &mut self.entries
+    }
+
+    /// Drops from memory the reasoning items whose answer was cut off after them, as loading does.
+    pub fn drop_cut_reasoning(&mut self) {
+        drop_cut_reasoning(&mut self.entries);
     }
 
     /// The latest `prefix`: the exact system prompt and tool list to send.
@@ -215,6 +233,26 @@ pub fn read_header(home: &Path, id: &str) -> Result<Header, Error> {
     LogReader::open(&Paths::new(home, id)?).map(|(_, header)| header)
 }
 
+fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
+    let mut outputs = Vec::new();
+    let home = paths.dir.parent().expect("sessions are in cielR's folder");
+    let mut parent = header.parent.clone();
+    while let Some(id) = parent {
+        let Ok(paths) = Paths::new(home, &id) else {
+            break;
+        };
+        // A log that names a thread twice would never end.
+        if outputs.contains(&paths.out()) {
+            break;
+        }
+        outputs.push(paths.out());
+        parent = LogReader::open(&paths)
+            .ok()
+            .and_then(|(_, header)| header.parent);
+    }
+    outputs
+}
+
 /// Adds an entry to a history in memory. A compaction clears it first, and the records of its
 /// `start` follow it as entries of their own.
 fn add(entries: &mut Vec<Entry>, entry: Entry) {
@@ -228,6 +266,22 @@ fn add(entries: &mut Vec<Entry>, entry: Entry) {
     };
     entries.push(Entry { seq, record });
     entries.extend(start.into_iter().map(|record| Entry { seq, record }));
+}
+
+/// Drops each run of reasoning items that no message or tool call follows, as a crash in the
+/// middle of an answer leaves it. The Responses API refuses a request with such an item.
+fn drop_cut_reasoning(entries: &mut Vec<Entry>) {
+    let mut led = false;
+    let mut keep: Vec<bool> = (entries.iter().rev())
+        .map(|entry| match entry.record {
+            Record::Thinking(_) => led,
+            _ => {
+                led = matches!(entry.record, Record::Assistant(_) | Record::ToolCall(_));
+                true
+            }
+        })
+        .collect();
+    entries.retain(|_| keep.pop().expect("one per entry"));
 }
 
 /// Whether another process wrote whole lines past `whole_len` since the log was read. A whole
@@ -278,20 +332,25 @@ impl LogWriter {
     /// end. A write that fails, such as on a full disk, is cut off the file and leaves
     /// `history` unchanged, so memory and the log hold the same items.
     pub fn append(&mut self, history: &mut History, record: Record) -> io::Result<()> {
-        self.append_with(history, record, |file, line| file.write_all(line))
+        self.append_all(history, vec![record])
     }
 
-    /// `append` that writes only the first `keep` bytes of the line and fails, the way a full
-    /// disk does.
+    /// `append` for several items in one write: a write that fails leaves out all of them.
+    pub fn append_all(&mut self, history: &mut History, records: Vec<Record>) -> io::Result<()> {
+        self.append_with(history, records, |file, lines| file.write_all(lines))
+    }
+
+    /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
+    /// full disk does.
     #[cfg(test)]
     pub(super) fn append_torn(
         &mut self,
         history: &mut History,
-        record: Record,
+        records: Vec<Record>,
         keep: usize,
     ) -> io::Result<()> {
-        self.append_with(history, record, |file, line| {
-            file.write_all(&line[..keep.min(line.len())])?;
+        self.append_with(history, records, |file, lines| {
+            file.write_all(&lines[..keep.min(lines.len())])?;
             Err(io::Error::other("disk full"))
         })
     }
@@ -310,7 +369,7 @@ impl LogWriter {
     fn append_with(
         &mut self,
         history: &mut History,
-        mut record: Record,
+        mut records: Vec<Record>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.broken {
@@ -318,17 +377,22 @@ impl LogWriter {
                 "an earlier write or sync of the session log failed",
             ));
         }
-        let seq = history.next_seq;
-        let line = Line::encode(seq, &mut record);
-        if let Err(error) = write(&mut self.file, &line.0) {
+        let mut lines = Vec::new();
+        for (seq, record) in (history.next_seq..).zip(&mut records) {
+            lines.append(&mut Line::encode(seq, record).0);
+        }
+        if let Err(error) = write(&mut self.file, &lines) {
             let cut = self.file.set_len(self.committed);
             let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
             self.broken = cut.is_err();
             return Err(error);
         }
-        self.committed += line.0.len() as u64;
-        history.next_seq += 1;
-        add(&mut history.entries, Entry { seq, record });
+        self.committed += lines.len() as u64;
+        for record in records {
+            let seq = history.next_seq;
+            history.next_seq += 1;
+            add(&mut history.entries, Entry { seq, record });
+        }
         Ok(())
     }
 
@@ -550,7 +614,7 @@ pub(super) fn write_new_log(
         file.write_all(&header.0)?;
         body(&mut file)?;
         file.sync_all()?;
-        fs::rename(&temp, paths.log())?;
+        rename_retrying(&temp, &paths.log())?;
         Ok(())
     })();
     if written.is_err() {

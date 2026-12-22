@@ -22,8 +22,10 @@ pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
 pub const IMAGE_MAX_BYTES: usize = 5 * MIB;
 
-/// Image bytes a thread keeps in its history. Past it the oldest images become a line of text.
+/// Images in one request of a thread, as the base64 it sends. Past it the oldest images become a
+/// line of text in every later request, down to `HISTORY_IMAGES_KEEP_BYTES`.
 pub const HISTORY_IMAGES_MAX_BYTES: usize = 20 * MIB;
+pub const HISTORY_IMAGES_KEEP_BYTES: usize = 10 * MIB;
 
 /// One tool result in the history. Past it the result is cut and names the file with the full output.
 pub const TOOL_RESULT_MAX_BYTES: usize = 50 * KIB;
@@ -150,9 +152,13 @@ pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
 /// deletes it. A younger one may belong to a run between creating the file and locking it.
 pub const PRINT_ORPHAN_LOCK_AGE: Duration = Duration::from_secs(60 * 60);
 
-/// Symlinks the file tools' deny check follows through dangling links before it stops, as
-/// Linux stops opening a path after 40.
+/// Symlinks cielR follows to find where a path lands. A path with more is refused, as Linux
+/// does after 40.
 pub const SYMLINK_HOPS: usize = 40;
+
+/// Bytes of a path a file tool takes, and of the path it leads to: Linux's own limit of 4,096
+/// without the zero byte at the end.
+pub const PATH_MAX_BYTES: usize = 4095;
 
 /// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
@@ -197,8 +203,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` or of a status cache retries its rename while Windows
-/// refuses it because another process has the file open.
+/// How long a write of `auth.json`, a status cache or a new session log retries its rename while
+/// Windows refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
@@ -252,8 +258,16 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 
 /// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
-/// the turn runs without that server's new tools, and the next turn tries again.
+/// the turn runs without that server's new tools, and a later list tries again.
 pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lists tried after one `tool_search`, one after each round of calls, until one works. After
+/// that the next turn tries.
+pub const MCP_LIST_TRIES: u32 = 3;
+
+/// All a closing thread waits for its MCP servers to end their sessions. It is part of
+/// `ACP_EXIT_WAIT` when stdin closed.
+pub const MCP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Characters of an MCP server's JSON-RPC error that are kept. The model reads it: Ciel answers
 /// bad arguments with one that names the arguments the tool takes. A longer one is cut.
@@ -262,6 +276,18 @@ pub const MCP_ERROR_MAX_CHARS: usize = 4_000;
 /// The longest name of an MCP tool, the Responses API's limit. A tool with a longer one is left
 /// out, since it would fail every request that offers it.
 pub const MCP_TOOL_NAME_MAX_BYTES: usize = 128;
+
+/// The longest hint about a schema keyword the Responses API does not take, such as `pattern`,
+/// that goes into a property's description. A longer one is dropped with its keyword.
+pub const SCHEMA_HINT_MAX_BYTES: usize = 200;
+
+/// An MCP tool's input schema, as the server sent it and as it goes to the model. Past it the
+/// tool is left out, since a schema stays in every later request of its thread.
+pub const SCHEMA_MAX_BYTES: usize = 256 * 1024;
+
+/// The `$ref`s and union branches one schema rewrite follows. Past it the tool is left out,
+/// since a small schema can lead to itself along millions of paths.
+pub const SCHEMA_MAX_STEPS: usize = 1_000;
 
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.
@@ -309,12 +335,40 @@ pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
 /// the next ones after it.
 pub const REVIEW_OTHER_ACTIONS: usize = 20;
 
-/// Characters of one other action the Auto reviewer sees. A longer one keeps its start and end.
+/// The session's latest rejected calls the Auto reviewer sees.
+pub const REVIEW_REJECTIONS: usize = 10;
+
+/// Characters of one other or rejected action the Auto reviewer sees. A longer one keeps its
+/// start and end.
 pub const REVIEW_OTHER_ACTION_MAX_CHARS: usize = 500;
 
-/// Characters of the pending action the Auto reviewer sees, its `path`, `command` or `url`
-/// first. A longer one keeps its start and end.
+/// Characters of the pending action the Auto reviewer sees. A longer one goes to the user
+/// without a review.
 pub const REVIEW_ACTION_MAX_CHARS: usize = 6000;
+
+/// Characters of the changed files in 1 Auto review, about 10,000 tokens. What does not fit is
+/// listed by path as not shown.
+pub const REVIEW_FILES_MAX_CHARS: usize = 40_000;
+
+/// Changed files an Auto review lists by path alone, once for the ones it does not show and
+/// once for the ones an earlier review saw. The rest are only counted.
+pub const REVIEW_FILES_LISTED: usize = 20;
+
+/// Changed files the title of a permission request names. The rest are only counted.
+pub const TITLE_FILES: usize = 3;
+
+/// Lines around a changed line that the Auto reviewer sees.
+pub const REVIEW_FILE_CONTEXT_LINES: usize = 2;
+
+/// Characters of each such line.
+pub const REVIEW_FILE_CONTEXT_LINE_MAX_CHARS: usize = 200;
+
+/// The least part of a changed file worth showing. With less room left, an Auto review reads no
+/// further file that the command does not name.
+pub const REVIEW_FILE_PART_MIN_CHARS: usize = 1000;
+
+/// Bytes of a changed file that cielR reads for the Auto reviewer. A longer one is not shown.
+pub const REVIEW_FILE_MAX_BYTES: u64 = MIB as u64;
 
 /// Characters of the project's instruction files the Auto reviewer sees. Longer text keeps its
 /// start and end.
@@ -346,9 +400,13 @@ pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
 /// window does not make every later request 3 times larger.
 pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
 
-/// Tokens the context grows after a failed summary before a thread past the ceiling, but not
-/// past its model's window, tries one again.
+/// Tokens the context grows after a failed summary before a thread past only the ceiling tries
+/// one again.
 pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
+
+/// The same for a thread in the reserve below its model's window, as a share of the reserve in
+/// percent, so it tries again before the window is full.
+pub const COMPACTION_RETRY_RESERVE_PERCENT: u64 = 50;
 
 /// Characters of one tool result in a summary request. A longer one keeps its first and last
 /// half of this.

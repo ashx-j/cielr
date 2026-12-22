@@ -249,6 +249,8 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 
 If Claude Code's own auto mode cannot review cielR's tools, cielR reviews them itself on this route, with the reviewer of `reference/native-routes.md`. A review is then a request to a second Claude Code process: `claude -p --model <cheapest model> --tools "" --no-session-persistence`, started at the first reviewed action of a turn and stopped when the turn ends. That costs a second Claude Code, about 170 MiB, for the length of a turn in Auto, which is why the native check comes first.
 
+Neither is built yet. Until then every call that is not read-only asks the user in `auto`, and cielR keeps no record of the files the agent changed without a review. So the contract's rule that such a change ends an `allow_always` for a command does not hold on this route yet.
+
 ## Sign-in and models
 
 - **Sign-in state.** `claude auth status` prints JSON with `loggedIn`, `subscriptionType` and `email`, without a network request. It costs 0.18 s and 130 MB at peak, so cielR runs it only when the status cache is rebuilt: on `--refresh`, after `cielr login claude`, and after a turn failed with an authentication error. lunR's parser is `packages/ai/src/auth/oauth/anthropic.ts:59-81`.

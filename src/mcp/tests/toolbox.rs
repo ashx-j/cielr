@@ -20,7 +20,7 @@ fn http_server(server: &FakeMcp) -> HttpServer {
 }
 
 fn toolbox(servers: &[&FakeMcp], timing: Timing) -> Toolbox {
-    let toolbox = Toolbox::new(http_client().expect("the HTTP client builds"), timing);
+    let toolbox = Toolbox::new(HttpClients::default(), timing);
     toolbox.set_servers(servers.iter().map(|server| http_server(server)).collect());
     toolbox
 }
@@ -109,10 +109,16 @@ fn a_restored_tool_is_called_on_the_newest_server_though_it_no_longer_lists_it()
         toolbox.set_servers(vec![http_server(&second)]);
         assert!(toolbox.connect().await.is_empty(), "all of it was offered");
 
-        let sent = first.seen().len();
         let output = call(&toolbox, "preview_open", "{}", Path::new("")).await;
         assert_eq!(output_text(&output), "ran preview_open");
-        assert_eq!(first.seen().len(), sent, "the earlier server is not used");
+        let calls = |server: &FakeMcp| {
+            server
+                .methods()
+                .iter()
+                .filter(|m| *m == "tools/call")
+                .count()
+        };
+        assert_eq!((calls(&first), calls(&second)), (1, 1));
     });
 }
 
@@ -163,7 +169,7 @@ fn a_call_whose_connection_drops_is_reported_as_outcome_unknown_and_sent_once() 
 }
 
 #[test]
-fn a_cancelled_call_ends_at_once_and_the_server_is_told() {
+fn a_call_stopped_after_it_was_sent_ends_at_once_with_an_unknown_outcome() {
     run(LIMIT, async {
         let server = FakeMcp::start(|seen| match seen.method() {
             "tools/call" => Reply::Hang,
@@ -184,8 +190,32 @@ fn a_cancelled_call_ends_at_once_and_the_server_is_told() {
             wait_for(&server, |seen| seen.method() == "tools/call").await;
             cancel.cancel();
         });
-        assert_eq!(output_text(&output), "Operation aborted");
+        let text = output_text(&output);
+        assert!(
+            text.starts_with("Outcome unknown. The user stopped"),
+            "{text}"
+        );
         wait_for(&server, |seen| seen.method() == "notifications/cancelled").await;
+    });
+}
+
+#[test]
+fn a_call_stopped_before_it_was_sent_is_aborted() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|_| Reply::Hang).await;
+        let toolbox = toolbox(&[&server], TIMING);
+        let cancel = CancelSignal::default();
+        let request = Call {
+            call_id: "call_1",
+            namespace: CIEL,
+            name: "tool_search",
+            arguments: "{}",
+        };
+        let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
+            wait_for(&server, |seen| seen.method() == "initialize").await;
+            cancel.cancel();
+        });
+        assert_eq!(output_text(&output), "Operation aborted");
     });
 }
 
@@ -207,7 +237,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         let server = FakeMcp::start(move |seen| match seen.message["params"]["name"].as_str() {
             Some("images") => Reply::result(
                 seen,
-                r#"{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/tiff"}],"structuredContent":{"n":1}}"#,
+                r#"{"content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
             ),
             Some("long") => Reply::result(
                 seen,
@@ -229,7 +259,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         };
         assert_eq!(*mime_type, "image/png");
         assert_eq!(text.lines().next(), Some(r#"{"n":1}"#));
-        assert_eq!(text.matches("An image was left out").count(), 2);
+        assert_eq!(text.matches("An image was left out").count(), 3);
 
         let output = call(&toolbox, "long", "{}", &dir.0).await;
         let text = output_text(&output);
@@ -237,5 +267,178 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         assert!(text.len() < TOOL_RESULT_MAX_BYTES + 500);
         assert!(text.ends_with(&format!("Full output: {}]", file.display())));
         assert_eq!(std::fs::read_to_string(file).unwrap(), long);
+    });
+}
+
+#[test]
+fn a_list_that_fails_after_a_tool_search_is_tried_again_in_the_same_turn_a_few_times() {
+    run(LIMIT, async {
+        // 1 list works, 1 fails, 1 works, and the rest fail.
+        let mut list = 0;
+        let server = FakeMcp::start(move |seen| {
+            list += usize::from(seen.method() == "tools/list");
+            match (seen.method(), list) {
+                ("tools/list", 2 | 4..) => Reply::status(500, "{}"),
+                (_, 0 | 1) => standard(seen, "s1", TOOLS),
+                _ => standard(seen, "s1", FOUND),
+            }
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert!(toolbox.find_new().await.is_empty());
+        assert_eq!(offered(&toolbox.find_new().await), ["preview_open"]);
+
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        for _ in 0..5 {
+            assert!(toolbox.find_new().await.is_empty());
+        }
+        assert_eq!(lists(&server), 6, "3 tries for the second search");
+    });
+}
+
+#[test]
+fn a_tool_two_servers_list_has_its_definition_and_its_calls_from_the_first() {
+    run(LIMIT, async {
+        let tools =
+            |from: &str| format!(r#"[{{"name":"run","description":"{from}","inputSchema":{{}}}}]"#);
+        let (one, two) = (tools("one"), tools("two"));
+        let first = FakeMcp::start(move |seen| standard(seen, "s1", &one)).await;
+        let second = FakeMcp::start(move |seen| standard(seen, "s2", &two)).await;
+        let toolbox = toolbox(&[&first, &second], TIMING);
+        toolbox.offer(toolbox.connect().await);
+
+        let described = toolbox.with_offers(|offers| {
+            let tool = offers.get(CIEL, "run").expect("it is offered");
+            tool.description.clone()
+        });
+        assert_eq!(described.as_deref(), Some("one"));
+        call(&toolbox, "run", "{}", Path::new("")).await;
+        assert!(first.methods().contains(&"tools/call".to_owned()));
+        assert!(!second.methods().contains(&"tools/call".to_owned()));
+    });
+}
+
+#[test]
+fn a_replaced_servers_session_ends_after_its_last_call() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| match seen.method() {
+            "tools/call" => Reply::Hang,
+            _ => standard(seen, "s1", TOOLS),
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        let ended = || server.methods().contains(&"DELETE".to_owned());
+
+        let cancel = CancelSignal::default();
+        let request = Call {
+            call_id: "call_1",
+            namespace: CIEL,
+            name: "tool_search",
+            arguments: "{}",
+        };
+        let (_, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
+            wait_for(&server, |seen| seen.method() == "tools/call").await;
+            toolbox.set_servers(Vec::new());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!ended(), "the call still runs");
+            cancel.cancel();
+        });
+        let ended = wait_for(&server, |seen| seen.method() == "DELETE").await;
+        assert_eq!(ended.header("mcp-session-id"), Some("s1"));
+    });
+}
+
+#[test]
+fn a_close_ends_every_session_and_does_not_wait_for_a_server_that_hangs() {
+    run(LIMIT, async {
+        let hanging = FakeMcp::start(|seen| match seen.method() {
+            "DELETE" => Reply::Hang,
+            _ => standard(seen, "s1", TOOLS),
+        })
+        .await;
+        let working = FakeMcp::start(|seen| standard(seen, "s2", TOOLS)).await;
+        let toolbox = toolbox(&[&hanging, &working], TIMING);
+        toolbox.connect().await;
+
+        let start = Instant::now();
+        toolbox.close().await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        for server in [&hanging, &working] {
+            assert_eq!(server.methods().last().map(String::as_str), Some("DELETE"));
+        }
+    });
+}
+
+#[test]
+fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
+    run(LIMIT, async {
+        let ciel = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let other = FakeMcp::start(|seen| standard(seen, "s2", TOOLS)).await;
+        let toolbox = toolbox(&[], TIMING);
+        let named = |name: &str, server: &FakeMcp| HttpServer {
+            name: name.to_owned(),
+            ..http_server(server)
+        };
+        toolbox.set_servers(vec![
+            named("my server", &other),
+            named("cielr", &other),
+            named("ciel", &ciel),
+        ]);
+        toolbox.offer(toolbox.connect().await);
+
+        let owner = |namespace| {
+            toolbox
+                .find(namespace, "tool_search")
+                .map(|found| found.owner)
+        };
+        assert_eq!(owner("my_server"), Some(Owner::UserMcp));
+        assert_eq!(owner(CIEL), Some(Owner::Ciel));
+        assert_eq!(owner("cielr"), None);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert!(ciel.methods().contains(&"tools/call".to_owned()));
+        assert!(!other.methods().contains(&"tools/call".to_owned()));
+    });
+}
+
+#[test]
+fn an_activation_after_a_tool_search_still_brings_the_found_tools_in_the_same_turn() {
+    run(LIMIT, async {
+        let server = searchable().await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        toolbox.set_servers(vec![http_server(&server)]);
+        assert_eq!(offered(&toolbox.find_new().await), ["preview_open"]);
+    });
+}
+
+#[test]
+fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
+    run(LIMIT, async {
+        let (mut schema, mut other) = ("{}", r#"{"type":"string"}"#);
+        let server = FakeMcp::start(move |seen| {
+            if seen.method() == "tools/call" {
+                std::mem::swap(&mut schema, &mut other);
+            }
+            let tools = format!(
+                r#"[{{"name":"tool_search","inputSchema":{schema}}},{{"name":"late","inputSchema":{other}}}]"#
+            );
+            standard(seen, "s1", &tools)
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        let first = toolbox.connect().await;
+        assert_eq!(offered(&first), ["tool_search"]);
+        toolbox.offer(first);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert_eq!(offered(&toolbox.find_new().await), ["late"]);
+        assert_eq!(lists(&server), 2);
+        toolbox.with_offers(|offers| {
+            let tool = offers.get(CIEL, "tool_search").expect("it is offered");
+            assert_eq!(tool.input_schema.get(), "{}");
+        });
     });
 }

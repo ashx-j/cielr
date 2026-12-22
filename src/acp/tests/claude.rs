@@ -406,6 +406,49 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
 }
 
 #[test]
+fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let write = |id: &str, path: &str| {
+            let input = json!({"path": path, "content": "hello\n"});
+            call(&[(id, "write", input)])
+        };
+        let server = FakeServer::start(vec![write("toolu_1", "a.txt"), say("Hm.")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let prompt = prompt_request(1, &session, "Write a.txt.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        cielr
+            .acp
+            .send(&[permission_answer(&asked, "reject_once")])
+            .await;
+        cielr.acp.next_where(answers(1)).await;
+        cielr.end().await;
+
+        server.script(vec![
+            write("toolu_2", "b.txt"),
+            write("toolu_3", "c.txt"),
+            write("toolu_4", "a.txt"),
+            say("Done."),
+        ]);
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(2, &session).await;
+        let prompt = prompt_request(3, &session, "Write all 3.");
+        cielr.acp.send(&[prompt]).await;
+        for call in ["toolu_2", "toolu_4"] {
+            let asked = cielr.acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["toolCallId"], call);
+            let allow = permission_answer(&asked, "allow_always");
+            cielr.acp.send(&[allow]).await;
+        }
+        cielr.acp.next_where(answers(3)).await;
+        assert!(scratch.work().join("a.txt").exists());
+        cielr.end().await;
+    });
+}
+
+#[test]
 fn two_read_only_calls_overlap() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();

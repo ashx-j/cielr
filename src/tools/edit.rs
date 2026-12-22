@@ -8,7 +8,7 @@
 //! replaced text, BOM included, stays as it was. lunR's fuzzy matching is left out (`PLAN.md`
 //! phase 1).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     FileDiff, Private, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output,
@@ -16,15 +16,15 @@ use super::{
 
 const BOM: &str = "\u{FEFF}";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    path: String,
+    pub path: String,
     #[serde(deserialize_with = "edits_list")]
-    edits: Vec<Replace>,
+    pub edits: Vec<Replace>,
 }
 
-#[derive(Deserialize)]
-struct Replace {
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct Replace {
     #[serde(rename = "oldText")]
     old_text: String,
     #[serde(rename = "newText")]
