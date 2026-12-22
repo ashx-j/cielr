@@ -13,7 +13,8 @@ The verdict on a climb attempt is KEEP when all of these hold:
 5. No number grew more than its allowance in reference.json against the reference commit, which
    is measured in the same rounds. The commit stays while main changes, so small losses cannot
    add up, and a slow hour of the machine slows it as well. A gain that was kept lowers what
-   memory or CPU is held to (`--accept`), so a later change cannot spend it.
+   memory or CPU is held to (`--accept`), so a later change cannot spend it. When main broke an
+   allowance itself, after features that cost something, it needs a new reference first.
 6. No budget of PLAN.md that main meets is missed. One that main misses too is a known miss.
 7. All of it holds again on a fresh seed.
 8. fmt, clippy and the tests pass, no fewer tests than main's, and both shipped binaries build.
@@ -175,6 +176,15 @@ def limits(results, reference, climb):
             yield f"budget missed: {label.strip()} is {total(now, names):.4g}, not {budget}"
 
 
+def broken(results, reference, climb):
+    """What the candidate breaks of `limits`. No verdict when main breaks the reference as well."""
+    reasons = list(limits(results, reference, climb))
+    if reasons and (mains := list(limits([results[0], results[0], results[2]], reference, climb))):
+        raise NoVerdict("main itself grew past reference.json, so it needs a new reference, see reference/climb.md:\n  - "
+                        + "\n  - ".join(mains))
+    return reasons
+
+
 def check_names(results, reference):
     missing = medians(results[0]).keys() - reference["allowed"].keys()
     if missing := [name for name in missing if not name.startswith("slowest.")]:
@@ -266,7 +276,7 @@ def go_through(document, repo, reference, climb, main_key):
             document["reasons"] = [no_gain(document["gains"], reference["needs"])]
             return
     check_names(results, reference)
-    document["reasons"] = list(limits(results, reference, climb))
+    document["reasons"] = broken(results, reference, climb)
     if document["reasons"]:
         return
     if climb:
@@ -279,7 +289,7 @@ def go_through(document, repo, reference, climb, main_key):
                                    + no_gain(gains, reference["needs"])]
             return
         document["gains"] = gained(results, reference)[0]
-        document["reasons"] = list(limits(results, reference, climb))
+        document["reasons"] = broken(results, reference, climb)
         # What `--accept` holds later candidates to.
         document["held"] = {name: 1 + growth(name, results[2], results[1]) / 100 for name in document["earned"]}
         if document["reasons"]:

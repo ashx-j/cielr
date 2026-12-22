@@ -25,6 +25,8 @@ HERE = Path(__file__).resolve().parent
 HOLDS = ["idle", "short", "resume"]
 # Too small or too short to say anything about one scenario.
 TOTAL_ONLY = ["hidden_mib", "hidden_cpu_ms", "idle_switches"]
+# 1 command of a few ms, and it is luck whether a sample catches it. `rounds` has 8 and always does.
+LUCK = ["short.peak_own_mib"]
 # A run takes seconds, so one that takes this long hangs.
 RUN_SECONDS = 180
 
@@ -71,7 +73,7 @@ def flat(runs):
         for name, value in values.items():
             if isinstance(value, list):
                 times[name] += value
-            elif name not in TOTAL_ONLY:
+            elif name not in TOTAL_ONLY and f"{scenario}.{name}" not in LUCK:
                 numbers[f"{scenario}.{name}"] = value
     for total, name in [("memory", "pss_mib_s"), ("cpu_ms", "cpu_ms"), ("hidden_mib", "hidden_mib"),
                         ("hidden_cpu_ms", "hidden_cpu_ms")]:

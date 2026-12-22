@@ -43,6 +43,9 @@ fn skills_prints_the_contract_json() {
         .join("cielr/skills/review/SKILL.md")
         .canonicalize()
         .unwrap();
+    // cielR prints a path as the user writes it, without the prefix Windows resolves it with.
+    let skill = skill.to_str().unwrap();
+    let skill = skill.strip_prefix(r"\\?\").unwrap_or(skill);
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(

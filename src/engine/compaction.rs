@@ -239,7 +239,10 @@ pub fn estimate(record: &Record) -> u64 {
         return 0;
     };
     let text = body.get();
-    let images = text.matches("\"blob\":").count() as u64;
+    let images = match record {
+        Record::User(_) | Record::ToolResult(_) => text.matches("\"blob\":").count() as u64,
+        _ => 0,
+    };
     text.len() as u64 / 4 + images * IMAGE_TOKENS
 }
 
@@ -262,13 +265,14 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Review(_)
         | Record::Changed(_)
         | Record::Acted(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
 /// `cut` on are kept.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Plan {
     pub cut: usize,
     /// The summary of the thread's last compaction, which the new one updates.
@@ -320,6 +324,20 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
         previous,
         parts,
     })
+}
+
+/// A plan that keeps everything since the last summary and summarizes nothing, for a compaction
+/// that only takes images out.
+pub fn keep_all(entries: &[Entry]) -> Plan {
+    let (cut, previous) = match previous_summary(entries) {
+        Some((index, summary)) => (index + 1, Some(summary)),
+        None => (0, None),
+    };
+    Plan {
+        cut,
+        previous,
+        ..Plan::default()
+    }
 }
 
 /// Which entries a kept tail may start at: a user message, or the first item of a model

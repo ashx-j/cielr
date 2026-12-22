@@ -34,7 +34,7 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    let private = Private::of(ctx);
+    let private = Private::of_reader(ctx);
     let cancel = cancel.clone();
     blocking(move || {
         private.check(&path, &args.path)?;
@@ -352,13 +352,20 @@ mod tests {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
             let ctx = scratch.context();
+            #[cfg(unix)]
             let fifo = scratch.path("fifo");
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            for path in ["/dev/zero", "/dev/stdin", fifo.to_str().unwrap()] {
+            #[cfg(unix)]
+            let paths = {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                ["/dev/zero", "/dev/stdin", fifo.to_str().unwrap()]
+            };
+            #[cfg(windows)]
+            let paths = ["nul", r"new\NUL", r"\\.\pipe\cielr-test"];
+            for path in paths {
                 let expected = format!("Not a regular file: {path}");
                 let out = call("read", json!({"path": path}), &ctx).await;
                 assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));

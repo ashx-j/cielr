@@ -16,16 +16,15 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::time::Instant;
 
 use super::saved::output_path;
+use super::shell;
 use super::truncate::{self, format_size};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
 use crate::limits::{
@@ -84,12 +83,10 @@ pub async fn run(
         ));
     }
     let output_path = output_path(&ctx.output_dir, call_id);
+    let (mut command, _command_file) = shell::command(&args.command, &output_path).await?;
     let mut sink = Sink::open(&ctx.output_dir, &output_path).await?;
 
-    let mut command = Command::new(shell());
     command
-        .arg("-c")
-        .arg(&args.command)
         .current_dir(&ctx.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -135,7 +132,7 @@ pub async fn run(
     // shell exited by itself. On Linux they are not killed: the shell was reaped, so its group
     // id may already name another group. They keep running until they next write, when the
     // closed pipe ends them with SIGPIPE. On Windows dropping `child` closes its job, which ends
-    // them. PLAN phases 6 and 7 decide which way both platforms go.
+    // them.
     if exited.is_none() {
         child.kill_group();
         let _ = child.wait().await;
@@ -149,17 +146,6 @@ async fn read(pipe: &mut Option<impl AsyncRead + Unpin>, buffer: &mut [u8]) -> u
         Some(pipe) => pipe.read(buffer).await.unwrap_or(0),
         None => 0,
     }
-}
-
-/// The shell commands run in. Git Bash on Windows comes in phase 7.
-pub fn shell() -> &'static str {
-    static SHELL: OnceLock<&str> = OnceLock::new();
-    SHELL.get_or_init(|| {
-        ["/bin/bash", "/usr/bin/bash"]
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-            .unwrap_or(if cfg!(windows) { "bash" } else { "sh" })
-    })
 }
 
 /// Where a command's output goes: the output file, and the tail kept for the result.
@@ -294,10 +280,8 @@ impl Sink {
         let (exit_code, status) = match exited {
             Some(status) => match (status.code(), signal(status)) {
                 (Some(0), _) => (Some(0), None),
+                (_, Some(signal)) => (None, Some(format!("Command terminated by signal {signal}"))),
                 (Some(code), _) => (Some(code), Some(format!("Command exited with code {code}"))),
-                (None, Some(signal)) => {
-                    (None, Some(format!("Command terminated by signal {signal}")))
-                }
                 (None, None) => (None, Some("Command terminated without an exit code".into())),
             },
             None => (None, None),
@@ -344,19 +328,20 @@ fn signal(status: ExitStatus) -> Option<i32> {
     std::os::unix::process::ExitStatusExt::signal(&status)
 }
 
-#[cfg(not(unix))]
-fn signal(_: ExitStatus) -> Option<i32> {
-    None
+/// Git Bash exits with 256 times the signal that ended it. Its own exit codes stay below 256.
+#[cfg(windows)]
+fn signal(status: ExitStatus) -> Option<i32> {
+    let code = status.code()?;
+    (code % 256 == 0 && (1..=64).contains(&(code / 256))).then_some(code / 256)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     use serde_json::json;
 
-    use crate::tools::test_support::{Scratch, call, dead, run_test, text};
+    use crate::tools::test_support::{Scratch, call, dead, in_shell, os_pid, run_test, text};
     use crate::tools::{CancelSignal, Input, find, run};
 
     #[test]
@@ -365,7 +350,11 @@ mod tests {
             let scratch = Scratch::new();
             let ctx = scratch.context();
             let pid_file = scratch.path("grandchild.pid");
-            let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+            let command = format!(
+                "sleep 300 & echo {} > {}; wait",
+                os_pid("$!"),
+                in_shell(&pid_file)
+            );
             let cancel = CancelSignal::default();
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
@@ -416,6 +405,32 @@ mod tests {
             let out = call("bash", args, &scratch.context()).await;
             assert!(started.elapsed() < Duration::from_secs(4));
             assert!(text(&out).ends_with("\n\nCommand timed out after 1 seconds"));
+        });
+    }
+
+    #[test]
+    fn a_shell_a_signal_ended_has_no_exit_code() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let args = json!({ "command": "kill -9 $$" });
+            let out = call("bash", args, &scratch.context()).await;
+            assert_eq!(text(&out), "Command terminated by signal 9");
+            assert_eq!(out.raw_output, Some(json!({ "exitCode": null })));
+        });
+    }
+
+    #[test]
+    fn a_long_command_runs_to_its_last_line_and_leaves_no_file() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let line = "0123456789 \\ \"q\" $x\n";
+            let body = line.repeat(20_000 / line.len());
+            let command = format!("cat >long.txt <<'E'\n{body}E\nwc -c <long.txt; exit 3");
+            let out = call("bash", json!({ "command": command }), &ctx).await;
+            let expected = format!("{}\n\nCommand exited with code 3", body.len());
+            assert_eq!(text(&out).trim_start(), expected);
+            assert_eq!(std::fs::read_dir(&ctx.output_dir).unwrap().count(), 0);
         });
     }
 
@@ -553,9 +568,13 @@ mod tests {
                 path.display()
             )));
             assert_eq!(std::fs::metadata(&path).unwrap().len(), 100_000);
-            let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&path), 0o600);
-            assert_eq!(mode(&ctx.output_dir), 0o700);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(&path), 0o600);
+                assert_eq!(mode(&ctx.output_dir), 0o700);
+            }
             assert_eq!(
                 out.raw_output,
                 Some(json!({ "exitCode": 3, "outputPath": path.display().to_string() }))

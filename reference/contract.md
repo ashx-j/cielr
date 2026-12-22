@@ -36,7 +36,7 @@ What a Ciel user gets on an cielR thread, and where the contract defines it.
 
 Not offered, with the reason:
 
-- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
+- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output, and for `read`, `grep`, `find` and `ls` also that of the threads a fork came from), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
 - **Native goals.** Ciel routes them to 2 hard-coded drivers (`apps/server/src/orchestration-v2/Orchestrator.ts:1705-1716`), and cielR has no goal feature.
 - **Idle compaction on return.** Only Ciel's Claude adapter has it, through a dialog of its own (`ClaudeAdapterV2.ts:13386`).
 - **Native subagents.** cielR delegates through Ciel's `delegate_task`, so a subagent is a Ciel thread with its own cielR process.
@@ -124,6 +124,7 @@ Status document:
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
+- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize
@@ -146,18 +147,19 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 
 ## ACP: config options
 
-`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`.
+`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.
 
 A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
 | `model` | `model` | The route's models, in the route's own order | At the next turn |
-| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request |
+| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request. With a model picked during the same turn, at the next turn |
 | `mode` | `mode` | `ask`, `auto`, `full`, `plan` | At the next tool call |
 
 - Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
 - A change during a turn is accepted and answered with its effective value.
+- `ultra` and `persistent` are Codex's own names, which OpenAI refuses. cielR never offers them. A client that sets one gets `max`, or the model's highest effort when it has no `max`. So does a thread whose log holds one.
 - A route may add options of its own, such as a service tier or fast mode, when a live check showed the provider accepts them. Ciel shows any select option an agent advertises (`packages/provider-acp/src/server/sessionConfig.ts:60-110`).
 
 ## ACP: sessions
@@ -169,7 +171,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 - `session/fork` follows Ciel's real flow: Ciel starts a **new** cielR process for the fork, calls `session/new` there, may set options, and then calls `session/fork` with the source's id (`ProviderTurnStartService.ts:1029-1046, 1484`, `adapter.ts:8655, 11238`). The source may be open in another cielR process at that moment. So:
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
   - Without `_meta`, the fork holds the source's history up to its last finished turn. With `_meta: {"cielr": {"turnId": "<id>"}}` on the request, it holds the history up to the end of that turn.
-  - The unprompted session from `session/new` is dropped.
+  - A fork that works drops the unprompted session that the last `session/new` before it made. Any other session stays, and so does that one when the fork fails.
   - The fork's `cwd` comes from the `session/fork` request and may differ from the source's.
   - The fork inherits no running command of the source.
   - The fork inherits the rejected calls of the history it holds ("Rejected calls"), and no `allow_always`. A rejected file stays the file at its absolute path, also when the fork's `cwd` differs.
@@ -239,13 +241,14 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 
 - `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`. cielR parses the arguments once, and the title, `rawInput`, the review and the run all use the result. So a field the tool does not know is in none of them. Arguments the tool cannot read, such as ones that are not a JSON object, fail the call before anyone is asked. The `rawInput` of such a call is what the model sent, as a string when it is not JSON.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
-- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
 **Steering.** A second `session/prompt` during a turn is a steering message. cielR answers the running prompt with `end_turn` as soon as its message is kept, which is at once when it already is, and carries the turn on under the new prompt, leaving running tools alone. The new prompt is answered when the turn ends. Every prompt is answered exactly once. This is what Ciel's `steersWithPrompt` expects (`adapter.ts:620-626`).
 
-**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client.
+**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client. On the native routes it also takes the images out of tool results, so it helps a thread whose requests fail because of one.
 
 **Other text that starts with `/` or `$`.** `/<name>` or `$<name>` where a skill or a user command has that name runs it. Anything else reaches the model as plain text. A user command's template, without its frontmatter, replaces the prompt's text, with every `$ARGUMENTS` replaced by the text after the name, or that text appended after `ARGUMENTS: ` when the template has no `$ARGUMENTS`. A skill's `SKILL.md`, without its frontmatter, replaces the name, in a `<skill name="<name>" path="<file>">` tag followed by the text after the name. When the template is empty, or filling it gives empty text, the prompt reaches the model as plain text. A user command wins over a skill of the same name. When 2 folders of `PLAN.md` phase 2 item 6 hold a skill or command of the same name, the earlier folder wins. A skill or command name holds only ASCII letters, digits, `.`, `_`, `:` and `-`. Other names, and the name `compact`, are left out, so `/compact` is always the built-in and `$compact` is plain text.
 
@@ -404,7 +407,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - cielR remembers which tools it offered a thread and keeps offering them after a resume. Ciel forgets its per-session list when it restarts, and it never refuses a call to an unlisted tool (`apps/server/src/mcp/McpHttpServer.ts:1318-1320`).
 - cielR holds no open stream to Ciel between calls, and lists tools after the first prompt arrived, never before answering an activation.
 - If the connection fails, cielR writes a warning on stderr and runs the turn without those tools.
-- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again.
+- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again. So is a call that the user stops after it was sent. One stopped before that is reported as aborted.
 
 **The user's MCP servers.** cielR reads `~/.cielr/mcp.json` and `<cwd>/.cielr/mcp.json`, in the format of Claude Code's `.mcp.json`, with HTTP and stdio servers. Their tools are deferred the same way as Ciel's. A stdio server is started at the first call to one of its tools and stopped with the session.
 
@@ -424,6 +427,7 @@ The fixtures are for route `chatgpt`, where phase 2 records them: its model ids 
 - A second `initialize` in a file starts a new cielR process with the same `CIELR_HOME`. Both id counters start again. The earlier process stays alive until its stdin closes, and the lines after the `initialize` belong to the new one.
 - `"<any>"` as a whole value matches any value that nothing refers to again.
 - A named placeholder `"<kind:label>"` as a whole value, such as `"<session:src>"`, `"<turn:1>"`, `"<tool:build>"`, `"<task:build>"` or `"<compaction:auto>"`, binds to the value at its first occurrence in the file. Every later occurrence must equal the bound value, and 2 different labels of the same kind must have different values. Every session id, turn id, `toolCallId`, task id and compaction id that occurs more than once in a file is a named placeholder.
+- Paths are written with `/`. On Windows cielR's paths have `\`, and its replay reads those as `/`.
 - Inside a longer string, `<any>` matches any run of characters, and the whole string must match, anchored at both ends: `"<any>/README.md"` matches a path that ends in `/README.md`. `<text:label>` inside a string also matches any run of characters, and binds like a named placeholder.
 - Key sets must match exactly. A line has no keys beyond the fixture's, and `null` differs from a missing key.
 - Requests and notifications keep file order within each direction, and so does every line of cielR's. A response from the client may arrive anywhere after the request it answers, earlier or later than its place in the file, because Ciel answers cielR's requests from other fibers than the one that sends its own messages. In `background-wake`, a person may approve the permission request before typing the prompt that comes first in the file. Between the 2 directions the file shows one possible order.

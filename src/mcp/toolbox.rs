@@ -244,7 +244,8 @@ impl Toolbox {
     }
 
     /// Runs a call of a tool `find` found. A long result is cut, and `output_dir` then holds
-    /// the whole of it. A `cancel` tells the server to stop and ends the call at once.
+    /// the whole of it. A `cancel` tells the server to stop and ends the call at once. The result
+    /// then says whether the tool may have run.
     pub async fn call(
         &self,
         call: &Call<'_>,
@@ -274,9 +275,13 @@ impl Toolbox {
         if call.namespace == CIEL && call.name == TOOL_SEARCH {
             server.tries.set(MCP_LIST_TRIES);
         }
+        let sent = Cell::new(false);
         let result = tokio::select! {
-            result = server.client.call_tool(call.name, arguments) => result,
-            () = cancel.cancelled() => return failure("Operation aborted".to_owned()),
+            result = server.client.call_tool(call.name, arguments, &sent) => result,
+            () = cancel.cancelled() => match sent.get() {
+                true => Err(Error::OutcomeUnknown("The user stopped the call after it was sent".to_owned())),
+                false => return failure("Operation aborted".to_owned()),
+            },
         };
         match result {
             Ok(result) => output::tool_output(result, call.call_id, output_dir).await,

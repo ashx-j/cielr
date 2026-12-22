@@ -22,8 +22,10 @@ pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
 pub const IMAGE_MAX_BYTES: usize = 5 * MIB;
 
-/// Image bytes a thread keeps in its history. Past it the oldest images become a line of text.
+/// Images in one request of a thread, as the base64 it sends. Past it the oldest images become a
+/// line of text in every later request, down to `HISTORY_IMAGES_KEEP_BYTES`.
 pub const HISTORY_IMAGES_MAX_BYTES: usize = 20 * MIB;
+pub const HISTORY_IMAGES_KEEP_BYTES: usize = 10 * MIB;
 
 /// One tool result in the history. Past it the result is cut and names the file with the full output.
 pub const TOOL_RESULT_MAX_BYTES: usize = 50 * KIB;
@@ -158,8 +160,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` or of a status cache retries its rename while Windows
-/// refuses it because another process has the file open.
+/// How long a write of `auth.json`, a status cache or a new session log retries its rename while
+/// Windows refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
