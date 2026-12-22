@@ -14,10 +14,14 @@ pub enum SignIn {
 
 impl SignIn {
     pub fn of(api: Api, store: Store, http: reqwest::Client) -> SignIn {
-        match api {
-            Api::ChatGpt => SignIn::ChatGpt(ChatGpt::new(store, http, Endpoints::of_build())),
-            Api::OpenAi => SignIn::Key(ApiKey::of_process(KeyRoute::OpenAi, store)),
-        }
+        let route = match api {
+            Api::ChatGpt => {
+                return SignIn::ChatGpt(ChatGpt::new(store, http, Endpoints::of_build()));
+            }
+            Api::OpenAi => KeyRoute::OpenAi,
+            Api::Anthropic => KeyRoute::Anthropic,
+        };
+        SignIn::Key(ApiKey::of_process(route, store))
     }
 
     /// The registration a new thread is made under, `None` on a key route. Fails with class

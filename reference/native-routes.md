@@ -143,16 +143,33 @@ The shared encoder and decoder against `POST https://api.openai.com/v1/responses
 
 ## Anthropic API key route
 
-`POST https://api.anthropic.com/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`, streamed. lunR's version is `packages/ai/src/api/anthropic-messages.ts` (1343 lines, most of it for other providers). cielR needs:
+Checked against Anthropic's documentation on 2026-12-22. No live request has run yet. The code is `src/model/anthropic.rs`, and the client with its retries is the one of the Responses routes.
 
-- `max_tokens` on every request.
-- Text, thinking, redacted-thinking and tool-use blocks. Thinking blocks and their signatures are stored and replayed unchanged.
-- Adaptive thinking with an effort level.
-- `cache_control` on the system prompt and on the last block of the newest message.
-- Stop reasons mapped to the contract's 4.
-- Retries as above, with 429 and 529 retryable and an `overloaded_error` event inside a stream treated like a 529.
-- All tool results of one round go in one user message, in the order of the calls.
-- Ciel's tools and the user's MCP tools go in the request in full, marked `defer_loading`, next to the API's tool search tool, so the model loads a schema when it needs one and the tool list at the front never changes. That is why Ciel's flavor lists all its tools on this route. Check <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> for the exact fields before building it.
+`POST https://api.anthropic.com/v1/messages`, streamed, with `x-api-key`, `anthropic-version: 2026-10-21` and 3 `anthropic-beta` values: `mid-conversation-output-config-2026-07-01` for a thinking level inside `messages`, `inline-tools-2026-09-15` for a tool defined inside `messages`, and `thinking-binding-controls-2026-08-01` for the setting on thinking blocks below.
+
+**What the log holds.** Messages, tool results, level changes and found tools have the shape of the Responses API on every route. The model's content blocks are stored as they came. `responses::view` reads the items of both APIs, and the 2 sets of `type` names do not overlap. So the engine, compaction and forks do not ask which route they are on.
+
+**How items become messages.** A run of content blocks is one `assistant` message. What follows it, up to the next run, is one `user` message, then one `system` message:
+
+- The `user` message has the results of the run's calls first, in the order of the calls, also a result that an interrupt left at the end of the log. Then come the texts and images. The API refuses an empty text, so cielR leaves it out. The environment item is text of the first user message.
+- The `system` message has a `tool_addition` for each tool found since, and the last thinking level as `output_config`. After a user message it counts from the next answer on.
+- A search of the API's own that waits for the results of cielR's calls goes back only when nothing but those results follows. The API refuses anything else there, so with a steering message the search is left out.
+
+An answer closes everything before it, so a later item changes no earlier byte. The prompt cache needs that, and so does the check on thinking blocks.
+
+**Caching.** The system prompt has a `cache_control` of its own, which covers the tools too. One at the top level makes the API mark the last block of each request, so no mark moves inside the messages. Both last 5 minutes and cost 1.25 times the input price to write. A summary and a review send neither.
+
+**Thinking** is adaptive with summarized text. The first level is in the front, a later one in a `system` message. Thinking blocks go back unchanged. The API ties each to what came before it, so after a compaction or a changed system prompt the kept ones no longer match. `prefix_mismatch_behavior: "drop_block"` makes the API drop those and not refuse the request.
+
+**Tools** have one name each here. cielR's own keep theirs, and an MCP tool is `mcp__<namespace>__<name>`. A tool is left out with a warning when that name has more than 128 characters or does not lead back to one namespace, as with a server called `my__server`. MCP tools are marked `defer_loading`, next to the tool search tool `tool_search_tool_bm25_20251119`. The API keeps their definitions out of the context and of the cached front until a search finds them. That is why Ciel's flavor lists all its tools on this route. A tool found later is deferred too, when the front has the search tool.
+
+**Stop reasons.** `end_turn`, `tool_use` and any unknown one complete the answer. `max_tokens` and `model_context_window_exceeded` cut it off. `refusal` ends the turn as a refusal. After `pause_turn` the turn sends the blocks back and goes on. `max_tokens` is 64,000 on every request (`ANTHROPIC_MAX_TOKENS`).
+
+**Errors.** Error answers and `error` events have the same shape. `billing_error` and a 429 whose `error.details.error_code` is `enforced_spend_limit_reached` are a usage limit. `overloaded_error`, `api_error` and `timeout_error` are retried, an `error` event inside the stream once ("Paid retries" above). A context overflow has no code: it is an `invalid_request_error` whose message starts with "prompt is too long", or a `request_too_large`. The request id is in the header `request-id`.
+
+**Models** come from `GET /v1/models?limit=1000`, which says each model's window, effort levels and image input. cielR lists the `active` ones from version 5.1 on, since older ones do not take a level inside `messages`. The newest `opus` is the default. The list does not say the default level: it is `medium` on Opus 5.5 and 5.6, Sonnet 5.6 and Haiku 5.5, and `high` on every other model. Every listed model has a window of 1,000,000 tokens, which cielR also takes in `cielr run`, so a thread compacts at the soft ceiling of 300,000.
+
+**Known limits.** Images over 8,000 pixels on a side are refused, and over about 3,000 pixels once a request has more than 20 images. cielR does not resize images. `/compact` frees a thread that is stuck on one from a tool result. Haiku 5.5 costs 5 times more above 100,000 tokens of input, which cielR's compaction does not consider.
 
 ## The loop
 
@@ -213,7 +230,7 @@ Port `packages/coding-agent/src/core/compaction/compaction.ts` at lunR `4b03013b
 - Reasoning items that no message or tool call follows never reach a request, since the provider refuses them. Loading drops the ones a crash left, and an answer that broke off after its reasoning is logged without it.
 - A `turn_end` holds the reported context size as `used` and the last record it counts as `usedSeq`. When the log has none, such as after a first turn that was interrupted or a crash right after a compaction, the size is an estimate of the whole request, system prompt and tools included.
 - The summary is one request on the thread's model with no tools. In its input, a tool result longer than 2,000 characters is cut to its first and last 1,000.
-- After a compaction the history is: the rebuilt system prompt with the tools its old one had, the tools offered since, the summary as a user item, then the kept tail. On the Responses routes the tools offered since are one `additional_tools` item, and the rebuilt front holds the thread's current thinking level. Reasoning items from before the cut are dropped.
+- After a compaction the history is: the rebuilt system prompt with the tools its old one had, the tools offered since, the summary as a user item, then the kept tail. The tools offered since are one `additional_tools` item, and the rebuilt front holds the thread's current thinking level. Reasoning items from before the cut are dropped.
 - A tool result in the kept tail larger than 20 KB (`COMPACTION_TAIL_RESULT_MAX_BYTES` in `src/limits.rs`), such as a 50 KB one, is cut to its first and last 1,000 characters there too.
 - An image in a tool result of the kept tail becomes a line of text, unless it is from the last round of tool calls, which the model may not have seen yet. `/compact` replaces every one, also in a thread with nothing to summarize, where it sends no summary request. An image the provider refuses would otherwise fail every later request. When it refuses a request of a thread that holds such images, the error names `/compact`.
 - Instructions (`AGENTS.md`, skills) are read again at a compaction, the same moment Claude Code refreshes its frozen prompt.

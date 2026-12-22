@@ -9,13 +9,16 @@
 //!   Codex's own names for levels (`LOCAL_LEVELS`) are never in it.
 //! - On the OpenAI key route a row is only an id, and the list holds every model of OpenAI, so
 //!   `parse_openai` picks the general GPT models by name.
+//! - On the Anthropic key route a row says what the model takes, and `parse_anthropic` keeps the
+//!   models cielR's requests work on.
 
 use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::responses::classify;
+pub use super::anthropic::MODELS_URL as ANTHROPIC_MODELS_URL;
+use super::responses::{classify, request_id};
 use super::{Api, Credentials, ErrorClass, ModelError};
 use crate::limits;
 
@@ -105,6 +108,9 @@ impl ModelInfo {
 /// many of input the whole request costs twice as much, so a thread compacts before that.
 pub const OPENAI_STANDARD_PRICE_WINDOW: u64 = 272_000;
 
+/// The window of every Claude model cielR lists.
+pub const ANTHROPIC_WINDOW: u64 = 1_000_000;
+
 /// The listed ChatGPT models, as the Codex catalog reported them to lunR (`packages/ai/src/
 /// providers/openai-codex.models.ts` at `4b03013b`). Fills only what a `/v1/models` row lacks.
 const KNOWN: [Known; 8] = [
@@ -154,11 +160,12 @@ pub async fn fetch(
     let parse = match api {
         Api::ChatGpt => parse,
         Api::OpenAi => parse_openai,
+        Api::Anthropic => parse_anthropic,
     };
     let mut token = credentials.token().await?;
     let mut renewable = credentials.renews();
     loop {
-        match get(http, url, &token, credentials.remedy()).await {
+        match get(http, url, &token, credentials.remedy(), api).await {
             Err((Some(401), _)) if renewable => {
                 renewable = false;
                 token = credentials.refresh(&token).await?;
@@ -176,25 +183,19 @@ async fn get(
     url: &str,
     token: &str,
     remedy: &str,
+    api: Api,
 ) -> Result<Value, (Option<u16>, ModelError)> {
+    let provider = api.provider();
     let request = async {
-        let mut response = http
-            .get(url)
-            .bearer_auth(token)
+        let mut response = (api.sign(http.get(url), token))
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
             .map_err(|error| {
-                (
-                    None,
-                    internal("The connection to OpenAI failed", Some(error)),
-                )
+                let lead = format!("The connection to {provider} failed");
+                (None, internal(&lead, Some(error)))
             })?;
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|id| id.to_str().ok())
-            .map(str::to_owned);
+        let request_id = request_id(response.headers());
         let (status, success) = (response.status().as_u16(), response.status().is_success());
         let limit = if success {
             limits::MODELS_ANSWER_MAX_BYTES
@@ -227,8 +228,8 @@ async fn get(
     tokio::time::timeout(limits::MODELS_REQUEST_TIMEOUT, request)
         .await
         .unwrap_or_else(|_| {
-            let error = internal("OpenAI did not send the model list in time", None);
-            Err((None, error))
+            let lead = format!("{provider} did not send the model list in time");
+            Err((None, internal(&lead, None)))
         })
 }
 
@@ -336,6 +337,64 @@ fn parse_openai(json: &Value) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
+/// The current models of the Anthropic key route's answer, in the server's order, newest first.
+/// Before version 5.1 a model does not take a change of thinking level inside the messages. The
+/// newest `opus`, the model Anthropic recommends to start with, is the default.
+fn parse_anthropic(json: &Value) -> Result<Vec<ModelInfo>, String> {
+    let rows = (json["data"].as_array()).ok_or("Anthropic's model list has no `data` array")?;
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for row in rows {
+        let Some((id, line, version)) = row["id"].as_str().and_then(|id| {
+            let (line, version) = id.strip_prefix("claude-")?.split_once('-')?;
+            // Before version 4 the version came first, as in `claude-3-7-sonnet`.
+            line.parse::<u32>().err()?;
+            let mut numbers = version.split('-').map(str::parse::<u32>);
+            let major = numbers.next()?.ok()?;
+            // A longer number is the date of a snapshot.
+            let minor = (numbers.next().and_then(Result::ok)).filter(|minor| *minor < 100);
+            Some((id, line, (major, minor.unwrap_or(0))))
+        }) else {
+            continue;
+        };
+        let can = &row["capabilities"];
+        let current = row["lifecycle"]
+            .as_str()
+            .is_none_or(|stage| stage == "active");
+        let adaptive = &can["thinking"]["types"]["adaptive"]["supported"];
+        if version < (5, 1) || !current || *adaptive != Value::Bool(true) {
+            continue;
+        }
+        let takes = |effort: &&&str| can["effort"][**effort]["supported"] == true;
+        let efforts: Vec<String> = (EFFORTS.iter().filter(takes))
+            .map(|&effort| effort.to_owned())
+            .collect();
+        // The list does not say it. These are the exceptions of Anthropic's effort page.
+        let default = match (line, version) {
+            ("opus", (5, 5 | 6)) | ("sonnet", (5, 6)) | ("haiku", (5, 5)) => "medium",
+            _ => "high",
+        };
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            label: (row["display_name"].as_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(id)
+                .to_owned(),
+            default: line == "opus" && !models.iter().any(|model| model.default),
+            context_window: row["max_input_tokens"]
+                .as_u64()
+                .filter(|&window| window > 0),
+            default_effort: (efforts.iter().find(|effort| *effort == default)).cloned(),
+            efforts: (!efforts.is_empty()).then_some(efforts),
+            images: can["image_input"]["supported"].as_bool(),
+        });
+    }
+    let default = models.iter().any(|model| model.default);
+    let first = (models.first_mut())
+        .ok_or("Anthropic's model list has no current model from Claude 5.1 on")?;
+    first.default |= !default;
+    Ok(models)
+}
+
 /// Class `internal`: the list could not be read. `cielr status --refresh` keeps the cache it had.
 fn internal(lead: &str, cause: Option<reqwest::Error>) -> ModelError {
     let message = match cause {
@@ -351,7 +410,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Api, ModelInfo, fetch, parse, parse_openai};
+    use super::{Api, ModelInfo, fetch, parse, parse_anthropic, parse_openai};
     use crate::model::responses::http_client;
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 
@@ -423,6 +482,48 @@ mod tests {
                 ("gpt-6.2-sol", "GPT-6.2 Sol", true, Some(272_000)),
                 ("gpt-6-luna", "GPT-6 Luna", false, Some(272_000)),
             ]
+        );
+    }
+
+    #[test]
+    fn an_anthropic_key_offers_the_current_models_its_requests_work_on() {
+        let row = |id: &str, lifecycle: &str, adaptive: bool| {
+            json!({"type": "model", "id": id, "display_name": format!("Label of {id}"),
+                "lifecycle": lifecycle, "max_input_tokens": 1_000_000, "max_tokens": 128_000,
+                "capabilities": {
+                    "effort": {"supported": true, "low": {"supported": true},
+                        "medium": {"supported": true}, "high": {"supported": true},
+                        "xhigh": {"supported": false}},
+                    "thinking": {"types": {"adaptive": {"supported": adaptive}}},
+                    "image_input": {"supported": true}}})
+        };
+        let rows = [
+            row("claude-fable-5-2", "active", true),
+            row("claude-opus-5-6", "active", true),
+            row("claude-opus-5-5", "active", true),
+            row("claude-haiku-5-5-20260921", "deprecated", true),
+            row("claude-opus-5-20260201", "active", true),
+            row("claude-sonnet-5-5", "active", false),
+            row("claude-3-7-sonnet-20250219", "active", true),
+        ];
+        let models = parse_anthropic(&json!({"data": rows, "has_more": false})).unwrap();
+        let shown: Vec<_> = (models.iter())
+            .map(|model| (&*model.id, model.default, model.default_effort.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("claude-fable-5-2", false, Some("high")),
+                ("claude-opus-5-6", true, Some("medium")),
+                ("claude-opus-5-5", false, Some("medium")),
+            ]
+        );
+        assert_eq!(models[1].label, "Label of claude-opus-5-6");
+        assert_eq!(models[1].context_window, Some(1_000_000));
+        assert_eq!(models[1].images, Some(true));
+        assert_eq!(
+            models[1].efforts.as_deref(),
+            Some(&["low", "medium", "high"].map(str::to_owned)[..])
         );
     }
 

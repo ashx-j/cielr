@@ -197,6 +197,10 @@ pub const MODEL_RETRIES: u32 = 3;
 /// worked on it, such as after a silent stream. They count towards `MODEL_RETRIES`.
 pub const MODEL_PAID_RESENDS: u32 = 1;
 
+/// The output of one answer on route `anthropic`, thinking included, which each request has to
+/// name. Every model there takes it. Past it the turn ends with `max_tokens`.
+pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 

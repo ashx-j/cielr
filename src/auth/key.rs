@@ -17,11 +17,12 @@ use crate::model::{Api, Credentials, ModelError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyRoute {
     OpenAi,
+    Anthropic,
 }
 
 impl KeyRoute {
     pub fn parse(id: &str) -> Option<KeyRoute> {
-        [KeyRoute::OpenAi]
+        [KeyRoute::OpenAi, KeyRoute::Anthropic]
             .into_iter()
             .find(|route| route.id() == id)
     }
@@ -30,20 +31,20 @@ impl KeyRoute {
     pub fn id(self) -> &'static str {
         match self {
             KeyRoute::OpenAi => "openai",
+            KeyRoute::Anthropic => "anthropic",
         }
     }
 
     /// Who issues the key.
     pub fn provider(self) -> &'static str {
-        match self {
-            KeyRoute::OpenAi => "OpenAI",
-        }
+        self.api().provider()
     }
 
     /// The variable that supplies the key. `proc::SECRET_ENV` keeps it from children.
     pub fn variable(self) -> &'static str {
         match self {
             KeyRoute::OpenAi => "OPENAI_API_KEY",
+            KeyRoute::Anthropic => "ANTHROPIC_API_KEY",
         }
     }
 
@@ -60,6 +61,7 @@ impl KeyRoute {
     pub fn api(self) -> Api {
         match self {
             KeyRoute::OpenAi => Api::OpenAi,
+            KeyRoute::Anthropic => Api::Anthropic,
         }
     }
 
@@ -70,6 +72,7 @@ impl KeyRoute {
     fn entry(self, file: &mut AuthFile) -> &mut Option<KeyEntry> {
         match self {
             KeyRoute::OpenAi => &mut file.openai,
+            KeyRoute::Anthropic => &mut file.anthropic,
         }
     }
 }

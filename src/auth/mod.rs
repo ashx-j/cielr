@@ -1,4 +1,5 @@
-//! Sign-ins for the routes cielR connects to itself: `chatgpt`, and the key route `openai`.
+//! Sign-ins for the routes cielR connects to itself: `chatgpt`, and the key routes `openai`
+//! and `anthropic`.
 //!
 //! - `store`: `<cielR home>/auth.json` and its lock.
 //! - `chatgpt`: sign-in, refresh and sign-out on OpenAI's documented route, and the

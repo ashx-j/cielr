@@ -186,7 +186,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want, config.api);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -197,7 +197,8 @@ impl<C: Credentials> Native<C> {
                 parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
-            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
+            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default())
+                .on(config.api),
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
@@ -549,7 +550,7 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History, want: &Settings) -> LastUsed {
+    fn read(history: &History, want: &Settings, api: Api) -> LastUsed {
         let reported = history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
@@ -571,7 +572,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want, None).ok());
+                .and_then(|prefix| encode_front(prefix, want, None, api).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -685,6 +686,7 @@ impl<C: Credentials> NativeThread<C> {
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
+        let api = self.shared.config.api;
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
@@ -694,7 +696,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     logged_offers(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want),
+                    LastUsed::read(history, &want, api),
                 ))
             })
             .await?;
@@ -1082,8 +1084,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             } = finished;
             let calls = self.log_answer(items).await?;
             // The one place a turn decides whether a waiting steering message joins it.
-            let complete = status == Status::Completed;
-            let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
+            let paused = status == Status::Paused;
+            let complete = paused || status == Status::Completed;
+            let ends = !paused && (!complete || calls.is_empty()) && self.close_if_no_steering();
             let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
@@ -1110,8 +1113,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     {
                         Stop::Refusal
                     }
+                    Status::Refused => Stop::Refusal,
                     Status::Incomplete { .. } => Stop::MaxTokens,
-                    Status::Completed => Stop::EndTurn,
+                    Status::Completed | Status::Paused => Stop::EndTurn,
                 });
             }
             if complete && !calls.is_empty() {
@@ -1221,7 +1225,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        encode_front(prefix, &want, self.sink.efforts())
+        let api = self.thread.shared.config.api;
+        encode_front(prefix, &want, self.sink.efforts(), api)
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
@@ -1502,7 +1507,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         input: Input::parse(tool, &arguments),
                     })
                 }
-                Ok(ItemView::Reasoning) => Kind::Reasoning,
+                Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
                     self.answered.set(true);

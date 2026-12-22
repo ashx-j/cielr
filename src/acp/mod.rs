@@ -78,7 +78,7 @@ pub fn main(args: &[&str]) -> ExitCode {
 fn serve(api: Api) -> Result<(), String> {
     let home = identity::home().map_err(|error| error.to_string())?;
     let homes = Homes::detect().map_err(|error| error.to_string())?;
-    let url = responses::url()?;
+    let url = responses::url(api)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)

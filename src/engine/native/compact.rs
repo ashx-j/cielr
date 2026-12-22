@@ -408,7 +408,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         requests: &Requests,
     ) -> Result<Option<String>, Failure> {
         let effort = settings.effort.as_deref();
-        let front = responses::encode_prefix(&responses::Prefix {
+        let front = self.thread.client.encode_prefix(&responses::Prefix {
             model: &settings.model,
             effort,
             prompt_cache_key: None,
@@ -529,7 +529,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn refront(&self, state: &State) -> Result<Front, Failure> {
         let log = lock(&self.thread.log);
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        encode_front(prefix, &state.turn_settings(), self.sink.efforts())
+        let api = self.thread.shared.config.api;
+        encode_front(prefix, &state.turn_settings(), self.sink.efforts(), api)
     }
 }
 

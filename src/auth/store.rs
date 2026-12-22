@@ -28,6 +28,8 @@ pub struct AuthFile {
     pub chatgpt: Option<ChatGptRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai: Option<KeyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic: Option<KeyEntry>,
     /// Routes this version does not handle, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,

@@ -445,13 +445,10 @@ fn serialize(record: &Record) -> Option<String> {
             Ok(ItemView::Message { text, .. }) => ("Assistant", text),
             _ => return None,
         },
-        Record::Thinking(body) => {
-            let item: TextItem = serde_json::from_str(body.get()).ok()?;
-            (
-                "Assistant thinking",
-                join(item.summary.unwrap_or_default(), "\n"),
-            )
-        }
+        Record::Thinking(body) => match responses::view(body) {
+            Ok(ItemView::Reasoning { summary }) => ("Assistant thinking", summary),
+            _ => return None,
+        },
         Record::ToolCall(call) => match responses::view(&call.item) {
             Ok(ItemView::FunctionCall {
                 name, arguments, ..
@@ -501,8 +498,6 @@ struct TextItem<'a> {
     role: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     content: Option<Vec<TextPart<'a>>>,
-    #[serde(default, borrow)]
-    summary: Option<Vec<TextPart<'a>>>,
 }
 
 #[derive(Deserialize)]
