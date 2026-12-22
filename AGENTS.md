@@ -10,7 +10,7 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
-- `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR better. It takes about 20 minutes and calls `agent-build` itself.
+- `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR better. It takes 20 to 35 minutes and calls `agent-build` itself.
 - `scripts/judge.sh --budgets` prints the "Budgets" numbers of this checkout's commit, and `python3 scripts/judge/tree.py <pid>` the memory of a running cielR.
 - `scripts/judge.sh --noise` rewrites `scripts/judge/reference.json`. Run it only when Ash accepts new limits or the machine changed.
 

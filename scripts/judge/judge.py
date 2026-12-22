@@ -14,10 +14,11 @@ A candidate is kept when all of these hold:
 6. No budget of PLAN.md that main meets is missed. One that main misses too is a known miss,
    which rule 5 keeps from growing.
 
-`--noise` makes this commit the reference and sets `min_gain` and the allowances. Everything it builds and records is in
-~/.cache/cielr-judge.
+`--noise` makes this commit the reference and sets `min_gain` and the allowances. Everything
+the judge builds and records is in ~/.cache/cielr-judge.
 """
 
+import fcntl
 import json
 import math
 import os
@@ -299,6 +300,10 @@ def main():
     if git("status", "--porcelain"):
         sys.exit("judge: no verdict, this checkout has uncommitted changes")
     base = git("rev-parse", "HEAD")
+    # A second judge would build in the same clones, so it waits here. Freed when this one exits.
+    CACHE.mkdir(parents=True, exist_ok=True)
+    lock = open(CACHE / "lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     if target == "--noise":
         return noise(binary_of("main", base), base)
     if target == "--budgets":
