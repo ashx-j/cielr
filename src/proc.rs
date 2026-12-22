@@ -18,16 +18,18 @@
 use std::io;
 use std::process::ExitStatus;
 
+use tokio::process::Command;
 #[cfg(unix)]
-pub use tokio::process::{ChildStderr as Stderr, ChildStdout as Stdout};
-use tokio::process::{ChildStdin, Command};
+pub use tokio::process::{ChildStderr as Stderr, ChildStdin as Stdin, ChildStdout as Stdout};
 
-/// tokio reads the pipes of a Windows child on the blocking pool, where each open one holds 1 of
-/// the `limits::BLOCKING_THREADS` threads until it ends. A named pipe holds none.
+/// tokio uses the pipes of a Windows child on the blocking pool, where a read or write that waits
+/// for the child holds 1 of the `limits::BLOCKING_THREADS` threads. A named pipe holds none.
 #[cfg(windows)]
 pub type Stdout = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
 pub type Stderr = Stdout;
+#[cfg(windows)]
+pub type Stdin = Stdout;
 
 /// Environment variables removed from every child: provider keys and sign-in tokens.
 /// The Anthropic names are the credentials of lunR's Claude Code conflict list
@@ -50,7 +52,7 @@ pub const SECRET_ENV: [&str; 8] = [
 /// gives up on a command (a cancelled future, a failed turn) never leaves it running.
 pub struct Child {
     inner: tokio::process::Child,
-    pub stdin: Option<ChildStdin>,
+    pub stdin: Option<Stdin>,
     pub stdout: Option<Stdout>,
     pub stderr: Option<Stderr>,
     reaped: bool,
@@ -114,9 +116,12 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
             return Err(error);
         }
     }
-    let (stdout, stderr) = (inner.stdout.take(), inner.stderr.take());
+    let (stdin, stdout, stderr) = (inner.stdin.take(), inner.stdout.take(), inner.stderr.take());
     #[cfg(windows)]
-    let (stdout, stderr) = (
+    let (stdin, stdout, stderr) = (
+        stdin
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
         stdout
             .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
             .transpose()?,
@@ -125,7 +130,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
             .transpose()?,
     );
     Ok(Child {
-        stdin: inner.stdin.take(),
+        stdin,
         stdout,
         stderr,
         inner,
@@ -332,9 +337,10 @@ mod tests {
     use std::process::Stdio;
     use std::time::Duration;
 
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
 
+    use crate::limits::BLOCKING_THREADS;
     #[cfg(target_os = "linux")]
     use crate::tools::test_support::dead;
     use crate::tools::test_support::run_test;
@@ -429,6 +435,91 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        });
+    }
+
+    #[test]
+    fn silent_children_leave_the_blocking_pool_free() {
+        run_test(Duration::from_secs(20), async {
+            let mut children = Vec::new();
+            for _ in 0..=BLOCKING_THREADS {
+                let mut command = Command::new(crate::tools::shell());
+                command
+                    .args(["-c", "read line; echo \"$line\"; echo end >&2"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let mut child = super::spawn(command).unwrap();
+                let (mut stdout, mut stderr) =
+                    (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+                let output = tokio::spawn(async move {
+                    let (mut out, mut err) = (String::new(), String::new());
+                    tokio::try_join!(
+                        stdout.read_to_string(&mut out),
+                        stderr.read_to_string(&mut err)
+                    )
+                    .unwrap();
+                    (out, err)
+                });
+                children.push((child, output));
+            }
+            // Lets every reader start its read.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            // Past what the pipe holds, so the write needs more than one round.
+            let line = "a".repeat(200 * 1024);
+            for (mut child, output) in children {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(line.as_bytes()).await.unwrap();
+                stdin.write_all(b"\n").await.unwrap();
+                drop(stdin);
+                let (out, err) = output.await.unwrap();
+                assert!(out.trim_end() == line, "{} bytes came back", out.len());
+                assert_eq!(err, "end\n");
+                assert!(child.wait().await.unwrap().success());
+            }
+        });
+    }
+
+    #[test]
+    fn children_that_do_not_read_leave_the_blocking_pool_free() {
+        run_test(Duration::from_secs(20), async {
+            let mut children = Vec::new();
+            for _ in 0..=BLOCKING_THREADS {
+                let mut command = Command::new(crate::tools::shell());
+                command.args(["-c", "sleep 60"]).stdin(Stdio::piped());
+                let mut child = super::spawn(command).unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                // More than the pipe holds.
+                tokio::spawn(async move { stdin.write_all(&[b'a'; 200 * 1024]).await });
+                children.push(child);
+            }
+            // Lets every write fill its pipe.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let free = tokio::task::spawn_blocking(|| ());
+            let free = tokio::time::timeout(Duration::from_secs(5), free).await;
+            // Also ends a thread that a write still holds, which the runtime would wait for.
+            children.clear();
+            assert!(free.is_ok(), "the writes hold every blocking thread");
+        });
+    }
+
+    #[test]
+    fn a_child_that_exited_takes_what_it_left_running_with_it() {
+        run_test(Duration::from_secs(20), async {
+            let mut command = Command::new(crate::tools::shell());
+            command
+                .args(["-c", "sleep 60 & echo started"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            let mut child = super::spawn(command).unwrap();
+            child.exited().await.unwrap();
+            child.kill_group();
+            // `sleep` holds the pipe, so it ends only when `sleep` does.
+            let mut out = String::new();
+            let mut stdout = child.stdout.take().unwrap();
+            stdout.read_to_string(&mut out).await.unwrap();
+            assert_eq!(out, "started\n");
         });
     }
 

@@ -22,9 +22,14 @@ use super::*;
 use crate::identity::{
     CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, TEST_ANTHROPIC_URL_ENV, TEST_CLAUDE_WARM_ENV,
 };
+use crate::prompt::instructions::without_verbatim_prefix;
+use crate::tools::test_support::os_pid;
 
 mod faults;
+mod processes;
 mod recovery;
+
+use processes::{children, freeze, group, kill, runs};
 
 const LIMIT: Duration = Duration::from_secs(90);
 const AT_ONCE: usize = 3;
@@ -44,9 +49,11 @@ fn binary() -> Option<PathBuf> {
     let named = std::env::var_os(CLAUDE_PATH_ENV).filter(|path| !path.is_empty());
     let path = named.map(PathBuf::from).or_else(|| {
         let home = std::env::home_dir()?;
-        Some(home.join(".local/bin/claude"))
+        let program = format!("claude{}", std::env::consts::EXE_SUFFIX);
+        Some(home.join(".local/bin").join(program))
     });
     let found = path.and_then(|path| fs::canonicalize(path).ok());
+    let found = found.map(without_verbatim_prefix);
     Some(found.unwrap_or_else(|| {
         panic!("these tests need Claude Code: set {CLAUDE_PATH_ENV}, or {SKIP_ENV}=1")
     }))
@@ -103,6 +110,7 @@ fn command(scratch: &Scratch, server: &FakeServer, binary: &Path) -> tokio::proc
         .env_clear()
         .env("LANG", "C.UTF-8")
         .env("TMPDIR", &scratch.dir)
+        .envs(windows_env(scratch))
         .env(CLAUDE_PATH_ENV, binary)
         .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude"))
         .env(TEST_ANTHROPIC_URL_ENV, server.base_url());
@@ -138,16 +146,7 @@ impl Cielr {
 
     /// The ids of this cielR's Claude Code processes.
     fn processes(&self) -> Vec<u32> {
-        let parent = self.acp.child.id().expect("cielr runs");
-        let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
-            let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-            let (_, fields) = stat.rsplit_once(") ")?;
-            let its_parent: u32 = fields.split(' ').nth(1)?.parse().ok()?;
-            let exe = fs::read_link(format!("/proc/{id}/exe")).ok()?;
-            (its_parent == parent && exe == self.binary).then_some(id)
-        });
-        ids.collect()
+        children(self.acp.child.id().expect("cielr runs"), &self.binary)
     }
 
     /// The id of its only Claude Code process.
@@ -179,28 +178,44 @@ impl Cielr {
     /// Closes stdin and checks that cielR is gone, with its Claude Code processes and all they
     /// started.
     async fn end(self) {
-        let groups = self.processes();
+        let claude = self.processes();
+        let mut ids: Vec<u32> = claude.iter().copied().flat_map(group).collect();
         self.acp.end().await;
-        for id in groups.into_iter().flat_map(group) {
+        if cfg!(unix) {
+            ids.extend(claude.into_iter().flat_map(group));
+        }
+        for id in ids {
             wait_until_gone(id).await;
         }
     }
 }
 
-/// The ids of the processes in the group that `leader` leads or led.
-fn group(leader: u32) -> Vec<u32> {
-    let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
-        let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-        let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-        let (_, fields) = stat.rsplit_once(") ")?;
-        let group: u32 = fields.split(' ').nth(2)?.parse().ok()?;
-        (group == leader).then_some(id)
+/// What a program needs to run on Windows, with the user's folders in `scratch`.
+fn windows_env(scratch: &Scratch) -> Vec<(&'static str, std::ffi::OsString)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let machine = [
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "ProgramFiles",
+    ];
+    let kept = machine.map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+    let own = [
+        ("APPDATA", "user/AppData/Roaming"),
+        ("LOCALAPPDATA", "user/AppData/Local"),
+        ("PROGRAMDATA", "user/ProgramData"),
+        ("TEMP", "temp"),
+        ("TMP", "temp"),
+    ];
+    let own = own.map(|(name, folder)| {
+        let folder = scratch.dir.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        (name, folder.into_os_string())
     });
-    ids.collect()
-}
-
-fn runs(process: u32) -> bool {
-    fs::exists(format!("/proc/{process}")).unwrap()
+    kept.into_iter().chain(own).collect()
 }
 
 /// The kernel takes a moment to end a killed process.
@@ -210,17 +225,6 @@ async fn wait_until_gone(process: u32) {
         assert!(started.elapsed() < SOON, "{process} outlived cielr");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-}
-
-fn kill(process: u32) {
-    signal("-KILL", process);
-}
-
-fn signal(name: &str, process: u32) {
-    let sent = std::process::Command::new("kill")
-        .args([name, &process.to_string()])
-        .status();
-    assert!(sent.unwrap().success());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -500,6 +504,8 @@ fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
     });
 }
 
+// `ls` can only be held by a FIFO.
+#[cfg(unix)]
 #[test]
 fn two_read_only_calls_overlap() {
     with_claude(1, async |binary| {
@@ -637,9 +643,8 @@ fn questions_and_todo_lists_reach_the_client() {
 fn a_steer_during_a_tool_call_reaches_the_next_request() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
-        let server = FakeServer::start(vec![bash(&hold), say("Done.")]).await;
+        scratch.fifo("holds/test");
+        let server = FakeServer::start(vec![bash("cargo test"), say("Done.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -650,7 +655,7 @@ fn a_steer_during_a_tool_call_reaches_the_next_request() {
         let steer = prompt_request(3, &session, "Then stop.");
         cielr.acp.send(&[steer]).await;
         lines.extend(cielr.acp.lines_until(answers(2)).await);
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         lines.extend(cielr.acp.lines_until(answers(3)).await);
 
         assert_eq!(answered(&lines), [2, 3]);
@@ -692,10 +697,9 @@ fn a_steer_during_the_final_answer_continues_the_same_turn() {
 fn two_steers_in_one_turn_are_each_answered_once() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
+        scratch.fifo("holds/test");
         let slow = say_slowly("First.", Duration::from_secs(1));
-        let server = FakeServer::start(vec![bash(&hold), slow, say("Second.")]).await;
+        let server = FakeServer::start(vec![bash("cargo test"), slow, say("Second.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -706,7 +710,7 @@ fn two_steers_in_one_turn_are_each_answered_once() {
         let steer = prompt_request(3, &session, "Be brief.");
         cielr.acp.send(&[steer]).await;
         lines.extend(cielr.acp.lines_until(answers(2)).await);
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         lines.extend(cielr.acp.lines_until(is_text).await);
         let steer = prompt_request(4, &session, "And polite.");
         cielr.acp.send(&[steer]).await;
@@ -771,8 +775,11 @@ fn stop_reason(lines: &[Value]) -> &str {
 fn an_interrupt_during_a_tool_call_stops_its_command() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let server =
-            FakeServer::start(vec![bash("echo $$ > pid; exec sleep 60"), say("Ok.")]).await;
+        let server = FakeServer::start(vec![
+            bash(&format!("echo {} > pid; sleep 60", os_pid("$$"))),
+            say("Ok."),
+        ])
+        .await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
