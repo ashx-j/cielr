@@ -13,9 +13,6 @@
 //!   words in it for the Auto reviewer, `cards` turns tool calls
 //!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
 //!   and `models` reads the route's models.
-//!
-//! Left for later slices of phase 2, each answering as the contract wants a missing feature
-//! to: the activation's MCP servers are not connected yet.
 
 mod agent;
 mod cards;

@@ -92,6 +92,9 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     /// Where `bash` writes each command's full output: `<session id>.out/`. Created if missing.
     pub output_dir: PathBuf,
+    /// The output folders of the threads this one was forked from, whose results name files there.
+    /// The file tools may read them.
+    pub parent_output_dirs: Vec<PathBuf>,
 }
 
 /// Tells a running call to stop. Cloned into each call of a turn; the engine calls
@@ -421,6 +424,7 @@ pub(crate) mod test_support {
             ToolContext {
                 cwd: self.0.clone(),
                 output_dir: self.0.join("session.out"),
+                parent_output_dirs: Vec::new(),
             }
         }
 

@@ -305,7 +305,9 @@ pub fn read(home: &Path, route: Route, claude: &ClaudeEnv) -> Option<Cache> {
         return None;
     }
     let bytes = fs::read(&path).ok()?;
-    let cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    // A cache may have been written before cielR left these levels out.
+    (cache.models.iter_mut()).for_each(ModelInfo::drop_local_levels);
     let usable = cache.format == FORMAT
         && cache.version == identity::VERSION
         && cache.route == route.id()

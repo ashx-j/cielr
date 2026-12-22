@@ -127,6 +127,30 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
 }
 
 #[test]
+fn a_found_tool_with_a_parameter_named_blob_reaches_the_model() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let found = START.replace(
+            "}}]",
+            r#"}},{"name":"store","inputSchema":{"type":"object","properties":{"blob":{"type":"string"}}}}]"#,
+        );
+        let server =
+            FakeServer::start(vec![calls("call_1", "tool_search"), text_answer("O", "K")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let mut searched = false;
+        let mcp = FakeMcp::start(move |seen| {
+            searched |= seen.method() == "tools/call";
+            standard(seen, "s1", if searched { &found } else { START })
+        })
+        .await;
+        connect(&thread, &mcp);
+        assert_eq!(turn(&thread, "find it").await.0, Ok(Stop::EndTurn));
+        assert_eq!(additional(&server, 1), [["store"]]);
+    });
+}
+
+#[test]
 fn a_server_that_fails_leaves_the_turn_working_and_its_tools_come_later() {
     let scratch = Scratch::new();
     run(LIMIT, async {

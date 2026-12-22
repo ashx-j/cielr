@@ -10,6 +10,7 @@ use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use super::testkit::{FakeOAuth, TempHome};
 use crate::acp::ErrorClass;
+use crate::limits::BLOCKING_THREADS;
 use crate::model::Credentials;
 use crate::model::responses::http_client;
 use crate::model::testkit::{join2, run};
@@ -202,6 +203,39 @@ fn two_401s_at_once_make_one_refresh() {
             ("access-1".into(), "access-1".into())
         );
     });
+    assert_eq!(fake.token_forms().len(), 1);
+}
+
+#[test]
+fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    fake.set_token_delay(Duration::from_millis(200));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(BLOCKING_THREADS)
+        .build()
+        .unwrap();
+    let tokens = runtime.block_on(async {
+        let chatgpt = chatgpt(&home, &fake);
+        let refreshes = [(); BLOCKING_THREADS + 1].map(|()| {
+            let thread = chatgpt.credentials(1);
+            tokio::spawn(async move { thread.refresh("a1").await.unwrap() })
+        });
+        let all = async {
+            let mut tokens = Vec::new();
+            for refresh in refreshes {
+                tokens.push(refresh.await.unwrap());
+            }
+            tokens
+        };
+        tokio::time::timeout(Duration::from_secs(5), all).await
+    });
+    // A drop would wait for a blocking thread that waits for the lock.
+    runtime.shutdown_background();
+    let tokens = tokens.expect("the refreshes wait for each other");
+    assert!(tokens.iter().all(|token| token == "access-1"), "{tokens:?}");
     assert_eq!(fake.token_forms().len(), 1);
 }
 

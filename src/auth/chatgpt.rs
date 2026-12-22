@@ -103,6 +103,9 @@ pub struct ChatGpt {
     endpoints: Endpoints,
     /// Each running refresh holds a read guard, so `finish_refreshes` can wait for them all.
     refreshes: Arc<tokio::sync::RwLock<()>>,
+    /// Held by the one refresh of the process that may wait for the file lock. That wait takes a
+    /// blocking thread, and the refresh that has the lock needs one to save its tokens.
+    refreshing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ChatGpt {
@@ -113,6 +116,7 @@ impl ChatGpt {
             http,
             endpoints,
             refreshes: Arc::default(),
+            refreshing: Arc::default(),
         }
     }
 
@@ -187,6 +191,7 @@ impl ChatGpt {
         seen: &str,
         after_401: bool,
     ) -> Result<String, ModelError> {
+        let _refreshing = self.refreshing.lock().await;
         let store = self.store.clone();
         let (locked, mut file) = blocking(move || {
             let locked = store.lock()?;
