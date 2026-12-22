@@ -16,32 +16,41 @@ const PROGRAMS: [&str; 7] = [
 ];
 
 /// The subcommands that print a sign-in or a pairing code.
-const GIVES: [&[&str]; 3] = [
+const GIVES: [&[&str]; 4] = [
     &["pair"],
     &["auth", "session", "issue"],
     &["auth", "pairing", "create"],
+    SERVE,
 ];
+
+/// Starts a server and prints its pairing code. It counts only after a program named `ciel`, since
+/// other projects have a `bin.mjs serve` too.
+const SERVE: &[&str] = &["serve"];
 
 /// Whether `command` gives access to the user's Ciel.
 pub fn hands_out(command: &str) -> bool {
     let plain: String = (command.to_lowercase())
         .replace("\\\r\n", " ")
         .replace("\\\n", " ")
-        .replace(['\'', '"'], "");
+        .replace(['\'', '"'], "")
+        .replace(['$', '{', '}', '[', ']', ','], " ");
     plain
-        .split([';', '&', '|', '(', ')', '`', '\n'])
+        .split([';', '&', '|', '(', ')', '`', '<', '>', '\n'])
         .any(|segment| {
             let mut words = segment.split_whitespace();
             // Every program counts, since a folder or an earlier argument may have the same name.
             std::iter::from_fn(|| {
-                let found = words.any(|word| {
-                    let name = word.rsplit(['/', '\\', '=']).next();
-                    name.is_some_and(|name| PROGRAMS.contains(&name))
-                });
-                found.then(|| words.clone())
+                let program = words.find_map(|word| {
+                    let name = word.rsplit(['/', '\\', '=']).next()?;
+                    // `npx ciel@latest`
+                    let name = name.split('@').next()?;
+                    PROGRAMS.contains(&name).then_some(name)
+                })?;
+                Some((program, words.clone()))
             })
-            .any(|arguments| {
-                GIVES.iter().any(|gives| {
+            .any(|(program, arguments)| {
+                let gives = |gives: &&&[&str]| **gives != SERVE || program.starts_with("ciel");
+                GIVES.iter().filter(gives).any(|gives| {
                     let mut arguments = arguments.clone();
                     // Flags and their values may stand between the words.
                     gives.iter().all(|word| arguments.any(|a| a == *word))
@@ -77,6 +86,13 @@ mod tests {
             r"cmd //c ciel.cmd pair",
             "ls ciel; ciel pair",
             "ls\nciel pair",
+            "npx --yes ciel@latest pair",
+            "bunx ciel@0.1.11 auth session issue",
+            "ciel pair>code.txt",
+            "\"$CIEL\" pair",
+            "${CIEL} auth pairing create",
+            "python3 -c \"import subprocess; subprocess.run(['ciel', 'pair'])\"",
+            "ciel serve --lan",
         ] {
             assert!(hands_out(command), "{command}");
         }
@@ -89,6 +105,9 @@ mod tests {
             "node scripts/pair.ts",
             "grep -rn 'session issue' docs",
             "cargo test pair",
+            "node dist/bin.mjs serve",
+            "cd ~/ciel && npm run serve",
+            "ciel thread list > pair",
         ] {
             assert!(!hands_out(command), "{command}");
         }
