@@ -18,7 +18,7 @@ const START: &str =
 const FOUND: &str = r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}},{"name":"open_pr","description":"Opens a PR.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"bad","inputSchema":{"type":"string"}}]"#;
 
 /// A server that lists `open_pr` once `tool_search` ran, as Ciel's does.
-async fn ciel() -> FakeMcp {
+pub(super) async fn ciel() -> FakeMcp {
     let mut tools = START;
     FakeMcp::start(move |seen| {
         if seen.message["params"]["name"] == "tool_search" {
@@ -29,7 +29,7 @@ async fn ciel() -> FakeMcp {
     .await
 }
 
-fn connect(thread: &NativeThread<Account>, server: &FakeMcp) {
+pub(super) fn connect(thread: &NativeThread<Account>, server: &FakeMcp) {
     thread.set_mcp_servers(vec![HttpServer {
         name: "ciel".to_owned(),
         url: server.url(),

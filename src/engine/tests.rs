@@ -34,6 +34,7 @@ use crate::tools::user::{self, Question};
 mod compaction;
 mod mcp;
 mod recovery;
+mod requests;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
