@@ -2,20 +2,21 @@
 
 Usage: run.py <cielr binary, built with the fake-endpoint feature> <scenario> <seed> [idle seconds]
 
-It starts the binary as `cielr acp`, plays Ciel over its stdio and the model through a fake
-server, and fails when a request, an update or the workspace is not what the script says, so
-work that was skipped cannot look like a saving. This process is outside what it measures: the
-measured tree is every process below it, also one whose parent died.
+`measure.py` starts it in a sandbox, with the cgroup it may use at CGROUP. It starts the binary as
+`cielr acp`, plays Ciel over its stdio and the model through a fake server, and fails when a
+request, an update or the workspace is not what the script says, so work that was skipped cannot
+look like a saving. The measured tree is every process below this one, also one whose parent
+died, without the 4 other cielRs that run beside it.
 """
 
 import ctypes
+import hashlib
 import json
 import os
 import queue
 import random
 import resource
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -23,12 +24,44 @@ import threading
 import time
 from pathlib import Path
 from statistics import median
+from typing import Callable, NamedTuple
 
 import chatgpt as route
 import tree
 
 IDLE = 4
+CGROUP = Path("/tmp/cgroup/cielr")
 WORDS = "alpha beta gamma delta sigma store fetch parse token index queue panic width chunk".split()
+
+
+class Scenario(NamedTuple):
+    """What a run does. Every run then idles, and prompts the same process once more."""
+    # Tool rounds of the first turn, each a list of the workspace's calls. None for no turn.
+    rounds: Callable | None = lambda work, rng: []
+    # The thread is resumed and holds 150,000 tokens. Otherwise it is new.
+    resumed: bool = False
+
+
+def two_reads_and_a_command(work, _):
+    return [[work.read(8000), work.read(16000)], [work.bash()]]
+
+
+def twenty_rounds(work, rng):
+    # 10 calls in a random order, then the same kinds and sizes backwards. Every request holds the
+    # results before it, and this way the bytes of all 21 together hardly depend on the order.
+    kinds = [(work.read, 4000), (work.read, 12000), (work.read, 22000), (work.grep,), (work.write,),
+             (work.edit,), *[(work.bash,)] * 4]
+    rng.shuffle(kinds)
+    return [[call(*size)] for call, *size in [*kinds, *reversed(kinds)]]
+
+
+# To add a scenario, add a line here, then set new allowances with `judge.sh --noise --write`.
+SCENARIOS = {
+    "idle": Scenario(rounds=None),
+    "short": Scenario(rounds=two_reads_and_a_command),
+    "rounds": Scenario(rounds=twenty_rounds),
+    "resume": Scenario(resumed=True),
+}
 
 
 def prose(rng):
@@ -43,15 +76,25 @@ def prose(rng):
 
 
 class Acp:
-    """A running `cielr acp`, driven as Ciel drives it."""
+    """A running `cielr acp`, driven as Ciel drives it. A `measured` one joins the run's cgroup."""
 
-    def __init__(self, binary, scratch, upstream):
+    def __init__(self, scratch, upstream, measured=False):
         env = {"HOME": f"{scratch}/user", "CIELR_HOME": f"{scratch}/home", "PATH": "/usr/bin:/bin",
                "LANG": "C.UTF-8", **route.env(upstream)}
         self.log = open(scratch / "stderr", "w+")
-        self.started = time.time()
-        self.process = subprocess.Popen([binary, *route.ARGS], env=env, cwd=scratch / "work",
+        self.upstream = upstream
+        procs = os.open(CGROUP / "cgroup.procs", os.O_WRONLY) if measured else None
+        clock, tick = os.pipe()
+
+        def join():
+            if measured:
+                os.write(procs, b"0")
+            # Joining a cgroup can take 10 ms, so a start counts from here.
+            os.write(tick, str(time.time()).encode())
+
+        self.process = subprocess.Popen([scratch / "cielr", *route.ARGS], env=env, cwd=scratch / "work", preexec_fn=join,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        self.started = float(os.read(clock, 64))
         self.lines, self.updates, self.id = queue.Queue(), [], 0
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -80,6 +123,46 @@ class Acp:
         """Returns the milliseconds from the spawn to the answer."""
         _, at, _ = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         return (at - self.started) * 1000
+
+    def new(self, cwd):
+        self.session = self.call("session/new", {"cwd": str(cwd), "mcpServers": []})[2]["sessionId"]
+        self.call("session/set_config_option", {"sessionId": self.session, "configId": "mode", "value": "full"})
+
+    def resume(self, session, cwd):
+        """Returns the milliseconds to the answer."""
+        self.session = session
+        sent, at, _ = self.call("session/resume", {"sessionId": session, "cwd": str(cwd), "mcpServers": []})
+        return (at - sent) * 1000
+
+    def say(self, prompt, cwd, answers):
+        """Sends a prompt, checks what the model was asked and what the client was shown, and
+        returns when the prompt left, when each request had arrived, and each text's delay in ms."""
+        upstream, first = self.upstream, len(self.upstream.requests)
+        upstream.turn(prompt, cwd, answers)
+        upstream.text_sent.clear()
+        self.updates.clear()
+        params = {"sessionId": self.session, "prompt": [{"type": "text", "text": prompt}]}
+        try:
+            sent, _, result = self.call("session/prompt", params)
+        finally:
+            route.want(not upstream.errors, f"the model's requests: {upstream.errors}")
+        route.want(result["stopReason"] == "end_turn", f"the turn ended with {result}")
+        route.want(not upstream.answers, f"{len(upstream.answers)} scripted answers were never asked for")
+        chunks = [(at, update["content"]["text"]) for at, update in self.updates
+                  if update["sessionUpdate"] == "agent_message_chunk"]
+        route.want("".join(text for _, text in chunks) == "".join(answers[-1][1]),
+                   "the client was not shown the model's text")
+        done = [update for _, update in self.updates if update.get("status") == "completed"]
+        route.want(len(done) == sum(len(calls) for calls, _ in answers), "not every call completed")
+        # From when a piece of text left the model until the client had received all of it.
+        delays, due, had = [], 0, 0
+        for left, piece in upstream.text_sent:
+            due += len(piece)
+            while had < due:
+                at, text = chunks.pop(0)
+                had += len(text)
+            delays.append((at - left) * 1000)
+        return sent, [at for at, _ in upstream.requests[first:]], delays
 
     def end(self):
         self.process.stdin.close()
@@ -137,178 +220,154 @@ class Workspace:
         return "edit", {"path": path, "edits": [{"oldText": old, "newText": new}]}, []
 
 
-def script(scenario, work, rng, prose):
-    """The model's answers to the scenario's prompt: tool rounds, then a text."""
-    rounds = []
-    if scenario == "short":
-        rounds = [[work.read(8000), work.read(16000)], [work.bash()]]
-    if scenario == "rounds":
-        # 10 calls in a random order, then the same kinds and sizes backwards. Every request holds
-        # the results before it, and this way the bytes of all 21 together hardly depend on the order.
-        kinds = [(work.read, 4000), (work.read, 12000), (work.read, 22000), (work.grep,), (work.write,),
-                 (work.edit,), *[(work.bash,)] * 4]
-        rng.shuffle(kinds)
-        rounds = [[call(*size)] for call, *size in [*kinds, *reversed(kinds)]]
-    return [*((calls, []) for calls in rounds), ([], [prose(40) for _ in range(20)])]
+def neighbours(scratch, cwd):
+    """4 other cielRs of the same binary that each finished a turn and now idle. Ciel runs a
+    process per open thread, and they share the binary's pages."""
+    started = []
+    for _ in range(4):
+        acp = Acp(scratch, route.Upstream())
+        acp.initialize()
+        acp.new(cwd)
+        acp.say("Hello.", cwd, [([], ["Hi."])])
+        started.append(acp)
+    return started
 
 
-def main(binary, scenario, seed, idle):
+def cpu_ms():
+    """CPU of every child that was waited for, with the children each of them waited for."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (used.ru_utime + used.ru_stime) * 1000
+
+
+def cgroup_cpu_ms():
+    return int(tree.read(CGROUP / "cpu.stat").split()[1]) / 1000
+
+
+def cgroup_mib():
+    """What the cgroup's processes allocated and the files they hold in memory, swapped or not."""
+    stat = dict(line.split() for line in tree.read(CGROUP / "memory.stat").splitlines())
+    return (int(stat["anon"]) + int(stat["shmem"]) + int(tree.read(CGROUP / "memory.swap.current"))) / 2**20
+
+
+def main(binary, name, seed, idle):
     # Processes that lose their parent become children of this one, so they still count.
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
     sys.setswitchinterval(0.0002)
-    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True).stdout.split()[1]
     # tmpfs, so the disk's speed is not measured. fsync then costs nothing, so a candidate gains
-    # nothing by leaving one out.
+    # nothing by leaving one out. The sandbox's own, so it is gone when the sandbox is.
     scratch = Path(tempfile.mkdtemp(prefix="cielr-judge-", dir="/dev/shm"))
-    try:
-        rng = random.Random(seed)
-        write = prose(rng)
-        for folder in "home", "user", "work":
-            (scratch / folder).mkdir()
-        # A copy of its own. Code pages that 2 running processes share would not count as private.
-        binary = shutil.copy(binary, scratch / "cielr")
-        route.sign_in(scratch / "home", version)
-        work = Workspace(scratch / "work", rng, write)
-        run = starts if scenario == "starts" else turn
-        return run(binary, scenario, scratch, work, rng, write, idle)
-    finally:
-        for pid in tree.descendants(os.getpid()):
-            os.kill(pid, signal.SIGKILL)
-        shutil.rmtree(scratch)
+    rng = random.Random(seed)
+    write = prose(rng)
+    for folder in "home", "user", "work":
+        (scratch / folder).mkdir()
+    # A copy of its own, so no cielR outside this run shares its pages.
+    shutil.copy(binary, scratch / "cielr")
+    version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
+    route.sign_in(scratch / "home", version.stdout.split()[1])
+    work = Workspace(scratch / "work", rng, write)
+    beside = neighbours(scratch, work.folder)
+    run = starts if name == "starts" else turns
+    numbers = run(name, scratch, work, rng, write, idle, {acp.process.pid for acp in beside})
+    for acp in beside:
+        acp.end()
+    return numbers
 
 
-def starts(binary, _, scratch, work, rng, write, __):
+def starts(_, scratch, work, rng, write, __, ___):
     """3 processes that each load the 150,000 token thread and end."""
     session, items, front = route.thread_150k(scratch / "home", work.folder, rng, write)
     upstream = route.Upstream(items, front)
     numbers = {"initialize_ms": [], "resume_ms": []}
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    before, inside = cpu_ms(), cgroup_cpu_ms()
     for _ in range(3):
-        acp = Acp(binary, scratch, upstream)
+        acp = Acp(scratch, upstream, measured=True)
         numbers["initialize_ms"].append(acp.initialize())
-        numbers["resume_ms"].append(resume(acp, session, work))
+        numbers["resume_ms"].append(acp.resume(session, work.folder))
         acp.end()
-    return {**numbers, "cpu_ms": cpu_ms(before)}
+    used = cpu_ms() - before
+    return {**numbers, "cpu_ms": used, "hidden_cpu_ms": cgroup_cpu_ms() - inside - used}
 
 
-def resume(acp, session, work):
-    params = {"sessionId": session, "cwd": str(work.folder), "mcpServers": []}
-    sent, at, _ = acp.call("session/resume", params)
-    return (at - sent) * 1000
-
-
-def cpu_ms(before):
-    """CPU of every child since `before`, with the children each of them waited for."""
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return (after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime) * 1000
-
-
-def turn(binary, scenario, scratch, work, rng, write, idle):
-    """A thread that is new or, for `resume`, holds 150,000 tokens, its turn, then idle time."""
-    session, upstream = None, None
-    if scenario == "resume":
+def turns(name, scratch, work, rng, write, idle, skip):
+    """A thread's life: its start, a turn, idle time, and a second turn of the same process."""
+    scenario, me = SCENARIOS[name], os.getpid()
+    if scenario.resumed:
         session, items, front = route.thread_150k(scratch / "home", work.folder, rng, write)
         upstream = route.Upstream(items, front)
-    upstream = upstream or route.Upstream()
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    sampler = tree.Sampler(os.getpid())
+    else:
+        upstream = route.Upstream()
+    before, inside = cpu_ms(), cgroup_cpu_ms()
+    sampler = tree.Sampler(me, skip)
     sampler.start()
-    acp = Acp(binary, scratch, upstream)
+    acp = Acp(scratch, upstream, measured=True)
     numbers = {"initialize_ms": [acp.initialize()]}
-
-    if session:
-        numbers["resume_ms"] = [resume(acp, session, work)]
+    # A request of the 150,000 token thread takes much longer, so it is timed under its own name.
+    requests = numbers.setdefault("resumed_request_ms" if scenario.resumed else "first_request_ms", [])
+    if scenario.resumed:
+        numbers["resume_ms"] = [acp.resume(session, work.folder)]
         loaded = time.time()
         time.sleep(1)
-        numbers["loaded_private_mib"] = median(sampler.private(loaded + 0.5, time.time()))
+        numbers["loaded_own_mib"] = median(sampler.own(loaded + 0.5, time.time()))
     else:
-        session = acp.call("session/new", {"cwd": str(work.folder), "mcpServers": []})[2]["sessionId"]
-    if scenario != "idle":
-        if scenario != "resume":
-            acp.call("session/set_config_option", {"sessionId": session, "configId": "mode", "value": "full"})
-        answers = script(scenario, work, rng, write)
-        prompt = write(300)
-        sent = say(acp, session, upstream, work, prompt, answers)
-        numbers |= latencies(scenario, acp, upstream, sent, scratch)
-        numbers["peak_private_mib"] = max(sampler.private(sent, time.time()))
-        numbers["request_bytes"] = sum(size for _, size in upstream.requests)
-        numbers["first_request_bytes"] = upstream.requests[0][1]
+        acp.new(work.folder)
+    ready = time.time()
 
-    active = time.time()
+    if scenario.rounds:
+        # Tool rounds, then a text in 20 pieces.
+        answers = [*((calls, []) for calls in scenario.rounds(work, rng)), ([], [prose(rng)(40) for _ in range(20)])]
+        sent, arrived, numbers["text_to_update_ms"] = acp.say(write(300), work.folder, answers)
+        requests.append((arrived[0] - sent) * 1000)
+        if (ended := scratch / "ended").exists():
+            # From the command's last act to the end of the next request.
+            numbers["tool_to_request_ms"] = [(min(at for at in arrived if at > end) - end) * 1000
+                                             for end in map(float, ended.read_text().split())]
+
     sampler.wait = sampler.IDLE
     time.sleep(idle / 2)
-    pids = tree.descendants(os.getpid())
+    pids = tree.descendants(me, skip)
     switched = tree.switches(pids)
+    half = time.time()
     time.sleep(idle / 2)
-    end = time.time()
     numbers["idle_switches"] = tree.switches(pids) - switched
-    numbers["idle_private_mib"] = median(sampler.private(end - idle / 2, end))
+    numbers["idle_own_mib"] = median(sampler.own(half, time.time()))
+    numbers["binary_mib"] = tree.file_pages(acp.process.pid, scratch / "cielr")
+    numbers["hidden_mib"] = cgroup_mib() - tree.memory(tree.descendants(me, skip))[1]
+
+    sampler.wait = sampler.BUSY
+    sent, arrived, _ = acp.say(write(300), work.folder, [([work.read(10000)], []), ([], ["Read ", "it."])])
+    (requests if scenario.resumed else numbers.setdefault("woken_request_ms", [])).append((arrived[0] - sent) * 1000)
+    time.sleep(0.5)
+    end = time.time()
     sampler.stop()
     numbers["pss_mib_s"] = sampler.mib_seconds(acp.started, end)
+    numbers["peak_own_mib"] = max(sampler.own(ready, end))
+    numbers["request_bytes"] = sum(size for _, size in upstream.requests)
     acp.end()
-    leftovers = tree.descendants(os.getpid())
+    leftovers = tree.descendants(me, skip)
     route.want(not leftovers, f"processes outlived cielr: {leftovers}")
-    numbers["cpu_ms"] = cpu_ms(before)
+    numbers["cpu_ms"] = cpu_ms() - before
+    numbers["hidden_cpu_ms"] = cgroup_cpu_ms() - inside - numbers["cpu_ms"]
 
     route.want(files_of(work.folder) == work.files, "the workspace is not as the calls leave it")
-    if scenario != "idle":
-        # What the thread's log holds: a new process must send the whole thread again.
-        later = Acp(binary, scratch, upstream)
-        later.initialize()
-        resume(later, session, work)
-        say(later, session, upstream, work, "And now?", [([], ["Done."])])
-        later.end()
-    if scenario == "short":
-        # What a new thread's requests start with, at 4 bytes a token, without the project's file.
-        rules = work.files["AGENTS.md"].strip()
-        system = upstream.front["system"].replace(str(scratch), "").replace(rules, "")
-        tools = json.dumps(upstream.front["tools"])
-        numbers |= {"front": system + tools, "prompt_tokens": len(system) / 4,
-                    "front_tokens": (len(system) + len(tools)) / 4}
-    return numbers
+    # What the thread's log holds: a new process must send the whole thread again.
+    later = Acp(scratch, upstream)
+    later.initialize()
+    later.resume(acp.session, work.folder)
+    later.say("And now?", work.folder, [([], ["Done."])])
+    later.end()
 
-
-def say(acp, session, upstream, work, prompt, answers):
-    """Sends a prompt, and checks what the model was asked and what the client was shown."""
-    upstream.turn(prompt, work.folder, answers)
-    acp.updates.clear()
-    params = {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}
-    try:
-        sent, _, result = acp.call("session/prompt", params)
-    finally:
-        route.want(not upstream.errors, f"the model's requests: {upstream.errors}")
-    route.want(result["stopReason"] == "end_turn", f"the turn ended with {result}")
-    route.want(not upstream.answers, f"{len(upstream.answers)} scripted answers were never asked for")
-    shown = "".join(update["content"]["text"] for _, update in acp.updates
-                    if update["sessionUpdate"] == "agent_message_chunk")
-    route.want(shown == "".join(answers[-1][1]), "the client was not shown the model's text")
-    done = [update for _, update in acp.updates if update.get("status") == "completed"]
-    route.want(len(done) == sum(len(calls) for calls, _ in answers), "not every call completed")
-    return sent
-
-
-def latencies(scenario, acp, upstream, sent, scratch):
-    """The turn's delays in ms, each measured from the outside."""
-    arrived = [at for at, _ in upstream.requests]
-    name = "resumed_request_ms" if scenario == "resume" else "first_request_ms"
-    numbers = {name: [(arrived[0] - sent) * 1000]}
-    if (ended := scratch / "ended").exists():
-        # From the command's last act to the end of the next request.
-        numbers["tool_to_request_ms"] = [
-            (min(at for at in arrived if at > end) - end) * 1000 for end in map(float, ended.read_text().split())]
-    # From when a piece of text left the model until the client had received all of it.
-    chunks = [(at, len(update["content"]["text"])) for at, update in acp.updates
-              if update["sessionUpdate"] == "agent_message_chunk"]
-    numbers["text_to_update_ms"], due, had = [], 0, 0
-    for at_sent, piece in upstream.text_sent:
-        due += len(piece)
-        while had < due:
-            at, size = chunks.pop(0)
-            had += size
-        numbers["text_to_update_ms"].append((at - at_sent) * 1000)
+    front = {part: json.dumps(value).replace(str(scratch), "").replace(acp.session, "")
+             for part, value in upstream.front.items()}
+    if not scenario.resumed:
+        # At 4 bytes a token, without the project's own file.
+        rules = json.dumps(work.files["AGENTS.md"].strip())[1:-1]
+        numbers["prompt_tokens"] = len(front["system"].replace(rules, "")) / 4
+        numbers["front_tokens"] = numbers["prompt_tokens"] + len(front["tools"]) / 4
+    # The judge compares each part with main's.
+    numbers["front"] = {part: hashlib.sha256(value.encode()).hexdigest()[:16] for part, value in front.items()}
     return numbers
 
 
 if __name__ == "__main__":
-    binary, scenario, seed, *idle = sys.argv[1:]
-    print(json.dumps(main(os.path.abspath(binary), scenario, seed, float(idle[0]) if idle else IDLE)))
+    binary, name, seed, *idle = sys.argv[1:]
+    print(json.dumps(main(os.path.abspath(binary), name, seed, float(idle[0]) if idle else IDLE)))

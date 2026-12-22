@@ -29,9 +29,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::store::rename_retrying;
+use crate::endpoints;
 use crate::identity::{self, NAME};
 use crate::limits;
-use crate::model::catalog::{CHATGPT_MODELS_URL, ModelInfo};
+use crate::model::catalog::ModelInfo;
 use crate::model::responses::iso_8601;
 use crate::session::{private_dir, private_file, sync_dir};
 
@@ -223,10 +224,7 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            chatgpt_models: match cfg!(feature = "fake-endpoint") {
-                true => identity::CLOSED_ENDPOINT.to_owned(),
-                false => CHATGPT_MODELS_URL.to_owned(),
-            },
+            chatgpt_models: endpoints::models_url(),
             oauth: Endpoints::of_build(),
         }
     }

@@ -59,23 +59,6 @@ pub struct Endpoints {
     pub discovery: String,
 }
 
-impl Endpoints {
-    /// OpenAI's sign-in server. Tests and `fake-endpoint` builds point every endpoint at a
-    /// closed local port, so neither reaches OpenAI.
-    pub fn of_build() -> Endpoints {
-        if cfg!(any(test, feature = "fake-endpoint")) {
-            let closed = identity::CLOSED_ENDPOINT.to_owned();
-            Endpoints {
-                authorize: closed.clone(),
-                token: closed.clone(),
-                discovery: closed,
-            }
-        } else {
-            Endpoints::default()
-        }
-    }
-}
-
 impl Default for Endpoints {
     fn default() -> Self {
         Self {

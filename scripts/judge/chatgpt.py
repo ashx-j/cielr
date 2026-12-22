@@ -16,6 +16,9 @@ ARGS = ["acp", "--route", "chatgpt"]
 MODEL = "gpt-6-astra"
 TOOLS = "read bash edit write grep find ls ask_user todo_write propose_plan".split()
 
+# Headers that differ from run to run.
+OWN_HEADERS = ["authorization", "host", "content-length"]
+
 # How long the fake model thinks before its first event, and between 2 pieces of text.
 THINKING, BETWEEN = 0.05, 0.01
 
@@ -83,8 +86,9 @@ class Upstream:
 
     def __init__(self, history=(), front=None):
         self.history = list(history)
-        # The system prompt and the tools every request of the thread must start with.
-        self.front = front
+        # What every request of the thread must hold besides its `input`, and the system prompt.
+        # `front` gives what is known of it, and the first request the rest.
+        self.known, self.front = front or {}, None
         self.answers = []
         # Of each request: when its body ended, its body's size. Of each piece of text: when it left.
         self.requests, self.text_sent, self.errors = [], [], []
@@ -150,12 +154,15 @@ class Upstream:
         want(headers.get("authorization") == "Bearer judge-token", "the token is wrong")
         want(self.answers, "the script has no answer left")
         want(body["model"] == MODEL and body["stream"] is True, "the settings are wrong")
-        system, *items = body["input"]
-        front = {"system": system["content"], "tools": body["tools"]}
+        system, *items = body.pop("input")
+        sent = {name.lower(): value for name, value in headers.items()}
+        front = {**body, "system": system["content"], "headers": sorted(
+            f"{name}: {value}" for name, value in sent.items() if name not in OWN_HEADERS)}
         offered = [tool["name"] for group in body["tools"] for tool in group["tools"]]
         want(not set(TOOLS) - set(offered), f"tools are missing from {offered}")
+        want(front.items() >= self.known.items(), "the system prompt or the tools are not the thread's")
         self.front = self.front or front
-        want(front == self.front, "the system prompt or the tools changed during the thread")
+        want(front == self.front, "the system prompt, the tools or a setting changed during the thread")
         want(len(items) == len(self.history), f"{len(items)} items, not {len(self.history)}")
         for index, (item, wanted) in enumerate(zip(items, self.history)):
             want(matches(item, wanted), f"item {index} is {str(item)[:200]}, not {str(wanted)[:200]}")

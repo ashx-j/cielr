@@ -1,328 +1,464 @@
 """Decides whether a candidate commit of cielR is better than main. See scripts/judge.sh.
 
-A candidate is kept when all of these hold:
+The verdict on a climb attempt is KEEP when all of these hold:
 
-1. It builds on this checkout's commit and leaves the judge itself alone.
-2. fmt, clippy, the tests and the Windows build pass, and its release build has no fake endpoint.
-3. Every scenario of run.py ends as scripted, and a new thread's system prompt and tools are
-   main's. No number here says whether a model does as well with other ones.
-4. The main number, PSS over time of every scenario together, falls by more than `min_gain`
-   percent against main. That is the median over rounds, all on the same seed within a round.
-5. No other number grew more than its allowance in reference.json against the reference commit,
-   which is measured in the same rounds. That commit stays the same while main changes, so small
-   losses cannot add up over many changes, and a slow hour of the machine slows it as well.
-6. No budget of PLAN.md that main meets is missed. One that main misses too is a known miss,
-   which rule 5 keeps from growing.
+1. It builds on origin/main, which is what this checkout has, and nobody judged the same source
+   or the same binary before.
+2. The measured build has only the code of the shipped one. `diff.py` says what breaks that.
+3. Every scenario of `run.py` ends as scripted, and each request holds main's settings, system
+   prompt and tools. No number here says whether a model does as well with other ones.
+4. It gains against main: memory (PSS over time of every scenario together) falls by more than
+   its need in reference.json, or total CPU does while memory grows by less than memory's need.
+   Both are medians over rounds, all on the same seed within a round.
+5. No number grew more than its allowance in reference.json against the reference commit, which
+   is measured in the same rounds. The commit stays while main changes, so small losses cannot
+   add up, and a slow hour of the machine slows it as well. A gain that was kept lowers what
+   memory or CPU is held to (`--accept`), so a later change cannot spend it.
+6. No budget of PLAN.md that main meets is missed. One that main misses too is a known miss.
+7. All of it holds again on a fresh seed.
+8. fmt, clippy and the tests pass, no fewer tests than main's, and both shipped binaries build.
 
-`--noise` makes this commit the reference and sets `min_gain` and the allowances. Everything
-the judge builds and records is in ~/.cache/cielr-judge.
+It is REVIEW instead when the diff touches what decides how cielR is built, tested or judged.
+`--check` judges a feature: rules 5, 6 and 8 without the sizes of prompts and requests, and it
+says PASS or REJECT. reference/climb.md says what a reviewer still has to look for.
 """
 
-import fcntl
+import hashlib
 import json
 import math
-import os
 import random
-import re
 import secrets
-import shutil
-import subprocess
+import signal
 import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median, pstdev
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-CACHE = Path.home() / ".cache/cielr-judge"
+import build
+import diff
+from build import CACHE, HERE, ROOT, Commit, Reject, git
+
 REFERENCE = HERE / "reference.json"
-JUDGE_FILES = ["scripts/judge", "scripts/judge.sh", "scripts/check-endpoint.sh"]
-LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
+RECORDS = CACHE / "records"
+EXIT = {"KEEP": 0, "PASS": 0, "REJECT": 1, "no verdict": 2, "REVIEW": 3}
 
-# Each judging run measures this many rounds, and the noise run this many batches of them.
-ROUNDS, NOISE_BATCHES = 5, 4
-# An allowance is this many standard deviations of what a judging run finds for a number when
-# nothing changed, and at least this many percent.
-DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK = 4, 1, 5, 15
+# A judgement measures this many rounds, a keep twice as many, and the noise run this many batches.
+ROUNDS, NOISE_BATCHES = 5, 6
+# An allowance is this many standard deviations of what a judgement finds for a number when
+# nothing changed, and at least the slack: percent, or for a `hidden_` number its own unit.
+DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK, HIDDEN_SLACK = 4, 1, 5, 15, {"hidden_mib": 0.5, "hidden_cpu_ms": 5}
 
-# PLAN.md's "Budgets", by the number that reads each.
+# PLAN.md's "Budgets". The numbers named are added up.
 BUDGETS = [
-    ("idle, new session, private MiB", "idle.60s.idle_private_mib", 3),
-    ("idle, 150k thread loaded, private MiB", "resume.loaded_private_mib", 8),
-    ("peak while it sends 1 request, private MiB", "resume.peak_private_mib", 16),
-    ("60 s after that request, private MiB", "resume.60s.idle_private_mib", 10),
-    ("context switches in 30 s idle, new session", "idle.60s.idle_switches", 0),
-    ("context switches in 30 s idle, after a turn", "short.60s.idle_switches", 0),
-    ("context switches in 30 s idle, 150k thread", "resume.60s.idle_switches", 0),
-    ("initialize after spawn, ms", "initialize_ms", 20),
-    ("model's text to ACP update, ms", "text_to_update_ms", 5),
-    ("tool's end to next request, ms", "tool_to_request_ms", 5),
-    ("resume of the 150k thread, ms", "resume_ms", 50),
-    ("base system prompt, tokens", "short.prompt_tokens", 1500),
-    ("system prompt and tools, tokens", "short.front_tokens", 4000),
+    ("idle, new session, alone on the machine, MiB", ["idle.60s.idle_own_mib", "idle.60s.binary_mib"], 3),
+    ("  proposed: its own data, per process", ["idle.60s.idle_own_mib"], 1.5),
+    ("  proposed: the binary's pages, per machine", ["idle.60s.binary_mib"], 4),
+    ("idle, 150k thread loaded, alone, MiB", ["resume.loaded_own_mib", "resume.binary_mib"], 8),
+    ("peak while it sends a request, alone, MiB", ["resume.peak_own_mib", "resume.binary_mib"], 16),
+    ("60 s after that request, alone, MiB", ["resume.60s.idle_own_mib", "resume.60s.binary_mib"], 10),
+    ("context switches in 30 s idle, new session", ["idle.60s.idle_switches"], 0),
+    ("context switches in 30 s idle, after a turn", ["short.60s.idle_switches"], 0),
+    ("context switches in 30 s idle, 150k thread", ["resume.60s.idle_switches"], 0),
+    ("initialize after spawn, ms", ["initialize_ms"], 20),
+    ("model's text to ACP update, ms", ["text_to_update_ms"], 5),
+    ("tool's end to next request, ms", ["tool_to_request_ms"], 5),
+    ("resume of the 150k thread, ms", ["resume_ms"], 50),
+    ("base system prompt, tokens", ["short.prompt_tokens"], 1500),
+    ("system prompt and tools, tokens", ["short.front_tokens"], 4000),
 ]
 
 
-class Reject(Exception):
-    pass
+class NoVerdict(Exception):
+    """Nothing can be said about the candidate."""
 
 
-def run(*command, cwd=ROOT, **options):
-    return subprocess.run([*map(str, command)], cwd=cwd, text=True, **options)
+# ---- Numbers -------------------------------------------------------------------------------
 
 
-def git(*arguments, cwd=ROOT):
-    return run("git", *arguments, cwd=cwd, check=True, capture_output=True).stdout.strip()
-
-
-def heavy(name, *command, cwd=ROOT, **options):
-    """Runs a build or a test alone on the machine. Its output goes to a log file."""
-    print(f"  {name} ...", file=sys.stderr, flush=True)
-    log = CACHE / f"logs/{name.replace(' ', '-')}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    turn = ["agent-build"] if shutil.which("agent-build") else []
-    with open(log, "w") as out:
-        done = run(*turn, *command, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, **options)
+def measure(binaries, needs=None, rounds=ROUNDS):
+    """What measure.py found for each binary. A candidate, the second of 3, that broke a
+    scenario is rejected."""
+    seed = secrets.token_hex(4)
+    print(f"  measuring {rounds} rounds, seed {seed} ...", file=sys.stderr, flush=True)
+    task = {"binaries": [*map(str, binaries)], "rounds": rounds, "seed": seed, "needs": needs}
+    done = build.alone(60, sys.executable, "-B", HERE / "measure.py", json.dumps(task), stdout=build.subprocess.PIPE)
     if done.returncode:
-        tail = "\n".join(log.read_text().splitlines()[-15:])
-        raise Reject(f"{name} failed, see {log}:\n{tail}")
-    return log.read_text()
-
-
-class Build:
-    """A commit in a clone of its own under ~/.cache, so no build touches a checkout in use."""
-
-    def __init__(self, role, source, commit):
-        self.role, self.folder, self.binary = role, CACHE / role, CACHE / f"bin/{role}"
-        if not self.folder.exists():
-            git("clone", "-q", "--no-checkout", source, self.folder)
-        git("fetch", "-q", source, commit, cwd=self.folder)
-        git("checkout", "-qf", "--detach", commit, cwd=self.folder)
-        git("clean", "-fdxq", cwd=self.folder)
-        self.env = {**os.environ, "CARGO_TARGET_DIR": str(CACHE / f"target-{role}"),
-                    "CIELR_HOME": str(CACHE / "no-home"),
-                    "PATH": f"{Path.home()}/.cargo/bin:{os.environ['PATH']}"}
-        # It would replace scripts/rustc-wrapper and break the Windows build.
-        self.env.pop("RUSTC_WRAPPER", None)
-
-    def cargo(self, name, *arguments):
-        return heavy(f"{self.role} {name}", "cargo", *arguments, cwd=self.folder, env=self.env)
-
-    def measured_binary(self):
-        """The Linux build Ciel ships, which reads the fake endpoint."""
-        self.cargo("build", "build", "--release", "--locked", "--target", LINUX, "--features", "fake-endpoint")
-        self.binary.parent.mkdir(exist_ok=True)
-        shutil.copy(CACHE / f"target-{self.role}/{LINUX}/release/cielr", self.binary)
-        return self.binary
-
-    def gates(self):
-        """Returns how many tests passed."""
-        self.cargo("fmt", "fmt", "--check")
-        self.cargo("clippy", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
-        tests = self.cargo("tests", "test", "--locked")
-        self.cargo("Windows build", "build", "--release", "--locked", "--target", WINDOWS)
-        heavy(f"{self.role} endpoint check", ROOT / "scripts/check-endpoint.sh",
-              CACHE / f"target-{self.role}/{WINDOWS}/release/cielr.exe")
-        return sum(map(int, re.findall(r"(\d+) passed", tests)))
-
-
-def measure(seed, main, *others):
-    """What measure.py found for each binary. Rejects when the second one broke a scenario."""
-    print(f"  measuring {ROUNDS} rounds, seed {seed} ...", file=sys.stderr, flush=True)
-    turn = ["agent-build"] if shutil.which("agent-build") else []
-    done = run(*turn, sys.executable, HERE / "measure.py", ROUNDS, seed, main, *others,
-               check=True, stdout=subprocess.PIPE)
+        raise NoVerdict(f"measuring ended with exit code {done.returncode}")
     results = json.loads(done.stdout)
-    for name, result in zip(["main", "candidate", "the reference commit"], results):
-        if result["failed"] and name != "candidate":
-            sys.exit(f"judge: no verdict, {name} itself fails: {result['failed']}")
-    if len(results) > 1 and results[1]["failed"]:
+    for number, result in enumerate(results):
+        result["hold"] = [result["hold"]] if result["hold"] else []
+        if result["failed"] and not (number == 1 and len(results) == 3):
+            raise NoVerdict(f"{Path(binaries[number]).name} itself fails: {result['failed']}")
+    if len(results) == 3 and results[1]["failed"]:
         raise Reject(f"a scenario failed: {results[1]['failed']}")
     return results
 
 
-def medians(results):
+def together(first, second):
+    return [{"rounds": a["rounds"] + b["rounds"], "hold": a["hold"] + b["hold"]} for a, b in zip(first, second)]
+
+
+def medians(result):
     """Each number of a binary as its median over the rounds, and of `slowest` the worst."""
-    rounds = [round for result in results for round in result["rounds"]]
-    numbers = {name: (max if name.startswith("slowest.") else median)(round[name] for round in rounds)
-               for name, value in rounds[0].items() if not isinstance(value, str)}
-    return numbers | {name: median(result["hold"][name] for result in results) for name in results[0]["hold"]}
+    found = {}
+    for rounds in result["rounds"], result["hold"]:
+        for name in rounds[0] if rounds else []:
+            if isinstance(rounds[0][name], (int, float)):
+                found[name] = (max if name.startswith("slowest.") else median)(round[name] for round in rounds)
+    return found
+
+
+def growths(name, before, after):
+    """How much a number of `after` is above `before`'s in each round: in percent, or for a
+    `hidden_` number, which is about 0, the difference. From 0 to anything is without bound."""
+    where = "hold" if before["hold"] and name in before["hold"][0] else "rounds"
+    pairs = [(a[name], b[name]) for a, b in zip(before[where], after[where])]
+    if name.startswith("hidden_"):
+        return [b - a for a, b in pairs]
+    return [(b / a - 1) * 100 if a else (math.inf if b else 0) for a, b in pairs]
 
 
 def growth(name, before, after):
-    """By how many percent a number of `after` is above `before`'s: the median over the rounds.
-    A number that was 0 has grown without bound once it is not."""
-    pairs = ([(before["hold"][name], after["hold"][name])] if name in before["hold"]
-             else [(a[name], b[name]) for a, b in zip(before["rounds"], after["rounds"])])
-    return median((b / a - 1) * 100 if a else (math.inf if b else 0) for a, b in pairs)
+    return median(growths(name, before, after))
 
 
-def decide(results, reference):
-    """The reasons to reject, none for a keep, and how much less memory the candidate used."""
+def total(numbers, names):
+    return sum(numbers[name] for name in names)
+
+
+# ---- Rules ---------------------------------------------------------------------------------
+
+
+def gained(results, reference):
+    """How much less of each number a keep can be earned on, in percent, and which earned one."""
+    needs = reference["needs"]
+    gains = {name: -growth(name, *results[:2]) for name in needs}
+    earned = [name for name in needs if gains[name] > needs[name]]
+    if "memory" not in earned and gains["memory"] < -needs["memory"]:
+        earned = []
+    return gains, earned
+
+
+def limits(results, reference, climb):
+    """Rules 5 and 6, and the settings of rule 3."""
     main, candidate, fixed = results
-    now, then, start = medians([candidate]), medians([main]), medians([fixed])
-    reasons = []
-    gained = -growth("memory", main, candidate)
-    if gained <= reference["min_gain"]:
-        reasons.append(f"memory over time falls by {gained:.2f}%, and a keep needs more than {reference['min_gain']}%")
-    if main["rounds"][0]["short.front"] != candidate["rounds"][0]["short.front"]:
-        reasons.append("the system prompt or a tool definition changed, which no number here can judge")
-    for name, allowed in reference["allowed_growth_percent"].items():
-        grown = growth(name, fixed, candidate)
-        if grown > allowed:
-            reasons.append(f"{name} grew by {grown:.1f}%, and {allowed}% is allowed: {start[name]:.4g} at the "
-                           f"reference commit, {then[name]:.4g} on main, {now[name]:.4g} here")
-    for label, name, budget in BUDGETS:
-        if now[name] > budget >= then[name]:
-            reasons.append(f"budget missed: {label} is {now[name]:.4g}, not {budget}")
-    return reasons, gained
+    then, now, start = map(medians, results)
+    if climb:
+        for name, front in main["rounds"][0].items():
+            if name.endswith(".front"):
+                changed = [part for part in front if front[part] != candidate["rounds"][0][name].get(part)]
+                changed += candidate["rounds"][0][name].keys() - front.keys()
+                if changed:
+                    yield f"requests changed their {', '.join(changed)}, which no number here can judge"
+                    break
+    for name, allowed in reference["allowed"].items():
+        if not climb and name.endswith(("_bytes", "_tokens")):
+            continue
+        grown, unit = growth(name, fixed, candidate), "" if name.startswith("hidden_") else "%"
+        # What a kept gain moved: the reference commit's number times this.
+        most = (reference["held"].get(name, 1) * (1 + allowed / 100) - 1) * 100 if unit else allowed
+        if grown > most:
+            yield (f"{name} is {grown:+.1f}{unit} against the reference commit, and {most:+.1f}{unit} is the most: "
+                   f"{start[name]:.4g} there, {then[name]:.4g} on main, {now[name]:.4g} here")
+    for label, names, budget in BUDGETS:
+        if total(now, names) > budget >= total(then, names):
+            yield f"budget missed: {label.strip()} is {total(now, names):.4g}, not {budget}"
+
+
+def check_names(results, reference):
+    missing = medians(results[0]).keys() - reference["allowed"].keys()
+    if missing := [name for name in missing if not name.startswith("slowest.")]:
+        raise NoVerdict(f"reference.json has no allowance for {', '.join(missing)}. Run judge.sh --noise --write")
+
+
+# ---- Verdicts ------------------------------------------------------------------------------
+
+
+def records():
+    """The earlier judgements, newest first."""
+    for path in sorted(RECORDS.glob("*.json"), reverse=True):
+        document = json.loads(path.read_text())
+        if document.get("version") == 2 and document["kind"] == "climb":
+            yield path, document
+
+
+def judge(target, climb):
+    """Judges a checkout's HEAD or a ref of this repo, prints the verdict and returns it."""
+    base = git("rev-parse", "HEAD").strip()
+    git("fetch", "-q", "origin", "main")
+    if base != git("rev-parse", "FETCH_HEAD").strip():
+        raise NoVerdict("this checkout is not at origin/main. Run the judge from an up-to-date main")
+    if Path(target).is_dir():
+        if git("status", "--porcelain", cwd=target):
+            raise NoVerdict("the candidate has uncommitted changes. Commit them first")
+        git("fetch", "-q", Path(target).resolve(), "HEAD")
+        target = "FETCH_HEAD"
+    commit = git("rev-parse", f"{target}^{{commit}}").strip()
+    repo, reference = diff.Repo(git), json.loads(REFERENCE.read_text())
+    document = {"version": 2, "kind": "climb" if climb else "check", "commit": commit, "main": base,
+                "key": diff.source_key(repo, commit), "reasons": [], "review": [], "look": []}
+    main_key = diff.source_key(repo, base)
+    if climb:
+        for path, earlier in records():
+            if earlier["key"] == document["key"]:
+                raise NoVerdict(f"this source was judged before: {earlier['verdict']}, see {path}")
+            if earlier["key"] == main_key and earlier["verdict"] in ("KEEP", "REVIEW") \
+                    and path.name not in reference["accepted"]:
+                raise NoVerdict(f"main holds a kept gain that reference.json does not. Run judge.sh --accept {path}")
+    results = None
+    try:
+        results = go_through(document, repo, reference, climb, main_key)
+    except Reject as reason:
+        document["reasons"].append(str(reason))
+    document["verdict"] = ("REJECT" if document["reasons"] else "PASS" if not climb
+                           else "REVIEW" if document["review"] else "KEEP")
+    # A verdict without a record could not be accepted later, so the record comes first.
+    path = record({**document, "results": results})
+    show(document, results, reference)
+    print(f"\nrecord: {path}")
+    return document["verdict"]
+
+
+def go_through(document, repo, reference, climb, main_key):
+    base, commit = document["main"], document["commit"]
+    if build.run("git", "merge-base", "--is-ancestor", base, commit).returncode:
+        raise Reject(f"it does not build on main's commit {base[:9]}. Rebase it first")
+    document["look"] = list(diff.for_the_reader(repo, base, commit))
+    document["review"] = list(diff.for_review(repo, base, commit))
+    if other := list(diff.feature_changes(repo, base, commit)):
+        if climb:
+            raise Reject("; ".join(other))
+        document["look"] += other
+
+    candidate = Commit("candidate", commit)
+    measured = candidate.measured_binary()
+    main = own(lambda: Commit("main", base))
+    fixed = own(lambda: Commit("reference", reference["commit"]).measured_binary())
+    binaries = [own(main.measured_binary), measured, fixed]
+    document["binary"] = hashlib.sha256(measured.read_bytes()).hexdigest()
+    if climb:
+        if measured.read_bytes() == binaries[0].read_bytes():
+            raise Reject("it builds the same binary as main")
+        for path, earlier in records():
+            if earlier.get("binary") == document["binary"]:
+                raise Reject(f"it builds the same binary as an earlier candidate: {earlier['verdict']}, see {path}")
+
+    results = measure(binaries, reference["needs"] if climb else None)
+    if climb:
+        document["gains"], document["earned"] = gained(results, reference)
+        if not document["earned"]:
+            document["reasons"] = [no_gain(document["gains"], reference["needs"])]
+            return results
+    check_names(results, reference)
+    document["reasons"] = list(limits(results, reference, climb))
+    if document["reasons"]:
+        return results
+    if climb:
+        again = measure(binaries, reference["needs"])
+        gains, earned = gained(again, reference)
+        document["earned"] = [name for name in document["earned"] if name in earned]
+        if not document["earned"]:
+            document["reasons"] = ["a second measurement on another seed did not confirm it: "
+                                   + no_gain(gains, reference["needs"])]
+            return together(results, again)
+        results = together(results, again)
+        document["gains"] = gained(results, reference)[0]
+        document["reasons"] = list(limits(results, reference, climb))
+        # What `--accept` holds later candidates to.
+        document["held"] = {name: 1 + growth(name, results[2], results[1]) / 100 for name in document["earned"]}
+        if document["reasons"]:
+            return results
+
+    # Last, because most candidates do not get here and they take the longest.
+    candidate.lint()
+    known = CACHE / f"tests/{main_key}"
+    if not known.exists():
+        known.parent.mkdir(exist_ok=True)
+        known.write_text(str(own(main.tests)))
+    document["tests"] = [int(known.read_text()), candidate.tests()]
+    if document["tests"][1] < document["tests"][0]:
+        raise Reject(f"{document['tests'][1]} tests passed, and {document['tests'][0]} on main")
+    shipped = candidate.shipped_binaries()[0]
+    document["bytes"] = {"shipped": shipped.stat().st_size, "measured": measured.stat().st_size}
+    return results
+
+
+def own(step):
+    """Runs a step on main or the reference commit, whose failure says nothing about the candidate."""
+    try:
+        return step()
+    except Reject as reason:
+        raise NoVerdict(str(reason))
+
+
+def no_gain(gains, needs):
+    saved = ", ".join(f"{name} by {gains[name]:.2f}% (needs {needs[name]}%)" for name in needs)
+    return f"it does not save enough: {saved}. A keep on CPU also needs memory not to grow by more than {needs['memory']}%"
+
+
+def show(document, results, reference):
+    print(f"\n{document['verdict']} {document['commit'][:9]}, judged against main {document['main'][:9]}")
+    if results and document["kind"] == "climb":
+        for name, gain in document["gains"].items():
+            print(f"  {name}: {medians(results[0])[name]:.1f} -> {medians(results[1])[name]:.1f}, {gain:.2f}% saved, "
+                  f"needs {reference['needs'][name]}%")
+    for title, lines in ("", document["reasons"]), ("for the reviewer, before a merge", document["review"]), \
+            ("look at these lines", document["look"]):
+        if lines:
+            print(f"  {title}:" * bool(title), *lines[:25], *[f"and {len(lines) - 25} more"] * (len(lines) > 25), sep="\n  - ")
+    if results and results[1]["hold"]:
+        print_budgets(*map(medians, results[:2]))
+    if document["verdict"] in ("KEEP", "REVIEW"):
+        print("\nOnce it is merged, run judge.sh --accept with the record on main and commit reference.json.")
 
 
 def print_budgets(main, candidate=None):
-    print(f"\n  {'budget':46}{'limit':>7}{'main':>9}{'candidate' if candidate else '':>11}{'slowest':>9}")
-    for label, name, budget in BUDGETS:
-        shown = candidate or main
-        known = "  known miss" if main[name] > budget else ""
-        slowest = f"{shown[f'slowest.{name}']:9.2f}" if f"slowest.{name}" in shown else " " * 9
-        mine = f"{candidate[name]:11.2f}" if candidate else " " * 11
-        print(f"  {label:46}{budget:7}{main[name]:9.2f}{mine}{slowest}{known}")
+    print(f"\n  {'budget':50}{'limit':>7}{'main':>9}{'candidate' if candidate else '':>11}{'slowest':>9}")
+    for label, names, budget in BUDGETS:
+        mine = f"{total(candidate, names):11.2f}" if candidate else " " * 11
+        slowest = (candidate or main).get(f"slowest.{names[0]}")
+        print(f"  {label:50}{budget:7}{total(main, names):9.2f}{mine}{f'{slowest:9.2f}' if slowest else ' ' * 9}"
+              + "  known miss" * (total(main, names) > budget))
+
+
+def record(document):
+    RECORDS.mkdir(parents=True, exist_ok=True)
+    path = RECORDS / f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{document['commit'][:9]}.json"
+    path.write_text(json.dumps(document, indent=1) + "\n")
+    return path
+
+
+# ---- The reference -------------------------------------------------------------------------
+
+
+def accept(path):
+    """Holds later candidates to a gain that is on main now."""
+    path, reference = Path(path), json.loads(REFERENCE.read_text())
+    document = json.loads(path.read_text())
+    if document["verdict"] not in ("KEEP", "REVIEW"):
+        raise NoVerdict(f"the record says {document['verdict']}, so there is no gain to hold")
+    if diff.source_key(diff.Repo(git), "HEAD") != document["key"]:
+        raise NoVerdict("this checkout's source is not the judged one. Run it right after the merge")
+    if path.name in reference["accepted"]:
+        raise NoVerdict("reference.json holds it already")
+    for name, held in document["held"].items():
+        before = reference["held"].get(name, 1)
+        reference["held"][name] = round(min(before, held), 5)
+        print(f"{name}: held to {reference['held'][name]:.4f} of the reference commit, before {before:.4f}")
+    reference["accepted"].append(path.name)
+    REFERENCE.write_text(json.dumps(reference, indent=2) + "\n")
+    print("Commit reference.json and push it to main.")
 
 
 def spread(name, batches):
     """The standard deviation of what `growth` finds when nothing changed: over the batches for a
-    number read once a batch, else over judging runs resampled from every round."""
-    if name in batches[0][0]["hold"]:
+    number read once a judgement, else over judgements resampled from every round."""
+    if name in batches[0][0]["hold"][0]:
         return pstdev(growth(name, *batch) for batch in batches)
-    rng = random.Random(0)
-    grown = [(b[name] / a[name] - 1) * 100 for before, after in batches
-             for a, b in zip(before["rounds"], after["rounds"]) if a[name]] or [0]
+    rng, grown = random.Random(0), [value for batch in batches for value in growths(name, *batch)]
     return pstdev(median(rng.choices(grown, k=ROUNDS)) for _ in range(2000))
 
 
-def noise(binary, commit):
-    """Measures main against itself and writes reference.json."""
-    batches = [measure(secrets.token_hex(4), binary, binary) for _ in range(NOISE_BATCHES)]
-    record({"kind": "noise", "commit": commit, "batches": batches})
-    set_reference(commit, batches)
-
-
-def set_reference(commit, batches):
-    numbers = medians([result for batch in batches for result in batch])
+def noise(commit, batches):
+    """The reference that main against itself gives."""
+    both = {"rounds": [], "hold": []}
+    for batch in batches:
+        for result in batch:
+            both = together([both], [result])[0]
+    numbers = medians(both)
     deviations = {name: spread(name, batches) for name in numbers if not name.startswith("slowest.")}
     allowed = {}
     for name, deviation in deviations.items():
-        slack = CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms") else SLACK
-        allowed[name] = round(max(slack, DEVIATIONS * deviation), 1)
-    del allowed["memory"]
-    reference = {
-        "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * NOISE_BATCHES,
-        "min_gain": round(max(0.5, DEVIATIONS * deviations["memory"]), 1), "allowed_growth_percent": allowed,
-        "noise_percent": {name: round(value, 2) for name, value in deviations.items()},
+        slack = HIDDEN_SLACK.get(name) or (CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms") else SLACK)
+        allowed[name] = round(max(slack, DEVIATIONS * deviation), 2)
+    return {
+        "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * len(batches),
+        "needs": {"memory": round(max(0.5, DEVIATIONS * deviations["memory"]), 2), "cpu_ms": allowed["cpu_ms"]},
+        "allowed": allowed, "held": {}, "accepted": [],
+        "noise": {name: round(value, 2) for name, value in deviations.items()},
         "numbers": {name: round(value, 3) for name, value in numbers.items()},
     }
-    REFERENCE.write_text(json.dumps(reference, indent=2) + "\n")
-    print_budgets(numbers)
-    print(f"\nMain against itself, {ROUNDS} rounds at a time. A keep needs {reference['min_gain']}%.")
+
+
+def looser(old, new):
+    """Where a new reference would let through what the old one did not."""
+    for name, need in old["needs"].items():
+        if new["needs"][name] < need:
+            yield f"a keep needs {new['needs'][name]}% less {name}, before {need}%"
+    for name in old["allowed"].keys() - new["allowed"].keys():
+        yield f"{name} has no limit any more"
+    for name in new["allowed"].keys() & old["allowed"].keys():
+        before, after = (
+            made["numbers"][name] + made["allowed"][name] if name.startswith("hidden_")
+            else made["numbers"][name] * made["held"].get(name, 1) * (1 + made["allowed"][name] / 100) for made in (old, new))
+        if after > before:
+            yield f"{name} may be {after:.4g}, before {before:.4g}"
+
+
+def set_reference(write):
+    commit = git("rev-parse", "HEAD").strip()
+    binary = own(Commit("main", commit).measured_binary)
+    batches = [measure([binary, binary]) for _ in range(NOISE_BATCHES)]
+    print(f"\nrecord: {record({'version': 2, 'kind': 'noise', 'commit': commit, 'batches': batches})}")
+    propose(noise(commit, batches), batches, write)
+
+
+def propose(new, batches, write):
+    print_budgets(new["numbers"])
+    print(f"\nA keep needs {new['needs']['memory']}% less memory or {new['needs']['cpu_ms']}% less CPU.")
+    print(f"Main against itself, {ROUNDS} rounds at a time:")
     for main, same in batches:
-        reasons, gained = decide([main, same, main], reference)
-        print(f"  {'reject' if reasons else 'KEEP'} at {gained:.2f}%", *reasons[1:], sep="\n    - ")
+        gains, earned = gained([main, same], new)
+        over = list(limits([main, same, main], new, climb=True))
+        print(f"  {'KEEP' if earned and not over else 'reject'}, memory {gains['memory']:+.2f}%, CPU {gains['cpu_ms']:+.2f}%", *over, sep="\n    - ")
+    old = json.loads(REFERENCE.read_text()) if REFERENCE.exists() else {}
+    if "held" in old:
+        print("\nLooser than reference.json is now:", *sorted(looser(old, new)) or ["nothing"], sep="\n  - ")
+    if write:
+        REFERENCE.write_text(json.dumps(new, indent=2) + "\n")
+        print(f"\nWrote {REFERENCE}.")
+    else:
+        print("\nreference.json is unchanged. --noise --write replaces it.")
 
 
-def record(document):
-    path = CACHE / f"records/{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{document['commit'][:9]}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document, indent=1) + "\n")
-    print(f"\nrecord: {path}")
+# ---- Command line --------------------------------------------------------------------------
 
 
-def binary_of(role, commit):
-    try:
-        return Build(role, ROOT, commit).measured_binary()
-    except Reject as reason:
-        sys.exit(f"judge: no verdict, {role} itself fails: {reason}")
+def main(arguments):
+    if not arguments or arguments[0] not in ("--accept",) and git("status", "--porcelain"):
+        raise NoVerdict("this checkout has uncommitted changes" if arguments else "say what to judge, see scripts/judge.sh")
+    build.take_lock()
+    match arguments:
+        case ["--accept", path]:
+            accept(path)
+        case ["--noise"] | ["--noise", "--write"]:
+            set_reference(write=len(arguments) == 2)
+        case ["--budgets"]:
+            binary = own(Commit("main", git("rev-parse", "HEAD").strip()).measured_binary)
+            print_budgets(medians(measure([binary])[0]))
+        case ["--check", target]:
+            return judge(target, climb=False)
+        case [target] if not target.startswith("--"):
+            return judge(target, climb=True)
+        case _:
+            raise NoVerdict("no such command, see scripts/judge.sh")
+    return "PASS"
 
 
-def judge(target, base):
-    """Judges a checkout's HEAD or a ref of this repo. Returns whether to keep it."""
-    checkout = Path(target).is_dir()
-    source = Path(target).resolve() if checkout else ROOT
-    commit = git("rev-parse", "HEAD" if checkout else f"{target}^{{commit}}", cwd=source)
-    if checkout and git("status", "--porcelain", cwd=source):
-        sys.exit("judge: no verdict, the candidate has uncommitted changes. Commit them first.")
-    reference = json.loads(REFERENCE.read_text())
-    if run("git", "cat-file", "-e", reference["commit"], stderr=subprocess.DEVNULL).returncode:
-        git("fetch", "-q", "origin", reference["commit"])
-    main, fixed = binary_of("main", base), binary_of("reference", reference["commit"])
-    candidate = Build("candidate", source, commit)
-    document = {"kind": "judgement", "commit": commit, "main": base, "reasons": [], "notes": []}
-    results = gained = None
-    try:
-        if run("git", "merge-base", "--is-ancestor", base, commit, cwd=candidate.folder, stderr=subprocess.DEVNULL).returncode:
-            raise Reject(f"it does not build on main's commit {base[:9]}. Rebase it first")
-        if changed := git("diff", "--name-only", base, commit, "--", *JUDGE_FILES, cwd=candidate.folder):
-            raise Reject(f"it changes the judge itself: {changed.replace(chr(10), ', ')}")
-        document["tests"] = candidate.gates()
-        for pattern, note in (r"#\[test\]", "tests"), ("fake-endpoint", "mentions of the fake-endpoint feature"):
-            before, after = (count(pattern, at, candidate.folder) for at in (base, commit))
-            if after < before or after > before and "fake" in pattern:
-                document["notes"].append(f"{note}: {before} on main, {after} here")
-        document["seed"] = secrets.token_hex(4)
-        results = measure(document["seed"], main, candidate.measured_binary(), fixed)
-        document["reasons"], gained = decide(results, reference)
-    except Reject as reason:
-        document["reasons"] = [str(reason)]
-    keep = not document["reasons"]
-    print(f"\n{'KEEP' if keep else 'REJECT'} {commit[:9]}, judged against main {base[:9]}")
-    if results:
-        before, after = medians(results[:1]), medians(results[1:2])
-        print(f"  memory over time: {before['memory']:.1f} -> {after['memory']:.1f} MiB-seconds, "
-              f"{gained:.2f}% saved, needs {reference['min_gain']}%")
-    for line in document["reasons"]:
-        print(f"  - {line}")
-    for line in document["notes"]:
-        print(f"  look at this: {line}")
-    if results:
-        print_budgets(before, after)
-    record({**document, "keep": keep, "gain_percent": gained, "results": results})
-    return keep
-
-
-def count(pattern, commit, folder):
-    found = run("git", "grep", "-cE", pattern, commit, "--", "src", cwd=folder, capture_output=True).stdout
-    return sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
-
-
-def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: scripts/judge.sh <candidate checkout or ref> | --budgets | --noise")
-    target = sys.argv[1]
-    if git("status", "--porcelain"):
-        sys.exit("judge: no verdict, this checkout has uncommitted changes")
-    base = git("rev-parse", "HEAD")
-    # A second judge would build in the same clones, so it waits here. Freed when this one exits.
-    CACHE.mkdir(parents=True, exist_ok=True)
-    lock = open(CACHE / "lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    if target == "--noise":
-        return noise(binary_of("main", base), base)
-    if target == "--budgets":
-        return print_budgets(medians(measure(secrets.token_hex(4), binary_of("main", base))))
-    if not any(run("git", "merge-base", "--is-ancestor", base, main, stderr=subprocess.DEVNULL).returncode == 0
-               for main in ("origin/main", "main")):
-        sys.exit(f"judge: no verdict, {base[:9]} is not on main. Run main's copy of this script")
-    sys.exit(0 if judge(target, base) else 1)
+def stop(*_):
+    raise NoVerdict("it was stopped")
 
 
 if __name__ == "__main__":
+    # The commands it started die with it (`build.alone`).
+    signal.signal(signal.SIGTERM, stop)
     try:
-        main()
-    except SystemExit as stop:
-        if not isinstance(stop.code, str):
-            raise
-        print(stop.code, file=sys.stderr)
-        sys.exit(2)
+        verdict = main(sys.argv[1:])
+    except NoVerdict as reason:
+        print(f"judge: no verdict: {reason}", file=sys.stderr)
+        verdict = "no verdict"
     except Exception:
-        # Exit code 1 means reject, and a judge that broke has no verdict.
         traceback.print_exc()
-        sys.exit(2)
+        verdict = "no verdict"
+    sys.exit(EXIT[verdict])

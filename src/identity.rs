@@ -33,14 +33,8 @@ pub const CLAUDE_PATH_ENV: &str = "CIELR_CLAUDE_PATH";
 /// The Claude route's Claude config folder. An empty value counts as unset.
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 
-/// Tests and `fake-endpoint` builds only: the Responses endpoint, a fake server.
-/// `scripts/release.sh` refuses a binary that contains this name.
-#[cfg(any(test, feature = "fake-endpoint"))]
-pub const TEST_RESPONSES_URL_ENV: &str = "CIELR_TEST_RESPONSES_URL";
-
-/// What replaces OpenAI's own endpoints in tests and `fake-endpoint` builds: a local port
-/// nothing can listen on.
-pub const CLOSED_ENDPOINT: &str = "http://127.0.0.1:0/";
+#[cfg(test)]
+pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.

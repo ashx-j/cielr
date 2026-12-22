@@ -47,18 +47,7 @@ use crate::limits::{
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
-/// The Responses endpoint `cielr acp` and `cielr run` send to. Tests and `fake-endpoint` builds
-/// read it from `identity::TEST_RESPONSES_URL_ENV` and have no default, so neither reaches
-/// OpenAI. Fails only there, with a message that names the variable.
-pub fn url() -> Result<String, String> {
-    #[cfg(any(test, feature = "fake-endpoint"))]
-    {
-        let name = identity::TEST_RESPONSES_URL_ENV;
-        std::env::var(name).map_err(|_| format!("{name} is not set"))
-    }
-    #[cfg(not(any(test, feature = "fake-endpoint")))]
-    Ok(URL.to_owned())
-}
+pub use crate::endpoints::responses_url as url;
 
 /// Where a ChatGPT plan's usage is shown. Named in its usage-limit message, and the status
 /// document's `externalUsage` link.
