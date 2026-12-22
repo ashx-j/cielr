@@ -160,14 +160,27 @@ impl Cielr {
         self.acp.lines_until(answers(id)).await
     }
 
-    /// Closes stdin and checks that cielR and its Claude Code processes are gone.
+    /// Closes stdin and checks that cielR is gone, with its Claude Code processes and all they
+    /// started.
     async fn end(self) {
-        let ids = self.processes();
+        let groups = self.processes();
         self.acp.end().await;
-        for id in ids {
+        for id in groups.into_iter().flat_map(group) {
             wait_until_gone(id).await;
         }
     }
+}
+
+/// The ids of the processes in the group that `leader` leads or led.
+fn group(leader: u32) -> Vec<u32> {
+    let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+        let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(") ")?;
+        let group: u32 = fields.split(' ').nth(2)?.parse().ok()?;
+        (group == leader).then_some(id)
+    });
+    ids.collect()
 }
 
 fn runs(process: u32) -> bool {

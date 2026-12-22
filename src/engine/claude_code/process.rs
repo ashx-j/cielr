@@ -16,7 +16,7 @@ use std::io;
 #[cfg(any(windows, test))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
@@ -395,23 +395,27 @@ impl Process {
         self.effort = Some(level.to_owned());
     }
 
-    /// Closes stdin, waits for Claude Code to exit, and kills its group when it does not in
-    /// time. `idle` then says whether it did something to the end.
+    /// Closes stdin, waits for Claude Code to exit, and ends its group, at once after the exit or
+    /// when none came in time. `idle` then says whether it did something to the end.
     pub async fn stop(&mut self) {
         // Replacing the sender drops the only strong one.
         self.outbox = mpsc::unbounded_channel().0;
-        let exit = async {
+        let _ = timeout(CLAUDE_CODE_EXIT_WAIT, self.child.exited()).await;
+        let status = self.end_group().await;
+        let rest = async {
             while let Output::Line(line) = self.output.recv().await.unwrap_or(Output::Exited) {
                 self.busy |= is_work(&line);
             }
-            self.child.wait().await
         };
-        let exit = timeout(CLAUDE_CODE_EXIT_WAIT, exit).await;
-        self.exited = matches!(&exit, Ok(Ok(status)) if status.code().is_some());
-        if exit.is_err() {
-            self.child.kill_group();
-            let _ = self.child.wait().await;
-        }
+        let read = timeout(CLAUDE_CODE_EXIT_WAIT, rest).await;
+        self.exited = read.is_ok() && status.is_ok_and(|status| status.code().is_some());
+    }
+
+    /// Kills what is left of the group and reaps Claude Code. It can leave a command of its own
+    /// behind, such as the `rg` that lists the thread's folder.
+    async fn end_group(&mut self) -> io::Result<ExitStatus> {
+        self.child.kill_group();
+        self.child.wait().await
     }
 
     /// Whether `stop` saw it exit by itself after its last turn.
@@ -428,7 +432,8 @@ impl Process {
     /// The end of stderr once the process has exited.
     async fn exit_reason(&mut self) -> String {
         let _ = timeout(CLAUDE_CODE_EXIT_WAIT, async {
-            let _ = self.child.wait().await;
+            let _ = self.child.exited().await;
+            let _ = self.end_group().await;
             let _ = (&mut self.pipes[1]).await;
         })
         .await;

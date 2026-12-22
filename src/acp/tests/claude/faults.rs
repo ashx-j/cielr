@@ -588,6 +588,39 @@ for line in sys.stdin:
 }
 
 #[test]
+fn a_command_claude_code_left_running_ends_when_claude_code_exits() {
+    run(LIMIT, async {
+        for by_itself in [false, true] {
+            let scratch = Scratch::new();
+            let server = FakeServer::start(vec![]).await;
+            let left = scratch.dir.join("left");
+            let end = match by_itself {
+                true => "sys.exit(1)",
+                false => r#"out(echo); done("Hi."); out(completed)"#,
+            };
+            let body = format!(
+                r#"        import subprocess
+        quiet = subprocess.DEVNULL
+        command = subprocess.Popen(["sleep", "300"], stdout=quiet, stderr=quiet)
+        with open({left:?}, "w") as left:
+            left.write(str(command.pid))
+        {end}"#
+            );
+            let program = scripted(&scratch, &body);
+            let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.turn(1, &session, "Hello.").await;
+            let command = fs::read_to_string(left).unwrap().parse().unwrap();
+            if by_itself {
+                wait_until_gone(command).await;
+            }
+            cielr.acp.end().await;
+            wait_until_gone(command).await;
+        }
+    });
+}
+
+#[test]
 fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
     let cases = [
         (
