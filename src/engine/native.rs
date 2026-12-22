@@ -67,7 +67,7 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Rejections, ReviewModel};
+use crate::approvals::{Mode, Rejections, ReviewModel, Target, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::Credentials;
 use crate::model::responses::{
@@ -95,6 +95,9 @@ const CANCELLED: &str = "Cancelled by the user.";
 
 /// What a block says when the review's log line could not be written.
 const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// What a block says when a changed file the review showed is not the same after it.
+const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
 
 /// The result of a write whose path led elsewhere once it was approved.
 const MOVED: &str =
@@ -680,7 +683,6 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
-            rejected: RefCell::new(Vec::new()),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = match work {
@@ -898,8 +900,6 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
-    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
-    rejected: RefCell<Vec<String>>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -918,6 +918,15 @@ struct Call {
     namespace: Option<String>,
     name: String,
     input: Input,
+}
+
+/// A call that may run.
+#[derive(Default)]
+struct Granted {
+    /// Where a `write` or `edit` lands.
+    target: Option<Target>,
+    /// The user or a review saw this very call, so what it writes needs no other review.
+    approved: bool,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1539,9 +1548,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Some(_) if let Input::Invalid { error, .. } = &call.input => {
                 error_output(error.clone())
             }
-            Some(tool) => match self.refusal(call, tool, location).await {
-                Some(refused) => refused,
-                None => {
+            Some(tool) => match self.granted(call, tool, location).await {
+                Err(refused) => error_output(refused),
+                Ok(granted) => {
                     self.emit(Event::ToolRunning {
                         call_id: &call.call_id,
                     });
@@ -1562,13 +1571,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         }
                         output
                     } else {
-                        tools::run(
-                            call.input.clone(),
-                            &call.call_id,
-                            &self.thread.context,
-                            &self.cancel,
-                        )
-                        .await
+                        self.run_granted(call, granted).await
                     }
                 }
             },
@@ -1580,6 +1583,29 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
+    /// Runs a call of one of cielR's own tools. The log says beforehand that a file will hold
+    /// changes no review saw, and afterwards that an approved `write` replaced them.
+    async fn run_granted(&self, call: &Call, granted: Granted) -> ToolOutput {
+        let Granted { target, approved } = granted;
+        if let Some(target) = &target
+            && !approved
+            && let Err(failure) = self.log_unseen(&target.path).await
+        {
+            return error_output(failure.message);
+        }
+        let (input, id) = (call.input.clone(), &call.call_id);
+        let output = tools::run(input, id, &self.thread.context, &self.cancel).await;
+        // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
+        if let (Some(target), Input::Write(args)) = (&target, &call.input)
+            && approved
+            && !output.is_error
+        {
+            // Without the line a later review shows the file once more.
+            let _ = self.log_seen(&target.path, &args.content).await;
+        }
+        output
+    }
+
     /// Remembers what the user answered about a rejected call, in the log too.
     async fn answered(&self, rejection: Rejection) {
         self.thread.state.borrow_mut().rejections.apply(&rejection);
@@ -1587,28 +1613,32 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let _ = self.append(vec![Record::Rejection(rejection)], false).await;
     }
 
-    /// Asks the sink whether a call that is not read-only may run. Returns the failed result
-    /// of a call that may not. A cancelled permission request interrupts the turn.
-    async fn refusal(
+    /// Asks the sink whether a call that is not read-only may run. Fails with the text of the
+    /// failed result of a call that may not. A cancelled permission request interrupts the turn.
+    async fn granted(
         &self,
         call: &Call,
         tool: &'static Tool,
         location: Option<&Path>,
-    ) -> Option<ToolOutput> {
+    ) -> Result<Granted, String> {
         if tool.read_only {
-            return None;
+            return Ok(Granted::default());
         }
-        let target = match self.target(location).await {
-            Ok(target) => target,
-            Err(error) => return Some(error_output(error)),
-        };
+        let target = self.target(location).await?;
         let mut asked = ToolCall {
             target: target.as_ref(),
             ..event_call(call, Some(tool), location)
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
-        let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        let reviewed = Cell::new(false);
+        let review = async |model: &ReviewModel| {
+            let verdict = self.review(call, target.as_ref(), model).await;
+            reviewed.set(
+                verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
+            );
+            verdict
+        };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
@@ -1640,14 +1670,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => None,
+            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => Ok(Granted {
+                target,
+                approved: allowed || reviewed.get(),
+            }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
-                self.rejected.borrow_mut().push(call.call_id.clone());
-                Some(error_output(reason))
+                let refused = Record::Acted(review::acted(call, true));
+                // A log that takes no more lines fails the turn at the call's result.
+                let _ = self.append(vec![refused], false).await;
+                Err(reason)
             }
             Permission::Cancel => {
                 self.thread.interrupt();
-                Some(error_output(CANCELLED.to_owned()))
+                Err(CANCELLED.to_owned())
             }
         }
     }

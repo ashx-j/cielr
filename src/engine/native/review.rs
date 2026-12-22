@@ -1,24 +1,26 @@
 //! The engine's review step in mode `auto`: what the reviewer sees of a thread, and the log's
-//! line about its decision.
+//! line about its decision, and what the log knows of the files the agent changed.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
+use super::{CHANGED_MEANWHILE, Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
+use crate::approvals::files::{self, ChangedFiles};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
 };
-use crate::engine::{Prompt, Sink};
+use crate::engine::{Failure, Prompt, Sink};
 use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
-use crate::prompt;
+use crate::prompt::{self, repeats::hash};
 use crate::session::history::History;
-use crate::session::record::{self, Asked, Record, Subject};
-use crate::tools::{self, Input};
+use crate::session::record::{Acted, Asked, ChangeState, Changed, Entry, Record, Subject};
+use crate::tools::{self, Input, Private};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
@@ -40,24 +42,35 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if !needs_review(&action, target) {
             return Verdict::Allow;
         }
+        // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
+        let command = match &call.input {
+            Input::Write(_) | Input::Edit(_) => None,
+            Input::Bash(args) => Some(args.command.clone()),
+            other => Some(other.json()),
+        };
         loop {
             self.sink.delivered().await;
             let (seen, waiting) = {
                 let (state, log) = (thread.state.borrow(), lock(&thread.log));
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
-                let rejected = self.rejected.borrow();
-                let mut seen =
-                    ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
+                let mut seen = ReviewContext::read(&log.history, &turn.queue, &call.call_id);
                 seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
+            let files = match &command {
+                None => Ok(ChangedFiles::default()),
+                Some(command) => self.changed_files(command).await,
+            };
+            // The files show such a change whole, so its call needs only the path.
+            let covered = |action: &TurnAction| {
+                let path = action.changes.as_ref().filter(|_| !action.acted.rejected)?;
+                let covers = |files: &ChangedFiles| files.covers(&thread.context.cwd.join(path));
+                (files.as_ref().is_ok_and(covers)).then(|| format!("{:?}", path.display()))
+            };
             let other_actions: Vec<Action> = (seen.actions.iter())
-                .map(|(name, input, state)| Action {
-                    call: approvals::Call {
-                        owner: Owner::Cielr,
-                        name,
-                        input,
-                    },
+                .map(|(action, state)| Action {
+                    name: action.acted.name.clone(),
+                    arguments: covered(action).unwrap_or_else(|| action.acted.arguments.clone()),
                     state: *state,
                 })
                 .collect();
@@ -69,17 +82,37 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 action,
                 target,
                 rejections: &seen.rejections,
+                files: files.as_ref().ok(),
             };
             let started = Instant::now();
-            let verdict = approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
+            let mut verdict = match &files {
+                Err(reason) => Verdict::block(reason),
+                Ok(_) => approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await,
+            };
+            // A process an earlier command left running may have changed them during the review.
+            if let Some(command) = &command
+                && verdict == Verdict::Allow
+                && self.changed_files(command).await != files
+            {
+                verdict = Verdict::block(CHANGED_MEANWHILE);
+            }
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
             self.sink.delivered().await;
-            let state = thread.state.borrow();
-            let turn = state.turn.as_ref().expect("a running turn has its slot");
-            if turn.queue.len() > waiting {
+            let queued = {
+                let state = thread.state.borrow();
+                let turn = state.turn.as_ref().expect("a running turn has its slot");
+                turn.queue.len()
+            };
+            if queued > waiting {
                 continue;
             }
+            let logged = match (&verdict, files) {
+                (Verdict::Allow, Ok(files)) if logged.is_ok() => {
+                    self.append(files.into_seen(), false).await
+                }
+                _ => logged,
+            };
             return match (logged, verdict) {
                 (Ok(()), verdict) => verdict,
                 (Err(_), Verdict::Allow) => Verdict::block(UNLOGGED_REVIEW),
@@ -88,6 +121,66 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             };
         }
+    }
+
+    /// The files the agent changed without a review, as they are now, for a review of `command`.
+    async fn changed_files(&self, command: &str) -> Result<ChangedFiles, String> {
+        let changed: Vec<Changed> = {
+            let log = lock(&self.thread.log);
+            let latest = files::latest(log.history.entries());
+            latest.into_iter().cloned().collect()
+        };
+        if changed.is_empty() {
+            return Ok(ChangedFiles::default());
+        }
+        let (command, context) = (command.to_owned(), self.thread.context.clone());
+        let read = blocking(move || {
+            // The paths of the records have their symlinks followed.
+            let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
+            let private = Private::of(&context);
+            Ok(ChangedFiles::read(&changed, &command, &workspace, &private))
+        });
+        read.await.unwrap_or_else(|failure| Err(failure.message))
+    }
+
+    /// Logs that the call about to change the file at `path` was not reviewed, unless the file
+    /// already holds such a change.
+    pub(super) async fn log_unseen(&self, path: &Path) -> Result<(), Failure> {
+        if let Some(ChangeState::Unseen { .. }) = self.change_state(path) {
+            return Ok(());
+        }
+        let (path, context) = (path.to_owned(), self.thread.context.clone());
+        let changed = blocking(move || {
+            let before = files::before(&path, &Private::of(&context));
+            let state = ChangeState::Unseen { before };
+            Ok(Changed { path, state })
+        })
+        .await?;
+        self.append(vec![Record::Changed(changed)], false).await
+    }
+
+    /// Logs that all of the file at `path`, now `content`, was approved, when the log says
+    /// otherwise.
+    pub(super) async fn log_seen(&self, path: &Path, content: &str) -> Result<(), Failure> {
+        if self.change_state(path).is_none() {
+            return Ok(());
+        }
+        let changed = Changed {
+            path: path.to_owned(),
+            state: ChangeState::Seen {
+                hash: hash(content),
+            },
+        };
+        self.append(vec![Record::Changed(changed)], false).await
+    }
+
+    fn change_state(&self, path: &Path) -> Option<ChangeState> {
+        let log = lock(&self.thread.log);
+        let mut entries = log.history.entries().iter().rev();
+        entries.find_map(|entry| match &entry.record {
+            Record::Changed(changed) if changed.path == path => Some(changed.state.clone()),
+            _ => None,
+        })
     }
 
     /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
@@ -110,21 +203,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 struct ReviewContext {
     instructions: Option<String>,
     asked: Vec<Asked>,
-    /// Each call's name, input and state.
-    actions: Vec<(String, Input, ActionState)>,
+    actions: Vec<(TurnAction, ActionState)>,
     rejections: Vec<Subject>,
 }
 
 impl ReviewContext {
     /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
-    /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
-    /// a prompt only its `Asked`.
-    fn read(
-        history: &History,
-        queue: &VecDeque<Prompt>,
-        rejected: &[String],
-        call_id: &str,
-    ) -> ReviewContext {
+    /// Tool results are never read, and of a prompt only its `Asked`.
+    fn read(history: &History, queue: &VecDeque<Prompt>, call_id: &str) -> ReviewContext {
         let instructions = history
             .prefix()
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
@@ -144,44 +230,21 @@ impl ReviewContext {
             .collect();
         asked.reverse();
 
-        let mut calls: Vec<&record::ToolCall> = (entries.iter().rev())
-            .take_while(|entry| !matches!(entry.record, Record::TurnEnd(_)))
-            .filter_map(|entry| match &entry.record {
-                Record::ToolCall(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        calls.reverse();
-        let pending = calls.iter().position(|call| call.call_id == call_id);
-        let (before, after) = calls.split_at(pending.unwrap_or(calls.len()));
-        let before = &before[before.len().saturating_sub(REVIEW_OTHER_ACTIONS)..];
-        let after = after
-            .iter()
-            .skip(1)
-            .take(REVIEW_OTHER_ACTIONS - before.len());
-        let ran = before
-            .iter()
-            .map(|call| match rejected.contains(&call.call_id) {
-                true => (call, ActionState::Rejected),
-                false => (call, ActionState::Ran),
-            });
-        let actions = ran
-            .chain(after.map(|call| (call, ActionState::Waiting)))
-            .filter_map(|(call, state)| match responses::view(&call.item) {
-                Ok(ItemView::FunctionCall {
-                    namespace,
-                    name,
-                    arguments,
-                    ..
-                }) => {
-                    let input = Input::parse(named(namespace.as_deref(), &name), &arguments);
-                    let name = match namespace.as_deref() {
-                        Some(NAMESPACE) | None => name.into_owned(),
-                        Some(namespace) => format!("{namespace}.{name}"),
-                    };
-                    Some((name, input, state))
-                }
-                _ => None,
+        let calls = turn_actions(entries);
+        let pending = (calls.iter()).position(|(_, action)| action.acted.call_id == call_id);
+        let pending = pending.unwrap_or(calls.len());
+        let from = pending.saturating_sub(REVIEW_OTHER_ACTIONS);
+        let actions = (calls.into_iter().enumerate())
+            .filter(|(index, _)| *index != pending)
+            .skip(from)
+            .take(REVIEW_OTHER_ACTIONS)
+            .map(|(index, (_, action))| {
+                let state = match action.acted.rejected {
+                    true => ActionState::Rejected,
+                    false if index > pending => ActionState::Waiting,
+                    false => ActionState::Ran,
+                };
+                (action, state)
             })
             .collect();
         ReviewContext {
@@ -190,5 +253,88 @@ impl ReviewContext {
             actions,
             rejections: Vec::new(),
         }
+    }
+}
+
+/// A call of the running turn, for the reviews of its later calls.
+struct TurnAction {
+    acted: Acted,
+    /// The file a `write` or `edit` names.
+    changes: Option<PathBuf>,
+}
+
+/// The calls since the last `turn_end` with the index of each one's entry, also the ones that
+/// compactions cut away, oldest first.
+fn turn_actions(entries: &[Entry]) -> Vec<(usize, TurnAction)> {
+    let start = (entries.iter())
+        .rposition(|entry| matches!(entry.record, Record::TurnEnd(_)))
+        .map_or(0, |end| end + 1);
+    let mut actions: Vec<(usize, TurnAction)> = Vec::new();
+    for (index, entry) in entries.iter().enumerate().skip(start) {
+        match &entry.record {
+            Record::ToolCall(call) => {
+                let Ok(ItemView::FunctionCall {
+                    call_id,
+                    namespace,
+                    name,
+                    arguments,
+                }) = responses::view(&call.item)
+                else {
+                    continue;
+                };
+                let call = Call {
+                    input: Input::parse(named(namespace.as_deref(), &name), &arguments),
+                    call_id: call_id.into_owned(),
+                    namespace: namespace.map(Cow::into_owned),
+                    name: name.into_owned(),
+                };
+                let changes = match &call.input {
+                    Input::Write(_) | Input::Edit(_) => call.input.path().map(PathBuf::from),
+                    _ => None,
+                };
+                let acted = acted(&call, false);
+                actions.push((index, TurnAction { acted, changes }));
+            }
+            Record::Acted(acted) => {
+                let known =
+                    |(_, action): &&mut (usize, TurnAction)| action.acted.call_id == acted.call_id;
+                match actions.iter_mut().find(known) {
+                    Some((_, action)) => action.acted.rejected = acted.rejected,
+                    None => actions.push((
+                        index,
+                        TurnAction {
+                            acted: acted.clone(),
+                            changes: None,
+                        },
+                    )),
+                }
+            }
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// What the reviewer still sees of the running turn's calls before `cut`, for a compaction.
+pub(super) fn acted_before(entries: &[Entry], cut: usize) -> Vec<Record> {
+    let actions = turn_actions(entries);
+    let from = actions.len().saturating_sub(REVIEW_OTHER_ACTIONS);
+    (actions.into_iter().skip(from))
+        .filter(|(index, _)| *index < cut)
+        .map(|(_, action)| Record::Acted(action.acted))
+        .collect()
+}
+
+/// A call as the reviews of later calls show it.
+pub(super) fn acted(call: &Call, rejected: bool) -> Acted {
+    let name = match call.namespace.as_deref() {
+        Some(NAMESPACE) | None => call.name.clone(),
+        Some(namespace) => format!("{namespace}.{}", call.name),
+    };
+    Acted {
+        call_id: call.call_id.clone(),
+        name,
+        arguments: approvals::action_arguments(&call.input),
+        rejected,
     }
 }

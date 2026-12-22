@@ -173,6 +173,7 @@ A change the client asked for with `session/set_config_option` is answered in th
   - The fork's `cwd` comes from the `session/fork` request and may differ from the source's.
   - The fork inherits no running command of the source.
   - The fork inherits the rejected calls of the history it holds ("Rejected calls"), and no `allow_always`. A rejected file stays the file at its absolute path, also when the fork's `cwd` differs.
+  - The fork knows every file the source changed without a review ("Files changed without a review"), also in turns after the one it starts from, since the files stay as those turns left them.
   - If the fork fails, the source is unchanged.
   - A fork of a fork works, also from a turn the first fork inherited.
 - **On the Claude route a fork can start from any turn since the thread's last compaction.** Claude Code forgets message ids from before a compaction. A fork from an older turn fails with `session_missing`, and Ciel then falls back to its own handoff (`ProviderTurnStartService.ts:1498-1512`). The other routes can fork from any turn.
@@ -284,6 +285,11 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
 - An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. That counts from the moment cielR reads the `session/prompt`. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
 - The reviewer always sees the whole action. When its arguments, as indented JSON, are longer than 6,000 characters, cielR sends no review request and the call goes straight to the user, with the reason `The action is too long to review`.
+- **Files changed without a review.** A `write` or `edit` that ran without a review and without the user's approval of that very call counts, in every mode, also one an earlier `allow_always` covered. The review of the next command or MCP call shows the reviewer these files as they are on disk, and the reviewer judges them with the call. So a file with harmful code can make a harmless command go to the user. When a review allows the call, the files it showed count as seen.
+  - A file the command names is shown first and whole, also when an earlier review saw it. The others are shown by their changed lines. What does not fit in 40,000 characters is listed by path as not shown, and the reviewer has to block a command that would run it.
+  - When the command names a file with unseen changes that does not fit or cannot be read, the call goes to the user without a review, with the reason `It names "<path>", which the agent changed without a review and the reviewer cannot be shown: <why>`.
+  - When one of the shown files changes while the review runs, the call goes to the user, with the reason `A file the agent changed was changed again during the review`.
+  - A `write` the user or a review approved is not shown to later reviews. An approved `edit` shows only its own replacements, so the earlier changes of that file stay unseen.
 - A reviewer that fails, times out after 30 s, answers something cielR cannot read, or allows a call and gives a reason counts as "not approved".
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
 

@@ -172,7 +172,9 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::BackgroundExit(_)
         | Record::Asked(_)
         | Record::Rejection(_)
-        | Record::Review(_) => None,
+        | Record::Review(_)
+        | Record::Changed(_)
+        | Record::Acted(_) => None,
     }
 }
 

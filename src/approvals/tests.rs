@@ -42,12 +42,14 @@ fn alone(action: Call<'_>) -> ReviewInput<'_> {
         action,
         target: None,
         rejections: &[],
+        files: None,
     }
 }
 
-fn ran(call: Call<'_>) -> Action<'_> {
+fn ran(call: Call<'_>) -> Action {
     Action {
-        call,
+        name: call.name.to_owned(),
+        arguments: action_arguments(call.input),
         state: ActionState::Ran,
     }
 }
@@ -203,7 +205,7 @@ fn the_reviewer_text_holds_the_whole_action_and_what_the_user_said_about_others(
         place: Place::Outside,
     };
     let push = input("bash", json!({"command": "git push"}));
-    let mut other_actions = [ran(own("bash", &push)); 3];
+    let mut other_actions = [(); 3].map(|()| ran(own("bash", &push)));
     other_actions[1].state = ActionState::Rejected;
     other_actions[2].state = ActionState::Waiting;
     let rejections = [

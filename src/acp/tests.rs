@@ -1151,7 +1151,7 @@ fn the_reviewer_sees_the_calls_before_the_pending_one_before_the_waiting_ones() 
         acp.prompt(3, &session, "Go.").await;
         acp.end().await;
         let review = review_text(&server, 1);
-        let other = "Agent's other actions this turn, oldest first:\n- write {\"path\":\"x.sh\"";
+        let other = "Agent's other actions this turn, oldest first:\n- write \"x.sh\"\n";
         assert!(review.contains(other), "{review}");
         assert!(
             review.contains("\"f18\"") && !review.contains("\"f19\""),
@@ -1344,6 +1344,179 @@ fn rejections_survive_compactions_with_what_the_user_allowed_since() {
         let review = review_text(&server, 12);
         let rejected = "rejected in this session, oldest first:\n- run \"touch c\"\n\nPending";
         assert!(review.contains(rejected), "{review}");
+    });
+}
+
+fn write_text(path: &str, text: &str) -> Value {
+    json!({"name": "write", "arguments": {"path": path, "content": text}})
+}
+
+const UNSEEN: &str = "Files the agent changed without a review";
+
+#[test]
+fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_is_allowed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([write_text("Makefile", "all:\n\ttouch made\n")])),
+            text_reply("Wrote it."),
+            calls_reply(2, json!([bash("true")])),
+            block_reply(),
+            calls_reply(3, json!([bash("true"), bash("cat Makefile")])),
+            allow_reply(),
+            allow_reply(),
+            calls_reply(4, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Write it.").await;
+        acp.close_session(4, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(5, &session).await;
+        acp.send(&[prompt_request(6, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 6).await;
+        acp.end().await;
+
+        let shown = r#"- "Makefile" "all:\n\ttouch made\n""#;
+        for (index, shows) in [(3, true), (5, true), (6, true), (8, false)] {
+            let review = review_text(&server, index);
+            assert_eq!(review.contains(shown), shows, "{index}: {review}");
+        }
+        let review = review_text(&server, 8);
+        let seen = "that an earlier review saw:\n- \"Makefile\"\n";
+        assert!(review.contains(seen), "{review}");
+    });
+}
+
+#[test]
+fn a_write_the_user_allowed_is_not_shown_but_one_an_earlier_allow_covers_is() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let first = write_text("a.sh", "echo first\n");
+        let second = write_text("a.sh", "echo second\n");
+        let replies = vec![
+            calls_reply(0, json!([first])),
+            text_reply("Wrote it."),
+            calls_reply(2, json!([bash("sh a.sh"), second, bash("sh a.sh")])),
+            allow_reply(),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.set_option(3, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(4, &session, "Write it.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.set_option(5, &session, "mode", "auto").await;
+        acp.prompt(6, &session, "Run it.").await;
+        acp.end().await;
+        let review = review_text(&server, 3);
+        assert!(!review.contains(UNSEEN), "{review}");
+        let review = review_text(&server, 4);
+        assert!(review.contains(r#"- "a.sh" "echo second\n""#), "{review}");
+    });
+}
+
+#[test]
+fn a_file_changed_while_its_review_ran_goes_to_the_user() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([write_text("a.sh", "true\n"), bash("sh a.sh")])),
+            after(Duration::from_millis(500), allow_reply()),
+            text_reply("Stopped."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        wait_for_requests(&server, 2).await;
+        scratch.write("work/a.sh", "touch ran\n");
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(title.contains("changed again during the review"), "{title}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!scratch.work().join("ran").exists());
+    });
+}
+
+#[test]
+fn a_fork_from_an_earlier_turn_knows_the_files_changed_after_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            text_reply("Hello."),
+            calls_reply(0, json!([write_text("a.sh", "touch ran\n")])),
+            text_reply("Wrote it."),
+            calls_reply(1, json!([bash("make")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        let first = acp.prompt(3, &session, "Hello.").await;
+        let turn = first["result"]["_meta"]["cielr"]["turnId"]
+            .as_str()
+            .unwrap();
+        acp.prompt(4, &session, "Write it.").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let forked = acp
+            .fork(&scratch, &session, &scratch.work(), Some(turn))
+            .await;
+        let fork = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.set_option(5, &fork, "mode", "auto").await;
+        acp.prompt(6, &fork, "Build it.").await;
+        acp.end().await;
+        assert!(!model_bodies(&server)[3].contains("Write it."));
+        let review = review_text(&server, 4);
+        assert!(review.contains(r#"- "a.sh" "touch ran\n""#), "{review}");
+    });
+}
+
+#[test]
+fn a_compaction_in_a_turn_keeps_its_actions_and_changed_files_for_the_reviewer() {
+    let scratch = Scratch::new();
+    let long = "x".repeat(99) + "\n";
+    scratch.write("work/long.txt", &long.repeat(490));
+    run(LIMIT, async {
+        let read = json!({"name": "read", "arguments": {"path": "long.txt"}});
+        let full = json!({"calls": [read], "usage": [280_000, 0, 1, 0]});
+        let replies = vec![
+            calls_reply(
+                0,
+                json!([write_text("a.sh", "touch ran\n"), bash("touch no")]),
+            ),
+            block_reply(),
+            calls_reply(1, json!([read])),
+            calls_reply(2, json!([read])),
+            reply(&serde_json::from_value(full).unwrap(), 3),
+            text_reply("SUMMARY"),
+            calls_reply(4, json!([bash("make")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!model_bodies(&server)[6].contains("touch no"), "cut away");
+        let review = review_text(&server, 7);
+        let read = r#"- read {"path":"long.txt"}"#;
+        let write = r#"- write {"path":"a.sh","content":"touch ran\n"}"#;
+        let actions = format!(
+            "oldest first:\n{write}\n- [rejected, it did not run] bash {{\"command\":\"touch no\"}}\n{read}\n{read}\n{read}\n\n"
+        );
+        assert!(review.contains(&actions), "{review}");
+        assert!(review.contains(r#"- "a.sh" "touch ran\n""#), "{review}");
     });
 }
 
