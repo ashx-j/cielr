@@ -29,7 +29,7 @@ from typing import Callable, NamedTuple
 import chatgpt as route
 import tree
 
-IDLE = 4
+IDLE = 2
 CGROUP = Path("/tmp/cgroup/cielr")
 WORDS = "alpha beta gamma delta sigma store fetch parse token index queue panic width chunk".split()
 
@@ -40,6 +40,8 @@ class Scenario(NamedTuple):
     rounds: Callable | None = lambda work, rng: []
     # The thread is resumed and holds 150,000 tokens. Otherwise it is new.
     resumed: bool = False
+    # Runs a round averages, for a scenario whose memory differs from run to run.
+    runs: int = 1
 
 
 def two_reads_and_a_command(work, _):
@@ -59,7 +61,8 @@ def twenty_rounds(work, rng):
 SCENARIOS = {
     "idle": Scenario(rounds=None),
     "short": Scenario(rounds=two_reads_and_a_command),
-    "rounds": Scenario(rounds=twenty_rounds),
+    # The heap it leaves behind differs by up to 20% between equal runs.
+    "rounds": Scenario(rounds=twenty_rounds, runs=3),
     "resume": Scenario(resumed=True),
 }
 

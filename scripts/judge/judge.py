@@ -45,9 +45,12 @@ EXIT = {"KEEP": 0, "PASS": 0, "REJECT": 1, "no verdict": 2, "REVIEW": 3}
 
 # A judgement measures this many rounds, a keep twice as many, and the noise run this many batches.
 ROUNDS, NOISE_BATCHES = 5, 6
-# An allowance is this many standard deviations of what a judgement finds for a number when
+# An allowance is this many standard deviations of what a measurement finds for a number when
 # nothing changed, and at least the slack: percent, or for a `hidden_` number its own unit.
 DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK, HIDDEN_SLACK = 4, 1, 5, 15, {"hidden_mib": 0.5, "hidden_cpu_ms": 5}
+# What a gain needs, by the same measure. Lower, because 2 measurements must both find it: when
+# nothing changed they do for 1 candidate in about 13,000.
+NEED_DEVIATIONS, NEED_FLOOR = 2.5, {"memory": 0.5, "cpu_ms": 2}
 
 # The fake endpoint made 256 bytes of difference when this was written.
 BUILDS_APART = 16 * 1024
@@ -79,12 +82,12 @@ class NoVerdict(Exception):
 # ---- Numbers -------------------------------------------------------------------------------
 
 
-def measure(binaries, needs=None, rounds=ROUNDS):
+def measure(binaries, needs=None):
     """What measure.py found for each binary. A candidate, the second of 3, that broke a
     scenario is rejected."""
     seed = secrets.token_hex(4)
-    print(f"  measuring {rounds} rounds, seed {seed} ...", file=sys.stderr, flush=True)
-    task = {"binaries": [*map(str, binaries)], "rounds": rounds, "seed": seed, "needs": needs}
+    print(f"  measuring {ROUNDS} rounds, seed {seed} ...", file=sys.stderr, flush=True)
+    task = {"binaries": [*map(str, binaries)], "rounds": ROUNDS, "seed": seed, "needs": needs}
     done = build.alone(60, sys.executable, "-B", HERE / "measure.py", json.dumps(task), stdout=build.subprocess.PIPE)
     if done.returncode:
         raise NoVerdict(f"measuring ended with exit code {done.returncode}")
@@ -378,7 +381,7 @@ def noise(commit, batches):
         allowed[name] = round(max(slack, DEVIATIONS * deviation), 2)
     return {
         "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * len(batches),
-        "needs": {"memory": round(max(0.5, DEVIATIONS * deviations["memory"]), 2), "cpu_ms": allowed["cpu_ms"]},
+        "needs": {name: round(max(floor, NEED_DEVIATIONS * deviations[name]), 2) for name, floor in NEED_FLOOR.items()},
         "allowed": allowed, "held": {}, "accepted": [],
         "noise": {name: round(value, 2) for name, value in deviations.items()},
         "numbers": {name: round(value, 3) for name, value in numbers.items()},
@@ -411,11 +414,11 @@ def set_reference(write):
 def propose(new, batches, write):
     print_budgets(new["numbers"])
     print(f"\nA keep needs {new['needs']['memory']}% less memory or {new['needs']['cpu_ms']}% less CPU.")
-    print(f"Main against itself, {ROUNDS} rounds at a time:")
+    print(f"What 1 measurement of {ROUNDS} rounds makes of main against itself. A keep takes 2:")
     for main, same in batches:
         gains, earned = gained([main, same], new)
         over = list(limits([main, same, main], new, climb=True))
-        print(f"  {'KEEP' if earned and not over else 'reject'}, memory {gains['memory']:+.2f}%, CPU {gains['cpu_ms']:+.2f}%", *over, sep="\n    - ")
+        print(f"  {'gain' if earned and not over else 'no gain'}, memory {gains['memory']:+.2f}%, CPU {gains['cpu_ms']:+.2f}%", *over, sep="\n    - ")
     old = json.loads(REFERENCE.read_text()) if REFERENCE.exists() else {}
     if "held" in old:
         print("\nLooser than reference.json is now:", *sorted(looser(old, new)) or ["nothing"], sep="\n  - ")

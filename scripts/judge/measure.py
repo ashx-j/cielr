@@ -15,7 +15,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from statistics import median
+from statistics import fmean, median
 
 from run import SCENARIOS
 from sandbox import sandbox
@@ -53,6 +53,13 @@ def run(binary, scenario, seed, *idle):
     if done.returncode:
         raise Failed(f"{scenario}, seed {seed}: {(done.stderr.strip() or 'it ended without a word').splitlines()[-1]}")
     return json.loads(done.stdout)
+
+
+def average(runs):
+    """One set of numbers from several runs of a scenario: the mean, and of times all of them."""
+    return {name: [time for run in runs for time in run[name]] if isinstance(value, list)
+            else fmean(run[name] for run in runs) if isinstance(value, (int, float)) else value
+            for name, value in runs[0].items()}
 
 
 def flat(runs):
@@ -106,11 +113,15 @@ def measure_rounds(attempt, results, rounds, rng, needs):
         # The binaries of a round share its seed, and a round starts with another binary than the last.
         seed = f"{rng.getrandbits(32):08x}"
         runs = [{} for _ in results]
-        for scenario in ["starts", *SCENARIOS]:
-            for which in order:
-                runs[which][scenario] = attempt(which, scenario, seed)
+        for scenario, times in {"starts": 1, **{name: scenario.runs for name, scenario in SCENARIOS.items()}}.items():
+            found = [[] for _ in results]
+            for time in range(times):
+                for which in order:
+                    found[which].append(attempt(which, scenario, f"{seed}-{time}"))
             if any(result["failed"] for result in results):
                 return False
+            for which in order:
+                runs[which][scenario] = average(found[which])
         for which in order:
             results[which]["rounds"].append(flat(runs[which]))
         order.append(order.pop(0))
