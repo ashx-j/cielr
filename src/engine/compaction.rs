@@ -171,6 +171,7 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Held(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
+        | Record::Rejection(_)
         | Record::Review(_) => None,
     }
 }
@@ -504,7 +505,7 @@ pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, Due, budget, cut_middle, cut_points, due, plan};
+    use super::{Budget, budget, cut_middle, cut_points, due, plan};
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
         COMPACTION_SUMMARY_RESULT_MAX_CHARS,

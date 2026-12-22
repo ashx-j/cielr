@@ -53,8 +53,8 @@ pub enum ContentBlock<'a> {
 }
 
 /// cielR's `_meta`, `{"cielr": {...}}`. `T` is what cielR puts there: `TurnMark` on a
-/// `session/update`, `PromptMark` on a prompt's answer, and `ForkFrom` on
-/// the client's `session/fork`.
+/// `session/update`, `PromptMark` on a prompt's answer, `ForkFrom` on the client's
+/// `session/fork`, and `PromptMeta` on its `session/prompt`.
 #[derive(Serialize, Deserialize)]
 pub struct CielrMeta<T> {
     pub cielr: T,

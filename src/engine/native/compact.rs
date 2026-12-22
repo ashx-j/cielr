@@ -13,7 +13,7 @@ use super::bodies::{
 };
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode};
+use crate::approvals::{LastAsked, Mode, Rejections};
 use crate::engine::compaction::{self, Plan};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
@@ -237,6 +237,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.push(Record::User(environment_item));
                 start.extend(mode_record);
                 start.extend(asked_before(entries, cut));
+                let rejections = Rejections::read(&entries[..cut]).into_records();
+                start.extend(rejections.map(Record::Rejection));
                 start.extend(
                     entries[cut..]
                         .iter()

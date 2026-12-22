@@ -834,6 +834,7 @@ fn a_crash_after_a_compaction_counts_the_compacted_context_at_resume() {
         assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
         assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
         assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        let live = thread.used();
         thread.close().await.unwrap();
         // The process died before the compaction's turn wrote its `turn_end`.
         let path = log_path(&scratch, &id);
@@ -843,7 +844,8 @@ fn a_crash_after_a_compaction_counts_the_compacted_context_at_resume() {
         fs::write(&path, format!("{kept}\n")).unwrap();
 
         let thread = engine.resume(&id, settings(None)).await.unwrap();
-        assert!(thread.used() < 10_000, "{}", thread.used());
+        assert_eq!(thread.used(), live);
+        assert!(live < 10_000, "{live}");
         sink.take();
         assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
         assert!(compactions(&sink.take()).is_empty());
@@ -1252,6 +1254,101 @@ fn a_failed_summary_past_only_the_ceiling_lets_the_prompt_through_and_waits_to_r
             assert_eq!(compactions(&sink.take()), expected, "{text}");
         }
         assert_eq!(server.seen().len(), 7);
+    });
+}
+
+/// A failed summary at 255,700 tokens of 272,000, in the reserve but with room left.
+#[test]
+fn a_failed_summary_lets_requests_through_while_they_fit_the_window() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let bad = || {
+            let refusal = json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "status": "completed", "content": [{"type": "refusal", "refusal": "No."}]});
+            super::answer(&[refusal.to_string()])
+        };
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            call_answer("call_1", "ls", json!({}), 255_700),
+            bad(),
+            answer("Two.", 255_900),
+            answer("Three.", 264_000),
+            bad(),
+            answer("Four.", 272_100),
+            bad(),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for (text, expected) in [
+            ("first", &[][..]),
+            ("second", &["failed"]),
+            ("third", &[]),
+            ("fourth", &["failed"]),
+        ] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn), "{text}");
+            assert_eq!(compactions(&sink.take()), expected, "{text}");
+        }
+        assert!(say(&thread, "fifth", &sink).await.is_err());
+        assert_eq!(server.seen().len(), 8);
+    });
+}
+
+#[test]
+fn the_wait_after_a_failed_summary_survives_a_resume() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let bad = Reply::status(
+            400,
+            &[],
+            r#"{"error":{"code":"invalid_value","message":"no"}}"#,
+        );
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 300_100),
+            bad,
+            answer("Three.", 300_200),
+            answer("Four.", 300_300),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(1_000_000);
+        for text in ["first", "second", "third"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        thread.close().await.unwrap();
+
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "fourth", &sink).await, Ok(Stop::EndTurn));
+        assert!(compactions(&sink.take()).is_empty());
+    });
+}
+
+#[test]
+fn an_interrupted_first_turn_counts_the_system_prompt_and_the_tools() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("AGENTS.md"), "x".repeat(60_000)).unwrap();
+    run(LIMIT, async {
+        let delta = r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"x"}"#;
+        let cut_off = Reply::Sse(vec![
+            super::Chunk::Bytes(super::sse_body(&[CREATED, delta])),
+            super::Chunk::Hang,
+        ]);
+        let server = FakeServer::start(vec![cut_off]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::Text("x") = event {
+                thread.interrupt();
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::Cancelled));
+        thread.close().await.unwrap();
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert!(resumed.used() > 60_000 / 4, "{}", resumed.used());
     });
 }
 

@@ -67,7 +67,7 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel};
+use crate::approvals::{Mode, Rejections, ReviewModel};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::Credentials;
 use crate::model::responses::{
@@ -79,10 +79,12 @@ use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{self, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{
+    self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
+};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{self, CancelSignal, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
+use crate::tools::{self, CancelSignal, Input, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
@@ -174,6 +176,7 @@ impl<C: Credentials> Native<C> {
             summary_failed,
             ..
         } = LastUsed::read(&history, &want);
+        let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -191,6 +194,7 @@ impl<C: Credentials> Native<C> {
                 want,
                 logged,
                 latest,
+                rejections,
                 used,
                 used_seq,
                 summary_failed,
@@ -369,6 +373,8 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
     latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
     /// The tokens in the context window after the last model request.
     used: u64,
     /// The sequence number of the last record `used` counts. Compaction estimates the records
@@ -598,12 +604,12 @@ impl<C: Credentials> NativeThread<C> {
         }
     }
 
-    /// Takes the session lock at the thread's first prompt. Reads the logged settings and
-    /// held blocks again, because the lock reloads a log another process appended to since it
-    /// was read. The same goes for `used`, when the log holds a newer one.
+    /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
+    /// blocks and rejections again, because the lock reloads a log another process appended to
+    /// since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
-        let (logged, latest, last) = self
+        let (logged, latest, rejections, last) = self
             .with_log(move |log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
@@ -612,6 +618,7 @@ impl<C: Credentials> NativeThread<C> {
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
+                    Rejections::read(history.entries()),
                     LastUsed::read(history, &want),
                 ))
             })
@@ -619,6 +626,7 @@ impl<C: Credentials> NativeThread<C> {
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
+        state.rejections = rejections;
         if last.at > state.used_seq {
             (state.used, state.used_seq) = (last.used, last.used_seq);
             state.summary_failed = last.summary_failed;
@@ -909,7 +917,7 @@ struct Call {
     call_id: String,
     namespace: Option<String>,
     name: String,
-    arguments: String,
+    input: Input,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1376,12 +1384,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     namespace,
                     name,
                     arguments,
-                }) => Kind::Call(Call {
-                    call_id: call_id.into_owned(),
-                    namespace: namespace.map(Cow::into_owned),
-                    name: name.into_owned(),
-                    arguments: arguments.into_owned(),
-                }),
+                }) => {
+                    let tool = named(namespace.as_deref(), &name);
+                    Kind::Call(Call {
+                        call_id: call_id.into_owned(),
+                        namespace: namespace.map(Cow::into_owned),
+                        name: name.into_owned(),
+                        input: Input::parse(tool, &arguments),
+                    })
+                }
                 Ok(ItemView::Reasoning) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
@@ -1405,7 +1416,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let sync = calls
             .iter()
-            .any(|call| !named(call).is_some_and(|tool| tool.read_only));
+            .any(|call| !call.tool().is_some_and(|tool| tool.read_only));
         self.commit(records, sync).await?;
         Ok(calls)
     }
@@ -1432,7 +1443,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .iter()
             .map(|call| {
                 let tool = resolve(call, offered);
-                let location = tool.and_then(|tool| tools::location(tool, &call.arguments, cwd));
+                let location = tool.and_then(|_| call.input.location(cwd));
                 (tool, location)
             })
             .collect();
@@ -1525,10 +1536,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
-            Some(tool) if !tools::is_object(&call.arguments) => error_output(format!(
-                "Invalid arguments for {}: expected a JSON object",
-                tool.name
-            )),
+            Some(_) if let Input::Invalid { error, .. } = &call.input => {
+                error_output(error.clone())
+            }
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {
@@ -1537,9 +1547,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     });
                     if tool.talks_to_user() {
                         let mode = self.thread.state.borrow().want.mode;
-                        let (id, arguments) = (&call.call_id, &call.arguments);
+                        let (id, input) = (&call.call_id, &call.input);
                         let (mut output, asked) =
-                            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+                            user::run(id, input, mode, self.sink, &self.cancel).await;
                         // Before the answer's later calls, whose review reads it.
                         if let Some(asked) = asked
                             && let Err(failure) =
@@ -1553,9 +1563,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         output
                     } else {
                         tools::run(
-                            tool,
+                            call.input.clone(),
                             &call.call_id,
-                            &call.arguments,
                             &self.thread.context,
                             &self.cancel,
                         )
@@ -1571,6 +1580,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
+    /// Remembers what the user answered about calls that match `subject`, in the log too.
+    async fn answered(&self, subject: Subject, ended: bool) {
+        let rejection = Rejection { subject, ended };
+        self.thread.state.borrow_mut().rejections.apply(&rejection);
+        // A log that takes no more lines fails the turn at the call's result.
+        let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    }
+
     /// Asks the sink whether a call that is not read-only may run. Returns the failed result
     /// of a call that may not. A cancelled permission request interrupts the turn.
     async fn refusal(
@@ -1582,11 +1599,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.read_only {
             return None;
         }
-        let target = self.target(location).await;
-        let asked = ToolCall {
+        let target = match self.target(location).await {
+            Ok(target) => target,
+            Err(error) => return Some(error_output(error)),
+        };
+        let mut asked = ToolCall {
             target: target.as_ref(),
             ..event_call(call, Some(tool), location)
         };
+        let subject = Subject::of(&asked);
+        asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
@@ -1594,17 +1616,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             permission = self.sink.permission(&asked, review) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
         };
+        // Before the cancel below, which may have come together with the answer.
+        match permission {
+            Permission::Reject(_) => self.answered(subject, false).await,
+            Permission::AllowAlways if asked.rejected => self.answered(subject, true).await,
+            _ => {}
+        }
         // A command still running in the background may have moved a symlink meanwhile.
-        if permission == Permission::Allow && self.target(location).await != target {
-            permission = Permission::Reject(MOVED.to_owned());
+        if matches!(permission, Permission::Allow | Permission::AllowAlways)
+            && self.target(location).await != Ok(target.clone())
+        {
+            permission = Permission::Refuse(MOVED.to_owned());
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
         if self.cancel.is_cancelled() {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow => None,
-            Permission::Reject(reason) => {
+            Permission::Allow | Permission::AllowAlways => None,
+            Permission::Reject(reason) | Permission::Refuse(reason) => {
                 self.rejected.borrow_mut().push(call.call_id.clone());
                 Some(error_output(reason))
             }
@@ -1634,25 +1664,30 @@ fn event_call<'a>(
         call_id: &call.call_id,
         namespace: call.namespace.as_deref(),
         name: &call.name,
-        arguments: &call.arguments,
+        input: &call.input,
         tool,
         location,
         target: None,
+        rejected: false,
     }
 }
 
 /// The cielR tool a call names, by namespace and name, if the thread's prefix offers it. A
 /// thread offered no tools runs none.
 fn resolve(call: &Call, offered: &[&'static Tool]) -> Option<&'static Tool> {
-    named(call).filter(|tool| offered.iter().any(|t| t.id == tool.id))
+    call.tool()
+        .filter(|tool| offered.iter().any(|t| t.id == tool.id))
 }
 
-/// The cielR tool a call names, by namespace and name, whether or not it was offered.
-fn named(call: &Call) -> Option<&'static Tool> {
-    if call.namespace.as_deref() != Some(NAMESPACE) {
-        return None;
+impl Call {
+    /// The cielR tool the call names, whether or not it was offered.
+    fn tool(&self) -> Option<&'static Tool> {
+        named(self.namespace.as_deref(), &self.name)
     }
-    tools::find(&call.name)
+}
+
+fn named(namespace: Option<&str>, name: &str) -> Option<&'static Tool> {
+    (namespace == Some(NAMESPACE)).then(|| tools::find(name))?
 }
 
 fn error_output(text: String) -> ToolOutput {

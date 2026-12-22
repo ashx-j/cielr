@@ -3,15 +3,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde_json::value::RawValue;
-
 use super::agent::{
     Choice, Choices, ElicitationMode, ElicitationRequest, FormField, FormMeta, FormSchema,
     SchemaKind,
 };
-use super::client::{Answer, ElicitationResponse};
+use super::client::{Answer, AnswerMeta, ElicitationResponse};
 use super::common::{SessionId, ToolCallId};
-use crate::tools::user::{self, Question};
+use super::peer::Received;
+use crate::tools::user::{self, Question, Reply};
 
 /// The `elicitation/create` that asks `questions` of tool call `call_id`: one field per
 /// question, `q1` to `q4`.
@@ -74,12 +73,13 @@ pub fn request<'a>(
     }
 }
 
-/// The answers to each question, from the client's answer to the form: a choice's value or the
-/// user's own text, and none for a question left blank. `None` for a form the user declined
+/// The answers to each question, from the client's answer to the form: a choice's value or typed
+/// text, and none for a question left blank. `None` for a form the user declined
 /// or cancelled, and for an answer cielR cannot read. A field cielR cannot read leaves only its
 /// question unanswered.
-pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Vec<String>>> {
-    let ElicitationResponse::Accept { content } = serde_json::from_str(answer.get()).ok()? else {
+pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
+    let response = serde_json::from_str(answer.result.get()).ok()?;
+    let ElicitationResponse::Accept { content, meta } = response else {
         return None;
     };
     let answers = (0..questions.len())
@@ -93,7 +93,11 @@ pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Vec<Stri
             values
         })
         .collect();
-    Some(answers)
+    Some(Reply {
+        sent_at: answer.sent_at,
+        by_user: AnswerMeta::by_user(meta),
+        answers,
+    })
 }
 
 fn field_name(index: usize) -> String {

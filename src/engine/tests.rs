@@ -19,7 +19,7 @@ use super::{
     Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -28,7 +28,7 @@ use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
-use crate::tools::user::{Question, Reply};
+use crate::tools::user::{self, Question};
 
 mod compaction;
 
@@ -1013,6 +1013,68 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
     }
 }
 
+/// A sink in mode `auto` with a message on its way, which reaches the thread the second time a
+/// review waits for messages, so after the verdict on the first review.
+struct SteerAfterVerdict<'t> {
+    thread: &'t NativeThread<Account>,
+    waits: Cell<u32>,
+}
+
+impl Sink for SteerAfterVerdict<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        match review(&model).await {
+            Verdict::Allow => Permission::Allow,
+            Verdict::Block { reason } => Permission::Reject(reason),
+        }
+    }
+
+    async fn delivered(&self) {
+        self.waits.set(self.waits.get() + 1);
+        if self.waits.get() == 2 {
+            let message = Prompt {
+                asked: approvals::asked("Do not touch it.", ""),
+                ..prompt(2, "Do not touch it.")
+            };
+            self.thread.steer(message).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer(r#"{"decision":"block","reason":"The user said no."}"#, ""),
+            text_answer("Stopped", "."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = SteerAfterVerdict {
+            thread: &thread,
+            waits: Cell::new(0),
+        };
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!scratch.file("ran").exists());
+        let review = String::from_utf8(server.seen()[2].body.clone()).unwrap();
+        assert!(review.contains("Do not touch it."), "{review}");
+    });
+}
+
 /// A sink that points the link `docs` out of the project before it allows a call, as a command
 /// left running could while the user decides.
 #[cfg(unix)]
@@ -1441,12 +1503,13 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Reply> {
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<user::Reply> {
         if self.cancel {
             self.thread.interrupt();
         }
-        Some(Reply {
+        Some(user::Reply {
             sent_at: 1,
+            by_user: true,
             answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
         })
     }
@@ -1510,8 +1573,14 @@ fn bad_questions_and_an_empty_plan_fail_and_the_turn_goes_on() {
         let five = vec![json!({"question": "Why?", "header": "Why"}); 5];
         let one_option = json!({"question": "Which?", "header": "Which",
             "options": [{"label": "A", "value": "a"}]});
+        let labels = |labels: [&str; 2]| {
+            let options = labels.map(|label| json!({"label": label, "value": "v"}));
+            json!({"questions": [{"question": "Which?", "header": "Which", "options": options}]})
+        };
         let server = FakeServer::start(vec![
             answer(&[
+                call("call_4", "ask_user", labels(["Push", "Push "])),
+                call("call_5", "ask_user", labels(["Push", "\u{feff}"])),
                 call("call_1", "ask_user", json!({"questions": five})),
                 call("call_2", "ask_user", json!({"questions": [one_option]})),
                 call("call_3", "propose_plan", json!({"plan": " \n"})),
@@ -1532,6 +1601,12 @@ fn bad_questions_and_an_empty_plan_fail_and_the_turn_goes_on() {
             output_of(&second, "call_2")["output"],
             "Question 1 has 1 options. Give it 2 to 4, or none for a free-text question."
         );
+        for id in ["call_4", "call_5"] {
+            assert_eq!(
+                output_of(&second, id)["output"],
+                "Question 1 has a blank label or 2 options with the same label. Give each option its own label."
+            );
+        }
         assert_eq!(output_of(&second, "call_3")["output"], "The plan is empty.");
     });
 }

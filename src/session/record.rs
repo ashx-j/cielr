@@ -7,12 +7,13 @@
 //! too.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -66,6 +67,8 @@ pub enum Record {
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
     /// the answers to an `ask_user` call, written when they come.
     Asked(Asked),
+    /// The user rejected a call, or allowed that call for the session later.
+    Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
 }
@@ -83,6 +86,8 @@ pub enum Record {
 /// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
 ///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
 ///   the user's words from nothing else,
+/// - a `Rejection` for each call the user rejected before the tail and did not allow there since,
+///   in order, since a rejected call asks the user again for the rest of the session,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
@@ -189,6 +194,9 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
+    /// The client said that the user gave `answers`. Without it another agent may have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
     /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answered>,
@@ -203,7 +211,7 @@ static LAST_SENT: AtomicU64 = AtomicU64::new(0);
 pub fn sent_now() -> u64 {
     let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_millis() as u64);
     let next = |last: u64| now.max(last.saturating_add(1));
-    let last = LAST_SENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+    let last = LAST_SENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
         Some(next(last))
     });
     next(last.unwrap_or_else(|last| last))
@@ -232,6 +240,33 @@ pub struct Answer {
     pub typed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+}
+
+/// What the user answered about one call, for later calls that match `subject`. The latest one
+/// about a subject counts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub subject: Subject,
+    /// The user allowed the call for the session, which ends its rejection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+}
+
+/// What a later call must match for the user's answer to an earlier one to count.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// The file a `write` or `edit` lands in, symlinks followed.
+    File(#[serde(serialize_with = "as_text")] PathBuf),
+    /// The command text of a `bash` call.
+    Command(String),
+    /// Any other call, as its tool's name and its arguments.
+    Other(String),
+}
+
+/// A log line is UTF-8, so a path that is not loses the bytes that are not.
+fn as_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -309,6 +344,7 @@ impl Record {
             | Record::Held(_)
             | Record::BackgroundExit(_)
             | Record::Asked(_)
+            | Record::Rejection(_)
             | Record::Review(_) => {}
         }
     }

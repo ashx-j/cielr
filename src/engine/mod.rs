@@ -50,7 +50,7 @@ use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::{Asked, HeldBlock};
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Tool, ToolOutput};
+use crate::tools::{Input, Tool, ToolOutput};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -315,7 +315,12 @@ pub trait Sink {
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission;
 
-    /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers. `None` when the user declined or cancelled the form, or no user can see it.
+    /// Completes once every message of the user's that arrived is in the turn's steering queue,
+    /// for the Auto review, which must not miss one that is still on its way.
+    async fn delivered(&self) {}
+
+    /// Asks the user the questions of `ask_user` call `call_id` and waits for the
+    /// answers. `None` when the user declined or cancelled the form, or no user can see it.
     async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Reply> {
         None
     }
@@ -327,12 +332,16 @@ pub trait Sink {
     }
 }
 
-/// The answer to `Sink::permission`.
+/// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
     Allow,
-    /// The call fails without running, with this text as its result.
+    /// The user allowed the call for the session, which ends an earlier rejection of it.
+    AllowAlways,
+    /// The user rejected the call. The thread remembers it.
     Reject(String),
+    /// The mode does not allow the call.
+    Refuse(String),
     /// The user cancelled the turn: it is interrupted, as by `Thread::interrupt`.
     Cancel,
 }
@@ -423,13 +432,16 @@ pub struct ToolCall<'a> {
     pub call_id: &'a str,
     pub namespace: Option<&'a str>,
     pub name: &'a str,
-    /// The model's arguments, a JSON object as text.
-    pub arguments: &'a str,
+    /// The model's arguments as `tool` reads them.
+    pub input: &'a Input,
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
     /// Where a `write` or `edit` lands. `Sink::permission` gets it, `Event::ToolCall` does not.
     pub target: Option<&'a Target>,
+    /// The user rejected the same call before in the session, so only they may let it run.
+    /// `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub rejected: bool,
 }
 
 /// How a turn ended, the contract's stop reasons.
