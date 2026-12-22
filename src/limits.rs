@@ -22,8 +22,10 @@ pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
 pub const IMAGE_MAX_BYTES: usize = 5 * MIB;
 
-/// Image bytes a thread keeps in its history. Past it the oldest images become a line of text.
+/// Images in one request of a thread, as the base64 it sends. Past it the oldest images become a
+/// line of text in every later request, down to `HISTORY_IMAGES_KEEP_BYTES`.
 pub const HISTORY_IMAGES_MAX_BYTES: usize = 20 * MIB;
+pub const HISTORY_IMAGES_KEEP_BYTES: usize = 10 * MIB;
 
 /// One tool result in the history. Past it the result is cut and names the file with the full output.
 pub const TOOL_RESULT_MAX_BYTES: usize = 50 * KIB;

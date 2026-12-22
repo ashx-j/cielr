@@ -1,6 +1,7 @@
 //! The JSON bodies a native thread's log stores, and how a request is made from them.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 use std::mem;
 use std::path::Path;
@@ -10,6 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use super::images::{LEFT_OUT, left_out};
 use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
@@ -55,13 +57,16 @@ impl<'l> Lent<'l> {
     ) -> Result<Lent<'l>, Failure> {
         let blobs = paths.blobs();
         let mut guard = lock(log);
+        let left_out = left_out(guard.history.entries());
         let entries = guard.history.entries_mut();
         let (mut items, mut from) = (Vec::new(), Vec::new());
         for (index, entry) in entries.iter_mut().enumerate() {
             let has_images = has_images(&entry.record);
             let item = match request_body(&mut entry.record, &takes) {
                 None => continue,
-                Some(body) if has_images => blob_item(body, &blobs).map(|item| (item, None)),
+                Some(body) if has_images => {
+                    blob_item(body, &blobs, &left_out).map(|item| (item, None))
+                }
                 Some(body) => Ok((
                     InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
                     Some(index),
@@ -85,7 +90,7 @@ impl<'l> Lent<'l> {
             };
             let item = match has_images(&pending.record) {
                 false => InputItem::Raw(body.clone()),
-                true => match blob_item(body, &blobs) {
+                true => match blob_item(body, &blobs, &left_out) {
                     Ok(item) => item,
                     Err(failure) => {
                         give_back(entries, items, &from);
@@ -158,7 +163,8 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Review(_)
         | Record::Changed(_)
         | Record::Acted(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 
@@ -175,8 +181,12 @@ pub(super) fn has_images(record: &Record) -> bool {
 }
 
 /// A stored message or tool result with images, as a request item that reads each image from
-/// its file.
-fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
+/// its file, but those of `left_out`.
+fn blob_item(
+    body: &RawValue,
+    blobs: &Path,
+    left_out: &HashSet<String>,
+) -> Result<InputItem, Failure> {
     #[derive(Deserialize)]
     struct Stored<'a> {
         #[serde(default, borrow)]
@@ -199,6 +209,9 @@ fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
             .into_iter()
             .map(|part| match part {
                 PartBody::InputText { text } => Content::Text(text.into()),
+                PartBody::InputImage { blob, .. } if left_out.contains(&*blob) => {
+                    Content::Text(LEFT_OUT.into())
+                }
                 PartBody::InputImage { blob, mime } => {
                     match IMAGE_TYPES.into_iter().find(|known| *known == mime) {
                         Some(mime) => Content::Image {

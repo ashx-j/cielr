@@ -46,6 +46,7 @@
 
 mod bodies;
 mod compact;
+mod images;
 mod review;
 
 use std::borrow::Cow;
@@ -1050,6 +1051,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
+            self.limit_images().await?;
             let finished = match self.request(&front.bytes).await {
                 Err(failure)
                     if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
