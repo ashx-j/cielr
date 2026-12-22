@@ -199,6 +199,8 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741828,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Only main.rs."}]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741827,"result":{"stopReason":"end_turn","usage":{"totalTokens":110,"inputTokens":100,"cachedReadTokens":0,"outputTokens":10,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741829,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"And be brief."}]}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"image","mimeType":"image/bmp","data":""}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741830,"error":"<any>"}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"completed","content":"<any>"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
@@ -208,7 +210,7 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
     let sidecar = json!({
         "files": {"work/src/main.rs": "fn main() {}\n"},
         "fifos": ["work/.ignore"],
-        "release": {"14": "work/.ignore"},
+        "release": {"16": "work/.ignore"},
         "replies": [
             {"calls": [{"name": "ls", "arguments": {"path": "src"}}], "usage": [100, 0, 10, 0]},
             {"text": ["main.rs starts it."], "usage": [200, 100, 25, 0]},

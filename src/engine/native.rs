@@ -76,7 +76,9 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::limits::{
+    ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
@@ -1051,6 +1053,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
+        let mut unfinished = 0;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
@@ -1084,11 +1087,26 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
-            let calls = self.log_answer(items).await?;
+            let calls = match status {
+                // In the history, the refused input and what it got would have every later request
+                // refused too.
+                Status::Refused => {
+                    self.pending.borrow_mut().clear();
+                    Vec::new()
+                }
+                Status::Mismatched => Vec::new(),
+                _ => self.log_answer(items).await?,
+            };
+            // How often in a row the turn asks for the rest of such an answer, or for a new one.
+            let again = match status {
+                Status::Paused => Some(ANTHROPIC_PAUSES_MAX),
+                Status::Mismatched => Some(MODEL_PAID_RESENDS),
+                _ => None,
+            };
             // The one place a turn decides whether a waiting steering message joins it.
-            let paused = status == Status::Paused;
-            let complete = paused || status == Status::Completed;
-            let ends = !paused && (!complete || calls.is_empty()) && self.close_if_no_steering();
+            let complete = again.is_some() || status == Status::Completed;
+            let ends =
+                again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
             let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
@@ -1117,7 +1135,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     }
                     Status::Refused => Stop::Refusal,
                     Status::Incomplete { .. } => Stop::MaxTokens,
-                    Status::Completed | Status::Paused => Stop::EndTurn,
+                    Status::Completed | Status::Paused | Status::Mismatched => Stop::EndTurn,
                 });
             }
             if complete && !calls.is_empty() {
@@ -1134,6 +1152,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     return Ok(Stop::Cancelled);
                 };
                 self.offer(new).await?;
+            }
+            unfinished = if again.is_some() { unfinished + 1 } else { 0 };
+            if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
+                // The model had the prompt, so the thread keeps it.
+                self.answered.set(true);
+                let how = match status {
+                    Status::Paused => "paused its answer without finishing it",
+                    _ => "wrote a tool call that does not fit the tool",
+                };
+                return Err(Failure::internal(format!(
+                    "The model {how}, {unfinished} times in a row."
+                )));
             }
         }
     }

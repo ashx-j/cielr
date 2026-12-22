@@ -589,6 +589,8 @@ pub enum Status {
     /// The provider paused a long answer. The next request, with these items sent back, has the
     /// rest of it.
     Paused,
+    /// The model wrote no call that fits its strict tool. Nothing of the answer counts.
+    Mismatched,
 }
 
 /// What the engine reads from a finished item, borrowed from its JSON.
@@ -969,7 +971,8 @@ pub(super) fn classify(
     };
     let resets_at = find_key(body, "resets_at", 4);
 
-    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
+    let spent = said.is_some_and(anthropic::is_spend_limit);
+    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() || spent {
         let lead = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
             format!("The ChatGPT plan's usage limit is reached, see {USAGE_URL}")
         } else {

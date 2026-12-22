@@ -338,24 +338,22 @@ fn parse_openai(json: &Value) -> Result<Vec<ModelInfo>, String> {
 }
 
 /// The current models of the Anthropic key route's answer, in the server's order, newest first.
-/// Before version 5.1 a model does not take a change of thinking level inside the messages. The
-/// newest `opus`, the model Anthropic recommends to start with, is the default.
+/// Of the models before version 5.1 only Opus 5 takes a change of thinking level inside the
+/// messages. The newest `opus`, the model Anthropic recommends to start with, is the default.
 fn parse_anthropic(json: &Value) -> Result<Vec<ModelInfo>, String> {
     let rows = (json["data"].as_array()).ok_or("Anthropic's model list has no `data` array")?;
     let mut models: Vec<ModelInfo> = Vec::new();
     for row in rows {
-        let Some((id, line, version)) = row["id"].as_str().and_then(|id| {
-            let (line, version) = id.strip_prefix("claude-")?.split_once('-')?;
-            // Before version 4 the version came first, as in `claude-3-7-sonnet`.
-            line.parse::<u32>().err()?;
-            let mut numbers = version.split('-').map(str::parse::<u32>);
-            let major = numbers.next()?.ok()?;
+        let Some((id, version)) = row["id"].as_str().and_then(|id| {
+            let mut parts = id.split('-').map(str::parse::<u32>);
+            let major = parts.find_map(Result::ok)?;
             // A longer number is the date of a snapshot.
-            let minor = (numbers.next().and_then(Result::ok)).filter(|minor| *minor < 100);
-            Some((id, line, (major, minor.unwrap_or(0))))
+            let minor = (parts.next().and_then(Result::ok)).filter(|minor| *minor < 100);
+            Some((id, (major, minor.unwrap_or(0))))
         }) else {
             continue;
         };
+        let line = row["line"].as_str().unwrap_or_default();
         let can = &row["capabilities"];
         let current = row["lifecycle"]
             .as_str()
@@ -487,8 +485,8 @@ mod tests {
 
     #[test]
     fn an_anthropic_key_offers_the_current_models_its_requests_work_on() {
-        let row = |id: &str, lifecycle: &str, adaptive: bool| {
-            json!({"type": "model", "id": id, "display_name": format!("Label of {id}"),
+        let row = |id: &str, line: Option<&str>, lifecycle: &str, adaptive: bool| {
+            json!({"type": "model", "id": id, "line": line, "display_name": format!("Label of {id}"),
                 "lifecycle": lifecycle, "max_input_tokens": 1_000_000, "max_tokens": 128_000,
                 "capabilities": {
                     "effort": {"supported": true, "low": {"supported": true},
@@ -498,13 +496,19 @@ mod tests {
                     "image_input": {"supported": true}}})
         };
         let rows = [
-            row("claude-fable-5-2", "active", true),
-            row("claude-opus-5-6", "active", true),
-            row("claude-opus-5-5", "active", true),
-            row("claude-haiku-5-5-20260921", "deprecated", true),
-            row("claude-opus-5-20260201", "active", true),
-            row("claude-sonnet-5-5", "active", false),
-            row("claude-3-7-sonnet-20250219", "active", true),
+            row("claude-fable-5-2", Some("fable"), "active", true),
+            row("claude-opus-5-6", Some("opus"), "active", true),
+            row("claude-opus-5-5", Some("opus"), "active", true),
+            row(
+                "claude-haiku-5-5-20260921",
+                Some("haiku"),
+                "deprecated",
+                true,
+            ),
+            row("claude-opus-5-20260201", Some("opus"), "active", true),
+            row("claude-sonnet-5-5", Some("sonnet"), "active", false),
+            row("claude-3-7-sonnet-20250219", Some("sonnet"), "active", true),
+            row("claude-opus-like-6", None, "active", true),
         ];
         let models = parse_anthropic(&json!({"data": rows, "has_more": false})).unwrap();
         let shown: Vec<_> = (models.iter())
@@ -516,6 +520,7 @@ mod tests {
                 ("claude-fable-5-2", false, Some("high")),
                 ("claude-opus-5-6", true, Some("medium")),
                 ("claude-opus-5-5", false, Some("medium")),
+                ("claude-opus-like-6", false, Some("high")),
             ]
         );
         assert_eq!(models[1].label, "Label of claude-opus-5-6");

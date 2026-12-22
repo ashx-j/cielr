@@ -71,7 +71,10 @@ struct Effort<'a> {
 struct Tool<'a> {
     name: Cow<'a, str>,
     description: &'a str,
-    input_schema: &'a RawValue,
+    input_schema: Cow<'a, RawValue>,
+    /// Makes the model's calls follow the schema.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    strict: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     defer_loading: bool,
 }
@@ -129,13 +132,13 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
 
     let (own, found): (Vec<_>, Vec<_>) =
         (prefix.tools.iter()).partition(|namespace| namespace.name == identity::NAME);
-    let mut tools: Vec<Entry> = definitions(own, false).map(Entry::Tool).collect();
+    let mut tools: Vec<Entry> = definitions(own, true).map(Entry::Tool).collect();
     if !found.is_empty() {
         tools.push(Entry::Search {
             r#type: SEARCH_TOOL,
             name: SEARCH_TOOL_NAME,
         });
-        tools.extend(definitions(found, true).map(Entry::Tool));
+        tools.extend(definitions(found, false).map(Entry::Tool));
     }
     let cache_control = (!prefix.uncached).then_some(EPHEMERAL);
     let mut out = to_json(&Head {
@@ -163,18 +166,31 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     out
 }
 
+/// The definitions of cielR's `own` tools, which are strict, or of MCP tools, which are deferred.
 fn definitions<'a>(
     namespaces: Vec<&'a Namespace<'a>>,
-    defer_loading: bool,
+    own: bool,
 ) -> impl Iterator<Item = Tool<'a>> {
     namespaces.into_iter().flat_map(move |namespace| {
         namespace.tools.iter().map(move |tool| Tool {
             name: joined_name(namespace.name, tool.name),
             description: tool.description,
-            input_schema: tool.parameters,
-            defer_loading,
+            input_schema: match own {
+                true => Cow::Owned(closed(tool.parameters)),
+                false => Cow::Borrowed(tool.parameters),
+            },
+            strict: own,
+            defer_loading: !own,
         })
     })
+}
+
+/// The schema of one of cielR's own tools with no object open to other properties, which strict
+/// tools need. It changes the text, since the model writes the properties in the schema's order.
+fn closed(schema: &RawValue) -> Box<RawValue> {
+    const OBJECT: &str = r#"{"type":"object","#;
+    let closed = format!(r#"{OBJECT}"additionalProperties":false,"#);
+    RawValue::from_string(schema.get().replace(OBJECT, &closed)).expect("still JSON")
 }
 
 /// The one name the API has for a tool: bare for cielR's own, `mcp__<namespace>__<name>` for an
@@ -204,8 +220,8 @@ enum Item<'a> {
     /// A content block of the model.
     Block(&'a RawValue, Block<'a>),
     /// The id of the call it answers and its output.
-    Result(Cow<'a, str>, Parts<'a>),
-    Input(Parts<'a>),
+    Result(Cow<'a, str>, Source<'a>),
+    Input(Source<'a>),
     Effort(Cow<'a, str>),
     Tools(Vec<FoundTools<'a>>),
 }
@@ -218,6 +234,13 @@ enum Block<'a> {
     /// The answer to the search with this id.
     Found(Cow<'a, str>),
     Other,
+}
+
+/// Where an item's texts and images are. They are read one item at a time as the body goes out, so
+/// a request never holds a second copy of the thread.
+enum Source<'a> {
+    Stored(Option<&'a RawValue>),
+    Lent(&'a [Content]),
 }
 
 enum Parts<'a> {
@@ -271,15 +294,15 @@ impl<'a> Item<'a> {
         }
         let raw = match item {
             InputItem::Raw(raw) => raw,
-            InputItem::Message { content, .. } => return Ok(Item::Input(Parts::Lent(content))),
+            InputItem::Message { content, .. } => return Ok(Item::Input(Source::Lent(content))),
             InputItem::ToolOutput {
                 call_id, output, ..
-            } => return Ok(Item::Result((**call_id).into(), Parts::Lent(output))),
+            } => return Ok(Item::Result((**call_id).into(), Source::Lent(output))),
         };
         let fields: Fields<'a> = serde_json::from_str(raw.get())?;
         Ok(match &*fields.kind {
-            "message" => Item::Input(Parts::read(fields.content)?),
-            "function_call_output" => Item::Result(fields.call_id, Parts::read(fields.output)?),
+            "message" => Item::Input(Source::Stored(fields.content)),
+            "function_call_output" => Item::Result(fields.call_id, Source::Stored(fields.output)),
             "additional_tools" => Item::Tools(fields.tools),
             "configuration_update" => Item::Effort(
                 fields
@@ -295,9 +318,9 @@ impl<'a> Item<'a> {
     }
 }
 
-impl<'a> Parts<'a> {
+impl<'a> Source<'a> {
     /// The texts of a stored message or tool result. One with images arrives as `Content`.
-    fn read(stored: Option<&'a RawValue>) -> serde_json::Result<Parts<'a>> {
+    fn read(&self) -> Result<Parts<'a>, Stop> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Stored<'a> {
@@ -309,15 +332,23 @@ impl<'a> Parts<'a> {
             #[serde(default, borrow)]
             text: Cow<'a, str>,
         }
-        let Some(stored) = stored else {
-            return Ok(Parts::Lent(&[]));
+        let stored = match *self {
+            Source::Lent(content) => return Ok(Parts::Lent(content)),
+            Source::Stored(None) => return Ok(Parts::Lent(&[])),
+            Source::Stored(Some(stored)) => serde_json::from_str(stored.get()),
         };
-        Ok(Parts::Stored(match serde_json::from_str(stored.get())? {
+        Ok(Parts::Stored(match stored.map_err(malformed)? {
             Stored::Text(text) => vec![text],
             Stored::Parts(parts) => parts.into_iter().map(|part| part.text).collect(),
         }))
     }
+}
 
+fn malformed(error: serde_json::Error) -> Stop {
+    Stop::Io("a stored item".into(), error.into())
+}
+
+impl Parts<'_> {
     fn is_empty(&self) -> bool {
         // The API refuses an empty text.
         let blank = |text: &str| text.trim().is_empty();
@@ -339,13 +370,16 @@ pub(super) async fn write_messages(
 ) -> Result<(), Stop> {
     let items = (items.iter().map(Item::read))
         .collect::<serde_json::Result<Vec<Item>>>()
-        .map_err(|error| Stop::Io("a stored item".into(), error.into()))?;
+        .map_err(malformed)?;
     let mut results = HashMap::new();
-    let mut searched = HashSet::new();
+    let (mut searches, mut searched) = (HashSet::new(), HashSet::new());
     for item in &items {
         match item {
             Item::Result(call, output) => {
                 results.insert(&**call, output);
+            }
+            Item::Block(_, Block::Search(search)) => {
+                searches.insert(&**search);
             }
             Item::Block(_, Block::Found(search)) => {
                 searched.insert(&**search);
@@ -374,6 +408,8 @@ pub(super) async fn write_messages(
         let only_results = between.iter().all(|item| matches!(item, Item::Result(..)));
         let sent = blocks.iter().filter_map(|item| match item {
             Item::Block(_, Block::Search(id)) if !only_results && !searched.contains(&**id) => None,
+            // A compaction cut its search away.
+            Item::Block(_, Block::Found(id)) if !searches.contains(&**id) => None,
             Item::Block(raw, _) => Some(raw),
             _ => None,
         });
@@ -407,12 +443,13 @@ pub(super) async fn write_messages(
 async fn write_user<'a>(
     writer: &mut BodyWriter,
     messages: &mut Separated,
-    results: impl Iterator<Item = (&'a str, &'a Parts<'a>)>,
+    results: impl Iterator<Item = (&'a str, &'a Source<'a>)>,
     between: &[Item<'_>],
 ) -> Result<(), Stop> {
     const OPEN: &[u8] = b"{\"role\":\"user\",\"content\":[";
     let mut content = Separated::default();
     for (call, output) in results {
+        let output = &output.read()?;
         if content.first() {
             messages.next(writer).await?;
             writer.write(OPEN).await?;
@@ -430,7 +467,8 @@ async fn write_user<'a>(
         writer.write(b"}").await?;
     }
     for item in between {
-        let Item::Input(parts) = item else { continue };
+        let Item::Input(source) = item else { continue };
+        let parts = &source.read()?;
         if parts.is_empty() {
             continue;
         }
@@ -532,7 +570,8 @@ async fn write_system(
                 definition: Tool {
                     name: joined_name(&namespace.name, &tool.name),
                     description: &tool.description,
-                    input_schema: tool.parameters,
+                    input_schema: Cow::Borrowed(tool.parameters),
+                    strict: false,
                     defer_loading,
                 },
             },
@@ -802,6 +841,7 @@ impl Message {
                         // to send.
                         Some("pause_turn") if !items.is_empty() => Status::Paused,
                         Some("refusal") => Status::Refused,
+                        Some("schema_enforcement_failed") => Status::Mismatched,
                         Some(reason @ ("max_tokens" | "model_context_window_exceeded")) => {
                             Status::Incomplete {
                                 reason: Some(reason.to_owned()),
@@ -857,6 +897,12 @@ pub(super) fn is_overflow(words: &str) -> bool {
     words.starts_with("prompt is too long")
 }
 
+/// Whether the provider's `words` say that a spend limit the user set is reached. The API answers
+/// with a plain 400 without a code.
+pub(super) fn is_spend_limit(words: &str) -> bool {
+    words.starts_with("You have reached your specified")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -867,6 +913,7 @@ mod tests {
     use crate::model::responses::{Client, Request, Role, Timing, http_client, view};
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
     use crate::model::{Api, ErrorClass, ModelError};
+    use crate::tools::TOOLS;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -1039,6 +1086,16 @@ mod tests {
                 ErrorClass::Internal,
             ),
             (
+                400,
+                failed(
+                    "invalid_request_error",
+                    "You have reached your specified workspace API usage limits. You will \
+                     regain access on 2027-01-01 at 00:00 UTC.",
+                    Value::Null,
+                ),
+                ErrorClass::UsageLimit,
+            ),
+            (
                 402,
                 failed("billing_error", "no credit", Value::Null),
                 ErrorClass::UsageLimit,
@@ -1073,6 +1130,40 @@ mod tests {
             let reason = Some("max_tokens".to_owned());
             assert_eq!(answer.status, Status::Incomplete { reason });
         });
+    }
+
+    /// The limits are those of models up to version 5.5, over all strict tools of a request.
+    #[test]
+    fn cielrs_own_tools_fit_strict_mode() {
+        fn objects<'a>(schema: &'a Value, found: &mut Vec<&'a Map<String, Value>>) {
+            let Some(schema) = schema.as_object() else {
+                return;
+            };
+            assert!(schema["type"].is_string(), "a union: {schema:?}");
+            if schema["type"] == "object" {
+                found.push(schema);
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let inner = properties.into_iter().flat_map(Map::values);
+            for schema in inner.chain(schema.get("items")) {
+                objects(schema, found);
+            }
+        }
+        let mut optional = 0;
+        for tool in &TOOLS {
+            let schema = closed(serde_json::from_str(tool.parameters).unwrap());
+            let schema: Value = serde_json::from_str(schema.get()).unwrap();
+            let mut found = Vec::new();
+            objects(&schema, &mut found);
+            for object in found {
+                assert_eq!(object["additionalProperties"], false, "{}", tool.name);
+                let required = object.get("required").and_then(Value::as_array);
+                optional += object["properties"].as_object().unwrap().len();
+                optional -= required.map_or(0, Vec::len);
+            }
+        }
+        assert!(TOOLS.len() <= 20);
+        assert!(optional <= 24, "{optional} optional parameters");
     }
 
     #[test]
