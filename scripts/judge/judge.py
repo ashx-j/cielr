@@ -221,9 +221,8 @@ def judge(target, climb):
             if earlier["key"] == main_key and earlier["verdict"] in ("KEEP", "REVIEW") \
                     and path.name not in reference["accepted"]:
                 raise NoVerdict(f"main holds a kept gain that reference.json does not. Run judge.sh --accept {path}")
-    results = None
     try:
-        results = go_through(document, repo, reference, climb, main_key)
+        go_through(document, repo, reference, climb, main_key)
     except Reject as reason:
         document["reasons"].append(str(reason))
     document["verdict"] = ("REJECT" if document["reasons"] else "PASS" if not climb
@@ -231,8 +230,8 @@ def judge(target, climb):
     # A verdict without a record could not be accepted later, so the record comes first.
     document["minutes"] = round((time.time() - began) / 60, 1)
     document["minutes_waited"] = round(sum(build.waits) / 60, 1)
-    path = record({**document, "results": results})
-    show(document, results, reference)
+    path = record(document)
+    show(document, reference)
     print(f"\nIt took {document['minutes']} minutes, {document['minutes_waited']} of them waiting for other builds.")
     print(f"record: {path}")
     return document["verdict"]
@@ -260,31 +259,31 @@ def go_through(document, repo, reference, climb, main_key):
             if earlier.get("binary") == document["binary"]:
                 raise Reject(f"it builds the same binary as an earlier candidate: {earlier['verdict']}, see {path}")
 
-    results = measure(binaries, reference["needs"] if climb else None)
+    results = document["results"] = measure(binaries, reference["needs"] if climb else None)
     if climb:
         document["gains"], document["earned"] = gained(results, reference)
         if not document["earned"]:
             document["reasons"] = [no_gain(document["gains"], reference["needs"])]
-            return results
+            return
     check_names(results, reference)
     document["reasons"] = list(limits(results, reference, climb))
     if document["reasons"]:
-        return results
+        return
     if climb:
         again = measure(binaries, reference["needs"])
         gains, earned = gained(again, reference)
+        results = document["results"] = together(results, again)
         document["earned"] = [name for name in document["earned"] if name in earned]
         if not document["earned"]:
             document["reasons"] = ["a second measurement on another seed did not confirm it: "
                                    + no_gain(gains, reference["needs"])]
-            return together(results, again)
-        results = together(results, again)
+            return
         document["gains"] = gained(results, reference)[0]
         document["reasons"] = list(limits(results, reference, climb))
         # What `--accept` holds later candidates to.
         document["held"] = {name: 1 + growth(name, results[2], results[1]) / 100 for name in document["earned"]}
         if document["reasons"]:
-            return results
+            return
 
     # Last, because most candidates do not get here and they take the longest.
     candidate.lint()
@@ -298,7 +297,6 @@ def go_through(document, repo, reference, climb, main_key):
     apart = abs(candidate.shipped_binaries()[0].stat().st_size - measured.stat().st_size)
     if apart > BUILDS_APART:
         raise Reject(f"the shipped binary and the measured one differ by {apart} bytes, so they are not the same code")
-    return results
 
 
 def own(step):
@@ -318,7 +316,8 @@ def no_gain(gains, needs):
     return f"it does not save enough: {saved}. A keep on CPU also needs memory not to grow by more than {needs['memory']}%"
 
 
-def show(document, results, reference):
+def show(document, reference):
+    results = document.get("results")
     print(f"\n{document['verdict']} {document['commit'][:9]}, judged against main {document['main'][:9]}")
     if results and document["kind"] == "climb":
         for name, gain in document["gains"].items():
