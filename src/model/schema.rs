@@ -2,10 +2,16 @@
 //! it cannot read, and a found tool stays in every later request of its thread, so an MCP
 //! server's schema never goes out as it came. This keeps the keywords the API documents, each
 //! only with a value of its own kind, as Codex does for its MCP tools
-//! (`codex-rs/tools/src/json_schema.rs`). The server still checks the arguments itself.
+//! (`codex-rs/tools/src/json_schema.rs`), and puts what a dropped one said in the description.
+//! The server still checks the arguments itself.
+
+use std::collections::BTreeSet;
+use std::{iter, ptr};
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+
+use crate::limits::SCHEMA_HINT_MAX_BYTES;
 
 const TYPES: [&str; 7] = [
     "string", "number", "boolean", "integer", "object", "array", "null",
@@ -14,147 +20,314 @@ const DEFINITIONS: [&str; 2] = ["$defs", "definitions"];
 const UNIONS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
 
 /// `schema` as a function's `parameters`: an object schema with `properties`, and with no union
-/// at its top. `None` when its top level is not an object.
+/// at its top. `None` when its top level is not an object. A second rewrite changes nothing.
 pub fn parameters(schema: &RawValue) -> Option<Box<RawValue>> {
     let root: Value = serde_json::from_str(schema.get()).ok()?;
-    let mut top = root.as_object()?.clone();
-    if let Some(target) = target(&root, top.remove("$ref").as_ref()) {
-        for (key, value) in target {
-            top.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
-    let object = match top.get("type") {
-        None => true,
-        Some(Value::Array(types)) => types.iter().any(|kind| kind == "object"),
-        Some(kind) => kind == "object",
+    let mut rewrite = Rewrite {
+        root: &root,
+        moved: Vec::new(),
     };
-    if !object {
+    let chain = rewrite.chain(root.as_object()?);
+    if !chain.iter().all(|schema| takes_objects(schema)) {
         return None;
     }
+    let fields = rewrite.fields(chain[0], &mut Vec::new());
+    let mut top = Map::new();
+    for (key, value) in chain.into_iter().flatten() {
+        top.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    for key in ["$ref", "enum", "const", "not"].iter().chain(&UNIONS) {
+        top.remove(*key);
+    }
     top.insert("type".to_owned(), json!("object"));
-    merge_unions(&mut top, &root);
-    for key in ["enum", "const", "not"] {
-        top.remove(key);
+    top.insert("required".to_owned(), json!(fields.required));
+    let properties = (fields.properties.into_iter()).map(|(name, mut schemas)| {
+        let schema = match &mut schemas[..] {
+            [only] => only.take(),
+            _ => json!({ "anyOf": schemas }),
+        };
+        (name, schema)
+    });
+    top.insert("properties".to_owned(), Value::Object(properties.collect()));
+    let mut top = rewrite.clean_object(&top);
+    if fields.required.is_empty() {
+        top.remove("required");
     }
-    let mut top = clean_object(&top, &root);
-    for table in DEFINITIONS {
-        if let Some(Value::Object(definitions)) = root.get(table) {
-            top.insert(table.to_owned(), clean_each(definitions, &root));
-        }
-    }
+    top.extend(rewrite.definitions());
     serde_json::value::to_raw_value(&top).ok()
 }
 
-/// Moves the properties of the branches of a union at the top into the top's own, since the
-/// API takes no union there. A property that differs between branches may be any of them.
-fn merge_unions(top: &mut Map<String, Value>, root: &Value) {
-    let mut found: Vec<(String, Vec<Value>)> = Vec::new();
-    for key in UNIONS {
-        let Some(Value::Array(branches)) = top.remove(key) else {
-            continue;
-        };
-        for branch in &branches {
-            let branch = target(root, branch.get("$ref")).or(branch.as_object());
-            let Some(Value::Object(properties)) = branch.and_then(|b| b.get("properties")) else {
+/// What an object schema says about its properties, with its unions and `$ref`s followed.
+#[derive(Default)]
+struct Fields {
+    /// By name, each with the schemas it may have.
+    properties: Vec<(String, Vec<Value>)>,
+    required: BTreeSet<String>,
+}
+
+impl Fields {
+    fn add_properties(&mut self, properties: Vec<(String, Vec<Value>)>) {
+        for (name, schemas) in properties {
+            let Some((_, known)) = self.properties.iter_mut().find(|(n, _)| *n == name) else {
+                self.properties.push((name, schemas));
                 continue;
             };
-            for (name, schema) in properties {
-                match found.iter_mut().find(|(known, _)| known == name) {
-                    Some((_, schemas)) if schemas.contains(schema) => {}
-                    Some((_, schemas)) => schemas.push(schema.clone()),
-                    None => found.push((name.clone(), vec![schema.clone()])),
+            for schema in schemas {
+                if !known.contains(&schema) {
+                    known.push(schema);
                 }
             }
         }
     }
-    if found.is_empty() {
-        return;
+}
+
+struct Rewrite<'r> {
+    /// The whole schema, which every `$ref` points into.
+    root: &'r Value,
+    /// The schemas that get a name in `$defs`, since the API documents a `$ref` to a definition
+    /// only: those a `$ref` finds elsewhere, or by a name with other characters.
+    moved: Vec<(String, &'r Map<String, Value>)>,
+}
+
+impl<'r> Rewrite<'r> {
+    /// The schema a local `$ref` names.
+    fn target(&self, reference: Option<&Value>) -> Option<&'r Map<String, Value>> {
+        let pointer = percent_decoded(reference?.as_str()?.strip_prefix('#')?)?;
+        self.root.pointer(&pointer)?.as_object()
     }
-    let mut properties = match top.remove("properties") {
-        Some(Value::Object(properties)) => properties,
-        _ => Map::new(),
-    };
-    for (name, mut schemas) in found {
-        properties
-            .entry(name)
-            .or_insert_with(|| match &mut schemas[..] {
-                [only] => only.take(),
-                _ => json!({ "anyOf": schemas }),
-            });
+
+    /// `schema`, the schema its `$ref` names, the one that one's names, and so on.
+    fn chain(&self, schema: &'r Map<String, Value>) -> Vec<&'r Map<String, Value>> {
+        let mut chain = vec![schema];
+        while let Some(next) = self.target(chain[chain.len() - 1].get("$ref"))
+            && !chain.iter().any(|known| ptr::eq(*known, next))
+        {
+            chain.push(next);
+        }
+        chain
     }
-    top.insert("properties".to_owned(), Value::Object(properties));
-}
 
-/// The schema a local `$ref` names.
-fn target<'r>(root: &'r Value, reference: Option<&Value>) -> Option<&'r Map<String, Value>> {
-    let pointer = reference?.as_str()?.strip_prefix('#')?;
-    let table = pointer.strip_prefix('/')?.split('/').next()?;
-    let target = DEFINITIONS.contains(&table).then(|| root.pointer(pointer));
-    target.flatten()?.as_object()
-}
+    /// The fields of `schema`. Its own definition of a property counts over those of its
+    /// branches, which are alternatives, since the API takes no union at the top. `within` holds
+    /// the schemas this one is part of, so a schema that contains itself ends.
+    fn fields(
+        &self,
+        schema: &'r Map<String, Value>,
+        within: &mut Vec<&'r Map<String, Value>>,
+    ) -> Fields {
+        let mut fields = Fields::default();
+        if within.iter().any(|outer| ptr::eq(*outer, schema)) {
+            return fields;
+        }
+        within.push(schema);
+        if let Some(Value::Object(properties)) = schema.get("properties") {
+            let own = properties.iter();
+            fields.properties = own.map(|(n, s)| (n.clone(), vec![s.clone()])).collect();
+        }
+        if let Some(Value::Array(names)) = schema.get("required") {
+            let names = names.iter().filter_map(Value::as_str);
+            fields.required = names.map(str::to_owned).collect();
+        }
 
-fn clean(schema: &Value, root: &Value) -> Value {
-    match schema {
-        Value::Object(map) => Value::Object(clean_object(map, root)),
-        // `true`, or no schema at all: anything goes.
-        _ => json!({}),
-    }
-}
-
-fn clean_each(schemas: &Map<String, Value>, root: &Value) -> Value {
-    let cleaned = (schemas.iter()).map(|(name, schema)| (name.clone(), clean(schema, root)));
-    Value::Object(cleaned.collect())
-}
-
-fn clean_object(map: &Map<String, Value>, root: &Value) -> Map<String, Value> {
-    let all = |schemas: &[Value]| -> Value { schemas.iter().map(|s| clean(s, root)).collect() };
-    let mut out = Map::new();
-    for (key, value) in map {
-        let value = match (key.as_str(), value) {
-            ("description", Value::String(_))
-            | ("additionalProperties", Value::Bool(_))
-            | (
-                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf",
-                Value::Number(_),
-            ) => value.clone(),
-            ("minItems" | "maxItems" | "minLength" | "maxLength", count) if count.is_u64() => {
-                value.clone()
-            }
-            ("enum", Value::Array(values)) if !values.is_empty() => value.clone(),
-            ("const", value) => {
-                out.insert("enum".to_owned(), json!([value]));
+        let mut inner = Fields::default();
+        if let Some(target) = self.target(schema.get("$ref")) {
+            let target = self.fields(target, within);
+            inner.add_properties(target.properties);
+            fields.required.extend(target.required);
+        }
+        for key in UNIONS {
+            let Some(Value::Array(branches)) = schema.get(key) else {
                 continue;
+            };
+            let mut required: Option<BTreeSet<String>> = None;
+            for branch in branches {
+                let branch = match branch {
+                    Value::Object(branch) => {
+                        if !self.chain(branch).iter().all(|part| takes_objects(part)) {
+                            continue;
+                        }
+                        self.fields(branch, within)
+                    }
+                    Value::Bool(false) => continue,
+                    _ => Fields::default(),
+                };
+                inner.add_properties(branch.properties);
+                required = Some(match required {
+                    None => branch.required,
+                    Some(others) if key == "allOf" => &others | &branch.required,
+                    Some(others) => &others & &branch.required,
+                });
             }
-            ("$ref", reference) if reference == "#" || target(root, Some(reference)).is_some() => {
-                value.clone()
-            }
-            ("type", kind) => match known_types(kind) {
-                Some(kind) => kind,
-                None => continue,
-            },
-            ("required", Value::Array(names)) => {
-                let mut names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
-                names.sort_unstable();
-                names.dedup();
-                json!(names)
-            }
-            ("properties", Value::Object(properties)) => clean_each(properties, root),
-            ("additionalProperties", schema) => clean(schema, root),
-            // A list here gives each place its own schema, which the API does not take.
-            ("items", Value::Array(places)) if !places.is_empty() => json!({"anyOf": all(places)}),
-            ("items", schema) => clean(schema, root),
-            ("anyOf" | "oneOf" | "allOf", Value::Array(branches)) if !branches.is_empty() => {
-                all(branches)
-            }
-            _ => continue,
-        };
-        out.insert(key.clone(), value);
+            fields.required.extend(required.unwrap_or_default());
+        }
+        (inner.properties).retain(|(name, _)| !fields.properties.iter().any(|(n, _)| n == name));
+        fields.properties.append(&mut inner.properties);
+        within.pop();
+        fields
     }
+
+    /// The tables of definitions: the root's own, and the schemas that moved.
+    fn definitions(&mut self) -> Map<String, Value> {
+        let mut tables = Map::new();
+        for table in DEFINITIONS {
+            if let Some(Value::Object(own)) = self.root.get(table) {
+                let named = own.iter().filter(|(name, _)| is_plain(name));
+                let cleaned = named.map(|(name, schema)| (name.clone(), self.clean(schema)));
+                tables.insert(table.to_owned(), Value::Object(cleaned.collect()));
+            }
+        }
+        // Cleaning one can move more.
+        let mut next = 0;
+        while let Some((name, schema)) = self.moved.get(next).cloned() {
+            let cleaned = Value::Object(self.clean_object(schema));
+            tables.entry(DEFINITIONS[0]).or_insert_with(|| json!({}))[name] = cleaned;
+            next += 1;
+        }
+        tables
+    }
+
+    /// `reference` as the rewritten schema has it, or `None` when it names nothing.
+    fn reference(&mut self, reference: &Value) -> Option<Value> {
+        if reference == "#" {
+            return Some(reference.clone());
+        }
+        let target = self.target(Some(reference))?;
+        let pointer = percent_decoded(reference.as_str()?)?;
+        let parts: Vec<&str> = pointer.split('/').collect();
+        if let ["#", table, name] = parts[..]
+            && DEFINITIONS.contains(&table)
+            && is_plain(name)
+        {
+            return Some(json!(pointer));
+        }
+        let moved = self.moved.iter().find(|(_, known)| ptr::eq(*known, target));
+        let name = match moved {
+            Some((name, _)) => name.clone(),
+            None => {
+                let name = self.free_name(parts[parts.len() - 1]);
+                self.moved.push((name.clone(), target));
+                name
+            }
+        };
+        Some(json!(format!("#/{}/{name}", DEFINITIONS[0])))
+    }
+
+    /// A name for a schema that moves to `$defs`, like `wanted`.
+    fn free_name(&self, wanted: &str) -> String {
+        let plain = |c: char| if is_plain_char(c) { c } else { '_' };
+        let base: String = wanted.chars().map(plain).collect();
+        let taken = |name: &str| {
+            let own = self.root.get(DEFINITIONS[0]);
+            own.is_some_and(|own| own.get(name).is_some())
+                || self.moved.iter().any(|(moved, _)| moved == name)
+        };
+        let numbered = (2..).map(|number| format!("{base}_{number}"));
+        let mut names = iter::once(base.clone()).chain(numbered);
+        names
+            .find(|name| !name.is_empty() && !taken(name))
+            .expect("some number is free")
+    }
+
+    fn clean(&mut self, schema: &Value) -> Value {
+        match schema {
+            Value::Object(map) => Value::Object(self.clean_object(map)),
+            // `true`, or no schema at all: anything goes.
+            _ => json!({}),
+        }
+    }
+
+    fn clean_object(&mut self, map: &Map<String, Value>) -> Map<String, Value> {
+        let mut out = Map::new();
+        let mut hints = Vec::new();
+        for (key, value) in map {
+            let value = match (key.as_str(), value) {
+                ("description", Value::String(_))
+                | (
+                    "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf",
+                    Value::Number(_),
+                ) => value.clone(),
+                ("minItems" | "maxItems" | "minLength" | "maxLength", count) if count.is_u64() => {
+                    value.clone()
+                }
+                ("enum", Value::Array(values)) if !values.is_empty() => value.clone(),
+                ("const", value) => {
+                    out.insert("enum".to_owned(), json!([value]));
+                    continue;
+                }
+                ("$ref", reference) => match self.reference(reference) {
+                    Some(reference) => reference,
+                    None => continue,
+                },
+                ("type", kind) => match known_types(kind) {
+                    Some(kind) => kind,
+                    None => continue,
+                },
+                ("required", Value::Array(names)) => {
+                    let mut names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+                    names.sort_unstable();
+                    names.dedup();
+                    json!(names)
+                }
+                ("properties", Value::Object(properties)) => {
+                    let each = properties.iter();
+                    each.map(|(name, schema)| (name.clone(), self.clean(schema)))
+                        .collect()
+                }
+                // The names `patternProperties` allows would count as additional without it.
+                ("additionalProperties", _) if has_patterns(map) => continue,
+                ("additionalProperties", Value::Bool(_)) => value.clone(),
+                ("additionalProperties" | "items", schema) => self.clean(schema),
+                ("anyOf" | "oneOf" | "allOf", Value::Array(branches)) if !branches.is_empty() => {
+                    branches.iter().map(|branch| self.clean(branch)).collect()
+                }
+                ("pattern" | "format", Value::String(text)) => {
+                    hints.push(format!("{key}: {text}"));
+                    continue;
+                }
+                ("default", value) => {
+                    hints.push(format!("default: {value}"));
+                    continue;
+                }
+                ("patternProperties", patterns) if has_patterns(map) => {
+                    hints.push(format!("properties by name pattern: {patterns}"));
+                    continue;
+                }
+                _ => continue,
+            };
+            out.insert(key.clone(), value);
+        }
+        if let Some((places, rest)) = places(map) {
+            // The API takes 1 schema for every place.
+            let all = places.iter().chain(rest.filter(|rest| rest.is_object()));
+            let all: Value = all.map(|place| self.clean(place)).collect();
+            out.insert("items".to_owned(), json!({ "anyOf": all }));
+            let kinds: Vec<String> = places.iter().map(kind_words).collect();
+            hints.push(format!("items in order: {}", kinds.join(", ")));
+        }
+        hints.retain(|hint| hint.len() <= SCHEMA_HINT_MAX_BYTES);
+        if !hints.is_empty() {
+            let hints = hints.join("; ");
+            let description = match out.get("description").and_then(Value::as_str) {
+                Some(own) if !own.is_empty() => format!("{own} ({hints})"),
+                _ => hints,
+            };
+            out.insert("description".to_owned(), json!(description));
+        }
+        add_kind(&mut out, map);
+        out
+    }
+}
+
+/// Gives `out`, cleaned from `map`, the type its other keywords show, and the child schema the
+/// API wants with that type.
+fn add_kind(out: &mut Map<String, Value>, map: &Map<String, Value>) {
     let has = |keys: &[&str]| keys.iter().any(|key| out.contains_key(*key));
     if !has(&["type", "$ref", "anyOf", "oneOf", "allOf"]) {
         let kind = match () {
-            () if has(&["properties", "required", "additionalProperties"]) => Some("object"),
-            () if has(&["items"]) || map.contains_key("prefixItems") => Some("array"),
+            () if has(&["properties", "required", "additionalProperties"]) || has_patterns(map) => {
+                Some("object")
+            }
+            () if has(&["items"]) => Some("array"),
             () => None,
         };
         if let Some(kind) = kind {
@@ -171,7 +344,64 @@ fn clean_object(map: &Map<String, Value>, root: &Value) -> Map<String, Value> {
             out.entry(child).or_insert_with(|| json!({}));
         }
     }
-    out
+}
+
+/// Whether an object can match `schema`, by its `type` alone.
+fn takes_objects(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        None => true,
+        Some(Value::Array(types)) => types.iter().any(|kind| kind == "object"),
+        Some(kind) => kind == "object",
+    }
+}
+
+fn has_patterns(map: &Map<String, Value>) -> bool {
+    let patterns = map.get("patternProperties").and_then(Value::as_object);
+    patterns.is_some_and(|patterns| !patterns.is_empty())
+}
+
+/// The schemas an array gives its first places, and the one for the places after them.
+fn places(map: &Map<String, Value>) -> Option<(&[Value], Option<&Value>)> {
+    let (places, rest) = match (map.get("prefixItems"), map.get("items")) {
+        (Some(Value::Array(places)), rest) => (places, rest),
+        (_, Some(Value::Array(places))) => (places, map.get("additionalItems")),
+        _ => return None,
+    };
+    (!places.is_empty()).then_some((places, rest))
+}
+
+/// The types of a schema in words, such as `string or null`.
+fn kind_words(schema: &Value) -> String {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind.clone(),
+        Some(Value::Array(kinds)) => {
+            let kinds: Vec<&str> = kinds.iter().filter_map(Value::as_str).collect();
+            kinds.join(" or ")
+        }
+        _ => "any".to_owned(),
+    }
+}
+
+fn is_plain(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(is_plain_char)
+}
+
+fn is_plain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.bytes();
+    while let Some(byte) = rest.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let mut digit = || char::from(rest.next()?).to_digit(16);
+        bytes.push((digit()? * 16 + digit()?) as u8);
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The JSON types `kind` names, without any the API does not know.
@@ -237,9 +467,10 @@ mod tests {
                     "h": {"type": "number", "exclusiveMinimum": true, "minimum": 1}}}),
                 json!({"type": "object", "required": ["a"], "properties": {
                     "a": {"type": "array", "items": {}},
-                    "b": {"type": "array", "items": {"anyOf": [{"type": "string"}]}},
-                    "c": {}, "d": {"description": "D"}, "e": {"type": "object", "properties": {}},
-                    "f": {}, "g": {"type": "string", "maxLength": 9},
+                    "b": {"type": "array", "items": {"anyOf": [{"type": "string"}]},
+                        "description": "items in order: string"},
+                    "c": {}, "d": {"description": "D (format: uri)"}, "e": {"type": "object", "properties": {}},
+                    "f": {}, "g": {"type": "string", "maxLength": 9, "description": "pattern: (?=x)"},
                     "h": {"type": "number", "minimum": 1}}}),
             ),
         ];
@@ -249,5 +480,73 @@ mod tests {
         for schema in [json!({"type": "string"}), json!(true), json!({"type": []})] {
             assert_eq!(parameters(schema.clone()), None, "{schema}");
         }
+    }
+
+    #[test]
+    fn a_dropped_keyword_leaves_a_hint_and_never_closes_the_object_to_what_it_allowed() {
+        let long = "x".repeat(super::SCHEMA_HINT_MAX_BYTES);
+        let schema = json!({"type": "object", "properties": {
+            "env": {"patternProperties": {"^A": {}}, "additionalProperties": false},
+            "at": {"description": "When.", "format": "date", "default": null, "pattern": long},
+            "pair": {"prefixItems": [{"type": "string"}, {"const": 1}], "items": false},
+            "row": {"items": [{"type": ["number", "null"]}], "additionalItems": {"type": "boolean"}}}});
+        assert_eq!(
+            parameters(schema).unwrap()["properties"],
+            json!({
+                "env": {"type": "object", "properties": {},
+                    "description": r#"properties by name pattern: {"^A":{}}"#},
+                "at": {"description": "When. (default: null; format: date)"},
+                "pair": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"enum": [1]}]},
+                    "description": "items in order: string, any"},
+                "row": {"items": {"anyOf": [{"type": ["number", "null"]}, {"type": "boolean"}]},
+                    "type": "array", "description": "items in order: number or null"}})
+        );
+    }
+
+    #[test]
+    fn a_reference_outside_the_definitions_or_with_an_encoded_name_becomes_a_plain_one() {
+        let schema = json!({"type": "object", "properties": {
+                "a": {"type": "object", "properties": {"up": {"$ref": "#/properties/a"}}},
+                "b": {"$ref": "#/properties/a"},
+                "c": {"$ref": "#/$defs/List%3CT%3E"},
+                "d": {"$ref": "#/$defs/P/allOf/0"}},
+            "$defs": {"List<T>": {"type": "array", "items": {"$ref": "#/$defs/a"}},
+                "a": {"type": "string"}, "P": {"allOf": [{"type": "number"}]}}});
+        let a = json!({"type": "object", "properties": {"up": {"$ref": "#/$defs/a_2"}}});
+        assert_eq!(
+            parameters(schema),
+            Some(json!({"type": "object", "properties": {
+                    "a": a, "b": {"$ref": "#/$defs/a_2"},
+                    "c": {"$ref": "#/$defs/List_T_"}, "d": {"$ref": "#/$defs/0"}},
+                "$defs": {"a": {"type": "string"}, "P": {"allOf": [{"type": "number"}]}, "a_2": a,
+                    "List_T_": {"type": "array", "items": {"$ref": "#/$defs/a"}},
+                    "0": {"type": "number"}}}))
+        );
+    }
+
+    #[test]
+    fn a_union_at_the_top_keeps_what_every_choice_requires() {
+        let schema = json!({"$ref": "#/$defs/Alias", "required": ["top"], "$defs": {
+            "Alias": {"$ref": "#/$defs/Call"},
+            "Call": {
+                "allOf": [
+                    {"$ref": "#/$defs/Base"},
+                    {"properties": {"x": {"type": "number"}}, "required": ["x"]}],
+                "oneOf": [
+                    {"allOf": [{"$ref": "#/$defs/Base"}, {"required": ["do", "y"]}],
+                        "properties": {"do": {"const": "a"}, "y": {}}},
+                    {"anyOf": [{"required": ["do"]}, {"required": ["do", "z"]}],
+                        "properties": {"do": {"const": "b"}, "z": {}}},
+                    {"type": "null"}]},
+            "Base": {"properties": {"id": {"type": "string"}, "self": {"$ref": "#/$defs/Call"}},
+                "required": ["id"], "allOf": [{"$ref": "#/$defs/Call"}]}}});
+        let rewritten = parameters(schema).unwrap();
+        assert_eq!(rewritten["required"], json!(["do", "id", "top", "x"]));
+        assert_eq!(
+            rewritten["properties"],
+            json!({"id": {"type": "string"}, "self": {"$ref": "#/$defs/Call"},
+                "x": {"type": "number"}, "y": {}, "z": {},
+                "do": {"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}})
+        );
     }
 }
