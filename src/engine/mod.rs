@@ -37,12 +37,12 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::Latest;
 use crate::session;
-use crate::session::record::HeldBlock;
+use crate::session::record::{Asked, HeldBlock};
 use crate::tools::user::{Question, Todo};
 use crate::tools::{Tool, ToolOutput};
 
@@ -182,6 +182,9 @@ pub struct Prompt {
     /// The instruction blocks its text holds after the repeat check (`repeats::drop_repeats`).
     /// They are logged with the message once it is kept, and join `Thread::latest`.
     pub held: Vec<HeldBlock>,
+    /// What the user asked for in it (`approvals::asked`), logged with the message once it is
+    /// kept. The Auto reviewer reads nothing else of a prompt.
+    pub asked: Option<Asked>,
 }
 
 #[derive(Debug)]
@@ -341,6 +344,8 @@ pub struct ToolCall<'a> {
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
+    /// Where a `write` or `edit` lands. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub target: Option<&'a Target>,
 }
 
 /// How a turn ended, the contract's stop reasons.

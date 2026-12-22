@@ -5,11 +5,16 @@
 //! command is read from what is left, and a skill or user command is expanded last. So a loaded
 //! skill or a command's template is never dropped or held.
 //!
+//! The Auto reviewer must not take any of that text for the user's words, so `build` also
+//! gives what the user typed (`typed`), read from each block as Ciel sent it.
+//!
 //! `build` reads files and blocks: callers run it on the blocking pool.
 
 use base64::Engine as _;
 
 use super::common::ContentBlock;
+use super::typed::{self, Words};
+use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
 use crate::limits::IMAGE_MAX_BYTES;
 use crate::prompt::catalog::{Catalog, Expanded};
@@ -43,9 +48,15 @@ pub fn build(
     let mut held = Vec::new();
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
+    let (mut typed, mut added) = (Vec::new(), Vec::new());
     for block in content {
         match block {
             ContentBlock::Text { text } => {
+                match typed::words(&text) {
+                    Words::Typed(words) => typed.push(words.to_owned()),
+                    Words::Sent(words) => added.push(words.to_owned()),
+                    Words::None => {}
+                }
                 let one_block = is_one_block(&text);
                 let checked = repeats::drop_repeats(&text, &mut latest);
                 held.extend(checked.held);
@@ -69,10 +80,17 @@ pub fn build(
             Expanded::Text(expanded) => {
                 text.truncate(start);
                 text.push_str(&expanded);
+                added.push(expanded);
             }
         }
     }
-    Ok(Built::Prompt(Prompt { id, parts, held }))
+    let asked = approvals::asked(&typed.join("\n"), &added.join("\n"));
+    Ok(Built::Prompt(Prompt {
+        id,
+        parts,
+        held,
+        asked,
+    }))
 }
 
 /// Whether `text`, trimmed, is exactly 1 leading tagged block, such as Ciel's runtime

@@ -36,7 +36,7 @@ use super::models::{self, Models};
 use super::peer::Peer;
 use super::prompt::{self, Built};
 use super::questions;
-use crate::approvals::{self, Allowed, Decision, Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
 use crate::engine::{
     Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall, new_id,
 };
@@ -54,7 +54,7 @@ pub struct Session<T> {
     catalog: Arc<Catalog>,
     models: Models,
     mode: Cell<Mode>,
-    allowed: RefCell<Allowed>,
+    answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
     cancels: Cell<u64>,
     next_prompt: Cell<u64>,
@@ -193,7 +193,7 @@ impl<T: Thread + 'static> Session<T> {
             models,
             mode: Cell::new(settings.mode),
             thread,
-            allowed: RefCell::new(Allowed::default()),
+            answers: RefCell::new(Answers::default()),
             cancels: Cell::new(0),
             next_prompt: Cell::new(1),
             delivery: tokio::sync::Mutex::new(()),
@@ -544,7 +544,7 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Decides whether `call` may run, by the session's mode. In mode `auto` a call that
     /// `allow_always` does not cover goes to `review`, and the user is asked only when the
-    /// reviewer did not approve it.
+    /// reviewer did not approve it, or when they rejected the same call before.
     async fn permission(
         &self,
         view: &View,
@@ -554,27 +554,32 @@ impl<T: Thread + 'static> Session<T> {
         if view.cancelled.get() {
             return Permission::Cancel;
         }
-        let mode = self.mode.get();
-        match self
-            .allowed
-            .borrow()
-            .decide(mode, call.tool, call.arguments)
-        {
-            Decision::Allow => return Permission::Allow,
-            Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
-            Decision::Ask => {}
+        let settled = |mode| match self.answers.borrow().decide(mode, call) {
+            Decision::Allow => Some(Permission::Allow),
+            Decision::Refuse(reason) => Some(Permission::Reject(reason.to_owned())),
+            Decision::Ask => None,
+        };
+        let mut mode = self.mode.get();
+        if let Some(permission) = settled(mode) {
+            return permission;
         }
-        let unapproved = match mode {
-            Mode::Auto => {
-                let thread_model = self.thread.settings().model;
-                let model = approvals::review_model(None, &self.models.0, &thread_model);
-                match review(&model).await {
+        let mut unapproved = None;
+        if mode == Mode::Auto && !self.answers.borrow().was_rejected(call) {
+            let thread_model = self.thread.settings().model;
+            let model = approvals::review_model(None, &self.models.0, &thread_model);
+            let verdict = review(&model).await;
+            // The user may have changed the mode while the review ran.
+            mode = self.mode.get();
+            if let Some(permission) = settled(mode) {
+                return permission;
+            }
+            if mode == Mode::Auto {
+                match verdict {
                     Verdict::Allow => return Permission::Allow,
-                    Verdict::Block { reason } => Some(reason),
+                    Verdict::Block { reason } => unapproved = Some(reason),
                 }
             }
-            Mode::Ask | Mode::Full | Mode::Plan => None,
-        };
+        }
         let option = |kind, name: &str| PermissionOption {
             option_id: kind,
             name: name.to_owned(),
@@ -615,16 +620,20 @@ impl<T: Thread + 'static> Session<T> {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
                 PermissionOptionKind::AllowAlways => {
-                    if let Some(tool) = call.tool {
-                        self.allowed.borrow_mut().allow_always(tool, call.arguments);
-                    }
+                    self.answers.borrow_mut().allow_always(mode, call);
                     Permission::Allow
                 }
-                PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
+                PermissionOptionKind::RejectOnce => {
+                    self.answers.borrow_mut().reject(call);
+                    Permission::Reject(rejected)
+                }
             },
             Some(PermissionOutcome::Cancelled) => Permission::Cancel,
             // An error answer, or one cielR cannot read, refuses the call.
-            None => Permission::Reject(rejected),
+            None => {
+                self.answers.borrow_mut().reject(call);
+                Permission::Reject(rejected)
+            }
         }
     }
 

@@ -187,7 +187,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 - The check runs after any compaction that precedes the request, so it sees what the compacted thread holds.
 - The check and the held blocks use each text content block as Ciel sent it, before a skill or user command in it runs ("Other text that starts with `/` or `$`"). So a loaded skill or a command's template is never dropped or held.
 - The last tagged block of a content block is never dropped. That is Ciel's `<user_request>`, Ciel's runtime instructions (`runtimeInstructions.ts:38-50`), or an app context block, which Ciel sends as a text content block of its own (`adapter.ts:177-179, 9396-9403`). So a request the user repeats word for word reaches the model.
-- cielR knows no tag names. It reads a block's name only to compare the block with earlier blocks of that name.
+- The repeat check knows no tag names. It reads a block's name only to compare the block with earlier blocks of that name.
 
 ## ACP: a turn
 
@@ -267,15 +267,34 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
 | `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
 
-`allow_always` lasts for the session: for `write` and `edit` it covers every later file change, and for `bash` the same command text.
+**`allow_always`** lasts for the session. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
+
+- In `auto` it covers only the same resolved path.
+- In `ask`, for a file inside the workspace with no hidden folder or dotfile in its path, it covers every such file. For any other file it covers only that resolved path.
+- After a mode change it covers what both modes give. So one given in `ask` covers only the file itself in `auto`, and one given in `auto` covers only the file itself in `ask`.
+
+**Rejected calls.** When a call the user rejected comes back in the session, cielR asks the user again in `ask` and `auto`, without a review, also when a wider `allow_always` covers it. The same call means the same command text for `bash` and the same resolved path for `write` and `edit`. An `allow_always` for the call itself ends this.
+
+**Where a file change lands.** The title of a `write` or `edit` request ends with ` (outside the project)` or ` (a hidden path)` when that is where the file is. When a symlink or `..` leads there, it is ` (resolves to <path>, outside the project)`. cielR resolves the path again once the call is approved. When it leads elsewhere by then, the call fails.
 
 **Auto.** Ciel's Auto mode "uses the provider's automatic review to approve routine actions and ask about others" (`docs/user/permission-modes.md`). On cielR:
 
 - These run without review: the read-only tools, `todo_write`, `ask_user`, `propose_plan`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
-- An approved call runs at once. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
+- An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
 - A reviewer that fails, times out after 30 s or answers something cielR cannot read counts as "not approved".
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
+
+**What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words, so cielR reads what the user typed out of each text content block as Ciel sent it. Paths are in Ciel's repo.
+
+- A block that starts with `<external_` (app context, `packages/provider-acp/src/server/adapter.ts:194`) or `<runtime_info>` (`packages/provider-core/src/server/runtimeInstructions.ts:38`) holds nothing the user typed.
+- In a block with a leading `<user_request>`, only the text up to the last `</user_request>` counts (`orchestrationInstructions.ts:113`).
+- With history or notes in front, the user's text follows the line `User message:` (`apps/server/src/orchestration-v2/ContextHandoffDelivery.ts:26`).
+- The user's text ends at the first `<t3_context version="1">`, `<assistant_citations>`, `[Attached ` or output instruction that starts a paragraph (`packages/shared/src/composerContextReferences.ts:432`, `packages/shared/src/assistantCitations.ts:173`, `packages/provider-core/src/server/attachmentPrompt.ts:178`, `apps/server/src/orchestration-v2/runOutput.ts:49`).
+- A message whose first line says an agent, a scheduled task or a Ciel tool sent it (`withMessageSenderNote`, `packages/contracts/src/orchestrationV2.ts:694`) is not the user's.
+- When `User message:` stands in the text twice, or after attached context, cielR cannot tell which one Ciel wrote and takes none of the block as typed.
+
+A change of these shapes in Ciel has to change `src/acp/typed.rs` too.
 
 What Ciel does with a request is Ciel's policy (`packages/provider-acp/src/server/clientPolicy.ts:105-194`). The flavor in `CIEL-PLAN.md` maps Ciel's runtime modes to cielR's modes, and in Auto it shows every request cielR sends to the user, because such a request is one the reviewer refused.
 

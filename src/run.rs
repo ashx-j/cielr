@@ -50,7 +50,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{self, Mode};
 use crate::auth::chatgpt::{self, ChatGpt, HeaderCredentials};
 use crate::auth::store::Store;
 use crate::engine::native::{Config, Native};
@@ -279,7 +279,6 @@ async fn run_turn(
         route: options.route.clone(),
         url: responses::url().map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
-        review_limit: limits::REVIEW_TIMEOUT,
     };
     let signed_in = chatgpt.clone();
     let engine = Native::new(config, http, move |registration| {
@@ -313,6 +312,7 @@ async fn run_turn(
     let id = thread.id().to_owned();
     let prompt = Prompt {
         id: 1,
+        asked: approvals::asked(&prompt, ""),
         parts: vec![Part::Text(prompt)],
         held: Vec::new(),
     };

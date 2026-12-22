@@ -16,11 +16,11 @@ use crate::engine;
 use crate::tools::{Content, ToolId, ToolOutput};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
-/// request.
+/// request. With the call's `target`, the title says when it is outside the project or hidden.
 pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
     ToolCall {
         tool_call_id: ToolCallId(Cow::Borrowed(call.call_id)),
-        title: Cow::Owned(title(call)),
+        title: Cow::Owned(title(call) + &target_note(call)),
         kind: call.tool.map_or(ToolKind::Other, |tool| kind(tool.kind)),
         status: ToolCallStatus::Pending,
         locations: call
@@ -150,6 +150,18 @@ fn title(call: &engine::ToolCall<'_>) -> String {
     }
 }
 
+/// ` (outside the project)`, with the resolved path when a symlink or `..` leads there.
+fn target_note(call: &engine::ToolCall<'_>) -> String {
+    let Some(target) = call.target else {
+        return String::new();
+    };
+    match target.place.warning() {
+        None => String::new(),
+        Some(warning) if call.location == Some(&target.path) => format!(" ({warning})"),
+        Some(warning) => format!(" (resolves to {}, {warning})", target.path.display()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -166,6 +178,7 @@ mod tests {
             arguments,
             tool: find(name),
             location: None,
+            target: None,
         }
     }
 

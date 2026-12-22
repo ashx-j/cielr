@@ -40,7 +40,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -52,10 +52,10 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id,
 };
 use crate::approvals::{
-    self, Mode, Owner, ReviewInput, ReviewModel, UserMessage, Verdict, needs_review,
+    self, Action, ActionState, Mode, Owner, ReviewInput, ReviewModel, Target, Verdict, needs_review,
 };
 use crate::limits::{
-    REVIEW_EARLIER_ACTIONS, REVIEW_USER_MESSAGES, STEERING_QUEUE_MAX_BYTES,
+    REVIEW_OTHER_ACTIONS, REVIEW_TIMEOUT, REVIEW_USER_MESSAGES, STEERING_QUEUE_MAX_BYTES,
     STEERING_QUEUE_MAX_MESSAGES,
 };
 use crate::model::Credentials;
@@ -69,7 +69,9 @@ use crate::prompt::repeats::Latest;
 use crate::prompt::{self, SystemPrompt};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{
+    self, Asked, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd,
+};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
 use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
@@ -83,6 +85,13 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
+
+/// What a block says when the review's log line could not be written.
+const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
 
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
@@ -98,8 +107,6 @@ pub struct Config {
     /// The Responses endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
-    /// How long a review in mode `auto` may take: `limits::REVIEW_TIMEOUT` outside tests.
-    pub review_limit: Duration,
 }
 
 /// The native engine of one process. Its threads share its HTTP client and its tool scheduler.
@@ -599,6 +606,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
+            rejected: RefCell::new(Vec::new()),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
@@ -777,6 +785,8 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
+    rejected: RefCell<Vec<String>>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -968,11 +978,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Adds a prompt to the next request's new input, followed by its held blocks. Its images
-    /// are written to the session's image folder now. An unsent image file costs disk only.
+    /// Adds a prompt to the next request's new input, followed by its held blocks and what the
+    /// user asked for in it. Its images are written to the session's image folder now. An
+    /// unsent image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
+        let asked = prompt.asked.take();
         let body = self
             .thread
             .with_log(move |log| {
@@ -999,6 +1011,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prompt: None,
             });
         }
+        pending.extend(asked.map(|asked| Pending {
+            record: Record::Asked(asked),
+            prompt: None,
+        }));
         Ok(())
     }
 
@@ -1322,58 +1338,71 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    /// The Auto reviewer's verdict on `call` of one of cielR's tools, asked right before it
-    /// runs, so `needs_review` sees what the answer's earlier calls changed. A call that needs
-    /// no review is allowed. The decision is logged with the time the review took.
-    async fn review(&self, call: &Call, model: &ReviewModel) -> Verdict {
+    /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
+    /// review is allowed. A steering message that arrives while a review runs may change what
+    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
+    /// time its review took.
+    async fn review(&self, call: &Call, target: Option<&Target>, model: &ReviewModel) -> Verdict {
         let thread = self.thread;
-        let workspace = thread.context.cwd.clone();
-        let (name, arguments) = (call.name.clone(), call.arguments.clone());
-        let reviewed = blocking(move || {
-            let call = approvals::Call {
-                owner: Owner::Cielr,
-                name: &name,
-                arguments: &arguments,
-            };
-            Ok::<_, session::Error>(needs_review(&call, &workspace))
-        })
-        .await;
-        if matches!(reviewed, Ok(false)) {
+        let action = approvals::Call {
+            owner: Owner::Cielr,
+            name: &call.name,
+            arguments: &call.arguments,
+        };
+        if !needs_review(&action, target) {
             return Verdict::Allow;
         }
-        let seen = ReviewContext::read(&lock(&thread.log).history, &call.call_id);
-        let messages: Vec<UserMessage> = (seen.messages.iter())
-            .map(|text| UserMessage {
-                text,
-                from_feature: false,
-            })
-            .collect();
-        let earlier: Vec<approvals::Call> = (seen.actions.iter())
-            .map(|(name, arguments)| approvals::Call {
-                owner: Owner::Cielr,
-                name,
-                arguments,
-            })
-            .collect();
-        let input = ReviewInput {
-            workspace: &thread.context.cwd,
-            instructions: seen.instructions.as_deref(),
-            user_messages: &messages,
-            earlier_actions: &earlier,
-            action: approvals::Call {
-                owner: Owner::Cielr,
-                name: &call.name,
-                arguments: &call.arguments,
-            },
-        };
-        let started = Instant::now();
-        let limit = thread.shared.config.review_limit;
-        let verdict = approvals::review(&thread.client, model, &input, limit).await;
-        let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
-        match self.append(vec![record], false).await {
-            Ok(()) => verdict,
-            Err(_) => Verdict::block("cielR could not write the review to the session log."),
+        loop {
+            let (seen, waiting) = {
+                let (state, log) = (thread.state.borrow(), lock(&thread.log));
+                let turn = state.turn.as_ref().expect("a running turn has its slot");
+                let rejected = self.rejected.borrow();
+                let seen = ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
+                (seen, turn.queue.len())
+            };
+            let other_actions: Vec<Action> = (seen.actions.iter())
+                .map(|(name, arguments, state)| Action {
+                    call: approvals::Call {
+                        owner: Owner::Cielr,
+                        name,
+                        arguments,
+                    },
+                    state: *state,
+                })
+                .collect();
+            let input = ReviewInput {
+                workspace: &thread.context.cwd,
+                instructions: seen.instructions.as_deref(),
+                asked: &seen.asked,
+                other_actions: &other_actions,
+                action,
+                target,
+            };
+            let started = Instant::now();
+            let verdict = approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
+            let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
+            let logged = self.append(vec![record], false).await;
+            let state = thread.state.borrow();
+            let turn = state.turn.as_ref().expect("a running turn has its slot");
+            if turn.queue.len() > waiting {
+                continue;
+            }
+            return match (logged, verdict) {
+                (Ok(()), verdict) => verdict,
+                (Err(_), Verdict::Allow) => Verdict::block(UNLOGGED_REVIEW),
+                (Err(_), Verdict::Block { reason }) => {
+                    Verdict::block(format!("{reason} {UNLOGGED_REVIEW}"))
+                }
+            };
         }
+    }
+
+    /// Where a `write` or `edit` of `location` lands as the file system is now. `None` for a
+    /// call without a location, such as `bash`.
+    async fn target(&self, location: Option<&Path>) -> Option<Target> {
+        let (path, cwd) = (location?.to_owned(), self.thread.context.cwd.clone());
+        let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
+        target.ok()
     }
 
     /// Asks the sink whether a call that is not read-only may run. Returns the failed result
@@ -1387,21 +1416,31 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.read_only {
             return None;
         }
-        let asked = event_call(call, Some(tool), location);
-        let review = async |model: &ReviewModel| self.review(call, model).await;
-        let permission = tokio::select! {
+        let target = self.target(location).await;
+        let asked = ToolCall {
+            target: target.as_ref(),
+            ..event_call(call, Some(tool), location)
+        };
+        let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        let mut permission = tokio::select! {
             biased;
             () = self.cancel.cancelled() => Permission::Cancel,
             permission = self.sink.permission(&asked, review) => permission,
         };
+        // A command still running in the background may have moved a symlink meanwhile.
+        if permission == Permission::Allow && self.target(location).await != target {
+            permission = Permission::Reject(MOVED.to_owned());
+        }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
-        let permission = match self.cancel.is_cancelled() {
-            true => Permission::Cancel,
-            false => permission,
-        };
+        if self.cancel.is_cancelled() {
+            permission = Permission::Cancel;
+        }
         match permission {
             Permission::Allow => None,
-            Permission::Reject(reason) => Some(error_output(reason)),
+            Permission::Reject(reason) => {
+                self.rejected.borrow_mut().push(call.call_id.clone());
+                Some(error_output(reason))
+            }
             Permission::Cancel => {
                 self.thread.interrupt();
                 Some(error_output(CANCELLED.to_owned()))
@@ -1411,73 +1450,88 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 }
 
 /// What the Auto reviewer sees of a thread, copied out of its history: the instruction files,
-/// the user's last messages and the running turn's other calls, oldest first.
+/// what the user asked for last and the running turn's other calls, oldest first.
 struct ReviewContext {
     instructions: Option<String>,
-    messages: Vec<String>,
-    /// Each call's name and arguments.
-    actions: Vec<(String, String)>,
+    asked: Vec<Asked>,
+    /// Each call's name, arguments and state.
+    actions: Vec<(String, String, ActionState)>,
 }
 
 impl ReviewContext {
-    /// Reads `history` for a review of call `call_id`. Tool results are never read.
-    fn read(history: &History, call_id: &str) -> ReviewContext {
-        #[derive(Deserialize)]
-        struct Message<'a> {
-            #[serde(borrow)]
-            role: Cow<'a, str>,
-            #[serde(borrow)]
-            content: Vec<PartBody<'a>>,
-        }
+    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
+    /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
+    /// a prompt only its `Asked`.
+    fn read(
+        history: &History,
+        queue: &VecDeque<Prompt>,
+        rejected: &[String],
+        call_id: &str,
+    ) -> ReviewContext {
         let instructions = history
             .prefix()
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
         let entries = history.entries();
-        let mut messages: Vec<String> = (entries.iter().rev())
+        let queued = queue
+            .iter()
+            .rev()
+            .filter_map(|prompt| prompt.asked.as_ref());
+        let logged = entries
+            .iter()
+            .rev()
             .filter_map(|entry| match &entry.record {
-                Record::User(body) => serde_json::from_str::<Message>(body.get()).ok(),
+                Record::Asked(asked) => Some(asked),
                 _ => None,
-            })
-            .filter(|message| message.role == "user")
-            .map(|message| {
-                let texts = message.content.into_iter().filter_map(|part| match part {
-                    PartBody::InputText { text } => Some(text),
-                    PartBody::InputImage { .. } => None,
-                });
-                texts.collect::<Vec<_>>().join("\n")
-            })
+            });
+        let mut asked: Vec<Asked> = (queued.chain(logged))
             .take(REVIEW_USER_MESSAGES)
+            .cloned()
             .collect();
-        messages.reverse();
-        let mut actions: Vec<(String, String)> = (entries.iter().rev())
+        asked.reverse();
+
+        let mut calls: Vec<&record::ToolCall> = (entries.iter().rev())
             .take_while(|entry| !matches!(entry.record, Record::TurnEnd(_)))
             .filter_map(|entry| match &entry.record {
-                Record::ToolCall(call) if call.call_id != call_id => {
-                    match responses::view(&call.item) {
-                        Ok(ItemView::FunctionCall {
-                            namespace,
-                            name,
-                            arguments,
-                            ..
-                        }) => {
-                            let name = match namespace.as_deref() {
-                                Some(NAMESPACE) | None => name.into_owned(),
-                                Some(namespace) => format!("{namespace}.{name}"),
-                            };
-                            Some((name, arguments.into_owned()))
-                        }
-                        _ => None,
-                    }
+                Record::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        calls.reverse();
+        let pending = calls.iter().position(|call| call.call_id == call_id);
+        let (before, after) = calls.split_at(pending.unwrap_or(calls.len()));
+        let before = &before[before.len().saturating_sub(REVIEW_OTHER_ACTIONS)..];
+        let after = after
+            .iter()
+            .skip(1)
+            .take(REVIEW_OTHER_ACTIONS - before.len());
+        let ran = before
+            .iter()
+            .map(|call| match rejected.contains(&call.call_id) {
+                true => (call, ActionState::Rejected),
+                false => (call, ActionState::Ran),
+            });
+        let actions = ran
+            .chain(after.map(|call| (call, ActionState::Waiting)))
+            .filter_map(|(call, state)| match responses::view(&call.item) {
+                Ok(ItemView::FunctionCall {
+                    namespace,
+                    name,
+                    arguments,
+                    ..
+                }) => {
+                    let name = match namespace.as_deref() {
+                        Some(NAMESPACE) | None => name.into_owned(),
+                        Some(namespace) => format!("{namespace}.{name}"),
+                    };
+                    Some((name, arguments.into_owned(), state))
                 }
                 _ => None,
             })
-            .take(REVIEW_EARLIER_ACTIONS)
             .collect();
-        actions.reverse();
         ReviewContext {
             instructions,
-            messages,
+            asked,
             actions,
         }
     }
@@ -1499,6 +1553,7 @@ fn event_call<'a>(
         arguments: &call.arguments,
         tool,
         location,
+        target: None,
     }
 }
 
@@ -1640,6 +1695,7 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Compaction(_)
         | Record::Held(_)
         | Record::BackgroundExit(_)
+        | Record::Asked(_)
         | Record::Review(_) => None,
     }
 }

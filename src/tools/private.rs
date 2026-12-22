@@ -115,7 +115,7 @@ fn private_paths() -> Vec<PathBuf> {
 /// deepest existing folder, followed by the missing rest with its `..` parts applied, which is
 /// where a write would create it. A dangling symlink resolves to where it points, followed
 /// for at most `limits::SYMLINK_HOPS` links.
-fn real(path: &Path) -> PathBuf {
+pub fn real(path: &Path) -> PathBuf {
     resolve(path, limits::SYMLINK_HOPS)
 }
 
