@@ -28,9 +28,14 @@
 //! request or a tool, a failure, a `/compact` turn) sends none, and the ACP layer sends the
 //! marker itself with `Thread::used`.
 //!
+//! Background commands (`tools::background`): a turn reports their exits as they come and tells
+//! the model with its next request (`background`). When one ends while no turn runs,
+//! `Thread::wake_due` completes and the ACP layer runs `Thread::wake`.
+//!
 //! Compaction: a native turn compacts its history when the context grows past its limit or the
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
+mod background;
 pub mod claude_code;
 mod compaction;
 mod log;
@@ -54,6 +59,7 @@ use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::{Asked, Header, HeldBlock};
+use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
 use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
 
@@ -106,8 +112,10 @@ pub trait Thread {
     fn steer(&self, prompt: Prompt) -> Result<String, Steer>;
 
     /// Stops the running turn: aborts its model request, and kills the commands its tools run.
+    /// Background commands keep running.
     /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on gives
-    /// its prompt back for a new turn. Does nothing when no turn runs.
+    /// its prompt back for a new turn. When no turn runs and one would follow for a background
+    /// command that ended, `wake_due` completes at once and that `wake` sends no request.
     fn interrupt(&self);
 
     /// Sets the model from the next turn on.
@@ -152,8 +160,27 @@ pub trait Thread {
     /// Claude Code.
     fn prewarm(&self);
 
-    /// Ends the session (`session/close`): syncs its log and releases its lock. The thread is
-    /// not used afterwards.
+    /// Completes once an idle thread should wake: a background command ended by itself
+    /// `limits::BACKGROUND_WAKE_WAIT` ago, no turn runs, no turn since told the model, and the
+    /// last wake began long enough ago (`limits::BACKGROUND_WAKE_GAP_MAX`). An exit wakes at
+    /// most once. One that a cancelled or failed turn left untold wakes nobody, so
+    /// a stop stays a stop and a thread at its usage limit does not try again and again.
+    async fn wake_due(&self);
+
+    /// Whether what `wake_due` waited for still holds, for a caller that waited since.
+    fn wakes(&self) -> bool;
+
+    /// Runs a turn whose only input is the notice of the background commands that ended. It
+    /// takes steering like any turn, and ends without a request when nothing is to tell.
+    async fn wake(&self, sink: &impl Sink) -> Ended;
+
+    /// Stops the background commands and waits until they are gone. Returns the exits no turn
+    /// reported yet, for `session/close`, which reports them outside any turn. `close` stops the
+    /// commands too.
+    async fn stop_commands(&self) -> Vec<Exit>;
+
+    /// Ends the session (`session/close`): stops its background commands, syncs its log and
+    /// releases its lock. The thread is not used afterwards.
     async fn close(&self) -> Result<(), Failure>;
 }
 
@@ -324,7 +351,8 @@ pub trait Sink {
     ) -> Permission;
 
     /// Completes once every message of the user's that arrived is in the turn's steering queue,
-    /// for the Auto review, which must not miss one that is still on its way.
+    /// for the Auto review and the request after an allowed call, which must not miss one that is
+    /// still on its way.
     async fn delivered(&self) {}
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the
@@ -417,6 +445,14 @@ pub enum Event<'a> {
         call_id: &'a str,
         output: &'a ToolOutput,
     },
+    /// The `bash` call started a background command and runs until `BackgroundExited`. It gets
+    /// no `ToolRunning` and no `ToolDone`.
+    BackgroundStarted {
+        call_id: &'a str,
+        task_id: &'a str,
+    },
+    /// A background command ended, in this turn or before it while none ran.
+    BackgroundExited(&'a Exit),
     /// `todo_write` replaced the todo list.
     Todos(&'a [Todo]),
     /// `propose_plan` proposed this plan, in markdown. The turn ends after its round of calls,
@@ -472,6 +508,8 @@ pub struct ToolCall<'a> {
     /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
     /// them, `Event::ToolCall` does not.
     pub changed: &'a [NamedChange],
+    /// The command a `bash_stop` stops. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub stops: Option<&'a str>,
     /// How many `write` and `edit` calls ran without an approval of that very call so far.
     pub writes: usize,
     /// Of a tool of the user's MCP servers: what an `allow_always` covers (`Toolbox::grant`).

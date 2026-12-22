@@ -18,12 +18,14 @@
 //! `ls` leave private paths out.
 #![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
 
+pub mod background;
 mod bash;
 mod edit;
 mod find;
 mod grep;
 mod input;
 mod ls;
+mod output;
 mod private;
 mod read;
 mod registry;
@@ -75,6 +77,16 @@ pub struct ToolOutput {
     pub diff: Option<FileDiff>,
     /// `bash`: the ACP `rawOutput`, `{"exitCode": <n or null>}` plus `"outputPath"` when cut.
     pub raw_output: Option<serde_json::Value>,
+    pub background: Option<Background>,
+}
+
+/// What a call did with a background command, for the engine to log with its result.
+#[derive(Debug)]
+pub enum Background {
+    /// The call goes on until the command ends.
+    Started { task_id: String },
+    /// The result says how the command ended, so no notice does.
+    Told { task_id: String },
 }
 
 /// A file change, as ACP's `diff` content shows it. `old_text` is `None` for a new file.
@@ -92,6 +104,8 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     /// Where `bash` writes each command's full output: `<session id>.out/`. Created if missing.
     pub output_dir: PathBuf,
+    /// The thread's background commands.
+    pub commands: background::Commands,
     /// The output folders of the threads this one was forked from, whose results name files there.
     /// The file tools may read them.
     pub parent_output_dirs: Vec<PathBuf>,
@@ -123,8 +137,9 @@ impl CancelSignal {
 ///
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
-/// at once, `bash` kills its process group, and `write` and `edit` finish the change they
-/// started. The tools that talk to the user run through [`user::run`] instead.
+/// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
+/// started. A background command keeps running. The tools that talk to the user run through
+/// [`user::run`] instead.
 pub async fn run(
     input: Input,
     call_id: &str,
@@ -136,7 +151,7 @@ pub async fn run(
     }
     let read_only = matches!(
         input,
-        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)
+        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_) | Input::BashOutput(_)
     );
     let work = async {
         match input {
@@ -145,6 +160,8 @@ pub async fn run(
             Input::Find(args) => find::run(args, ctx, cancel).await,
             Input::Ls(args) => ls::run(args, ctx, cancel).await,
             Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
+            Input::BashOutput(args) => ctx.commands.output(args).await,
+            Input::BashStop(args) => ctx.commands.stop(args).await,
             Input::Write(args) => write::run(args, ctx).await,
             Input::Edit(args) => edit::run(args, ctx).await,
             Input::Invalid { error, .. } => Err(error),
@@ -424,6 +441,7 @@ pub(crate) mod test_support {
             ToolContext {
                 cwd: self.0.clone(),
                 output_dir: self.0.join("session.out"),
+                commands: super::background::Commands::default(),
                 parent_output_dirs: Vec::new(),
             }
         }

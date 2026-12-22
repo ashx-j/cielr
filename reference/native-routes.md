@@ -199,6 +199,8 @@ The behavior of `packages/agent/src/agent-loop.ts:166-279` and `419-562`, with o
 
 The boundary between "take this steering message" and "the turn is over" is one decision made in one place, so a steer is either in the turn or starts the next one, never lost.
 
+Before each request the turn also adds a notice of the background commands that ended and that the model has not been told of. The notice and a `background_exit` record with `told: true` for each of them are written with the model's answer, like a steering message. So a request that failed leaves the exits untold, and the next one tells them. The log is the only record of what was told: `engine/background.rs` reads the `background_start` and `background_exit` records, and a compaction carries the open ones over.
+
 An interrupt aborts the request and every running tool, then ends the turn. Completed tool calls are never run again: a retry resends the request, not the tools.
 
 ## The Auto reviewer

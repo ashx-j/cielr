@@ -593,6 +593,7 @@ fn with_call<R>(
         target: target.as_ref(),
         rejected: false,
         changed: &[],
+        stops: None,
         writes: 0,
         grant: None,
     })
