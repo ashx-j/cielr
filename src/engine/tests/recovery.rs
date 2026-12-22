@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::compaction::{Recorder, answer, compactions, log_path, overflow, say, summary_request};
+use super::compaction::{
+    Recorder, answer, compactions, log_path, overflow, say, summary_request, text_of,
+};
 use super::{
     Account, CREATED, Chunk, LIMIT, Scratch, call, done, engine, message, new_thread, prompt,
-    settings, sse_body,
+    settings, sse_body, turn,
 };
 use crate::acp::ErrorClass;
 use crate::engine::native::{Native, NativeThread};
@@ -61,6 +63,28 @@ fn an_estimate_past_the_window_never_blocks_a_thread() {
             assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn), "{text}");
             assert_eq!(compactions(&sink.take()), expected, "{text}");
         }
+    });
+}
+
+#[test]
+fn a_thread_whose_environment_item_was_cut_off_by_a_crash_gets_a_new_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer("One.", 100), answer("Two.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        assert_eq!(turn(&thread, "one").await.0, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        let path = log_path(&scratch, &id);
+        let log = fs::read(&path).unwrap();
+        let item = b"<environment>";
+        let cut = log.windows(item.len()).position(|bytes| bytes == item);
+        fs::write(&path, &log[..cut.unwrap()]).unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&thread, "two").await.0, Ok(Stop::EndTurn));
+        let sent = text_of(&server, 1);
+        assert!(sent.contains("one") && sent.contains("<environment>"));
     });
 }
 
