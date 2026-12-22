@@ -404,7 +404,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - cielR remembers which tools it offered a thread and keeps offering them after a resume. Ciel forgets its per-session list when it restarts, and it never refuses a call to an unlisted tool (`apps/server/src/mcp/McpHttpServer.ts:1318-1320`).
 - cielR holds no open stream to Ciel between calls, and lists tools after the first prompt arrived, never before answering an activation.
 - If the connection fails, cielR writes a warning on stderr and runs the turn without those tools.
-- A tool call whose connection drops after the call was sent is reported to the model as "outcome unknown" and is never sent again.
+- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again.
 
 **The user's MCP servers.** cielR reads `~/.cielr/mcp.json` and `<cwd>/.cielr/mcp.json`, in the format of Claude Code's `.mcp.json`, with HTTP and stdio servers. Their tools are deferred the same way as Ciel's. A stdio server is started at the first call to one of its tools and stopped with the session.
 
