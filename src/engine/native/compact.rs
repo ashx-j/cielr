@@ -238,7 +238,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(mode_record);
                 start.extend(asked_before(entries, cut));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
-                start.extend(rejections.map(Record::Rejection));
+                start.extend(rejections.into_iter().map(Record::Rejection));
                 start.extend(
                     entries[cut..]
                         .iter()

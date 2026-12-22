@@ -48,7 +48,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let rejected = self.rejected.borrow();
                 let mut seen =
                     ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
-                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS).to_vec();
+                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
             let other_actions: Vec<Action> = (seen.actions.iter())

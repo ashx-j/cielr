@@ -119,7 +119,7 @@ impl Subject {
 
 /// The calls the user rejected and has not allowed for the session since, oldest first.
 #[derive(Debug, Default)]
-pub struct Rejections(Vec<Subject>);
+pub struct Rejections(Vec<Rejection>);
 
 impl Rejections {
     pub fn read(entries: &[Entry]) -> Rejections {
@@ -133,27 +133,30 @@ impl Rejections {
     }
 
     pub fn apply(&mut self, rejection: &Rejection) {
-        self.0.retain(|subject| *subject != rejection.subject);
+        self.0.retain(|known| known.subject != rejection.subject);
         if !rejection.ended {
-            self.0.push(rejection.subject.clone());
+            self.0.push(rejection.clone());
         }
     }
 
     pub fn contains(&self, subject: &Subject) -> bool {
-        self.0.contains(subject)
+        self.0.iter().any(|known| known.subject == *subject)
     }
 
-    /// The records that say the same, oldest first.
-    pub fn into_records(self) -> impl Iterator<Item = Rejection> {
-        (self.0.into_iter()).map(|subject| Rejection {
-            subject,
-            ended: false,
-        })
+    /// The latest record of each, oldest first.
+    pub fn into_records(self) -> Vec<Rejection> {
+        self.0
     }
 
-    /// The last `count`, oldest first.
-    pub fn latest(&self, count: usize) -> &[Subject] {
-        &self.0[self.0.len().saturating_sub(count)..]
+    /// The last `count` the user has not allowed once since, oldest first.
+    pub fn latest(&self, count: usize) -> Vec<Subject> {
+        let mut latest: Vec<Subject> = (self.0.iter().rev())
+            .filter(|known| !known.allowed_once)
+            .take(count)
+            .map(|known| known.subject.clone())
+            .collect();
+        latest.reverse();
+        latest
     }
 }
 

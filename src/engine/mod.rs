@@ -335,12 +335,15 @@ pub trait Sink {
 /// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
+    /// The mode, an earlier `AllowAlways` or the reviewer lets the call run.
     Allow,
+    /// The user allowed this one call.
+    AllowOnce,
     /// The user allowed the call for the session, which ends an earlier rejection of it.
     AllowAlways,
     /// The user rejected the call. The thread remembers it.
     Reject(String),
-    /// The mode does not allow the call.
+    /// The mode does not allow the call, or the user never got to answer.
     Refuse(String),
     /// The user cancelled the turn: it is interrupted, as by `Thread::interrupt`.
     Cancel,
