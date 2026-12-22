@@ -47,14 +47,14 @@ async fn call(toolbox: &Toolbox, name: &str, arguments: &str, dir: &Path) -> Too
     toolbox.call(&call, dir, &CancelSignal::default()).await
 }
 
-fn output_text(output: &ToolOutput) -> &str {
+pub fn output_text(output: &ToolOutput) -> &str {
     match output.content.as_slice() {
         [tools::Content::Text(text), ..] => text,
         other => panic!("expected a text block first, got {other:?}"),
     }
 }
 
-fn offered(offers: &Offers) -> Vec<&str> {
+pub fn offered(offers: &Offers) -> Vec<&str> {
     let tools = offers.namespaces().iter().flat_map(|own| &own.tools);
     tools.map(|tool| tool.name.as_str()).collect()
 }

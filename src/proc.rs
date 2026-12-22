@@ -7,11 +7,9 @@
 //!   signal fires when the thread that spawned the child exits, so call [`spawn`] from the
 //!   runtime's thread, which is the main thread in `cielr`. [`Child::kill_group`] kills the group.
 //! - On Windows the child is created suspended, put in a kill-on-close job object, then resumed.
+//!   cielR is in such a job itself, so a child it did not get to put in one ends with it too.
 //!   [`Child::kill_group`] ends the job, and dropping the [`Child`] closes it, which ends every
 //!   process in it.
-//!   tokio reads a child's pipe there on a thread of its blocking pool for as long as the child is
-//!   silent, so 2 running children would take all `limits::BLOCKING_THREADS`. [`spawn`] hands
-//!   the pipes to the I/O driver instead, which needs no thread.
 //! - Provider keys and sign-in tokens never reach a child's environment (`reference/contract.md`,
 //!   "Environment").
 //!
@@ -20,18 +18,18 @@
 use std::io;
 use std::process::ExitStatus;
 
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::process::Command;
 #[cfg(unix)]
-pub use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+pub use tokio::process::{ChildStderr as Stderr, ChildStdin as Stdin, ChildStdout as Stdout};
 
+/// tokio uses the pipes of a Windows child on the blocking pool, where a read or write that waits
+/// for the child holds 1 of the `limits::BLOCKING_THREADS` threads. A named pipe holds none.
 #[cfg(windows)]
-pub type ChildStdin = NamedPipeServer;
+pub type Stdout = tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(windows)]
-pub type ChildStdout = NamedPipeServer;
+pub type Stderr = Stdout;
 #[cfg(windows)]
-pub type ChildStderr = NamedPipeServer;
+pub type Stdin = Stdout;
 
 /// Environment variables removed from every child: provider keys and sign-in tokens.
 /// The Anthropic names are the credentials of lunR's Claude Code conflict list
@@ -54,9 +52,9 @@ pub const SECRET_ENV: [&str; 8] = [
 /// gives up on a command (a cancelled future, a failed turn) never leaves it running.
 pub struct Child {
     inner: tokio::process::Child,
-    pub stdin: Option<ChildStdin>,
-    pub stdout: Option<ChildStdout>,
-    pub stderr: Option<ChildStderr>,
+    pub stdin: Option<Stdin>,
+    pub stdout: Option<Stdout>,
+    pub stderr: Option<Stderr>,
     reaped: bool,
     #[cfg(windows)]
     job: windows::Job,
@@ -107,6 +105,8 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     }
 
     #[cfg(windows)]
+    windows::contain_self();
+    #[cfg(windows)]
     let job = windows::Job::new()?;
     let mut inner = command.spawn()?;
     #[cfg(windows)]
@@ -116,19 +116,23 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
             return Err(error);
         }
     }
+    let (stdin, stdout, stderr) = (inner.stdin.take(), inner.stdout.take(), inner.stderr.take());
+    #[cfg(windows)]
+    let (stdin, stdout, stderr) = (
+        stdin
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
+        stdout
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
+        stderr
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
+    );
     Ok(Child {
-        #[cfg(unix)]
-        stdin: inner.stdin.take(),
-        #[cfg(unix)]
-        stdout: inner.stdout.take(),
-        #[cfg(unix)]
-        stderr: inner.stderr.take(),
-        #[cfg(windows)]
-        stdin: windows::pipe(inner.stdin.take(), |pipe| pipe.into_owned_handle())?,
-        #[cfg(windows)]
-        stdout: windows::pipe(inner.stdout.take(), |pipe| pipe.into_owned_handle())?,
-        #[cfg(windows)]
-        stderr: windows::pipe(inner.stderr.take(), |pipe| pipe.into_owned_handle())?,
+        stdin,
+        stdout,
+        stderr,
         inner,
         reaped: false,
         #[cfg(windows)]
@@ -215,6 +219,7 @@ mod windows {
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::{IntoRawHandle, OwnedHandle};
     use std::ptr::null;
+    use std::sync::OnceLock;
 
     use tokio::net::windows::named_pipe::NamedPipeServer;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -226,7 +231,9 @@ mod windows {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
 
     /// A kill-on-close job object that holds one child and everything it starts.
     pub struct Job(HANDLE);
@@ -272,16 +279,11 @@ mod windows {
         }
     }
 
-    /// Moves cielR's end of a child's pipe to the I/O driver.
-    pub fn pipe<T>(
-        pipe: Option<T>,
-        handle: impl FnOnce(T) -> io::Result<OwnedHandle>,
-    ) -> io::Result<Option<NamedPipeServer>> {
-        let Some(pipe) = pipe else { return Ok(None) };
-        let handle = handle(pipe)?.into_raw_handle();
-        // SAFETY: the handle is owned, and std opens its end of a child's pipe as a named pipe
-        // for overlapped I/O.
-        unsafe { NamedPipeServer::from_raw_handle(handle) }.map(Some)
+    /// cielR's end of a pipe `std` made for a child. It is a named pipe opened for overlapped I/O,
+    /// and this fails when a later `std` opens it otherwise.
+    pub fn overlapped(pipe: io::Result<OwnedHandle>) -> io::Result<NamedPipeServer> {
+        // SAFETY: the handle is an open pipe that nothing else owns.
+        unsafe { NamedPipeServer::from_raw_handle(pipe?.into_raw_handle()) }
     }
 
     /// Puts a child created suspended into `job`, then resumes its threads.
@@ -314,6 +316,19 @@ mod windows {
             CloseHandle(snapshot);
         }
         Ok(())
+    }
+
+    /// Puts cielR into a kill-on-close job, once. Its children start inside it. Without it a cielR
+    /// killed before `adopt` would leave the suspended child behind for good, with cielR's own
+    /// output pipe open in it. Where Windows refuses, only that remains.
+    pub fn contain_self() {
+        static OWN: OnceLock<Option<Job>> = OnceLock::new();
+        OWN.get_or_init(|| {
+            let job = Job::new().ok()?;
+            // SAFETY: both handles are open, and the job is never closed before cielR ends.
+            let assigned = unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) };
+            (assigned != 0).then_some(job)
+        });
     }
 }
 
@@ -365,6 +380,61 @@ mod tests {
             child.wait().await.unwrap();
             assert!(!out.contains("leaked"), "{out}");
             assert!(out.lines().any(|line| line == "CIEL_THREAD_ID=thread"));
+        });
+    }
+
+    /// Stands for a cielR that is killed between creating a child and putting it into a job.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "the test below runs it in a process of its own"]
+    fn leaves_a_suspended_child() {
+        run_test(Duration::from_secs(20), async {
+            let shell = crate::tools::shell();
+            let mut command = Command::new(shell);
+            command.args(["-c", "true"]);
+            super::spawn(command).unwrap().wait().await.unwrap();
+            let suspended = Command::new(shell)
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
+                .spawn()
+                .unwrap();
+            println!("\nsuspended {}", suspended.id().unwrap());
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_child_a_killed_cielr_left_suspended_is_gone() {
+        use crate::tools::test_support::dead;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        run_test(Duration::from_secs(20), async {
+            let mut cielr = Command::new(std::env::current_exe().unwrap())
+                .args(["proc::tests::leaves_a_suspended_child", "--exact"])
+                .args(["--ignored", "--nocapture"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(cielr.stdout.take().unwrap()).lines();
+            let pid: u32 = loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                if let Some(pid) = line.strip_prefix("suspended ") {
+                    break pid.parse().unwrap();
+                }
+            };
+            assert!(!dead(pid));
+            cielr.kill().await.unwrap();
+            let killed = std::time::Instant::now();
+            while !dead(pid) {
+                if killed.elapsed() > Duration::from_secs(2) {
+                    let pid = pid.to_string();
+                    let kill = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid, "/F"])
+                        .output();
+                    panic!("it was left: {kill:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         });
     }
 
