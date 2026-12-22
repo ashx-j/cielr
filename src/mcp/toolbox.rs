@@ -38,7 +38,7 @@ use serde_json::value::RawValue;
 use tokio::time::timeout;
 
 use super::client::{Client, Error, HttpClients, Timing, Tool};
-use super::user::{self, FIND_TOOLS, Folders, UserServer};
+use super::user::{self, FIND_TOOLS, Folders, Reach, UserServer};
 use super::{output, warn};
 use crate::approvals::Owner;
 use crate::identity;
@@ -108,6 +108,13 @@ impl Offers {
         }
     }
 
+    /// Adds the tools of `more` (`put`).
+    pub fn extend(&mut self, more: Offers) {
+        for (namespace, tool) in more.into_tools() {
+            self.put(&namespace, tool);
+        }
+    }
+
     fn into_tools(self) -> impl Iterator<Item = (String, Tool)> {
         self.0.into_iter().flat_map(|namespace| {
             let Namespace { name, tools } = namespace;
@@ -157,6 +164,7 @@ pub struct Toolbox {
     timing: Timing,
     /// Whose model calls the tools.
     api: Api,
+    reach: Reach,
     /// Replaced as a whole by an activation, while a call may still use the earlier ones.
     servers: RefCell<Rc<[Server]>>,
     /// Every tool the thread is offered, with the latest definition a server gave.
@@ -176,6 +184,7 @@ impl Toolbox {
             http,
             timing,
             api: Api::ChatGpt,
+            reach: Reach::Call,
             servers: RefCell::new(Rc::new([])),
             offers: RefCell::default(),
             folders: RefCell::default(),
@@ -196,6 +205,12 @@ impl Toolbox {
     /// Leaves out the tools the model of `api` cannot call.
     pub fn on(mut self, api: Api) -> Toolbox {
         self.api = api;
+        self
+    }
+
+    /// Tells the model to load what a search found with Claude Code's `ToolSearch`.
+    pub fn deferred(mut self) -> Toolbox {
+        self.reach = Reach::ToolSearch;
         self
     }
 
@@ -257,7 +272,7 @@ impl Toolbox {
         }
         let user = self.user.borrow().clone();
         if !user.is_empty() {
-            let find_tools = user::find_tools(&user);
+            let find_tools = user::find_tools(&user, self.reach);
             let mut found = self.found.borrow_mut();
             found.put(SEARCH, find_tools);
         }
@@ -289,10 +304,7 @@ impl Toolbox {
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
     pub fn offer(&self, new: Offers) {
-        let mut offers = self.offers.borrow_mut();
-        for (namespace, tool) in new.into_tools() {
-            offers.put(&namespace, tool);
-        }
+        self.offers.borrow_mut().extend(new);
     }
 
     /// Reads every tool the thread is offered, with its latest definition.
@@ -377,7 +389,7 @@ impl Toolbox {
         let sent = Cell::new(false);
         let work = async {
             if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
-                let (output, found) = user::search(&user, self.api, arguments).await;
+                let (output, found) = user::search(&user, self.api, self.reach, arguments).await;
                 let mut waiting = self.found.borrow_mut();
                 for (namespace, tool) in found.into_tools() {
                     waiting.put(&namespace, tool);
@@ -460,7 +472,11 @@ impl Toolbox {
                 }
             };
             for tool in tools {
-                if !valid_name(&tool.name) || !self.api.takes_tool(&server.namespace, &tool.name) {
+                let (namespace, tool_name) = (&*server.namespace, &*tool.name);
+                if !valid_name(tool_name)
+                    || !self.api.takes_tool(namespace, tool_name)
+                    || !self.reach.takes(namespace, tool_name)
+                {
                     warn(&format!(
                         "leaving out tool {:?} of MCP server {name}: no model takes that name",
                         tool.name

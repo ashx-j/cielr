@@ -26,9 +26,9 @@ pub struct Args {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Replace {
     #[serde(rename = "oldText")]
-    old_text: String,
+    pub old_text: String,
     #[serde(rename = "newText")]
-    new_text: String,
+    pub new_text: String,
 }
 
 impl Args {
