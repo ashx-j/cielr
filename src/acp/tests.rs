@@ -1297,6 +1297,7 @@ fn ciels_tools_are_listed_after_the_first_prompt_and_run_in_plan_mode_without_as
         assert_eq!(call.method(), "tools/call");
         assert_eq!(call.header("authorization"), Some("Bearer t"));
         acp.end().await;
+        assert_eq!(mcp.seen().pop().unwrap().method(), "DELETE");
     });
 }
 

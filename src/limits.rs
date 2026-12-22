@@ -209,8 +209,16 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 
 /// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
-/// the turn runs without that server's new tools, and the next turn tries again.
+/// the turn runs without that server's new tools, and a later list tries again.
 pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lists tried after one `tool_search`, one after each round of calls, until one works. After
+/// that the next turn tries.
+pub const MCP_LIST_TRIES: u32 = 3;
+
+/// All a closing thread waits for its MCP servers to end their sessions. It is part of
+/// `ACP_EXIT_WAIT` when stdin closed.
+pub const MCP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Characters of an MCP server's JSON-RPC error that are kept. The model reads it: Ciel answers
 /// bad arguments with one that names the arguments the tool takes. A longer one is cut.

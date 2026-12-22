@@ -76,6 +76,7 @@ use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, ReviewModel};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
+use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
 use crate::model::Credentials;
 use crate::model::responses::{
@@ -133,6 +134,7 @@ type CredentialsFor<C> = Box<dyn Fn(Option<&str>) -> C>;
 struct Shared<C> {
     config: Config,
     http: reqwest::Client,
+    mcp: HttpClients,
     credentials: CredentialsFor<C>,
     scheduler: Scheduler,
 }
@@ -151,6 +153,7 @@ impl<C: Credentials> Native<C> {
             shared: Rc::new(Shared {
                 config,
                 http,
+                mcp: HttpClients::default(),
                 credentials: Box::new(credentials),
                 scheduler: Scheduler::default(),
             }),
@@ -180,7 +183,7 @@ impl<C: Credentials> Native<C> {
                 output_dir: paths.out(),
             },
             paths,
-            mcp: Toolbox::new(self.shared.http.clone(), mcp::client::Timing::default()),
+            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
@@ -842,12 +845,15 @@ impl<C: Credentials> Thread for NativeThread<C> {
     async fn close(&self) -> Result<(), Failure> {
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
-        self.with_log(|log| match log.writer.take() {
-            Some(mut writer) => writer.sync(),
-            None => Ok(()),
-        })
-        .await
-        .map_err(log_failure)
+        let released = self
+            .with_log(|log| match log.writer.take() {
+                Some(mut writer) => writer.sync(),
+                None => Ok(()),
+            })
+            .await;
+        // Last, so a slow server never keeps the log locked.
+        self.mcp.close().await;
+        released.map_err(log_failure)
     }
 }
 

@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    Account, LIMIT, Scratch, answer, body, call_in, engine, input, message, new_thread, output_of,
-    settings, text_answer, turn,
+    Account, LIMIT, Scratch, Seen, answer, body, call_in, engine, input, message, new_thread,
+    output_of, settings, text_answer, turn,
 };
 use crate::engine::native::NativeThread;
 use crate::engine::{Engine, Listen, NewThread, Stop, Thread, new_id};
@@ -15,7 +15,7 @@ use crate::model::testkit::{FakeServer, run};
 
 const START: &str =
     r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}}]"#;
-const FOUND: &str = r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}},{"name":"open_pr","description":"Opens a PR.","inputSchema":{"type":"object","properties":{}}}]"#;
+const FOUND: &str = r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}},{"name":"open_pr","description":"Opens a PR.","inputSchema":{"type":"object","additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"bad","inputSchema":{"type":"string"}}]"#;
 
 /// A server that lists `open_pr` once `tool_search` ran, as Ciel's does.
 async fn ciel() -> FakeMcp {
@@ -70,7 +70,10 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
             calls("call_1", "tool_search"),
             calls("call_2", "open_pr"),
             text_answer("Do", "ne"),
-            calls("call_3", "open_pr"),
+            answer(&[
+                call_in("ciel", "call_3", "open_pr", json!({})),
+                call_in("ciel", "call_4", "open_pr", json!({})),
+            ]),
             text_answer("Ag", "ain"),
         ])
         .await;
@@ -91,14 +94,25 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         );
         assert_eq!(additional(&server, 1), [["open_pr"]]);
         let sent = input(&server, 1);
-        assert_eq!(sent[sent.len() - 1]["type"], "additional_tools");
+        let found = &sent[sent.len() - 1];
+        assert_eq!(found["type"], "additional_tools");
+        assert_eq!(
+            found["tools"][0]["tools"][0]["parameters"],
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        );
         let result = output_of(&input(&server, 2), "call_2");
         assert_eq!(result["output"], "ran open_pr");
 
         let thread = engine.resume(&id, settings(None)).await.unwrap();
         let restarted = FakeMcp::start(|seen| standard(seen, "s2", START)).await;
         connect(&thread, &restarted);
-        assert_eq!(turn(&thread, "another").await.0, Ok(Stop::EndTurn));
+        let (result, seen) = turn(&thread, "another").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let first_done = seen.iter().position(|seen| matches!(seen, Seen::Done(_)));
+        let last_start = seen
+            .iter()
+            .rposition(|seen| matches!(seen, Seen::Running(_)));
+        assert!(last_start < first_done, "it is still read-only: {seen:?}");
         assert_eq!(front(&server, 3), ["tool_search"]);
         assert_eq!(additional(&server, 3), [["open_pr"]]);
         let result = output_of(&input(&server, 4), "call_3");

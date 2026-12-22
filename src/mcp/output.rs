@@ -8,9 +8,6 @@ use super::client::{CallResult, Content};
 use crate::limits::IMAGE_MAX_BYTES;
 use crate::tools::{self, ToolOutput, cut_result};
 
-/// The image types every provider takes.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-
 /// Keeps the text and the images of `result`. Its structured output is used only when it has no
 /// text, since a server sends the same output both ways. Text past the limits of a tool result
 /// is cut, and `output_dir` holds the whole of it in a file named after `call_id`.
@@ -20,7 +17,7 @@ pub async fn tool_output(result: CallResult, call_id: &str, output_dir: &Path) -
     for content in result.content {
         match content {
             Content::Text(text) => texts.push(text),
-            Content::Image { data, mime_type } => match image(data, &mime_type) {
+            Content::Image { data } => match image(data) {
                 Ok(image) => images.push(image),
                 Err(why) => texts.push(format!("[An image was left out: {why}]")),
             },
@@ -43,17 +40,18 @@ pub async fn tool_output(result: CallResult, call_id: &str, output_dir: &Path) -
     }
 }
 
-/// An image block, if a request can carry it: a provider refuses the whole request for one it
-/// cannot read.
-fn image(data: String, mime_type: &str) -> Result<tools::Content, String> {
-    let Some(mime_type) = IMAGE_TYPES.into_iter().find(|known| *known == mime_type) else {
-        return Err(format!("its type is {mime_type}"));
+/// An image block, if a request can carry it: a provider refuses the whole request, and every
+/// later one of the thread, for one it cannot read. The type is the one the bytes show, not the
+/// one the server names.
+fn image(data: String) -> Result<tools::Content, String> {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else {
+        return Err("it is not valid base64".to_owned());
     };
-    match base64::engine::general_purpose::STANDARD.decode(&data) {
-        Err(_) => Err("it is not valid base64".to_owned()),
-        Ok(bytes) if bytes.len() > IMAGE_MAX_BYTES => {
-            Err(format!("it is larger than {IMAGE_MAX_BYTES} bytes"))
-        }
-        Ok(_) => Ok(tools::Content::Image { mime_type, data }),
+    if bytes.len() > IMAGE_MAX_BYTES {
+        return Err(format!("it is larger than {IMAGE_MAX_BYTES} bytes"));
+    }
+    match tools::image_type(&bytes) {
+        Some(mime_type) => Ok(tools::Content::Image { mime_type, data }),
+        None => Err("it is not a PNG, JPEG, GIF or WebP file".to_owned()),
     }
 }

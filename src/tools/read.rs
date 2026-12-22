@@ -55,7 +55,8 @@ fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, S
     read_text(file, args, cancel)
 }
 
-fn image_type(magic: &[u8]) -> Option<&'static str> {
+/// The type of an image file by its first bytes, if a provider takes that type.
+pub fn image_type(magic: &[u8]) -> Option<&'static str> {
     match magic {
         [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),

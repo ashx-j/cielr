@@ -7,15 +7,17 @@ use std::time::Duration;
 use serde_json::value::RawValue;
 use tokio::time::Instant;
 
-use super::client::{Client, Content, Error, PROTOCOL_VERSION, Timing, Tool};
+use super::client::{Client, Content, Error, HttpClients, PROTOCOL_VERSION, Timing, Tool};
 use super::testkit::{FakeMcp, Reply, SERVER_VERSION, Seen, answer, standard};
 use crate::limits::{MCP_ANSWER_MAX_BYTES, SSE_EVENT_MAX_BYTES};
-use crate::model::responses::http_client;
 use crate::model::testkit::run;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
 const MIB: usize = 1024 * 1024;
+
+/// The URL of the MCP server `proxy_child` lists.
+const CHILD_URL_ENV: &str = "CIELR_TEST_MCP_URL";
 
 const TOOLS: &str =
     r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"object"}}]"#;
@@ -27,10 +29,9 @@ const TIMING: Timing = Timing {
 };
 
 fn client(server: &FakeMcp, headers: &[(&str, &str)], timing: Timing) -> Client {
-    let http = http_client().expect("the HTTP client builds");
     Client::http(
-        http,
-        "t3-code",
+        &HttpClients::default(),
+        "ciel",
         &server.url(),
         headers.iter().copied(),
         timing,
@@ -189,16 +190,13 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
         assert_eq!(structured, Some(r#"{"ok": true}"#));
         let [
             Content::Text(text),
-            Content::Image { data, mime_type },
+            Content::Image { data },
             Content::Other(link),
         ] = result.content.as_slice()
         else {
             panic!("unexpected content {:?}", result.content);
         };
-        assert_eq!(
-            (text.as_str(), data.as_str(), mime_type.as_str()),
-            ("done", "AAAA", "image/png")
-        );
+        assert_eq!((text.as_str(), data.as_str()), ("done", "AAAA"));
         assert_eq!(link.get(), r#"{"type":"resource_link","uri":"file:///x"}"#);
 
         let pong = wait_for(&server, |seen| seen.message["id"] == "server-1").await;
@@ -292,7 +290,7 @@ fn an_event_streams_size_limit_counts_its_answer_not_the_events_before_it() {
 }
 
 #[test]
-fn an_expired_session_starts_a_new_one_and_sends_the_request_again() {
+fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again() {
     run(LIMIT, async {
         let mut sessions = 0;
         let server = FakeMcp::start(move |seen| match seen.method() {
@@ -300,62 +298,122 @@ fn an_expired_session_starts_a_new_one_and_sends_the_request_again() {
                 sessions += 1;
                 standard(seen, &format!("s{sessions}"), TOOLS)
             }
-            "tools/call" if seen.header("mcp-session-id") == Some("s1") => {
+            "tools/list" | "tools/call" if seen.header("mcp-session-id") != Some("s2") => {
                 Reply::status(404, r#"{"error":"session not found"}"#)
             }
             _ => standard(seen, "unused", TOOLS),
         })
         .await;
-        let client = client(&server, &[], TIMING);
-        client.list_tools().await.unwrap();
+        let first = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let error = first.call_tool("run", &args("{}")).await.unwrap_err();
+        let Error::OutcomeUnknown(message) = error else {
+            panic!("expected an unknown outcome, got {error:?}");
+        };
+        assert!(message.contains("its session ended"), "{message}");
+        let handshake = ["initialize", "notifications/initialized"];
+        let methods = [&handshake[..], &["tools/call"]].concat();
+        assert_eq!(server.methods(), methods);
+
+        let result = first.call_tool("run", &args("{}")).await.unwrap();
         assert_eq!(text(&result.content), "ran run");
-        assert_eq!(
-            server.methods(),
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/list",
-                "tools/call",
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-            ]
-        );
-        let seen = server.seen();
-        assert_eq!(seen[4].header("mcp-session-id"), None);
-        assert_eq!(seen[5].header("mcp-session-id"), Some("s2"));
-        assert_eq!(seen[6].header("mcp-session-id"), Some("s2"));
+        let methods = [&methods[..], &methods].concat();
+        assert_eq!(server.methods(), methods);
+        assert_eq!(server.seen()[3].header("mcp-session-id"), None);
+
+        // Its sessions are `s3` and `s4`.
+        let second = client(&server, &[], TIMING);
+        let error = second.list_tools().await.unwrap_err();
+        assert!(matches!(error, Error::Failed(_)), "{error:?}");
+        let list = [&handshake[..], &["tools/list"]].concat();
+        assert_eq!(server.methods()[6..], [&list[..], &list].concat());
     });
 }
 
 #[test]
-fn a_session_that_expires_again_right_away_fails_the_request() {
+fn a_redirect_is_not_followed() {
     run(LIMIT, async {
-        let server = FakeMcp::start(|seen| match seen.method() {
-            "tools/call" => Reply::status(404, r#"{"error":"session not found"}"#),
-            _ => standard(seen, "s1", TOOLS),
+        let other = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let location = other.url();
+        let server = FakeMcp::start(move |_| Reply::Json {
+            status: 307,
+            headers: vec![("location".to_owned(), location.clone())],
+            body: String::new(),
         })
         .await;
-        let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
-        let Error::Failed(message) = error else {
-            panic!("expected a failure, got {error:?}");
-        };
-        assert!(message.contains("forgot its session again"), "{message}");
-        assert_eq!(
-            server.methods(),
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-                "initialize",
-                "notifications/initialized",
-                "tools/call",
-            ]
-        );
+        let error = client(&server, &[], TIMING).list_tools().await.unwrap_err();
+        assert!(error.to_string().contains("307"), "{error}");
+        assert!(other.seen().is_empty());
+    });
+}
+
+#[test]
+#[ignore = "the test below runs it with a proxy set"]
+fn proxy_child() {
+    let Ok(url) = std::env::var(CHILD_URL_ENV) else {
+        return;
+    };
+    run(LIMIT, async {
+        let client = Client::http(&HttpClients::default(), "ciel", &url, [], TIMING).unwrap();
+        client.list_tools().await.unwrap();
+    });
+}
+
+#[test]
+fn a_proxy_never_sees_a_request() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let proxy = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["mcp::tests::proxy_child", "--exact", "--ignored"])
+            .env(CHILD_URL_ENV, server.url())
+            .stdout(std::process::Stdio::null());
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, proxy.url());
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            child.env_remove(name);
+        }
+        assert!(child.status().await.unwrap().success());
+        assert!(proxy.seen().is_empty());
+        assert!(server.methods().contains(&"tools/list".to_owned()));
+    });
+}
+
+#[test]
+fn a_tool_that_cannot_be_read_leaves_the_others() {
+    run(LIMIT, async {
+        let tools = r#"[{"name":"a"},{"name":7,"inputSchema":{}},{"name":"b","inputSchema":{}}]"#;
+        let server = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let list = client(&server, &[], TIMING).list_tools().await.unwrap();
+        assert_eq!(names(&list), ["b"]);
+    });
+}
+
+#[test]
+fn a_session_whose_handshake_failed_is_ended() {
+    run(LIMIT, async {
+        let mut sessions = 0;
+        let server = FakeMcp::start(move |seen| match seen.method() {
+            "initialize" => {
+                sessions += 1;
+                standard(seen, &format!("s{sessions}"), TOOLS)
+            }
+            "notifications/initialized" if seen.header("mcp-session-id") == Some("s1") => {
+                Reply::status(500, "{}")
+            }
+            _ => standard(seen, "unused", TOOLS),
+        })
+        .await;
+        let client = client(&server, &[("Authorization", "Bearer t")], TIMING);
+        client.list_tools().await.unwrap_err();
+        client.list_tools().await.unwrap();
+
+        let ended = wait_for(&server, |seen| seen.method() == "DELETE").await;
+        assert_eq!(ended.header("mcp-session-id"), Some("s1"));
+        assert_eq!(ended.header("authorization"), Some("Bearer t"));
     });
 }
 

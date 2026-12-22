@@ -20,7 +20,7 @@ fn http_server(server: &FakeMcp) -> HttpServer {
 }
 
 fn toolbox(servers: &[&FakeMcp], timing: Timing) -> Toolbox {
-    let toolbox = Toolbox::new(http_client().expect("the HTTP client builds"), timing);
+    let toolbox = Toolbox::new(HttpClients::default(), timing);
     toolbox.set_servers(servers.iter().map(|server| http_server(server)).collect());
     toolbox
 }
@@ -109,10 +109,16 @@ fn a_restored_tool_is_called_on_the_newest_server_though_it_no_longer_lists_it()
         toolbox.set_servers(vec![http_server(&second)]);
         assert!(toolbox.connect().await.is_empty(), "all of it was offered");
 
-        let sent = first.seen().len();
         let output = call(&toolbox, "preview_open", "{}", Path::new("")).await;
         assert_eq!(output_text(&output), "ran preview_open");
-        assert_eq!(first.seen().len(), sent, "the earlier server is not used");
+        let calls = |server: &FakeMcp| {
+            server
+                .methods()
+                .iter()
+                .filter(|m| *m == "tools/call")
+                .count()
+        };
+        assert_eq!((calls(&first), calls(&second)), (1, 1));
     });
 }
 
@@ -207,7 +213,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         let server = FakeMcp::start(move |seen| match seen.message["params"]["name"].as_str() {
             Some("images") => Reply::result(
                 seen,
-                r#"{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/tiff"}],"structuredContent":{"n":1}}"#,
+                r#"{"content":[{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
             ),
             Some("long") => Reply::result(
                 seen,
@@ -237,5 +243,107 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         assert!(text.len() < TOOL_RESULT_MAX_BYTES + 500);
         assert!(text.ends_with(&format!("Full output: {}]", file.display())));
         assert_eq!(std::fs::read_to_string(file).unwrap(), long);
+    });
+}
+
+#[test]
+fn a_list_that_fails_after_a_tool_search_is_tried_again_in_the_same_turn_a_few_times() {
+    run(LIMIT, async {
+        // 1 list works, 1 fails, 1 works, and the rest fail.
+        let mut list = 0;
+        let server = FakeMcp::start(move |seen| {
+            list += usize::from(seen.method() == "tools/list");
+            match (seen.method(), list) {
+                ("tools/list", 2 | 4..) => Reply::status(500, "{}"),
+                (_, 0 | 1) => standard(seen, "s1", TOOLS),
+                _ => standard(seen, "s1", FOUND),
+            }
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert!(toolbox.find_new().await.is_empty());
+        assert_eq!(offered(&toolbox.find_new().await), ["preview_open"]);
+
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        for _ in 0..5 {
+            assert!(toolbox.find_new().await.is_empty());
+        }
+        assert_eq!(lists(&server), 6, "3 tries for the second search");
+    });
+}
+
+#[test]
+fn a_tool_two_servers_list_has_its_definition_and_its_calls_from_the_first() {
+    run(LIMIT, async {
+        let tools =
+            |from: &str| format!(r#"[{{"name":"run","description":"{from}","inputSchema":{{}}}}]"#);
+        let (one, two) = (tools("one"), tools("two"));
+        let first = FakeMcp::start(move |seen| standard(seen, "s1", &one)).await;
+        let second = FakeMcp::start(move |seen| standard(seen, "s2", &two)).await;
+        let toolbox = toolbox(&[&first, &second], TIMING);
+        toolbox.offer(toolbox.connect().await);
+
+        let described = toolbox.with_offers(|offers| {
+            let tool = offers.get(CIEL, "run").expect("it is offered");
+            tool.description.clone()
+        });
+        assert_eq!(described.as_deref(), Some("one"));
+        call(&toolbox, "run", "{}", Path::new("")).await;
+        assert!(first.methods().contains(&"tools/call".to_owned()));
+        assert!(!second.methods().contains(&"tools/call".to_owned()));
+    });
+}
+
+#[test]
+fn a_replaced_servers_session_ends_after_its_last_call() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| match seen.method() {
+            "tools/call" => Reply::Hang,
+            _ => standard(seen, "s1", TOOLS),
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        let ended = || server.methods().contains(&"DELETE".to_owned());
+
+        let cancel = CancelSignal::default();
+        let request = Call {
+            call_id: "call_1",
+            namespace: CIEL,
+            name: "tool_search",
+            arguments: "{}",
+        };
+        let (_, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
+            wait_for(&server, |seen| seen.method() == "tools/call").await;
+            toolbox.set_servers(Vec::new());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!ended(), "the call still runs");
+            cancel.cancel();
+        });
+        let ended = wait_for(&server, |seen| seen.method() == "DELETE").await;
+        assert_eq!(ended.header("mcp-session-id"), Some("s1"));
+    });
+}
+
+#[test]
+fn a_close_ends_every_session_and_does_not_wait_for_a_server_that_hangs() {
+    run(LIMIT, async {
+        let hanging = FakeMcp::start(|seen| match seen.method() {
+            "DELETE" => Reply::Hang,
+            _ => standard(seen, "s1", TOOLS),
+        })
+        .await;
+        let working = FakeMcp::start(|seen| standard(seen, "s2", TOOLS)).await;
+        let toolbox = toolbox(&[&hanging, &working], TIMING);
+        toolbox.connect().await;
+
+        let start = Instant::now();
+        toolbox.close().await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        for server in [&hanging, &working] {
+            assert_eq!(server.methods().last().map(String::as_str), Some("DELETE"));
+        }
     });
 }

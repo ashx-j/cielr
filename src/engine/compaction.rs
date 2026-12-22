@@ -152,8 +152,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
+        | Record::Config(body) => Some(body),
+        Record::ToolsOffered(offered) => Some(&offered.item),
         Record::ToolCall(call) => Some(&call.item),
         Record::ToolResult(result) => Some(&result.item),
         Record::Prefix(_)

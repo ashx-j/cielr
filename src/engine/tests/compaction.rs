@@ -404,8 +404,8 @@ fn a_found_tool_is_still_offered_after_a_compaction() {
         let found = json!({"type": "additional_tools", "role": "developer", "tools": [
             {"type": "namespace", "name": "ciel", "description": "Ciel's tools.", "tools": [
                 {"type": "function", "name": "open_pr", "description": "Opens a PR.",
-                    "parameters": {"type": "object"}, "strict": false}]}]});
-        append_records(&scratch, &id, &[("tools_offered", found.clone())]);
+                    "parameters": {"type": "object", "properties": {}}, "strict": false}]}]});
+        append_records(&scratch, &id, &[("tools_offered", json!({"item": found}))]);
 
         let thread = engine.resume(&id, settings(None)).await.unwrap();
         assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));

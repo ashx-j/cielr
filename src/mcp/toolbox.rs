@@ -15,10 +15,13 @@
 //!    and `call` runs it. A call that failed, or whose outcome nobody knows, is a failed
 //!    `ToolOutput` for the model.
 //!
+//! 5. When the thread closes, `close` ends the servers' sessions.
+//!
 //! A server that fails costs its tools and a warning on stderr, never the turn. The next turn
 //! tries it again.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -26,11 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::time::timeout;
 
-use super::client::{Client, Error, Timing, Tool};
-use super::output;
+use super::client::{Client, Error, HttpClients, Timing, Tool};
+use super::{output, warn};
 use crate::approvals::Owner;
-use crate::identity::NAME;
-use crate::limits::MCP_TOOL_NAME_MAX_BYTES;
+use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
 use crate::tools::{CancelSignal, ToolOutput, failure};
 
 /// The namespace of Ciel's tools. A user's server will have one of its own.
@@ -119,17 +121,18 @@ pub struct Call<'a> {
 struct Server {
     namespace: &'static str,
     client: Client,
-    /// The names of its last list.
-    listed: RefCell<Vec<String>>,
+    /// The names of the tools it owns: it was the first of its namespace to list them. Their
+    /// definitions come from it, and their calls go to it.
+    owns: RefCell<HashSet<String>>,
     /// It has no list yet, or its last try to list failed.
     stale: Cell<bool>,
-    /// Its `tool_search` ran after its last list.
-    searched: Cell<bool>,
+    /// The lists `find_new` may still try since its `tool_search` ran. 0 once one worked.
+    tries: Cell<u32>,
 }
 
 /// See the module's comment.
 pub struct Toolbox {
-    http: reqwest::Client,
+    http: HttpClients,
     timing: Timing,
     /// Replaced as a whole by an activation, while a call may still use the earlier ones.
     servers: RefCell<Rc<[Server]>>,
@@ -138,8 +141,8 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
-    /// A toolbox with no servers and no tools. `http` is the process's client.
-    pub fn new(http: reqwest::Client, timing: Timing) -> Toolbox {
+    /// A toolbox with no servers and no tools. `http` holds the process's clients for MCP.
+    pub fn new(http: HttpClients, timing: Timing) -> Toolbox {
         Toolbox {
             http,
             timing,
@@ -148,19 +151,19 @@ impl Toolbox {
         }
     }
 
-    /// Replaces the servers with an activation's, all of them Ciel's. Sends nothing. A server
-    /// whose URL or headers cannot be used is left out with a warning.
+    /// Replaces the servers with an activation's, all of them Ciel's. Sends nothing to those. A
+    /// server whose URL or headers cannot be used is left out with a warning. The session of a
+    /// replaced server ends with its last running call.
     pub fn set_servers(&self, servers: Vec<HttpServer>) {
         let servers = servers.iter().filter_map(|server| {
             let headers = (server.headers.iter()).map(|(name, value)| (&**name, &**value));
-            let http = self.http.clone();
-            match Client::http(http, &server.name, &server.url, headers, self.timing) {
+            match Client::http(&self.http, &server.name, &server.url, headers, self.timing) {
                 Ok(client) => Some(Server {
                     namespace: CIEL,
                     client,
-                    listed: RefCell::default(),
+                    owns: RefCell::default(),
                     stale: Cell::new(true),
-                    searched: Cell::new(false),
+                    tries: Cell::new(0),
                 }),
                 Err(error) => {
                     warn(&error);
@@ -185,15 +188,16 @@ impl Toolbox {
     /// Lists the servers that have no list yet or failed to give one, and returns the tools the
     /// thread was not offered. Call it when a turn starts.
     pub async fn connect(&self) -> Offers {
-        self.list(|server| server.stale.get() || server.searched.get())
+        self.list(|server| server.stale.get() || server.tries.get() > 0)
             .await
     }
 
     /// Lists again the servers whose `tool_search` ran since their last list, and returns the
     /// tools the thread was not offered. Call it after each round of calls. It sends nothing
-    /// when no `tool_search` ran.
+    /// when no `tool_search` ran. When the list fails, the next `MCP_LIST_TRIES - 1` calls try
+    /// again.
     pub async fn find_new(&self) -> Offers {
-        self.list(|server| server.searched.get()).await
+        self.list(|server| server.tries.get() > 0).await
     }
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
@@ -251,7 +255,7 @@ impl Toolbox {
             ));
         };
         if call.namespace == CIEL && call.name == TOOL_SEARCH {
-            server.searched.set(true);
+            server.tries.set(MCP_LIST_TRIES);
         }
         let result = tokio::select! {
             result = server.client.call_tool(call.name, arguments) => result,
@@ -266,6 +270,22 @@ impl Toolbox {
         }
     }
 
+    /// Ends the servers' sessions, for at most `MCP_CLOSE_TIMEOUT`. Call it when the thread
+    /// closes and none of its calls runs. The toolbox has no servers afterwards.
+    pub async fn close(&self) {
+        let servers = self.servers.replace(Rc::new([]));
+        // Each task runs on its own, so a server that hangs does not keep the others waiting.
+        let ending: Vec<_> = (servers.iter())
+            .filter_map(|server| server.client.end_session())
+            .collect();
+        let _ = timeout(MCP_CLOSE_TIMEOUT, async {
+            for task in ending {
+                let _ = task.await;
+            }
+        })
+        .await;
+    }
+
     /// Lists the servers `due` picks. A tool the thread is offered already takes the
     /// definition listed now, and is not returned.
     async fn list(&self, due: impl Fn(&Server) -> bool) -> Offers {
@@ -274,8 +294,11 @@ impl Toolbox {
         for server in servers.iter().filter(|server| due(server)) {
             let name = server.client.name();
             let listed = timeout(self.timing.list, server.client.list_tools()).await;
-            server.searched.set(false);
             server.stale.set(!matches!(listed, Ok(Ok(_))));
+            server.tries.set(match server.stale.get() {
+                true => server.tries.get().saturating_sub(1),
+                false => 0,
+            });
             let tools = match listed {
                 Ok(Ok(tools)) => tools,
                 Ok(Err(error)) => {
@@ -287,7 +310,6 @@ impl Toolbox {
                     continue;
                 }
             };
-            let mut names = Vec::with_capacity(tools.len());
             for tool in tools {
                 if !valid_name(&tool.name) {
                     warn(&format!(
@@ -296,25 +318,39 @@ impl Toolbox {
                     ));
                     continue;
                 }
-                names.push(tool.name.clone());
+                if let Some(owner) = owner(&servers, server.namespace, &tool.name)
+                    && !std::ptr::eq(owner, server)
+                {
+                    warn(&format!(
+                        "leaving out tool {} of MCP server {name}: MCP server {} has it too",
+                        tool.name,
+                        owner.client.name()
+                    ));
+                    continue;
+                }
+                server.owns.borrow_mut().insert(tool.name.clone());
                 let mut offers = self.offers.borrow_mut();
                 match offers.get(server.namespace, &tool.name).is_some() {
                     true => offers.put(server.namespace, tool),
                     false => new.put(server.namespace, tool),
                 }
             }
-            *server.listed.borrow_mut() = names;
         }
         new
     }
 }
 
-/// The server of the call's namespace that listed the tool. A tool no server lists now, such
-/// as one Ciel forgot when it restarted, goes to the namespace's first server.
+/// The server that owns a tool, if one listed it.
+fn owner<'s>(servers: &'s [Server], namespace: &str, name: &str) -> Option<&'s Server> {
+    let mut own = servers.iter().filter(|s| s.namespace == namespace);
+    own.find(|server| server.owns.borrow().contains(name))
+}
+
+/// The server a call goes to: the tool's owner. A tool no server listed, such as one Ciel
+/// forgot when it restarted, goes to the namespace's first server.
 fn pick<'s>(servers: &'s [Server], call: &Call<'_>) -> Option<&'s Server> {
-    let lists = |server: &&Server| server.listed.borrow().iter().any(|n| n == call.name);
-    let mut own = servers.iter().filter(|s| s.namespace == call.namespace);
-    own.clone().find(lists).or_else(|| own.next())
+    let first = || servers.iter().find(|s| s.namespace == call.namespace);
+    owner(servers, call.namespace, call.name).or_else(first)
 }
 
 /// Whether every provider takes `name` as a tool's name. One that is not taken would fail each
@@ -324,8 +360,4 @@ fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn warn(message: &impl std::fmt::Display) {
-    eprintln!("{NAME}: {message}");
 }

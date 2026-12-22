@@ -7,18 +7,20 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
-use crate::mcp::client::Tool as McpTool;
+use crate::mcp;
+use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
+use crate::model::schema;
 use crate::session::Paths;
 use crate::session::history::{History, LogWriter};
-use crate::session::record::{self, Entry, Record, ToolResult};
+use crate::session::record::{self, Entry, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
@@ -134,8 +136,8 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
+        | Record::Config(body) => Some(body),
+        Record::ToolsOffered(offered) => Some(&mut offered.item),
         Record::ToolCall(call) => Some(&mut call.item),
         Record::ToolResult(result) => Some(&mut result.item),
         Record::Prefix(_)
@@ -259,8 +261,20 @@ struct StoredFunction<'a> {
     name: Cow<'a, str>,
     #[serde(borrow)]
     description: Cow<'a, str>,
-    #[serde(borrow)]
-    parameters: &'a RawValue,
+    #[serde(borrow, deserialize_with = "borrowed")]
+    parameters: Cow<'a, RawValue>,
+    /// An MCP tool that changes nothing. Never part of a request.
+    #[serde(
+        default,
+        rename = "readOnly",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    read_only: bool,
+}
+
+/// serde's own `Cow` always copies.
+fn borrowed<'de: 'a, 'a, D: Deserializer<'de>>(from: D) -> Result<Cow<'a, RawValue>, D::Error> {
+    <&RawValue>::deserialize(from).map(Cow::Borrowed)
 }
 
 /// A `config` record that is not a provider item: a model or mode change. Read back from a
@@ -433,7 +447,8 @@ pub(super) fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
     )
 }
 
-/// The tools of `offers` that `picks` picks by namespace and name.
+/// The tools of `offers` that `picks` picks by namespace and name, with the schemas the API
+/// takes. A tool without one is left out with a warning.
 pub(super) fn stored_offers(
     offers: &Offers,
     picks: impl Fn(&str, &str) -> bool,
@@ -447,10 +462,20 @@ pub(super) fn stored_offers(
             }),
             tools: (namespace.tools.iter())
                 .filter(|tool| picks(&namespace.name, &tool.name))
-                .map(|tool| StoredFunction {
-                    name: Cow::Borrowed(&tool.name),
-                    description: Cow::Borrowed(tool.description.as_deref().unwrap_or_default()),
-                    parameters: &tool.input_schema,
+                .filter_map(|tool| {
+                    let Some(parameters) = schema::parameters(&tool.input_schema) else {
+                        mcp::warn(&format!(
+                            "leaving out MCP tool {}: its input schema is not an object",
+                            tool.name
+                        ));
+                        return None;
+                    };
+                    Some(StoredFunction {
+                        name: Cow::Borrowed(&tool.name),
+                        description: Cow::Borrowed(tool.description.as_deref().unwrap_or_default()),
+                        parameters: Cow::Owned(parameters),
+                        read_only: tool.annotations.read_only_hint,
+                    })
                 })
                 .collect(),
         })
@@ -460,8 +485,16 @@ pub(super) fn stored_offers(
 
 /// The record that offers `tools` after the prefix, unless there are none.
 pub(super) fn tools_offered(tools: &[StoredNamespace]) -> Option<Record> {
-    let item = (!tools.is_empty()).then(|| with_namespaces(tools, responses::additional_tools));
-    item.map(Record::ToolsOffered)
+    let read_only = tools.iter().flat_map(|namespace| {
+        let tools = namespace.tools.iter().filter(|tool| tool.read_only);
+        tools.map(|tool| (namespace.name.to_string(), tool.name.to_string()))
+    });
+    (!tools.is_empty()).then(|| {
+        Record::ToolsOffered(ToolsOffered {
+            item: with_namespaces(tools, responses::additional_tools),
+            read_only: read_only.collect(),
+        })
+    })
 }
 
 /// The MCP tools the prefix of `history` offers.
@@ -483,11 +516,19 @@ pub(super) fn logged_offers(history: &History) -> Offers {
     }
     let mut offers = prefix_offers(history);
     for entry in history.entries() {
-        if let Record::ToolsOffered(body) = &entry.record
-            && let Ok(item) = serde_json::from_str::<Additional>(body.get())
-        {
-            put(&mut offers, item.tools);
+        let Record::ToolsOffered(offered) = &entry.record else {
+            continue;
+        };
+        let Ok(mut item) = serde_json::from_str::<Additional>(offered.item.get()) else {
+            continue;
+        };
+        for namespace in &mut item.tools {
+            for tool in &mut namespace.tools {
+                tool.read_only = (offered.read_only.iter())
+                    .any(|(owner, name)| *owner == namespace.name && *name == tool.name);
+            }
         }
+        put(&mut offers, item.tools);
     }
     offers
 }
@@ -498,8 +539,10 @@ fn put(offers: &mut Offers, stored: Vec<StoredNamespace>) {
             let tool = McpTool {
                 name: function.name.to_string(),
                 description: Some(function.description.to_string()),
-                input_schema: function.parameters.to_owned(),
-                annotations: Default::default(),
+                input_schema: function.parameters.clone().into_owned(),
+                annotations: Annotations {
+                    read_only_hint: function.read_only,
+                },
             };
             offers.put(&namespace.name, tool);
         }
@@ -514,7 +557,7 @@ fn with_namespaces<R>(tools: &[StoredNamespace], encode: impl FnOnce(&[Namespace
                 .map(|function| Function {
                     name: &function.name,
                     description: &function.description,
-                    parameters: function.parameters,
+                    parameters: &function.parameters,
                 })
                 .collect()
         })
@@ -546,7 +589,10 @@ pub(super) fn prefix_body(
         .map(|tool| StoredFunction {
             name: Cow::Borrowed(tool.name),
             description: Cow::Borrowed(tool.description),
-            parameters: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+            parameters: Cow::Borrowed(
+                serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+            ),
+            read_only: false,
         })
         .collect();
     let own = (!offered.is_empty()).then_some(StoredNamespace {

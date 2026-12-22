@@ -36,6 +36,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
+pub use read::image_type;
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
