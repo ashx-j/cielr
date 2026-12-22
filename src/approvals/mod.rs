@@ -7,7 +7,8 @@
 //!
 //! 1. Right before the call, the engine reads where a `write` or `edit` lands (`Target`), so a
 //!    path an earlier call of the same answer changed is checked as it is now.
-//! 2. The ACP session's `Answers::decide` lets through what `allow_always` covers. A call the
+//! 2. The ACP session's `Answers::decide` lets through what `allow_always` covers, which in this
+//!    mode is never a tool of the user's MCP servers. A call the
 //!    user rejected before goes straight to the user. The thread keeps the rejections
 //!    (`Rejections`), in its log too, and the session the allows.
 //! 3. For the rest it picks the model with `review_model` and calls the engine's review step.
@@ -33,7 +34,7 @@
 //! that is not read-only may run, so a mode change takes effect at the next tool call.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -111,7 +112,7 @@ impl Mode {
 }
 
 /// The result of a call that mode `plan` refuses.
-const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
+pub const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
 
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
@@ -178,6 +179,9 @@ pub struct Answers {
     /// An `allow_always` in mode `ask` for an ordinary workspace file. In `ask` it covers all
     /// of them.
     workspace: bool,
+    /// The `ToolCall::grant` of each tool of the user's MCP servers they allowed in mode `ask`,
+    /// with any arguments. It counts only in that mode: a review reads the arguments.
+    tools: HashSet<String>,
 }
 
 /// What `Answers::decide` says about one call.
@@ -201,13 +205,14 @@ impl Answers {
             return Decision::Allow;
         }
         let bash = call.tool.is_some_and(|tool| tool.id == ToolId::Bash);
-        if mode == Mode::Plan && !bash {
+        if mode == Mode::Plan && (!bash || call.input.is_background()) {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);
         let covered = (self.allowed.contains_key(&Subject::of(call))
             && self.changed_since(mode, call).is_empty())
-            || (mode == Mode::Ask && self.workspace && ordinary);
+            || (mode == Mode::Ask && self.workspace && ordinary)
+            || (mode == Mode::Ask && call.grant.is_some_and(|grant| self.tools.contains(grant)));
         if covered && !call.rejected {
             Decision::Covered
         } else {
@@ -233,6 +238,9 @@ impl Answers {
     pub fn allow_always(&mut self, mode: Mode, call: &ToolCall<'_>) {
         let subject = Subject::of(call);
         if matches!(subject, Subject::Other(_)) {
+            // In another mode the option's name does not say that it covers any arguments.
+            let grant = call.grant.filter(|_| mode == Mode::Ask);
+            self.tools.extend(grant.map(str::to_owned));
             return;
         }
         self.allowed.insert(subject, call.writes);
@@ -247,8 +255,10 @@ pub enum Owner {
     Cielr,
     /// A tool of Ciel's MCP server. Never reviewed.
     Ciel,
-    /// A tool of one of the user's MCP servers. Always reviewed.
+    /// A tool of an MCP server the user set up. Always reviewed.
     UserMcp,
+    /// A tool of an MCP server the project's file brought. Always reviewed.
+    ProjectMcp,
 }
 
 /// A tool call, as `needs_review` and the reviewer read it.
@@ -268,7 +278,7 @@ pub struct Call<'a> {
 pub fn needs_review(call: &Call<'_>, target: Option<&Target>) -> bool {
     match call.owner {
         Owner::Ciel => false,
-        Owner::UserMcp => true,
+        Owner::UserMcp | Owner::ProjectMcp => true,
         Owner::Cielr => match tools::find(call.name) {
             None => true,
             Some(tool) if tool.talks_to_user() => false,
@@ -479,7 +489,12 @@ pub struct Action {
 
 /// The arguments of another call of the turn, as the reviewer sees them.
 pub fn action_arguments(input: &Input) -> String {
-    escape_invisible(clip(&input.json(), REVIEW_OTHER_ACTION_MAX_CHARS).into_owned())
+    shown_arguments(&input.json())
+}
+
+/// `text` cut and escaped as the reviewer sees another action.
+pub fn shown_arguments(text: &str) -> String {
+    escape_invisible(clip(text, REVIEW_OTHER_ACTION_MAX_CHARS).into_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -74,6 +74,7 @@ pub enum Record {
     ToolsOffered(ToolsOffered),
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
+    BackgroundStart(BackgroundStart),
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
     /// the answers to an `ask_user` call, written when they come.
@@ -116,7 +117,8 @@ pub enum Record {
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
 ///   Its `Recovery` records go, since they are about the old history,
-/// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
+/// - the `BackgroundStart` of each background command whose exit the model has not been told of,
+///   and its `BackgroundExit` if it ended.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
 /// `start` holds only what cielR's own records need. In memory the records of `start` follow
@@ -200,15 +202,60 @@ pub struct HeldBlock {
     pub hash: String,
 }
 
+/// A command that `bash` started in the background, written with the call's result. One without
+/// a `BackgroundExit` ran until its cielR process was killed.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundStart {
+    /// The task id the model and the client know it by.
+    pub command_id: String,
+    pub command: String,
+}
+
 /// A background command's exit, and whether the model has been told. Written again with
-/// `told: true` once it has.
+/// `told: true` once it has, which may come before the line with `told: false`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundExit {
     pub command_id: String,
-    /// `None` when cielR killed the command.
+    /// `None` when a signal ended the command, cielR's own included.
     pub exit_code: Option<i32>,
+    pub reason: ExitReason,
     pub told: bool,
+}
+
+/// Why a background command no longer runs in its thread.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    Exited,
+    /// By `bash_stop`, `session/close` or the end of the process.
+    Stopped,
+    TimedOut,
+    /// Its cielR process was killed before it logged an exit.
+    Lost,
+    /// It is a command of the thread this one was forked from.
+    Forked,
+}
+
+impl ExitReason {
+    /// What happened to the command, after "The command".
+    pub fn describe(self, exit_code: Option<i32>) -> String {
+        match (self, exit_code) {
+            (ExitReason::Exited, Some(code)) => format!("exited with code {code}"),
+            (ExitReason::Exited, None) => "was ended by a signal".to_owned(),
+            (ExitReason::Stopped, _) => "was stopped".to_owned(),
+            (ExitReason::TimedOut, _) => "was stopped at its timeout".to_owned(),
+            (ExitReason::Lost, _) => {
+                "was lost, because cielR ended while it ran. Nobody knows how far it got, and \
+                 a process it started may still run"
+                    .to_owned()
+            }
+            (ExitReason::Forked, _) => {
+                "belongs to the thread this one was forked from and does not run here".to_owned()
+            }
+        }
+    }
 }
 
 /// What the user said in a prompt, or the answers to an `ask_user` call. The Auto reviewer reads
@@ -478,6 +525,7 @@ impl Record {
             }
             Record::TurnEnd(_)
             | Record::Held(_)
+            | Record::BackgroundStart(_)
             | Record::BackgroundExit(_)
             | Record::Asked(_)
             | Record::Rejection(_)

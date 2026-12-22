@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::background;
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
@@ -300,6 +301,7 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::TurnEnd(_)
         | Record::Compaction(_)
         | Record::Held(_)
+        | Record::BackgroundStart(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
         | Record::Rejection(_)
@@ -661,7 +663,11 @@ fn serialize(record: &Record) -> Option<String> {
             if item.role.as_deref() == Some("developer") {
                 return None;
             }
-            ("User", join(item.content.unwrap_or_default(), ""))
+            let text = join(item.content.unwrap_or_default(), "");
+            match background::is_notice(&text) {
+                true => ("Notice from cielR", text),
+                false => ("User", text),
+            }
         }
         Record::Assistant(body) => match responses::view(body) {
             Ok(ItemView::Message { text, .. }) => ("Assistant", text),
