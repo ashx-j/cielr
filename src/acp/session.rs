@@ -650,11 +650,13 @@ impl<T: Thread + 'static> Session<T> {
         self.thread.interrupt();
     }
 
-    /// Cancels every turn and waits until all have finished, for `session/close` and the end
-    /// of the process. No background command wakes the thread afterwards.
+    /// Cancels every turn and waits until all have finished and every prompt is answered, for
+    /// `session/close` and the end of the process. No background command wakes the thread afterwards.
     pub async fn stop(&self) {
         self.stopped.cancel();
         self.cancel();
+        // The prompts that still wait for it came first, and each is answered `cancelled`.
+        drop(self.delivery.lock().await);
         self.wait_idle().await;
     }
 

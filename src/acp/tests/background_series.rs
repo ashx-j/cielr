@@ -529,7 +529,7 @@ async fn series(seed: u64) -> Coverage {
 
     for step in 0..STEPS {
         match random.below(100) {
-            0..45 => client.prompt(&format!("Prompt {step}.")).await,
+            0..40 => client.prompt(&format!("Prompt {step}.")).await,
             45..55 => {
                 coverage.cancels += 1;
                 client.cancel().await;
@@ -569,6 +569,7 @@ async fn series(seed: u64) -> Coverage {
                 let wait = Duration::from_millis(600 + random.below(1000));
                 client.drain(wait, &scratch).await;
             }
+            // 40..45 and 90..100.
             _ => {
                 let stopped = client.stop_command(&mut random).await;
                 coverage.user_stops += usize::from(stopped);
@@ -638,13 +639,14 @@ fn random_series_tell_each_exit_once_and_leave_no_process_and_no_turn() {
         sum(|c| c.forks),
         sum(|c| c.compactions),
         sum(|c| c.cancels),
-        sum(|c| c.user_stops),
     ];
     // The wait between wakes in a row leaves time for few of them.
     let wakes = sum(|c| c.wakes);
-    eprintln!("coverage {least:?}, {wakes} wakes");
+    // Few steps find a command that runs.
+    let user_stops = sum(|c| c.user_stops);
+    eprintln!("coverage {least:?}, {wakes} wakes, {user_stops} stops by the user");
     assert!(
-        wakes > 0 && least.iter().all(|count| *count >= 3),
+        wakes > 0 && user_stops > 0 && least.iter().all(|count| *count >= 3),
         "{coverage:?}"
     );
 }
