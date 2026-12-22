@@ -371,7 +371,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<one sentence>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
+A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
