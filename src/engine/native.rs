@@ -160,7 +160,8 @@ impl<C: Credentials> Native<C> {
             config.url.clone(),
             credentials,
             config.timing,
-        );
+        )
+        .for_session(header.cache_session());
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
@@ -207,6 +208,7 @@ impl<C: Credentials> Engine for Native<C> {
             route: self.shared.config.route.clone(),
             registration: thread.registration,
             parent: None,
+            cache_session: None,
         };
         let home = self.shared.config.home.clone();
         let history = blocking(move || History::create(&home, header, interrupted_result)).await?;
@@ -262,6 +264,7 @@ impl<C: Credentials> Engine for Native<C> {
                 session_id: id.clone(),
                 cwd,
                 route,
+                cache_session: Some(from.cache_session().to_owned()),
                 // The copied reasoning items belong to the source's account.
                 registration: from.registration.or(registration),
                 parent: Some(source.clone()),

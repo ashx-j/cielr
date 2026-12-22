@@ -1062,6 +1062,9 @@ pub struct Client<C> {
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
     refreshing: Mutex<()>,
     timing: Timing,
+    /// Sent with each request, so the provider routes a thread's requests to the machine that
+    /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
+    session: Option<String>,
 }
 
 /// How `Client::attempt` got no answer from `send`.
@@ -1085,7 +1088,13 @@ impl<C: Credentials> Client<C> {
             credentials,
             refreshing: Mutex::new(()),
             timing,
+            session: None,
         }
+    }
+
+    pub fn for_session(mut self, id: &str) -> Self {
+        self.session = Some(id.to_owned());
+        self
     }
 
     /// Sends one model request and streams its answer. `on_event` hears each output event as
@@ -1211,15 +1220,16 @@ impl<C: Credentials> Client<C> {
                 rx,
                 polled: polled.clone(),
             };
-            let mut send = pin!(
-                self.http
-                    .post(&self.url)
-                    .bearer_auth(token)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .body(reqwest::Body::wrap(body))
-                    .send()
-            );
+            let mut post = self
+                .http
+                .post(&self.url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "text/event-stream");
+            if let Some(session) = &self.session {
+                post = post.header("session-id", session);
+            }
+            let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
             let mut produce = pin!(write_body(tx, request));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
