@@ -253,6 +253,8 @@ pub type Check = Result<(), String>;
 
 /// Why a call is not approved that the check left out.
 pub const UNCHECKED: &str = "Claude Code's safety check did not run for this call";
+/// Why a file change is not approved that a symlink leads elsewhere.
+pub const LED_ELSEWHERE: &str = "Claude Code's safety check did not see where this path leads";
 
 impl StopDelta {
     /// The check of each of the answer's calls, by the call's id. It runs at Anthropic when Claude

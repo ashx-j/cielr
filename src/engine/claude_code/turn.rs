@@ -1321,6 +1321,10 @@ impl<S: Sink> Turn<'_, S> {
             if !needs_review(&action, target.as_ref()) {
                 return Verdict::Allow { safe: Vec::new() };
             }
+            let check = check.and_then(|()| match &target {
+                Some(target) if !target.as_named => Err(wire::LED_ELSEWHERE.to_owned()),
+                _ => Ok(()),
+            });
             self.sink.delivered().await;
             if check.is_ok() && self.thread.has_steering() {
                 steered.notify_one();

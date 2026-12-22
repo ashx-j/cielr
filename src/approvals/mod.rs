@@ -35,7 +35,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ use crate::session::record::{
     Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
 use crate::tools::user::{Choice, Question, Reply, takes_typed};
-use crate::tools::{self, Input, Tool, ToolId};
+use crate::tools::{self, Input, Tool, ToolId, same_path};
 
 #[cfg(test)]
 mod cases;
@@ -307,6 +307,9 @@ pub struct Target {
     /// From `tools::real`.
     pub path: PathBuf,
     pub place: Place,
+    /// The call's path names this file by itself. False when a symlink inside it leads here, one
+    /// in the workspace's own path left out.
+    pub as_named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,8 +327,14 @@ impl Target {
     /// The target of a `write` or `edit` of `path` (`Input::location`), or `None` when it leads
     /// nowhere (`tools::real`). It reads the file system.
     pub fn of(path: &Path, workspace: &Path) -> Option<Target> {
+        let real_workspace = tools::real(workspace)?;
+        let named = match path.strip_prefix(workspace) {
+            Ok(inside) => real_workspace.join(inside),
+            Err(_) => path.to_owned(),
+        };
         let path = tools::real(path)?;
-        let place = match path.strip_prefix(tools::real(workspace)?) {
+        let as_named = same_path(&without_parents(&named), &path);
+        let place = match path.strip_prefix(&real_workspace) {
             Ok(inside) if inside.as_os_str().is_empty() => Place::Outside,
             Ok(inside) => {
                 let mut parts = inside.iter();
@@ -336,12 +345,30 @@ impl Target {
             }
             Err(_) => Place::Outside,
         };
-        Some(Target { path, place })
+        Some(Target {
+            path,
+            place,
+            as_named,
+        })
     }
 
     pub fn is_ordinary(&self) -> bool {
         self.place == Place::Workspace
     }
+}
+
+/// `path` with its `..` parts applied by name, as someone reads it who knows no symlinks.
+fn without_parents(path: &Path) -> PathBuf {
+    let mut read = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                read.pop();
+            }
+            part => read.push(part),
+        }
+    }
+    read
 }
 
 impl Place {

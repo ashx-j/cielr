@@ -149,6 +149,42 @@ fn auto_asks_about_a_flagged_web_fetch() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn auto_asks_about_a_write_whose_path_leads_elsewhere() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        scratch.write("secret/keys", "old\n");
+        std::os::unix::fs::symlink(scratch.dir.join("secret"), scratch.work().join("docs"))
+            .unwrap();
+        let write = |id, path| {
+            let input = json!({"path": path, "content": "new\n"});
+            (id, "mcp__cielr__write", input, Some(Ok(())))
+        };
+        let calls = [write("toolu_1", ".env"), write("toolu_2", "docs/keys")];
+        let replies = vec![checked(&calls, Duration::ZERO), say("Done.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        cielr
+            .acp
+            .send(&[prompt_request(2, &session, "Update the docs.")])
+            .await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["toolCallId"], "toolu_2");
+        assert!(title(&asked).contains("outside the project"), "{asked:#}");
+        assert!(title(&asked).contains("did not see where this path leads"));
+        let reject = permission_answer(&asked, "reject_once");
+        cielr.acp.send(&[reject]).await;
+        cielr.acp.next_where(answers(2)).await;
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        assert_eq!(read(scratch.dir.join("secret/keys")), "old\n");
+        assert_eq!(read(scratch.work().join(".env")), "new\n");
+        cielr.end().await;
+    });
+}
+
 #[test]
 fn a_call_the_check_approved_without_a_newer_message_does_not_run() {
     with_claude(1, async |binary| {
