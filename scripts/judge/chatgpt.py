@@ -220,8 +220,8 @@ def plain(item):
 
 
 def thread_150k(home, cwd, rng, prose):
-    """Writes the log of a thread of 150,000 tokens at 4 bytes each: 400 items in 40 turns, 120
-    tool results of up to 50 KB, and 2 images of 1 MiB. Sizes, order and content follow `rng`,
+    """Writes the log of a thread of 150,000 tokens at 4 bytes each: 400 items in 40 turns and
+    the environment item, with 120 tool results of up to 50 KB and 2 images of 1 MiB. Sizes, order and content follow `rng`,
     and the total stays the same. Returns the session's id, its items and its front.
     """
     id = f"judge-{rng.getrandbits(64):016x}"
@@ -264,6 +264,9 @@ def thread_150k(home, cwd, rng, prose):
         if turn in pictures:
             ask.append(pictures[turn])
         add("user", message("user", *ask))
+        if turn == 0:
+            # cielR takes a thread without it, or with another cwd, for one that moved.
+            add("user", message("developer", text_part(f"<environment>\ncwd: {cwd}\n</environment>")))
         for step in range(3):
             if step != 1:
                 add("thinking", reasoning_item(f"{turn}_{step}", rng.randbytes(900).hex()[:1200]))
