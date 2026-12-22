@@ -497,6 +497,8 @@ fn claude_code_killed_in_a_turn_after_a_compaction_loses_nothing() {
             .await;
         let running = has_status("toolu_2", "in_progress");
         cielr.acp.lines_until(running).await;
+        // Claude Code writes the compaction to its transcript up to 100 ms late.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         kill(cielr.process());
         cielr.acp.next_where(answers(7)).await;
         cielr.turn(8, &session, "Fifth prompt.").await;

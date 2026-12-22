@@ -11,6 +11,7 @@
 
 mod compaction;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -445,10 +446,16 @@ fn two_read_only_calls_overlap() {
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "List both.");
         cielr.acp.send(&[prompt]).await;
-        for call in ["toolu_a", "toolu_b"] {
-            let started = has_status(call, "in_progress");
-            cielr.acp.next_where(started).await;
-        }
+        let started = Cell::new(0);
+        let both_run = |line: &Value| {
+            let calls = ["toolu_a", "toolu_b"];
+            let starts = calls
+                .iter()
+                .any(|call| has_status(call, "in_progress")(line));
+            started.set(started.get() + u32::from(starts));
+            started.get() == 2
+        };
+        cielr.acp.next_where(both_run).await;
         scratch.release("work/b/.ignore").await;
         let done = has_status("toolu_b", "completed");
         cielr.acp.next_where(done).await;
