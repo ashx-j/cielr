@@ -57,7 +57,7 @@ class Commit:
     def __init__(self, role, commit):
         self.role, self.commit, self.folder = role, commit, CACHE / role
         self.tree, self.target = self.folder / "tree", self.folder / "target"
-        for folder in self.tree, self.folder / "cargo", CACHE / "bin":
+        for folder in self.tree, self.folder / "cargo", CACHE / "bin", CACHE / "git":
             folder.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, "GIT_DIR": str(CACHE / f"git/{role}"), "GIT_WORK_TREE": str(self.tree)}
         if not Path(env["GIT_DIR"]).exists():

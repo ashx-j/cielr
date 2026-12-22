@@ -49,6 +49,9 @@ ROUNDS, NOISE_BATCHES = 5, 6
 # nothing changed, and at least the slack: percent, or for a `hidden_` number its own unit.
 DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK, HIDDEN_SLACK = 4, 1, 5, 15, {"hidden_mib": 0.5, "hidden_cpu_ms": 5}
 
+# The fake endpoint made 256 bytes of difference when this was written.
+BUILDS_APART = 16 * 1024
+
 # PLAN.md's "Budgets". The numbers named are added up.
 BUDGETS = [
     ("idle, new session, alone on the machine, MiB", ["idle.60s.idle_own_mib", "idle.60s.binary_mib"], 3),
@@ -279,8 +282,9 @@ def go_through(document, repo, reference, climb, main_key):
     document["tests"] = [int(known.read_text()), candidate.tests()]
     if document["tests"][1] < document["tests"][0]:
         raise Reject(f"{document['tests'][1]} tests passed, and {document['tests'][0]} on main")
-    shipped = candidate.shipped_binaries()[0]
-    document["bytes"] = {"shipped": shipped.stat().st_size, "measured": measured.stat().st_size}
+    apart = abs(candidate.shipped_binaries()[0].stat().st_size - measured.stat().st_size)
+    if apart > BUILDS_APART:
+        raise Reject(f"the shipped binary and the measured one differ by {apart} bytes, so they are not the same code")
     return results
 
 
