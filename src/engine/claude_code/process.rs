@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -750,7 +750,7 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>
 
 /// Reads stdout to its end. Answers what needs no turn, and hands on the rest.
 async fn read(
-    stdout: ChildStdout,
+    stdout: proc::Stdout,
     output: mpsc::UnboundedSender<Output>,
     outbox: mpsc::WeakUnboundedSender<Vec<u8>>,
     tools: Box<RawValue>,
@@ -804,7 +804,7 @@ async fn read(
 }
 
 /// Drains stderr, so Claude Code never blocks on it, and keeps its end.
-async fn keep_end(mut stderr: ChildStderr, kept: Arc<Mutex<VecDeque<u8>>>) {
+async fn keep_end(mut stderr: proc::Stderr, kept: Arc<Mutex<VecDeque<u8>>>) {
     let mut buffer = [0; 1024];
     while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
         let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);

@@ -562,6 +562,26 @@ fn a_long_result_reaches_the_model_whole() {
 }
 
 #[test]
+fn a_background_command_fails_without_asking_the_user() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let command = json!({"command": "touch started", "background": true});
+        let replies = vec![call(&[("toolu_1", "bash", command)]), say("I run it here.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let lines = cielr.turn(1, &session, "Start it.").await;
+        assert_eq!(statuses(&lines, "toolu_1"), ["pending", "failed"]);
+        assert!(!lines.iter().any(asks_permission));
+        assert!(!scratch.work().join("started").exists());
+        let requests: Vec<String> = requests(&server).iter().map(Value::to_string).collect();
+        assert!(!requests[0].contains("bash_output") && !requests[0].contains("bash_stop"));
+        assert!(requests[1].contains("cannot run commands in the background"));
+        cielr.end().await;
+    });
+}
+
+#[test]
 fn questions_and_todo_lists_reach_the_client() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();

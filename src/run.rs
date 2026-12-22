@@ -510,6 +510,12 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             let status = if output.is_error { "failed" } else { "ok" };
             format!("done {call_id} {status} {} bytes: {first}", text.len())
         }
+        Event::BackgroundStarted { call_id, task_id } => format!("background {call_id} {task_id}"),
+        Event::BackgroundExited(exit) => format!(
+            "background {} {}",
+            exit.task_id,
+            exit.reason.describe(exit.exit_code)
+        ),
         Event::Usage { usage, used, .. } => format!(
             "usage input={} cached={} output={} reasoning={} context={used}",
             usage.uncached_input + usage.cached_input,

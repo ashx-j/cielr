@@ -81,6 +81,32 @@ fn git_dir(dot_git: &Path) -> Option<PathBuf> {
     Some(dot_git.parent()?.join(target.trim()))
 }
 
+/// What an approval for the project in `cwd` counts for: its folder, and for one in a git
+/// repository the same folder in every worktree of it. Only a worktree its repository lists
+/// counts as one, since a downloaded folder can bring a `.git` that points anywhere.
+pub fn checkout(cwd: &Path) -> PathBuf {
+    let cwd = real(cwd);
+    let Some(root) = repo_root(&cwd) else {
+        return cwd;
+    };
+    let dot_git = root.join(".git");
+    let repository = match dot_git.symlink_metadata() {
+        Ok(entry) if entry.is_dir() => Some(dot_git),
+        Ok(entry) if entry.is_file() => git_dir(&dot_git).and_then(|git_dir| {
+            let git_dir = real(&git_dir);
+            let listed = fs::read_to_string(git_dir.join("gitdir")).ok()?;
+            let worktrees = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?;
+            (real(&git_dir.join(listed.trim())) == real(&dot_git))
+                .then(|| worktrees.parent().map(Path::to_owned))?
+        }),
+        _ => None,
+    };
+    match (repository, cwd.strip_prefix(root)) {
+        (Some(repository), Ok(inside)) => repository.join(inside),
+        _ => cwd,
+    }
+}
+
 /// `YYYY-MM-DD` in UTC, by Howard Hinnant's `civil_from_days`. std has no calendar, and a
 /// time zone would need the system's zone files.
 fn utc_date(now: SystemTime) -> String {

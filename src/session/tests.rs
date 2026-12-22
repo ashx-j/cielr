@@ -314,6 +314,7 @@ fn a_compaction_line_holds_the_whole_new_start() {
                 Record::BackgroundExit(BackgroundExit {
                     command_id: "b1".to_owned(),
                     exit_code: Some(0),
+                    reason: ExitReason::Exited,
                     told: false,
                 }),
             ]),
