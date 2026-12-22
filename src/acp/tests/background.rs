@@ -15,9 +15,19 @@ fn background(command: &str) -> Value {
     json!({"name": "bash", "arguments": {"command": command, "background": true}})
 }
 
+/// Shell text that waits until the test releases `holds/<name>`.
+fn wait_for(name: &str) -> String {
+    match cfg!(windows) {
+        true => {
+            format!(": > ../holds/{name}.waits; while [ -e ../holds/{name} ]; do sleep 0.05; done")
+        }
+        false => format!("cat ../holds/{name} > /dev/null"),
+    }
+}
+
 /// A command that waits for `holds/<name>`, then prints `<name>`.
 fn held(name: &str) -> Value {
-    background(&format!("cat ../holds/{name} > /dev/null; echo {name}"))
+    background(&format!("{}; echo {name}", wait_for(name)))
 }
 
 /// A session in mode `full` on a server with `replies`, and a FIFO for each of `holds`.
@@ -135,10 +145,13 @@ fn a_result_that_says_how_a_command_ended_is_the_only_one_that_tells_it() {
             sent += 1;
             let body = String::from_utf8_lossy(&seen.body);
             match (sent, started_tasks(&body).next()) {
-                (1, _) => calls_reply(0, json!([background("cat ../holds/task; exit 7")])),
+                (1, _) => calls_reply(
+                    0,
+                    json!([background(&format!("{}; exit 7", wait_for("task")))]),
+                ),
                 (2, Some(task)) => {
                     let output = json!({"name": "bash_output", "arguments": {"taskId": task}});
-                    calls_reply(1, json!([bash("cat ../holds/round"), output]))
+                    calls_reply(1, json!([bash(&wait_for("round")), output]))
                 }
                 _ => text_reply("It failed."),
             }
@@ -233,9 +246,13 @@ fn an_exit_known_when_a_turn_is_stopped_or_fails_waits_for_the_next_prompt() {
 fn a_close_stops_the_commands_and_the_resumed_thread_hears_of_it_once() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let command = "echo up; echo $$ > shell; sleep 300 & echo $! > child; wait";
+        let command = format!(
+            "echo up; echo {} > shell; sleep 300 & echo {} > child; wait",
+            os_pid("$$"),
+            os_pid("$!")
+        );
         let replies = vec![
-            calls_reply(0, json!([background(command)])),
+            calls_reply(0, json!([background(&command)])),
             text_reply("It runs."),
             text_reply("It is gone."),
             text_reply("Yes."),
@@ -392,9 +409,11 @@ fn the_end_of_stdin_kills_a_background_command_and_its_children_within_1_s() {
         let replies = vec![
             calls_reply(
                 0,
-                json!([background(
-                    "echo $$ > shell; sleep 300 & echo $! > child; wait"
-                )]),
+                json!([background(&format!(
+                    "echo {} > shell; sleep 300 & echo {} > child; wait",
+                    os_pid("$$"),
+                    os_pid("$!")
+                ))]),
             ),
             text_reply("It runs."),
         ];
@@ -486,4 +505,25 @@ fn a_wakes_calls_are_reviewed_with_only_what_the_user_said_before() {
         assert!(review.contains(asked), "{review}");
         assert!(!review.contains("approves"), "{review}");
     });
+}
+
+/// On Windows a pipe read on the blocking pool would hold its few threads.
+#[test]
+fn quiet_commands_leave_the_thread_working() {
+    for count in [1, 2, 8] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let calls: Vec<Value> = (0..count).map(|_| background("sleep 300")).collect();
+            let replies = vec![
+                calls_reply(0, calls.into()),
+                text_reply("They run."),
+                calls_reply(1, json!([bash("echo hi")])),
+                text_reply("Hi."),
+            ];
+            let (_server, mut acp, session) = session(&scratch, &[], replies).await;
+            acp.prompt(3, &session, "Start them.").await;
+            acp.prompt(4, &session, "Go on.").await;
+            acp.end().await;
+        });
+    }
 }

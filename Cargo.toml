@@ -28,6 +28,7 @@ tokio = { version = "=1.54.1", features = ["net"] }
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
+tokio = { version = "=1.54.1", features = ["net"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [target.'cfg(windows)'.dev-dependencies]

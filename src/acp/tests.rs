@@ -32,9 +32,7 @@ use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
 use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
 
-#[cfg(unix)]
 mod background;
-#[cfg(unix)]
 mod background_series;
 
 const LIMIT: Duration = Duration::from_secs(30);

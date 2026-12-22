@@ -28,7 +28,6 @@ use std::time::Duration;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::process::{ChildStderr, ChildStdout};
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio::time::Instant;
@@ -486,8 +485,8 @@ async fn save(file: &mut OutputFile, written: &Mutex<Written>, bytes: &[u8]) {
 
 /// A command's output pipes, read with 1 buffer.
 struct Pipes {
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
+    stdout: Option<proc::Stdout>,
+    stderr: Option<proc::Stderr>,
     buffer: Vec<u8>,
 }
 
@@ -552,7 +551,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::time::Duration;
@@ -565,7 +564,7 @@ mod tests {
         TOOL_RESULT_MAX_BYTES,
     };
     use crate::session::record::ExitReason;
-    use crate::tools::test_support::{Scratch, call, dead, run_test, text};
+    use crate::tools::test_support::{Scratch, call, dead, os_pid, run_test, text};
     use crate::tools::{Background, ToolContext};
 
     /// Starts `command` in the background and returns its task id.
@@ -614,7 +613,7 @@ mod tests {
             // One holds the output pipes, one does not.
             let task = start(
                 &ctx,
-                "sleep 300 & echo $! > held; sleep 300 > /dev/null 2>&1 & echo $! > free; echo up; exit 3",
+                &format!("sleep 300 & echo {pid} > held; sleep 300 > /dev/null 2>&1 & echo {pid} > free; echo up; exit 3", pid = os_pid("$!")),
             )
             .await;
             let exit = ended(&ctx.commands, &task).await;
@@ -631,7 +630,11 @@ mod tests {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
             let ctx = scratch.context();
-            let task = start(&ctx, "echo up; sleep 300 & echo $! > child; wait").await;
+            let task = start(
+                &ctx,
+                &format!("echo up; sleep 300 & echo {} > child; wait", os_pid("$!")),
+            )
+            .await;
             let child = pid(&scratch.path("child")).await;
             let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
             assert_eq!(text(&seen), "up");

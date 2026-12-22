@@ -18,6 +18,8 @@ use crate::model::testkit::Seen;
 use crate::tools::test_support::dead;
 
 const SERIES: u64 = 8;
+/// How each command of the fake model starts, before its number.
+const START: &str = ": ";
 const STEPS: usize = 30;
 const SERIES_LIMIT: Duration = Duration::from_secs(60);
 
@@ -128,9 +130,12 @@ impl Model {
     fn command(&mut self) -> Value {
         let n = self.commands;
         self.commands += 1;
-        let mut script = format!("echo $$ >> ../pids/{n}; ");
+        let mut script = format!("{START}{n}; echo {} >> ../pids/{n}; ", os_pid("$$"));
         if self.random.percent(50) {
-            script.push_str(&format!("sleep 300 & echo $! >> ../pids/{n}; "));
+            script.push_str(&format!(
+                "sleep 300 & echo {} >> ../pids/{n}; ",
+                os_pid("$!")
+            ));
         }
         if self.random.percent(20) {
             script.push_str("head -c 200000 /dev/zero | tr '\\0' 'x'; ");
@@ -275,7 +280,7 @@ impl Client {
         }
         let call = update["toolCallId"].as_str().unwrap_or_default();
         if let Some(command) = update["rawInput"]["command"].as_str()
-            && let Some(rest) = command.strip_prefix("echo $$ >> ../pids/")
+            && let Some(rest) = command.strip_prefix(START)
         {
             let number = rest.split(';').next().unwrap().parse().unwrap();
             self.calls.insert(call.to_owned(), number);
@@ -415,8 +420,12 @@ async fn kill(client: &mut Client, scratch: &Scratch) {
             .unwrap()
             .parse()
             .unwrap();
-        let pids = pids(scratch, number);
-        for pid in pids.iter().skip(1).filter(|pid| !dead(**pid)) {
+        #[cfg(unix)]
+        for pid in pids(scratch, number)
+            .iter()
+            .skip(1)
+            .filter(|pid| !dead(**pid))
+        {
             // SAFETY: kill only sends a signal, to a process this test's command started.
             unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
         }

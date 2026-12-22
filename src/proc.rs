@@ -21,7 +21,16 @@
 use std::io;
 use std::process::ExitStatus;
 
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(unix)]
+pub use tokio::process::{ChildStderr as Stderr, ChildStdout as Stdout};
+use tokio::process::{ChildStdin, Command};
+
+/// tokio reads the pipes of a Windows child on the blocking pool, where each open one holds 1 of
+/// the `limits::BLOCKING_THREADS` threads until it ends. A named pipe holds none.
+#[cfg(windows)]
+pub type Stdout = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
+pub type Stderr = Stdout;
 
 /// Environment variables removed from every child: provider keys and sign-in tokens.
 /// The Anthropic names are the credentials of lunR's Claude Code conflict list
@@ -45,8 +54,8 @@ pub const SECRET_ENV: [&str; 8] = [
 pub struct Child {
     inner: tokio::process::Child,
     pub stdin: Option<ChildStdin>,
-    pub stdout: Option<ChildStdout>,
-    pub stderr: Option<ChildStderr>,
+    pub stdout: Option<Stdout>,
+    pub stderr: Option<Stderr>,
     reaped: bool,
     #[cfg(windows)]
     job: windows::Job,
@@ -106,10 +115,20 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
             return Err(error);
         }
     }
+    let (stdout, stderr) = (inner.stdout.take(), inner.stderr.take());
+    #[cfg(windows)]
+    let (stdout, stderr) = (
+        stdout
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
+        stderr
+            .map(|pipe| windows::overlapped(pipe.into_owned_handle()))
+            .transpose()?,
+    );
     Ok(Child {
         stdin: inner.stdin.take(),
-        stdout: inner.stdout.take(),
-        stderr: inner.stderr.take(),
+        stdout,
+        stderr,
         inner,
         reaped: false,
         #[cfg(windows)]
@@ -193,8 +212,10 @@ impl Drop for Child {
 mod windows {
     use std::io;
     use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{IntoRawHandle, OwnedHandle};
     use std::ptr::null;
 
+    use tokio::net::windows::named_pipe::NamedPipeServer;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -248,6 +269,13 @@ mod windows {
             // SAFETY: closing the last handle ends every process in the job.
             unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// cielR's end of a pipe `std` made for a child. It is a named pipe opened for overlapped I/O,
+    /// and this fails when a later `std` opens it otherwise.
+    pub fn overlapped(pipe: io::Result<OwnedHandle>) -> io::Result<NamedPipeServer> {
+        // SAFETY: the handle is an open pipe that nothing else owns.
+        unsafe { NamedPipeServer::from_raw_handle(pipe?.into_raw_handle()) }
     }
 
     /// Puts a child created suspended into `job`, then resumes its threads.
