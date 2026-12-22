@@ -1494,6 +1494,150 @@ fn a_script_changed_since_its_allow_always_is_reviewed_in_auto_and_asked_about_i
 }
 
 #[test]
+fn an_allow_always_covers_a_changed_script_for_its_own_command_only() {
+    let scratch = Scratch::new();
+    scratch.write("work/t.sh", "true\n");
+    run(LIMIT, async {
+        let write = |text: &str| write_text("t.sh", text);
+        let replies = vec![
+            calls_reply(0, json!([bash("sh t.sh"), write("touch one\n")])),
+            text_reply("Done."),
+            calls_reply(1, json!([write("touch two\n")])),
+            text_reply("Done."),
+            calls_reply(2, json!([bash("cat t.sh"), bash("sh t.sh")])),
+            calls_reply(3, json!([write("touch three\n"), bash("sh t.sh")])),
+            text_reply("Done."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.set_option(3, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(4, &session, "Go.")]).await;
+        for _ in 0..2 {
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        }
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.set_option(5, &session, "mode", "full").await;
+        acp.prompt(6, &session, "Change it.").await;
+        acp.set_option(7, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(8, &session, "Go on.")]).await;
+        let changed = "sh t.sh (\"t.sh\" changed since you allowed this command)";
+        for title in ["cat t.sh", changed] {
+            let asked = acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["title"], title);
+            acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        }
+        // The user allows edits too, so the loop goes on without a question.
+        let lines = acp.lines_until(|line| line["id"] == 8).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        acp.end().await;
+        assert!(scratch.work().join("three").exists());
+    });
+}
+
+#[test]
+fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
+    let scratch = Scratch::new();
+    scratch.write("work/t.sh", "true\n");
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("sh t.sh")])),
+            text_reply("Done."),
+            calls_reply(1, json!([write_text("t.sh", "touch ran\n"), bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+            calls_reply(3, json!([bash("sh t.sh")])),
+            text_reply("Done."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.set_option(3, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(4, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.set_option(5, &session, "mode", "auto").await;
+        acp.prompt(6, &session, "Change it.").await;
+        acp.set_option(7, &session, "mode", "ask").await;
+        acp.send(&[prompt_request(8, &session, "Go on.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 8).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        acp.end().await;
+        assert!(scratch.work().join("ran").exists());
+    });
+}
+
+#[test]
+fn an_edit_that_removes_a_line_keeps_its_arguments_in_the_review() {
+    let scratch = Scratch::new();
+    scratch.write("work/reset.sh", "set -e\n[ $T ] || exit 1\nrm -rf $D\n");
+    run(LIMIT, async {
+        let edits = json!([{"oldText": "[ $T ] || exit 1\n", "newText": ""}]);
+        let edit = json!({"name": "edit", "arguments": {"path": "reset.sh", "edits": edits}});
+        let replies = vec![
+            calls_reply(0, json!([edit, bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        assert!(
+            review.contains(r#""oldText":"[ $T ] || exit 1\n""#),
+            "{review}"
+        );
+        let place = r#" set -e\n-[earlier lines gone here: 1]\n rm -rf $D\n"#;
+        assert!(review.contains(place), "{review}");
+    });
+}
+
+#[test]
+fn a_failed_edit_leaves_an_unchanged_file_out_of_the_reviews() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let latin = scratch.work().join("legacy.php");
+        fs::create_dir_all(scratch.work()).unwrap();
+        fs::write(&latin, b"<?php // caf\xe9\n$a = 1;\n").unwrap();
+        let edit = |path: &str| {
+            let edits = json!([{"oldText": "$a = 1;", "newText": "$a = 2;"}]);
+            json!({"name": "edit", "arguments": {"path": path, "edits": edits}})
+        };
+        let calls = json!([edit("legacy.php"), edit("typo.php"), bash("wc legacy.php")]);
+        let replies = vec![calls_reply(0, calls), allow_reply(), text_reply("Done.")];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        assert!(!review.contains(UNSEEN), "{review}");
+    });
+}
+
+#[test]
+fn a_request_names_the_first_of_many_files() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let names = ["a", "b", "c", "d", "e"];
+        let block = json!({"decision": "block", "reason": "Bad.", "files": names});
+        let mut calls: Vec<Value> = names.map(|name| write_text(name, "x")).to_vec();
+        calls.push(bash("true"));
+        let replies = vec![
+            calls_reply(0, json!(calls)),
+            verdict_reply(block),
+            text_reply("Done."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(
+            asked["params"]["toolCall"]["title"],
+            "true (an allow also accepts the present content of \"e\", \"d\", \"c\" and 2 more) (not approved by the reviewer: Bad)"
+        );
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_file_the_user_accepted_after_a_block_does_not_block_later_commands() {
     let scratch = Scratch::new();
     run(LIMIT, async {

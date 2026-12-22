@@ -303,36 +303,36 @@ pub enum ChangeState {
         /// The lines it had before them. `None` when all of it counts as changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Lines>,
-        /// An `allow_always` of the user covered each of these changes, or a later one covers a
-        /// command that names the file. No matter in mode `auto`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        allowed: bool,
+        #[serde(default)]
+        allowed: Allowed,
     },
     /// A review allowed the content with this SHA-256, or the user did when a request named it.
     Seen { hash: String },
+    /// Holds no unseen change, since the call that was about to make the first one failed.
+    Unchanged,
 }
 
-/// The different lines of a file, as sorted 64-bit hashes: 8 bytes a line in place of its text.
-/// In JSON, base64 of their little-endian bytes.
+/// Which of a file's unseen changes an `allow_always` of the user for its `write` or `edit`
+/// covered. It counts for what the user allowed in modes other than `auto`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Allowed {
+    /// Not the latest one.
+    #[default]
+    No,
+    /// All since the file had the content with this SHA-256.
+    Since(String),
+    All,
+}
+
+/// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of
+/// their little-endian bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Lines(Box<[u64]>);
+pub struct Lines(pub Box<[u64]>);
 
 impl Lines {
     pub fn of(text: &str) -> Lines {
-        let mut lines: Vec<u64> = text.lines().map(line_hash).collect();
-        lines.sort_unstable();
-        lines.dedup();
-        Lines(lines.into())
-    }
-
-    pub fn contains(&self, line: &str) -> bool {
-        self.0.binary_search(&line_hash(line)).is_ok()
-    }
-
-    /// How many of these lines `other` does not have.
-    pub fn missing_from(&self, other: &Lines) -> usize {
-        let missing = |line: &&u64| other.0.binary_search(line).is_err();
-        self.0.iter().filter(missing).count()
+        Lines(text.lines().map(line_hash).collect())
     }
 }
 

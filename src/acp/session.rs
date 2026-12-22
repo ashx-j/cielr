@@ -42,6 +42,7 @@ use crate::engine::{
     CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
     ToolCall, new_id,
 };
+use crate::limits::TITLE_FILES;
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
@@ -706,16 +707,14 @@ impl<T: Thread + 'static> Session<T> {
         let title = tool_call.title.to_mut();
         let changed = self.answers.borrow().changed_since(mode, call);
         if !changed.is_empty() {
-            let names: Vec<&str> = (changed.iter())
-                .map(|change| change.content.name.as_str())
-                .collect();
-            let names = names.join(", ");
+            let names = changed.iter().map(|change| change.content.name.as_str());
+            let names = first_names(&names.collect::<Vec<_>>());
             title.push_str(&format!(
                 " ({names} changed since you allowed this command)"
             ));
         }
         if !accepts.is_empty() {
-            let names = accepts.join(", ");
+            let names = first_names(&accepts);
             title.push_str(&format!(
                 " (an allow also accepts the present content of {names})"
             ));
@@ -779,6 +778,16 @@ impl<T: Thread + 'static> Session<T> {
         let form = questions::request(&self.id, call_id, questions);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
         questions::answers(&answer, questions)
+    }
+}
+
+/// At most `TITLE_FILES` of `names`, and how many more there are.
+fn first_names<T: AsRef<str>>(names: &[T]) -> String {
+    let shown: Vec<&str> = names.iter().take(TITLE_FILES).map(T::as_ref).collect();
+    let shown = shown.join(", ");
+    match names.len().saturating_sub(TITLE_FILES) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
     }
 }
 

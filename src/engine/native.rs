@@ -1623,13 +1623,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approved,
                 covered,
             } = granted;
+            let mut earlier = None;
             if let Some(target) = &target
                 && !approved
-                && let Err(failure) = self.log_unseen(&target.path, covered).await
             {
-                return error_output(failure.message);
+                match self.log_unseen(&target.path, covered).await {
+                    Ok(state) => earlier = state,
+                    Err(failure) => return error_output(failure.message),
+                }
             }
             let output = tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+            if let (Some(target), Some(earlier)) = (&target, earlier)
+                && output.is_error
+            {
+                // Without the line the file counts as changed.
+                let _ = self.log_failed(&target.path, earlier).await;
+            }
             // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
             if let (Some(target), Input::Write(args)) = (&target, input)
                 && approved
@@ -1724,8 +1733,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.answered(rejection).await;
         }
         if allowed {
-            let named = if ended { &changed[..] } else { &[] };
-            self.accept(cited.take(), named).await;
+            self.accept(cited.take()).await;
         }
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.

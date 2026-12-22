@@ -10,7 +10,7 @@ use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
 };
-use crate::approvals::files::{self, ChangedFiles, Content, NamedChange, Unshown};
+use crate::approvals::files::{self, ChangedFiles, Content, NamedChange};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
@@ -20,7 +20,9 @@ use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt::{self, repeats::hash};
-use crate::session::record::{Acted, Asked, ChangeState, Changed, Entry, Record, Subject};
+use crate::session::record::{
+    Acted, Allowed, Asked, ChangeState, Changed, Entry, Lines, Record, Subject,
+};
 use crate::tools::{self, Input, Private};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -62,14 +64,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (seen, turn.queue.len())
             };
             let files = match &command {
-                None => Ok(ChangedFiles::default()),
+                None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
             };
-            // The files show such a change whole, so its call needs only the path.
+            // The files show what such a call did, so it needs only the path.
             let covered = |action: &TurnAction| {
                 let path = action.changes.as_ref().filter(|_| !action.acted.rejected)?;
-                let covers = |files: &ChangedFiles| files.covers(&thread.context.cwd.join(path));
-                (files.as_ref().is_ok_and(covers)).then(|| format!("{:?}", path.display()))
+                let covers = files.covers(&thread.context.cwd.join(path));
+                covers.then(|| approvals::json_string(&path.to_string_lossy()))
             };
             let other_actions: Vec<Action> = (seen.actions.iter())
                 .map(|(action, state)| Action {
@@ -86,13 +88,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 action,
                 target,
                 rejections: &seen.rejections,
-                files: files.as_ref().ok(),
+                files: Some(&files),
             };
             let started = Instant::now();
-            let mut verdict = match &files {
-                Err(unshown) => Verdict::block(&unshown.reason),
-                Ok(_) => approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await,
-            };
+            let mut verdict =
+                approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
             // A process an earlier command left running may have changed them during the review.
             if let Some(command) = &command
                 && verdict == Verdict::Allow
@@ -100,10 +100,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             {
                 verdict = Verdict::block(CHANGED_MEANWHILE);
             }
-            let cited = match &files {
-                Ok(files) => files.cited(&verdict),
-                Err(unshown) => vec![unshown.file.clone()],
-            };
+            let cited = files.cited(&verdict);
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
             self.sink.delivered().await;
@@ -115,10 +112,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if queued > waiting {
                 continue;
             }
-            let logged = match (&verdict, files) {
-                (Verdict::Allow, Ok(files)) if logged.is_ok() => {
-                    self.append(files.into_seen(), false).await
-                }
+            let logged = match verdict {
+                Verdict::Allow if logged.is_ok() => self.append(files.into_seen(), false).await,
                 _ => logged,
             };
             if let (Err(_), Verdict::Block { reason, .. }) = (&logged, &verdict) {
@@ -134,13 +129,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// The files the agent changed without a review, as they are now, for a review of `command`.
-    async fn changed_files(&self, command: &str) -> Result<ChangedFiles, Unshown> {
-        self.read_changed(command, ChangedFiles::read)
-            .await
-            .unwrap_or_else(|| Ok(ChangedFiles::default()))
+    async fn changed_files(&self, command: &str) -> ChangedFiles {
+        let files = self.read_changed(command, ChangedFiles::read).await;
+        files.unwrap_or_default()
     }
 
-    /// The files the command of `call` names that hold changes no review saw.
+    /// The files the command of `call` may name that hold changes no review saw.
     pub(super) async fn named_changes(&self, call: &Call) -> Vec<NamedChange> {
         let Input::Bash(args) = &call.input else {
             return Vec::new();
@@ -176,45 +170,61 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Marks what the user accepted: `cited`, the files the request named as the reason of its
-    /// block, and with an `allow_always` also `named`, for a mode other than `auto`.
-    pub(super) async fn accept(&self, cited: Vec<Content>, named: &[NamedChange]) {
-        let seen: Vec<PathBuf> = cited.iter().map(|content| content.path.clone()).collect();
-        let mut records: Vec<Record> = cited.into_iter().filter_map(Content::into_seen).collect();
-        for change in named.iter().filter(|change| !change.allowed) {
-            let path = &change.content.path;
-            if seen.contains(path) {
-                continue;
-            }
-            if let Some(ChangeState::Unseen { before, .. }) = self.change_state(path) {
-                let allowed = true;
-                records.push(Record::Changed(Changed {
-                    path: path.clone(),
-                    state: ChangeState::Unseen { before, allowed },
-                }));
-            }
-        }
+    /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user.
+    pub(super) async fn accept(&self, cited: Vec<Content>) {
+        let records = cited.into_iter().filter_map(Content::into_seen).collect();
         // Without these lines cielR asks once more.
         let _ = self.append(records, false).await;
     }
 
     /// Logs that the call about to change the file at `path` was not reviewed, unless the log
-    /// already says so. `allowed` when an `allow_always` of the user covers it.
-    pub(super) async fn log_unseen(&self, path: &Path, allowed: bool) -> Result<(), Failure> {
-        let before = match self.change_state(path) {
-            Some(ChangeState::Unseen { allowed: false, .. }) => return Ok(()),
-            Some(ChangeState::Unseen { .. }) if allowed => return Ok(()),
-            Some(ChangeState::Unseen { before, .. }) => before,
-            _ => {
-                let (path, context) = (path.to_owned(), self.thread.context.clone());
-                blocking(move || Ok(files::before(&path, &Private::of(&context)))).await?
+    /// already says so. `covered` when an `allow_always` of the user covers it. Returns what
+    /// `log_failed` needs when the call then fails.
+    pub(super) async fn log_unseen(
+        &self,
+        path: &Path,
+        covered: bool,
+    ) -> Result<Option<Earlier>, Failure> {
+        let state = self.change_state(path);
+        if let Some(ChangeState::Unseen { allowed, .. }) = &state
+            && covered == (*allowed != Allowed::No)
+        {
+            return Ok(None);
+        }
+        let (lines, hash) = self.content(path).await?;
+        let (before, allowed) = match (&state, &hash) {
+            (Some(ChangeState::Unseen { before, .. }), Some(hash)) if covered => {
+                (before.clone(), Allowed::Since(hash.clone()))
             }
+            (Some(ChangeState::Unseen { before, .. }), _) => (before.clone(), Allowed::No),
+            _ if covered => (lines, Allowed::All),
+            _ => (lines, Allowed::No),
         };
-        let changed = Changed {
-            path: path.to_owned(),
-            state: ChangeState::Unseen { before, allowed },
-        };
-        self.append(vec![Record::Changed(changed)], false).await
+        self.log_change(path, ChangeState::Unseen { before, allowed })
+            .await?;
+        let state = state.unwrap_or(ChangeState::Unchanged);
+        Ok(hash.map(|hash| Earlier { state, hash }))
+    }
+
+    /// Takes back the record `log_unseen` wrote for a call that failed, when the file at `path`
+    /// still holds what it held.
+    pub(super) async fn log_failed(&self, path: &Path, earlier: Earlier) -> Result<(), Failure> {
+        let (_, hash) = self.content(path).await?;
+        if hash == Some(earlier.hash) {
+            self.log_change(path, earlier.state).await?;
+        }
+        Ok(())
+    }
+
+    async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<String>), Failure> {
+        let (path, context) = (path.to_owned(), self.thread.context.clone());
+        blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
+    }
+
+    async fn log_change(&self, path: &Path, state: ChangeState) -> Result<(), Failure> {
+        let path = path.to_owned();
+        self.append(vec![Record::Changed(Changed { path, state })], false)
+            .await
     }
 
     /// Logs that all of the file at `path`, now `content`, was approved, when the log says
@@ -223,13 +233,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if self.change_state(path).is_none() {
             return Ok(());
         }
-        let changed = Changed {
-            path: path.to_owned(),
-            state: ChangeState::Seen {
-                hash: hash(content),
-            },
-        };
-        self.append(vec![Record::Changed(changed)], false).await
+        let hash = hash(content);
+        self.log_change(path, ChangeState::Seen { hash }).await
     }
 
     fn change_state(&self, path: &Path) -> Option<ChangeState> {
@@ -254,6 +259,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             target => Ok(target),
         }
     }
+}
+
+/// A file right before a call that changes it without a review.
+pub(super) struct Earlier {
+    state: ChangeState,
+    hash: String,
 }
 
 /// A tool's name as the reviewer reads it: bare for cielR's own.

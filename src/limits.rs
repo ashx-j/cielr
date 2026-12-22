@@ -290,15 +290,25 @@ pub const REVIEW_OTHER_ACTION_MAX_CHARS: usize = 500;
 pub const REVIEW_ACTION_MAX_CHARS: usize = 6000;
 
 /// Characters of the changed files in 1 Auto review, about 10,000 tokens. What does not fit is
-/// listed by path, and a command that names such a file goes to the user.
+/// listed by path as not shown.
 pub const REVIEW_FILES_MAX_CHARS: usize = 40_000;
 
 /// Changed files an Auto review lists by path alone, once for the ones it does not show and
 /// once for the ones an earlier review saw. The rest are only counted.
 pub const REVIEW_FILES_LISTED: usize = 20;
 
+/// Changed files the title of a permission request names. The rest are only counted.
+pub const TITLE_FILES: usize = 3;
+
 /// Lines around a changed line that the Auto reviewer sees.
 pub const REVIEW_FILE_CONTEXT_LINES: usize = 2;
+
+/// Characters of each such line.
+pub const REVIEW_FILE_CONTEXT_LINE_MAX_CHARS: usize = 200;
+
+/// The least part of a changed file worth showing. With less room left, an Auto review reads no
+/// further file that the command does not name.
+pub const REVIEW_FILE_PART_MIN_CHARS: usize = 1000;
 
 /// Bytes of a changed file that cielR reads for the Auto reviewer. A longer one is not shown.
 pub const REVIEW_FILE_MAX_BYTES: u64 = MIB as u64;
