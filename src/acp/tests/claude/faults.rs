@@ -48,8 +48,8 @@ fn a_thread_without_a_subscription_or_with_an_api_key_does_not_start() {
     with_claude(1, async |binary| {
         let key = json!({"primaryApiKey": "sk-ant-api03-paid"});
         let cases = [
-            (&key, true, "claude auth logout"),
-            (&key, false, "claude auth logout"),
+            (&key, true, "logout claude"),
+            (&key, false, "logout claude"),
             (&json!({}), false, "login claude"),
         ];
         for (config, signed_in, advice) in cases {

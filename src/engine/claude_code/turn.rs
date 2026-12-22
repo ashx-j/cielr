@@ -35,7 +35,7 @@ use super::process::{self, Output, Process, SessionFlags};
 use super::record::Recovered;
 use super::wire::{
     self, AssistantBlock, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage,
-    RateLimit, ResultLine, StreamEvent, UserLine,
+    PlanUsage, RateLimit, ResultLine, StreamEvent, UserLine,
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
@@ -53,6 +53,7 @@ use crate::prompt::repeats::Latest;
 use crate::session::record::{
     Asked, ClaudeTurn, Held, HeldBlock, Record, Rejection, Subject, TurnEnd,
 };
+use crate::status::{self, ClaudeEnv};
 use crate::tools::{self, CancelSignal, Content, Input, Lane, Tool, ToolOutput, failure, user};
 
 /// The result of a call whose permission request the user cancelled.
@@ -191,6 +192,8 @@ pub(super) struct Live {
     pub in_step: bool,
     /// The kind of the failure Claude Code last wrote about, such as `authentication_failed`.
     error: Option<String>,
+    /// How much of the plan is used, as the last model request said.
+    plan_usage: Option<PlanUsage>,
     /// The plan limit the provider refused for.
     limit: Option<RateLimit>,
     /// Claude Code let go of a frame it never echoed, so its session may hold the prompt.
@@ -599,7 +602,10 @@ impl<S: Sink> Turn<'_, S> {
             }
             Line::Init { api_key } if api_key.as_deref() != Some(wire::NO_API_KEY) => {
                 process.kill();
-                return Err(process::api_key_failure(api_key.as_deref()));
+                return Err(process::api_key_failure(
+                    api_key.as_deref(),
+                    &ClaudeEnv::from_process(),
+                ));
             }
             Line::Assistant(line) => self.assistant(line, live).await?,
             Line::User(UserLine {
@@ -629,14 +635,16 @@ impl<S: Sink> Turn<'_, S> {
                 self.result(result, live, calls, process);
             }
             Line::Lifecycle { frame, state } => self.let_go(&frame, state, live)?,
-            // The account allows it, so the request goes on and says nothing about a failure.
-            Line::RateLimit(limit) if limit.is_using_overage => {
-                live.limit = None;
-                self.extra_usage(&limit).await?;
-            }
             Line::RateLimit(limit) => {
-                let plan_limit = limit.status == "rejected" && limit.rate_limit_type.is_some();
-                live.limit = plan_limit.then_some(limit);
+                live.plan_usage = limit.unified_windows.or(live.plan_usage);
+                // The account allows it, so the request goes on and says nothing about a failure.
+                if limit.is_using_overage {
+                    live.limit = None;
+                    self.extra_usage(&limit).await?;
+                } else {
+                    let plan_limit = limit.status == "rejected" && limit.rate_limit_type.is_some();
+                    live.limit = plan_limit.then_some(limit);
+                }
             }
             Line::Call { request_id, call } => {
                 self.answered_whole(live).await?;
@@ -826,7 +834,11 @@ impl<S: Sink> Turn<'_, S> {
             StreamEvent::MessageStop { cut } => {
                 let answer = live.answer.take().expect("an answer streams");
                 match cut {
-                    true => self.log_text(answer.text).await?,
+                    true => {
+                        let bytes = answer.streaming.len();
+                        self.emit(Event::TextLost { bytes });
+                        self.log_text(answer.text).await?;
+                    }
                     false => self.answered(answer, live).await?,
                 }
             }
@@ -968,6 +980,7 @@ impl<S: Sink> Turn<'_, S> {
             frame.done |= frame.unlogged.is_none();
         }
         self.count_compactions(&result, live, process);
+        self.learn(&result, live, process);
         if live.ending.is_some() {
             return;
         }
@@ -1001,6 +1014,28 @@ impl<S: Sink> Turn<'_, S> {
                 _ => Stop::EndTurn,
             }));
         }
+    }
+
+    /// Reports the model's context window, which only a turn's `result` holds, once per process,
+    /// and notes it and the plan's usage in the route's status.
+    fn learn(&self, result: &ResultLine, live: &mut Live, process: &mut Process) {
+        let window = result.context_window(&process.model);
+        let window = window.filter(|_| process.window != window);
+        let usage = live.plan_usage.take();
+        if window.is_none() && usage.is_none() {
+            return;
+        }
+        let model = process.model.clone();
+        if let Some(tokens) = window {
+            process.window = window;
+            self.emit(Event::Window {
+                model: &model,
+                tokens,
+            });
+        }
+        self.thread.learn(move |home, claude| {
+            status::claude::turn_ended(home, claude, &model, window, usage);
+        });
     }
 
     /// Starts a call Claude Code asked for. Claude Code decides which calls run at once: those

@@ -46,13 +46,14 @@ mod print;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::process::ExitCode;
 
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode};
 use crate::auth::route::SignIn;
 use crate::auth::store::Store;
+use crate::engine::claude_code::{self, ClaudeCode};
 use crate::engine::native::{Config, Native};
 use crate::engine::{
     Ended, Engine, Event, Failure, Listen, NewThread, Part, Prompt, Settings, Stop, Thread, ToolSet,
@@ -62,6 +63,7 @@ use crate::limits;
 use crate::model::responses::{self, Timing, http_client};
 use crate::model::{Api, ModelError};
 use crate::prompt::instructions::Homes;
+use crate::status::Route;
 use crate::tools::Content;
 use print::PrintHome;
 
@@ -73,9 +75,6 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_SIGNED_OUT: u8 = 3;
 
 const USAGE: &str = "usage: cielr run [--print] --route <id> --model <id> [--effort <level>] [--read-only] [--cwd <dir>] [--resume <session id>]";
-
-/// The routes of the contract. `Api::parse` knows the ones that run so far.
-const ROUTES: [&str; 4] = ["claude", "chatgpt", "anthropic", "openai"];
 
 /// Characters of a tool result's first line that a `done` line shows.
 const RESULT_LINE_CHARS: usize = 120;
@@ -129,7 +128,7 @@ pub fn main(args: &[&str]) -> ExitCode {
 }
 
 /// `main`, with the exit code as a number for the tests' child process.
-fn exit_code(args: &[&str]) -> u8 {
+pub fn exit_code(args: &[&str]) -> u8 {
     let result = parse(args)
         .map_err(|message| Exit::new(EXIT_USAGE, format!("{message}\n{USAGE}")))
         .and_then(run);
@@ -179,7 +178,7 @@ fn parse(args: &[&str]) -> Result<Options, String> {
     if options.route.is_empty() || options.model.is_empty() {
         return Err("--route and --model are required".to_owned());
     }
-    if !ROUTES.contains(&options.route.as_str()) {
+    if Route::parse(&options.route).is_none() {
         return Err(format!("no route {}", options.route));
     }
     if options.print && options.resume.is_some() {
@@ -192,12 +191,6 @@ fn parse(args: &[&str]) -> Result<Options, String> {
 }
 
 fn run(options: Options) -> Result<(), Exit> {
-    let Some(api) = Api::parse(&options.route) else {
-        return Err(Exit::new(
-            EXIT_FAILED,
-            format!("route {} is not built yet", options.route),
-        ));
-    };
     let prompt = read_prompt()?;
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
     let cwd = match &options.cwd {
@@ -224,7 +217,16 @@ fn run(options: Options) -> Result<(), Exit> {
         .as_ref()
         .map_or(home.as_path(), |print| print.dir())
         .to_owned();
-    let result = runtime.block_on(run_turn(options, api, home, thread_home, cwd, prompt));
+    let result = runtime.block_on(async {
+        match Api::parse(&options.route) {
+            Some(api) => run_native(options, api, home, thread_home, cwd, prompt).await,
+            // `claude`, the only route without an `Api`. Its engine runs tasks of its own.
+            None => {
+                let turn = run_claude(options, thread_home, cwd, prompt);
+                tokio::task::LocalSet::new().run_until(turn).await
+            }
+        }
+    });
     // A blocking task can outlive the turn, such as a token refresh that waits for another
     // process's lock. Dropping the runtime would wait for it without end.
     runtime.shutdown_timeout(limits::RUN_SHUTDOWN_WAIT);
@@ -256,9 +258,30 @@ fn read_prompt() -> Result<String, Exit> {
     Ok(prompt)
 }
 
-/// Makes or resumes the thread in `thread_home`, runs its turn, closes it, and waits for token
-/// refreshes. `home` holds the sign-ins.
-async fn run_turn(
+/// Runs the turn on a thread in `thread_home` with Claude Code.
+async fn run_claude(
+    options: Options,
+    thread_home: PathBuf,
+    cwd: PathBuf,
+    prompt: String,
+) -> Result<(), Exit> {
+    let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
+    let stop = pin!(stop_signal().map_err(internal)?);
+    let engine = ClaudeCode::new(claude_code::Config {
+        home: thread_home,
+        homes: Homes::detect().map_err(internal)?,
+        timing: claude_code::Timing::default(),
+        status: None,
+        transcripts: !options.print,
+    });
+    run_turn(&engine, &options, None, cwd, prompt, stop)
+        .await?
+        .finish(&options)
+}
+
+/// Runs the turn on a thread in `thread_home`, and waits for token refreshes. `home` holds the
+/// sign-ins.
+async fn run_native(
     options: Options,
     api: Api,
     home: PathBuf,
@@ -267,7 +290,7 @@ async fn run_turn(
     prompt: String,
 ) -> Result<(), Exit> {
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
-    let mut stop = pin!(stop_signal().map_err(internal)?);
+    let stop = pin!(stop_signal().map_err(internal)?);
     let http = http_client().map_err(|error| Exit::new(EXIT_FAILED, error.to_string()))?;
     let sign_in = SignIn::of(api, Store::new(&home), http.clone());
     let config = Config {
@@ -282,6 +305,25 @@ async fn run_turn(
         threads.credentials(registration)
     });
 
+    let registration = match options.resume {
+        Some(_) => None,
+        None => sign_in.registration().await?,
+    };
+    let ran = run_turn(&engine, &options, registration, cwd, prompt, stop).await?;
+    sign_in.finish_refreshes().await;
+    ran.finish(&options)
+}
+
+/// Makes or resumes the thread, runs its turn and closes it. A new thread is made under the
+/// sign-in `registration`.
+async fn run_turn(
+    engine: &impl Engine,
+    options: &Options,
+    registration: Option<String>,
+    cwd: PathBuf,
+    prompt: String,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+) -> Result<Ran, Exit> {
     let settings = Settings {
         model: options.model.clone(),
         effort: options.effort.clone(),
@@ -296,7 +338,6 @@ async fn run_turn(
     let thread = match &options.resume {
         Some(id) => engine.resume(id, settings).await?,
         None => {
-            let registration = sign_in.registration().await?;
             let thread = NewThread {
                 id: crate::engine::new_id(),
                 cwd: cwd.to_string_lossy().into_owned(),
@@ -328,30 +369,47 @@ async fn run_turn(
         printer.flush_text();
         (stopped, ended.result.map(|stop| (stop, String::new())))
     };
-    let closed = thread.close().await;
-    sign_in.finish_refreshes().await;
+    Ok(Ran {
+        stopped,
+        result,
+        closed: thread.close().await,
+    })
+}
 
-    let (stop, answer) = result?;
-    closed?;
-    if !options.print {
-        say(&format!("end {}\n", stop_name(stop)));
-    }
-    if stopped {
-        return Err(Exit::new(EXIT_FAILED, "stopped by a signal"));
-    }
-    match stop {
-        Stop::EndTurn => {
-            if options.print {
-                say(&answer);
-            }
-            Ok(())
+/// A turn that ended, and its closed thread.
+struct Ran {
+    /// A signal ended it.
+    stopped: bool,
+    /// How it ended, with the answer of a `--print` turn.
+    result: Result<(Stop, String), Failure>,
+    closed: Result<(), Failure>,
+}
+
+impl Ran {
+    /// Prints the end of the turn, or what went wrong.
+    fn finish(self, options: &Options) -> Result<(), Exit> {
+        let (stop, answer) = self.result?;
+        self.closed?;
+        if !options.print {
+            say(&format!("end {}\n", stop_name(stop)));
         }
-        Stop::MaxTokens => Err(Exit::new(
-            EXIT_FAILED,
-            "the model stopped at its output limit before it finished",
-        )),
-        Stop::Refusal => Err(Exit::new(EXIT_FAILED, "the model refused to answer")),
-        Stop::Cancelled => Err(Exit::new(EXIT_FAILED, "the turn was cancelled")),
+        if self.stopped {
+            return Err(Exit::new(EXIT_FAILED, "stopped by a signal"));
+        }
+        match stop {
+            Stop::EndTurn => {
+                if options.print {
+                    say(&answer);
+                }
+                Ok(())
+            }
+            Stop::MaxTokens => Err(Exit::new(
+                EXIT_FAILED,
+                "the model stopped at its output limit before it finished",
+            )),
+            Stop::Refusal => Err(Exit::new(EXIT_FAILED, "the model refused to answer")),
+            Stop::Cancelled => Err(Exit::new(EXIT_FAILED, "the turn was cancelled")),
+        }
     }
 }
 
@@ -360,7 +418,7 @@ async fn turn_until<T: Thread>(
     thread: &T,
     prompt: Prompt,
     on_event: impl FnMut(Event<'_>),
-    stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+    stop: Pin<&mut impl Future<Output = ()>>,
 ) -> (bool, Ended) {
     let listen = Listen::new(on_event);
     let mut turn = pin!(thread.turn(prompt, &listen));
@@ -420,20 +478,27 @@ fn exit_at_second_signal() -> ! {
     std::process::exit(EXIT_FAILED.into());
 }
 
-/// The final answer of a `--print` turn: the text of its last model request. Text the model
-/// wrote before it called a tool is dropped when that request's usage arrives.
+/// The final answer of a `--print` turn: the text since its last call of a tool. Text the model
+/// wrote before it called one is dropped when that request's usage arrives. Claude Code asks for
+/// the rest of an answer that reached the output limit, so such a request's text stays.
 #[derive(Default)]
 struct Answer {
     text: String,
+    called: bool,
 }
 
 impl Answer {
     fn hear(&mut self, event: &Event<'_>) {
         match event {
             Event::Text(delta) => self.text.push_str(delta),
+            Event::TextLost { bytes } => {
+                let left = self.text.len().saturating_sub(*bytes);
+                self.text.truncate(left);
+            }
+            Event::ToolCall(_) => self.called = true,
             Event::Usage {
                 turn_end: false, ..
-            } => self.text.clear(),
+            } if std::mem::take(&mut self.called) => self.text.clear(),
             // Stdout is for the answer alone.
             Event::Notice { title, description } => {
                 eprintln!("{NAME} run: {title}. {description}");
@@ -526,9 +591,11 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::Text(_)
+        | Event::TextLost { .. }
         | Event::Thinking(_)
         | Event::Todos(_)
         | Event::PlanProposed { .. }
+        | Event::Window { .. }
         | Event::Compaction { .. } => return None,
     })
 }

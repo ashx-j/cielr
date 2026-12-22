@@ -31,6 +31,13 @@ pub struct Prefix {
     pub system_prompt: String,
     /// The `tools/list` result with cielR's own tools.
     pub tools: Box<RawValue>,
+    /// The thread also has Claude Code's own tools for the web.
+    #[serde(default = "on")]
+    pub own_tools: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// A `config` record: the settings that changed.
