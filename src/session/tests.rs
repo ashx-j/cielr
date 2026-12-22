@@ -35,10 +35,10 @@ fn within(limit: Duration, test: impl FnOnce() + Send + 'static) {
 }
 
 /// A cielR home folder of its own, removed when dropped.
-struct TempHome(PathBuf);
+pub struct TempHome(PathBuf);
 
 impl TempHome {
-    fn new() -> TempHome {
+    pub fn new() -> TempHome {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "cielr-session-test-{}-{}",
@@ -116,6 +116,13 @@ fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) 
     (history, writer)
 }
 
+/// The history of a new thread with `records`, for tests of what the engine reads from one.
+pub fn history_of(records: Vec<Record>) -> (TempHome, History) {
+    let home = TempHome::new();
+    let (history, _) = session(&home, "s1", records);
+    (home, history)
+}
+
 fn append_raw(path: &Path, bytes: &[u8]) {
     OpenOptions::new()
         .append(true)
@@ -132,7 +139,8 @@ fn summary(history: &History) -> Vec<String> {
         .iter()
         .filter_map(|entry| match &entry.record {
             Record::User(item) => {
-                let value: serde_json::Value = serde_json::from_str(item.get()).unwrap();
+                let body = history.read(item).unwrap();
+                let value: serde_json::Value = serde_json::from_str(body.get()).unwrap();
                 Some(value["content"].as_str().unwrap().to_owned())
             }
             Record::TurnEnd(end) => Some(format!("end {}", end.turn_id)),
@@ -181,10 +189,11 @@ fn a_call_without_a_result_is_interrupted_and_never_run_again() {
         };
         assert!(result.interrupted);
         assert_eq!(result.call_id, "c1");
-        assert!(result.item.get().contains(INTERRUPTED));
+        let made = history.read(&result.item).unwrap();
+        assert!(made.get().contains(INTERRUPTED));
         drop(history.lock().unwrap());
         let log = fs::read_to_string(Paths::new(&home, "s1").unwrap().log()).unwrap();
-        let last: Entry = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let last: Entry<Box<RawValue>> = serde_json::from_str(log.lines().last().unwrap()).unwrap();
         let Record::ToolResult(written) = last.record else {
             panic!("lock wrote no result");
         };
@@ -282,7 +291,7 @@ fn provider_items_keep_their_bytes() {
         let Record::Thinking(loaded) = &history.entries()[0].record else {
             panic!("not a thinking item");
         };
-        assert_eq!(loaded.get(), item);
+        assert_eq!(history.read(loaded).unwrap().get(), item);
     });
 }
 
