@@ -14,6 +14,15 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 
 When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
 
+### Build on Windows
+
+`scripts/win-cargo` runs cargo from Git Bash on a Windows PC, for the same `x86_64-pc-windows-gnu` target as `cielr.exe`: `scripts/win-cargo test`, `scripts/win-cargo clippy --all-targets -- -D warnings`. It replaces zig with MinGW's gcc, because cargo on Windows cannot start the shell scripts in `.cargo/config.toml`. It runs below normal priority with at most 6 jobs, so run one at a time. It needs, per user and without an administrator:
+
+- rustup: `rustup-init.exe -y --no-modify-path --default-host x86_64-pc-windows-gnu --profile minimal --default-toolchain none`, then `~/.cargo/bin/rustup toolchain install` in this folder.
+- MinGW: the [WinLibs](https://github.com/brechtsanders/winlibs_mingw/releases) archive `winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z`, unpacked into `%LOCALAPPDATA%\winlibs` with `C:\Windows\System32\tar.exe -xf`. `MINGW` names another `mingw64` folder.
+
+The tests read the home folder and write to the temp folder. Set `USERPROFILE`, `TEMP` and `TMP` to scratch folders to keep yours out.
+
 ## Rules
 
 - The name lives in `src/identity.rs`, every limit in `src/limits.rs`.

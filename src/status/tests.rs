@@ -190,10 +190,10 @@ fn a_refresh_builds_a_ready_document() {
         assert_eq!(model.context_window, Some(272_000));
         assert!(cache.model("gpt-5.5").is_none());
     });
-    let cache = home.join("status").join("chatgpt.json");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let cache = home.join("status").join("chatgpt.json");
         let mode = std::fs::metadata(&cache).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
