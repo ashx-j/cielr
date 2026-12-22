@@ -41,6 +41,11 @@ pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 #[cfg(test)]
 pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 
+/// Test builds only: the start of the variables that set up a live run of the Auto reviewer's
+/// test cases (`approvals::cases`).
+#[cfg(test)]
+pub const REVIEW_CASES_ENV_PREFIX: &str = "CIELR_REVIEW_";
+
 /// Test builds only: a fake Anthropic server for the Claude Code that tests start, which gets
 /// it as `ANTHROPIC_BASE_URL`. Release builds never read it.
 #[cfg(test)]

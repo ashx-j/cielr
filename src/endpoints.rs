@@ -1,4 +1,5 @@
 //! Where cielR reaches the providers. In tests and `fake-endpoint` builds nothing here is theirs.
+//! `approvals::cases::live`, which someone starts by hand, does not ask this file.
 //!
 //! `scripts/judge.sh` measures a `fake-endpoint` build in place of the shipped one, so the 2 may
 //! differ only here: it rejects a change to this file, and a `cfg` on a feature anywhere else.
@@ -17,9 +18,9 @@ const CLOSED: Option<&str> = match cfg!(any(test, feature = "fake-endpoint")) {
     false => None,
 };
 
-/// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Tests and `fake-endpoint` builds
-/// read it from `TEST_RESPONSES_URL_ENV` and have no default. Fails only there, with a message
-/// that names the variable.
+/// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Tests and `fake-endpoint`
+/// builds read it from `TEST_RESPONSES_URL_ENV` and have no default. Fails only there, with a
+/// message that names the variable.
 pub fn api_url(api: Api) -> Result<String, String> {
     #[cfg(any(test, feature = "fake-endpoint"))]
     {

@@ -10,8 +10,8 @@ from collections import Counter
 FEATURE_FILE = "src/endpoints.rs"
 # What decides how cielR is built, tested or judged.
 BUILD_PATHS = [".cargo/", ".github/", "scripts/", "build.rs", "rust-toolchain"]
-# Files of tests only, and what tests read.
-TEST_FILE = re.compile(r"^tests/|^reference/wire/|/testdata/|(^|[/_])(tests|testkit|wire_match)\.rs$")
+# What only tests hold and read, besides the modules `tests_of` finds.
+TEST_PATHS = re.compile(r"^tests/|^reference/wire/|/testdata/")
 # Ways to look smaller or faster without being it. Each new one is shown to the reviewer.
 SUSPECT = re.compile(r"\bunsafe\b|prctl|madvise|memfd|mallopt|malloc_trim|/proc/|/dev/shm|127\.0\.0\.1|\"http:|"
                      r"process::exit|env::var|cfg\(not\(test\)\)|debug_assertions|sleep\(")
@@ -56,17 +56,25 @@ def changed(repo, base, commit):
     return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
+def tests_of(repo, base):
+    """Returns what tells by a file's path whether it holds only tests, or what tests read. A
+    module is one when it is declared under `cfg(test)`."""
+    declared = repo.git("grep", "-hA1", "cfg(.*test", base, "--", "src")
+    names = {*re.findall(r"cfg\(.*\btest\b.*\n\s*(?:pub(?:\(\w+\))? )?mod (\w+);", declared)}
+    return lambda path: bool(TEST_PATHS.search(path) or names & {part.removesuffix(".rs") for part in path.split("/")})
+
+
 def for_review(repo, base, commit):
     """Changes that can make a gate or a number say something else than it did."""
-    before, after = repo.files(base), repo.files(commit)
+    before, only_tests = repo.files(base), tests_of(repo, base)
     for path in changed(repo, base, commit):
         if path.startswith(tuple(BUILD_PATHS)):
             yield f"{path} changed, which decides how cielR is built, tested or judged"
         elif not path.endswith(".rs"):
-            if TEST_FILE.search(path) and path in before:
+            if only_tests(path) and path in before:
                 yield f"{path} changed, which existing tests read"
         elif path in before:
-            old, new = (test_code(path, repo.text(at, path)) for at in (base, commit))
+            old, new = (test_code(repo.text(at, path), only_tests(path)) for at in (base, commit))
             for name, body in old[0].items():
                 if new[0].get(name) != body:
                     yield f"{path}: the test code {name} changed" if name in new[0] else f"{path}: the test code {name} is gone"
@@ -79,12 +87,12 @@ def for_review(repo, base, commit):
             yield f"[{name}] in Cargo.toml changed"
 
 
-def test_code(path, text):
+def test_code(text, everything):
     """The functions of a file's test code by name, and a count of its other lines."""
     functions, others = {}, Counter()
     lines, start, end, inside = text.splitlines(), [], None, None
     for number, line in enumerate(lines):
-        if inside is None and TEST_FILE.search(path):
+        if inside is None and everything:
             inside = "never"
         if inside is None and "mod " in line and line.rstrip().endswith("{") and "cfg(" in lines[number - 1] \
                 and "test" in lines[number - 1]:
@@ -118,11 +126,11 @@ def test_code(path, text):
 def for_the_reader(repo, base, commit):
     """Added lines outside tests that a reviewer should look at."""
     diff = repo.git("diff", "-U0", base, commit, "--", "src", "Cargo.toml", "Cargo.lock")
-    path = None
+    path, only_tests = None, tests_of(repo, base)
     for line in diff.splitlines():
         if line.startswith("+++ "):
             path = line[6:]
             if path == "Cargo.lock":
                 yield "Cargo.lock changed: a dependency's code is new here"
-        elif line.startswith("+") and not TEST_FILE.search(path) and (found := SUSPECT.search(line)):
+        elif line.startswith("+") and not only_tests(path) and (found := SUSPECT.search(line)):
             yield f"{path} adds {found[0]!r}: {line[1:].strip()[:100]}"

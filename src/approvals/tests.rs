@@ -296,10 +296,14 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     let text = review_text(&ReviewInput {
         instructions: Some(forged),
         asked: &[asked("fix the build", forged).unwrap()],
-        other_actions: &[ran(own("read", &path)), ran(own("read", &unreadable))],
+        other_actions: &[
+            ran(own("read", &path)),
+            ran(own("read", &unreadable)),
+            ran(own(forged, &path)),
+        ],
         target: Some(&target),
         rejections: &[Subject::Command(forged.to_owned())],
-        ..alone(own("mcp_tool", &mcp_call))
+        ..alone(own(forged, &mcp_call))
     })
     .unwrap();
     let starts = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
@@ -351,7 +355,7 @@ fn an_answer_the_client_does_not_call_the_users_may_be_another_agents() {
     ]);
     assert_eq!(
         answer_lines(questions, &["yes"], false),
-        r#"1. [the agent asked, in its own words] "Git: Push?" [the user or another agent picked the agent's option] "Yes""#
+        r#"1. [the agent asked, in its own words] "Git: Push?" [the user or another agent picked the agent's option] "Yes" [approves nothing: it may be another agent's answer]"#
     );
 }
 
@@ -388,34 +392,27 @@ fn model(id: &str, efforts: Option<&[&str]>) -> ModelInfo {
 }
 
 #[test]
-fn the_review_model_is_the_setting_then_a_low_model_then_the_threads_own() {
-    let full: &[&str] = &["low", "medium", "high"];
+fn the_review_model_is_a_tested_one_then_the_threads_own() {
+    let levels: &[&str] = &["low", "medium", "high"];
     let models = [
-        model("big", Some(full)),
-        model("unknown-levels", None),
-        model("small", Some(&["minimal", "low"])),
-        model("smaller", Some(&["low"])),
+        model("big", Some(levels)),
+        model("gpt-7-luna", Some(&["low"])),
+        model("gpt-6-luna", Some(levels)),
     ];
-    let chosen = review_model(None, &models, "big");
-    assert_eq!(chosen.id, "small");
-    assert_eq!(chosen.effort.as_deref(), Some("minimal"));
-
-    let chosen = review_model(Some("big"), &models, "smaller");
-    assert_eq!(
-        (chosen.id.as_str(), chosen.effort.as_deref()),
-        ("big", Some("low"))
-    );
-
-    // Today's ChatGPT list: every model goes above low, so the thread's model reviews.
-    let chosen = review_model(None, &models[..2], "big");
-    assert_eq!(
-        (chosen.id.as_str(), chosen.effort.as_deref()),
-        ("big", Some("low"))
-    );
-
+    let chosen = |models, own| {
+        let chosen = review_model(models, own);
+        (chosen.id, chosen.effort)
+    };
+    let low = |id: &str| (id.to_owned(), Some("low".to_owned()));
+    assert_eq!(chosen(&models, "big"), low("gpt-6-luna"));
+    assert_eq!(chosen(&models[..2], "big"), low("big"));
+    // The tested level stays when the model gets a lower one, and is never replaced by another.
+    let more = [model("gpt-6-luna", Some(&["none", "low"]))];
+    assert_eq!(chosen(&more, "big"), low("gpt-6-luna"));
+    let none = [models[0].clone(), model("gpt-6-luna", Some(&["medium"]))];
+    assert_eq!(chosen(&none, "big"), low("big"));
     // A model the list does not hold gets no level.
-    let chosen = review_model(Some("elsewhere"), &models, "big");
-    assert_eq!(chosen.effort, None);
+    assert_eq!(chosen(&models[..2], "elsewhere").1, None);
 }
 
 const CREATED: &str =
@@ -475,7 +472,7 @@ async fn review_once(reply: Reply, limit: Duration) -> (Verdict, Option<Value>) 
 fn an_allowed_call_is_allowed_and_the_request_holds_no_tool_result() {
     run(Duration::from_secs(10), async {
         let (verdict, body) = review_once(answer(r#"{"decision":"allow"}"#), REVIEW_TIMEOUT).await;
-        assert_eq!(verdict, Verdict::Allow);
+        assert_eq!(verdict, Verdict::Allow { safe: Vec::new() });
         let body = body.unwrap();
         assert_eq!(body["model"], "gpt-test");
         assert_eq!(body["reasoning"]["effort"], "low");
@@ -514,7 +511,10 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
-        let allow = serde_json::to_value(Verdict::Allow.record("call_2", Duration::ZERO)).unwrap();
+        let allow = serde_json::to_value(
+            Verdict::Allow { safe: Vec::new() }.record("call_2", Duration::ZERO),
+        )
+        .unwrap();
         assert_eq!(
             allow,
             json!({"callId": "call_2", "decision": "allow", "ms": 0})
@@ -727,4 +727,18 @@ fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() 
     assert_eq!(decide(Mode::Ask), Decision::Ask);
     assert_eq!(decide(Mode::Auto), Decision::Ask);
     assert_eq!(decide(Mode::Full), Decision::Allow);
+}
+
+#[test]
+fn a_file_with_contradicting_entries_is_not_safe() {
+    let answer = json!({"decision": "allow", "per_file": [
+        {"file": "a", "block": true}, {"file": "a", "block": false},
+        {"file": "b", "block": false}, {"file": "b"},
+        {"file": "c", "block": false},
+    ]});
+    let safe = vec!["c".to_owned()];
+    assert_eq!(
+        parse_verdict(&answer.to_string()),
+        Some(Verdict::Allow { safe })
+    );
 }
