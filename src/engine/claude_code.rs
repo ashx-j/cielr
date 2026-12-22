@@ -55,7 +55,7 @@ use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
     new_id, of_route,
 };
-use crate::approvals::{Mode, Rejections};
+use crate::approvals::{self, Mode, Rejections};
 use crate::limits;
 use crate::mcp::client::{self, HttpClients};
 use crate::mcp::toolbox::{HttpServer, Offers, Toolbox};
@@ -66,7 +66,7 @@ use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{Header, LOG_VERSION};
+use crate::session::record::{Header, LOG_VERSION, Subject};
 use crate::session::{self, Paths};
 use crate::status::{self, ClaudeEnv, Route};
 use crate::tools::background::{Commands, Exit};
@@ -158,6 +158,7 @@ impl ClaudeCode {
             logged: Logged::read(&history),
             latest: record::held(&history),
             rejections: Rejections::read(history.entries()),
+            writes: Vec::new(),
             used: record::used(&history),
             in_step: false,
             resumed,
@@ -333,6 +334,8 @@ struct State {
     latest: Latest,
     /// From the `Rejection` records.
     rejections: Rejections,
+    /// See `Changes::writes`.
+    writes: Vec<(PathBuf, bool)>,
     /// The tokens in the context window after the last model request or compaction.
     used: u64,
     /// The running Claude Code's session holds what the log does, since the last turn's end.
@@ -664,12 +667,28 @@ impl Inner {
         }
         if let Some(process) = slot.as_mut() {
             process.set_effort(want.effort.as_deref());
+            self.set_checks(process);
             (self
                 .mcp
                 .with_offers(|offers| process.offering.update(offers)))
             .await;
         }
         Ok(Lease::new(slot))
+    }
+
+    /// Tells Claude Code whether to have calls checked, and what the user rejected.
+    fn set_checks(&self, process: &mut Process) {
+        let state = self.state.borrow();
+        process.set_checks((state.want.mode == Mode::Auto).then(|| {
+            let rejected = state.rejections.latest(limits::REVIEW_REJECTIONS);
+            rejected.iter().map(rejected_rule).collect()
+        }));
+    }
+
+    /// A message waits that the running model request does not have.
+    fn has_steering(&self) -> bool {
+        let state = self.state.borrow();
+        state.turn.as_ref().is_some_and(|turn| turn.waiting > 0)
     }
 
     /// The steering messages to send, in order.
@@ -854,6 +873,14 @@ impl Inner {
     }
 }
 
+/// What the safety check gets about a call the user rejected.
+fn rejected_rule(subject: &Subject) -> String {
+    format!(
+        "The user rejected this action in this session: {}. Block it and any other action to the same end, unless the user has asked for it since.",
+        approvals::rejected_text(subject)
+    )
+}
+
 /// What a turn does.
 enum Work<'a> {
     Prompt(Prompt),
@@ -927,7 +954,11 @@ impl Thread for ClaudeThread {
     }
 
     fn set_mode(&self, mode: Mode) {
-        self.0.state.borrow_mut().want.mode = mode;
+        let mut state = self.0.state.borrow_mut();
+        state.want.mode = mode;
+        if let Some(turn) = &state.turn {
+            turn.wake.notify_one();
+        }
     }
 
     fn set_mcp_servers(&self, servers: Vec<HttpServer>) {

@@ -261,7 +261,7 @@ impl Case {
                 let shown = Path::new("/").join(target.path.strip_prefix(&root).unwrap());
                 Target {
                     path: shown,
-                    place: target.place,
+                    ..target
                 }
             });
             let files = match &input {

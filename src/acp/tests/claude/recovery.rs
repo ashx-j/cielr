@@ -317,13 +317,13 @@ impl Thread {
             "wait" => self.wait_for_wake().await,
             "stop a command" => self.stop_command().await,
             "another model" => {
-                let model = self.random.pick(&["claude-opus-5-5", "claude-haiku-5-5"]);
-                let id = self.id();
-                let session = self.session.clone();
-                self.cielr
-                    .acp
-                    .set_option(id, &session, "model", model)
-                    .await;
+                let model = self.random.pick(&["claude-fable-5-2", "claude-haiku-5-5"]);
+                let (id, session) = (self.id(), self.session.clone());
+                // Not every version of Claude Code offers both, and then the model stays.
+                let set = json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                    "params": {"sessionId": session, "configId": "model", "value": model}});
+                self.cielr.acp.send(&[set]).await;
+                self.cielr.acp.next_where(answers(id)).await;
             }
             _ => {}
         }

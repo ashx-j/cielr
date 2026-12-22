@@ -36,6 +36,7 @@
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
 mod background;
+mod changed;
 pub mod claude_code;
 mod compaction;
 mod log;
