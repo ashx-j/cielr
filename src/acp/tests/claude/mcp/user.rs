@@ -553,3 +553,40 @@ fn an_allow_stays_ended_when_the_definition_comes_back_and_a_name_too_long_is_no
         cielr.end().await;
     });
 }
+
+#[test]
+fn a_servers_name_with_the_separator_in_it_or_at_its_end_reaches_the_server() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = |_| FakeMcp::start(|seen: &Seen| standard(seen, "s1", NOTES));
+        let (inside, end) = (server(()).await, server(()).await);
+        let http = |server: &FakeMcp| json!({"type": "http", "url": server.url()});
+        write_servers(
+            &scratch,
+            "home/mcp.json",
+            json!({"my__server": http(&inside), "docs.local.": http(&end)}),
+        );
+        let add = |id: &str, namespace: &str| {
+            call(&[(id, &format!("{namespace}__add"), json!({"text": namespace}))])
+        };
+        let model = FakeServer::start(vec![
+            find("toolu_1", "add"),
+            search("toolu_2", "my__server__add"),
+            search("toolu_3", "docs_local___add"),
+            add("toolu_4", "my__server"),
+            add("toolu_5", "docs_local_"),
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &model, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[]).await;
+        let allow = ["allow_once", "allow_once"];
+        let lines = asked_turn(&mut cielr, 1, &session, "", &allow).await;
+        for call in ["toolu_4", "toolu_5"] {
+            assert_eq!(statuses(&lines, call).last(), Some(&"completed"));
+        }
+        assert_eq!(called(&inside), [json!({"text": "my__server"})]);
+        assert_eq!(called(&end), [json!({"text": "docs_local_"})]);
+        cielr.end().await;
+    });
+}

@@ -99,28 +99,16 @@ const CONFLICTING_ENV: [&str; 9] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
-/// Variables that decide who gets a request and who pays for it. Claude Code also takes
-/// variables from the `env` of `.claude.json` in its config folder, so `settings` empties these,
-/// and an empty one counts as unset. From the lists in 2.1.322.
-const PROVIDER_ENV: [&str; 34] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_OAUTH_TOKEN",
-    "ANTHROPIC_IDENTITY_TOKEN",
+/// Variables without a credential in them that decide who gets a request and who pays for it. From
+/// the lists in 2.1.322. The ones with a credential are in `proc::SECRET_ENV`.
+const PROVIDER_ENV: [&str; 22] = [
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
     "ANTHROPIC_FEDERATION_RULE_ID",
     "ANTHROPIC_SERVICE_ACCOUNT_ID",
     "ANTHROPIC_PROFILE",
-    "ANTHROPIC_AWS_API_KEY",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
     "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
     "CLAUDE_CODE_HOST_CREDS_FILE",
     "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
@@ -133,11 +121,17 @@ const PROVIDER_ENV: [&str; 34] = [
     "CLAUDE_CODE_USE_VERTEX",
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_UNIX_SOCKET",
-    "ANTHROPIC_CUSTOM_HEADERS",
     "CLAUDE_CODE_API_BASE_URL",
     "CLAUDE_CODE_CUSTOM_OAUTH_URL",
     "CLAUDE_CODE_EXTRA_BODY",
 ];
+
+/// All variables that decide who gets a request and who pays for it. Claude Code also takes
+/// variables from the `env` of `.claude.json` in its config folder, so `settings` empties these,
+/// and an empty one counts as unset.
+fn provider_env() -> impl Iterator<Item = &'static str> {
+    proc::SECRET_ENV.into_iter().chain(PROVIDER_ENV)
+}
 
 /// The oldest Claude Code cielR works with, and the newest one it was tested with.
 const OLDEST: [u32; 3] = [2, 1, 306];
@@ -741,7 +735,7 @@ fn redirected(settings: Option<&EffectiveSettings>) -> Option<Failure> {
         }
         Some(value) => value != "",
     };
-    let mut names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let mut names: Vec<&str> = provider_env().filter(given).collect();
     let profiles = settings.env.get(PROFILES_ENV.0);
     names.extend(
         profiles
@@ -908,9 +902,7 @@ fn behind_script(script: &Path) -> Option<PathBuf> {
 /// What `--settings` gives Claude Code, over the user's own configuration.
 fn settings() -> String {
     #[allow(unused_mut)]
-    let mut env: HashMap<&str, String> = (PROVIDER_ENV.iter())
-        .map(|name| (*name, String::new()))
-        .collect();
+    let mut env: HashMap<&str, String> = provider_env().map(|name| (name, String::new())).collect();
     env.insert(PROFILES_ENV.0, PROFILES_ENV.1.to_owned());
     env.extend(COMPACTION_ENV.map(|name| (name, String::new())));
     // Its default compacts at 967,000 tokens on a 1,000,000 token window.

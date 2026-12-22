@@ -1085,7 +1085,8 @@ impl<S: Sink> Turn<'_, S> {
         if let Some(tool) = tools::find(name) {
             return of_server(Callee::Own(tool));
         }
-        let mcp = sdk_server::mcp_tool(name).and_then(|(namespace, name)| {
+        let mcp = (self.thread.mcp).with_offers(|offers| sdk_server::mcp_tool(name, offers));
+        let mcp = mcp.and_then(|(namespace, name)| {
             let found = self.thread.mcp.find(namespace, name)?;
             Some(Named {
                 namespace,

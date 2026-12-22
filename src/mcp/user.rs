@@ -58,9 +58,9 @@ pub enum Reach {
 
 impl Reach {
     /// Whether the model can get the tool at all, by the name it has there.
-    pub fn takes(self, namespace: &str, name: &str) -> bool {
+    pub fn takes(self, api: Api, namespace: &str, name: &str) -> bool {
         match self {
-            Reach::Call => true,
+            Reach::Call => api.takes_tool(namespace, name),
             Reach::ToolSearch => sdk_server::can_name(namespace, name),
         }
     }
@@ -414,7 +414,7 @@ pub async fn search(
             // Not when a list is kept, since threads of every API read that.
             Ok(list) => tools.extend(list.into_iter().filter_map(|tool| {
                 let (namespace, name) = (&*server.namespace, &*tool.name);
-                let takes = api.takes_tool(namespace, name) && reach.takes(namespace, name);
+                let takes = reach.takes(api, namespace, name);
                 if !takes {
                     warn(&format!(
                         "leaving out tool {} of MCP server {}: this model cannot call it by that name",

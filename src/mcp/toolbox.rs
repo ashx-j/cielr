@@ -473,10 +473,7 @@ impl Toolbox {
             };
             for tool in tools {
                 let (namespace, tool_name) = (&*server.namespace, &*tool.name);
-                if !valid_name(tool_name)
-                    || !self.api.takes_tool(namespace, tool_name)
-                    || !self.reach.takes(namespace, tool_name)
-                {
+                if !valid_name(tool_name) || !self.reach.takes(self.api, namespace, tool_name) {
                     warn(&format!(
                         "leaving out tool {:?} of MCP server {name}: no model takes that name",
                         tool.name

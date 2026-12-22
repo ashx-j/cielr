@@ -287,7 +287,8 @@ pub fn with_search(own: &RawValue, offers: &Offers) -> Box<RawValue> {
 }
 
 /// The `tools/list` result with the tools of `own` (`with_search`), each byte for byte, and then
-/// the thread's other MCP tools, deferred. `mcp_tool` reads their names back.
+/// the thread's other MCP tools, deferred. `mcp_tool` reads their names back. Of 2 tools with the
+/// same full name, such as `b` of `a_` and `_b` of `a`, it has the one `mcp_tool` finds.
 pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
     let mut list = ToolList::read(own);
     let has_search = list.tools.iter().any(|tool| is_search(tool));
@@ -296,7 +297,17 @@ pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
             continue;
         }
         let tools = namespace.tools.iter();
-        let entries = tools.filter_map(|tool| mcp_entry(&namespace.name, tool, false));
+        let entries = tools.filter_map(|tool| {
+            let full = full_name(&namespace.name, &tool.name);
+            if mcp_tool(&full[TOOL_PREFIX.len()..], offers) != Some((&namespace.name, &tool.name)) {
+                warn(&format!(
+                    "leaving out tool {} of MCP server {}: another server's tool has the name {full} too",
+                    tool.name, namespace.name
+                ));
+                return None;
+            }
+            mcp_entry(&namespace.name, tool, false)
+        });
         list.tools.extend(entries);
     }
     raw(&list)
@@ -333,7 +344,7 @@ fn is_search(entry: &RawValue) -> bool {
         name: Cow<'a, str>,
     }
     serde_json::from_str::<Named>(entry.get())
-        .is_ok_and(|entry| mcp_tool(&entry.name) == Some((SEARCH, FIND_TOOLS)))
+        .is_ok_and(|entry| entry.name == full_name(SEARCH, FIND_TOOLS)[TOOL_PREFIX.len()..])
 }
 
 /// Whether Claude takes the name `full_name` gives.
@@ -346,9 +357,14 @@ pub fn full_name(namespace: &str, name: &str) -> String {
     format!("{TOOL_PREFIX}{namespace}{NAMESPACE_END}{name}")
 }
 
-/// The namespace and the name of the MCP tool that `with_offers` calls `name`.
-pub fn mcp_tool(name: &str) -> Option<(&str, &str)> {
-    name.split_once(NAMESPACE_END)
+/// The namespace and the name of the tool in `offers` that `with_offers` calls `name`. Both can
+/// hold `NAMESPACE_END` themselves, so `name` alone does not say where one ends.
+pub fn mcp_tool<'n>(name: &'n str, offers: &Offers) -> Option<(&'n str, &'n str)> {
+    offers.namespaces().iter().find_map(|namespace| {
+        let tool = (name.strip_prefix(&*namespace.name)?).strip_prefix(NAMESPACE_END)?;
+        let offered = namespace.tools.iter().any(|offered| offered.name == tool);
+        offered.then_some((&name[..namespace.name.len()], tool))
+    })
 }
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

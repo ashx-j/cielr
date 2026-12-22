@@ -32,15 +32,23 @@ pub type Stderr = Stdout;
 pub type Stdin = Stdout;
 
 /// Environment variables removed from every child: provider keys and sign-in tokens.
-/// The Anthropic names are the credentials of lunR's Claude Code conflict list
-/// (`packages/ai/src/api/claude-code-process.ts`). The route switches on that list carry no secret
-/// and are the Claude route's own check (`reference/claude-route.md`).
-pub const SECRET_ENV: [&str; 8] = [
+/// The Anthropic, AWS and Claude Code names are those of Claude Code 2.1.322 that hold a credential
+/// themselves. The Claude route empties them too, with the variables that hold none (`PROVIDER_ENV`
+/// in `engine/claude_code/process.rs`).
+pub const SECRET_ENV: [&str; 15] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_AWS_API_KEY",
     "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    // Can hold an `Authorization` header.
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "OPENAI_ACCESS_TOKEN",
@@ -354,8 +362,15 @@ mod tests {
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
                 "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_IDENTITY_TOKEN",
+                "ANTHROPIC_AWS_API_KEY",
                 "ANTHROPIC_FOUNDRY_API_KEY",
+                "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "AWS_BEARER_TOKEN_BEDROCK",
                 "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+                "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
                 "OPENAI_API_KEY",
                 "CODEX_API_KEY",
                 "OPENAI_ACCESS_TOKEN",
@@ -367,6 +382,7 @@ mod tests {
             }
             command
                 .env("CIEL_THREAD_ID", "thread")
+                .env("AWS_PROFILE", "work")
                 .stdout(Stdio::piped());
             let mut child = super::spawn(command).unwrap();
             let mut out = String::new();
@@ -379,7 +395,9 @@ mod tests {
                 .unwrap();
             child.wait().await.unwrap();
             assert!(!out.contains("leaked"), "{out}");
-            assert!(out.lines().any(|line| line == "CIEL_THREAD_ID=thread"));
+            for kept in ["CIEL_THREAD_ID=thread", "AWS_PROFILE=work"] {
+                assert!(out.lines().any(|line| line == kept), "{out}");
+            }
         });
     }
 

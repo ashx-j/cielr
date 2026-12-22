@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
+use serde_json::json;
+
 use super::*;
 use crate::approvals::Owner;
 use crate::limits::TOOL_RESULT_MAX_BYTES;
+use crate::mcp::sdk_server::{mcp_tool, tool_list, with_offers};
 use crate::mcp::toolbox::{CIEL, Call, HttpServer, Offers, Toolbox};
 use crate::tools::test_support::Scratch;
 use crate::tools::{self, CancelSignal, ToolOutput};
@@ -445,4 +448,31 @@ fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
             assert_eq!(tool.input_schema.get(), "{}");
         });
     });
+}
+
+#[test]
+fn a_full_name_leads_to_the_offered_tool_wherever_the_separator_stands_in_it() {
+    let tool = |name: &str| json!({"name": name, "inputSchema": {"type": "object"}});
+    let offers: Offers = serde_json::from_value(json!([
+        {"name": "my__server", "tools": [tool("echo"), tool("open__pr")]},
+        {"name": "docs_local_", "tools": [tool("echo")]},
+        {"name": "a", "tools": [tool("_echo")]},
+        {"name": "a_", "tools": [tool("echo"), tool("more")]},
+    ]))
+    .unwrap();
+    for (namespace, name) in [
+        ("my__server", "echo"),
+        ("my__server", "open__pr"),
+        ("docs_local_", "echo"),
+        ("a_", "more"),
+    ] {
+        let full = format!("{namespace}__{name}");
+        assert_eq!(mcp_tool(&full, &offers), Some((namespace, name)));
+    }
+    assert_eq!(mcp_tool("my__other", &offers), None);
+    // Both `_echo` of `a` and `echo` of `a_` have this name.
+    assert_eq!(mcp_tool("a___echo", &offers), Some(("a", "_echo")));
+    let own = tool_list([]);
+    let listed = with_offers(&own, &offers);
+    assert_eq!(listed.get().matches(r#""name":"a___echo""#).count(), 1);
 }

@@ -43,8 +43,9 @@ impl SystemPrompt {
     /// a thread's first prompt, at a compaction, and for a fork into another cwd. The same
     /// files give the same bytes.
     pub fn read(cwd: &Path, homes: &Homes) -> SystemPrompt {
-        let global = instructions::global(homes);
-        let mut project = instructions::project(cwd);
+        let private = homes.private();
+        let global = instructions::global(homes, &private);
+        let mut project = instructions::project(cwd, &private);
         // A repository in the home folder can hold the global file too. It goes in once.
         if let Some(global) = &global {
             project.retain(|file| file.path != global.path);

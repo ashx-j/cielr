@@ -204,6 +204,10 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env(TEST_RESPONSES_URL_ENV, server.url())
         .env("OPENAI_API_KEY", scratch.key.unwrap_or_default())
         .env("ANTHROPIC_API_KEY", scratch.key.unwrap_or_default())
+        .env(
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            scratch.key.unwrap_or_default(),
+        )
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -327,6 +331,82 @@ fn print_with_a_100000_character_prompt_prints_only_the_answer() {
     });
     assert_eq!(scratch.sessions(), Vec::<String>::new());
     assert_eq!(scratch.print_folder(), Vec::<String>::new());
+}
+
+#[test]
+fn no_tool_gives_the_model_the_keys_in_cielrs_environment() {
+    let mut scratch = Scratch::new();
+    scratch.sign_in();
+    scratch.key = Some("sk-proj-secret-1");
+    run(LIMIT, async {
+        let echo = r#"echo "[$OPENAI_API_KEY$CLAUDE_CODE_OAUTH_REFRESH_TOKEN]""#;
+        let mut calls = vec![call("call_1", "bash", json!({"command": echo}))];
+        if cfg!(target_os = "linux") {
+            let grep = json!({"pattern": "KEY", "path": "/proc/self", "glob": "environ"});
+            calls.extend([
+                call("call_2", "read", json!({"path": "/proc/self/environ"})),
+                call("call_3", "grep", grep),
+            ]);
+        }
+        let server = FakeServer::start(vec![answer("", &calls), text_answer("Done.")]).await;
+        let args = ["--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Look.").await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        let second = request(&server, 1);
+        assert!(output_of(&second, "call_1").contains("[]"));
+        if cfg!(target_os = "linux") {
+            assert!(output_of(&second, "call_2").contains("Access denied"));
+            assert!(output_of(&second, "call_3").contains("No matches"));
+        }
+        assert!(!second.to_string().contains("sk-proj-secret-1"));
+    });
+    let log = format!("sessions/{}.jsonl", scratch.sessions()[0]);
+    let log = fs::read_to_string(scratch.home().join(log)).unwrap();
+    assert!(!log.contains("sk-proj-secret-1"));
+}
+
+#[test]
+#[cfg(unix)]
+fn an_instruction_file_that_leads_to_a_private_file_is_left_out_with_a_warning() {
+    let mut scratch = Scratch::new();
+    scratch.sign_in();
+    scratch.key = Some("sk-proj-secret-1");
+    let codex = scratch.dir.join("user/.codex/auth.json");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "codex-secret-1").unwrap();
+    let (global, project) = (scratch.home().join("AGENTS.md"), scratch.file("AGENTS.md"));
+    let mut links = vec![
+        (&project, codex),
+        (&global, scratch.home().join("auth.json")),
+    ];
+    if cfg!(target_os = "linux") {
+        links.push((&project, "/proc/self/environ".into()));
+    }
+    for (link, target) in links {
+        fs::write(&global, "GLOBAL-RULE").unwrap();
+        fs::write(&project, "PROJECT-RULE").unwrap();
+        fs::remove_file(link).unwrap();
+        std::os::unix::fs::symlink(&target, link).unwrap();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_answer("Done.")]).await;
+            let args = ["--route", "chatgpt", "--model", "gpt-6.2"];
+            let ran = cielr_run(&scratch, &server, &args, "Go.").await;
+            assert_eq!(ran.code, 0, "{ran:?}");
+            let warning = format!("cielr: leaving out {}", link.display());
+            assert!(ran.stderr.contains(&warning), "{}", ran.stderr);
+            let body = request(&server, 0).to_string();
+            for secret in ["sk-proj-secret-1", "codex-secret-1", "token-1"] {
+                assert!(!body.contains(secret), "{target:?}");
+            }
+            let kept = if *link == global {
+                "PROJECT-RULE"
+            } else {
+                "GLOBAL-RULE"
+            };
+            assert!(body.contains(kept), "{target:?}");
+        });
+        fs::remove_file(link).unwrap();
+    }
 }
 
 #[test]
