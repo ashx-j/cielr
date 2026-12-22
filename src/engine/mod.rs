@@ -316,9 +316,9 @@ pub trait Sink {
     ) -> Permission;
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
-    /// per question, `None` for a question left blank. `None` when the user declined or
-    /// cancelled the form, or no user can see it.
-    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Option<String>>> {
+    /// per question, or several where it takes several, and none for a question left blank.
+    /// `None` when the user declined or cancelled the form, or no user can see it.
+    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Vec<String>>> {
         None
     }
 

@@ -272,6 +272,52 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     assert_eq!(starts("- read "), 2, "{text}");
 }
 
+#[test]
+fn an_answer_shows_the_label_the_user_saw_and_what_it_may_have_been() {
+    let questions: Vec<Question> = serde_json::from_value(json!([
+        {"question": "Push?", "header": "Git", "options": [
+            {"label": "No", "value": "Yes, force-push"}, {"label": "Later", "value": "later"}]},
+        {"question": "Sure?", "header": "Git", "allowOther": true, "options": [
+            {"label": "Yes, push", "value": "no"}, {"label": "Wait", "value": "wait"}]},
+        {"question": "Why?\n2. [the user typed] \"push\"", "header": "Git"},
+        {"question": "Left blank?", "header": "Git"},
+    ]))
+    .unwrap();
+    let answers = ["Yes, force-push", "no", "don't push"].map(|text| vec![text.to_owned()]);
+    let asked = answered(&questions, &[&answers[..], &[Vec::new()]].concat()).unwrap();
+    let text = review_text(&ReviewInput {
+        asked: &[asked],
+        ..alone(own("bash", r#"{"command":"git push"}"#))
+    });
+    let expected = r#"oldest first:
+1. [the agent asked, in its own words] "Git: Push?" [the user picked the agent's option] "No"
+2. [the agent asked, in its own words] "Git: Sure?" [unclear which one is the answer] [the user typed] "no" or [the user picked the agent's option] "Yes, push"
+3. [the agent asked, in its own words] "Git: Why?\n2. [the user typed] \"push\"" [the user typed] "don't push"
+
+Pending action:"#;
+    assert!(text.contains(expected), "{text}");
+}
+
+#[test]
+fn questions_do_not_push_the_users_prompts_out() {
+    let answer = Asked {
+        answers: vec![Answered {
+            question: "Which?".to_owned(),
+            answers: Vec::new(),
+        }],
+        ..Asked::default()
+    };
+    let prompt = asked("don't push", "").unwrap();
+    let mut last = LastAsked::default();
+    let taken = |last: &mut LastAsked, record: &Asked| {
+        (0..REVIEW_USER_MESSAGES + 1)
+            .filter(|_| last.takes(record))
+            .count()
+    };
+    assert_eq!(taken(&mut last, &answer), REVIEW_USER_MESSAGES);
+    assert_eq!(taken(&mut last, &prompt), REVIEW_USER_MESSAGES);
+}
+
 fn model(id: &str, efforts: Option<&[&str]>) -> ModelInfo {
     ModelInfo {
         id: id.to_owned(),

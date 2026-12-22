@@ -8,10 +8,11 @@ use std::time::Instant;
 use super::bodies::PrefixBody;
 use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock};
 use crate::approvals::{
-    self, Action, ActionState, Owner, ReviewInput, ReviewModel, Target, Verdict, needs_review,
+    self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
+    needs_review,
 };
 use crate::engine::{Prompt, Sink};
-use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_TIMEOUT, REVIEW_USER_MESSAGES};
+use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
@@ -127,8 +128,9 @@ impl ReviewContext {
                 Record::Asked(asked) => Some(asked),
                 _ => None,
             });
+        let mut last = LastAsked::default();
         let mut asked: Vec<Asked> = (queued.chain(logged))
-            .take(REVIEW_USER_MESSAGES)
+            .filter(|asked| last.takes(asked))
             .cloned()
             .collect();
         asked.reverse();

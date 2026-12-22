@@ -5,9 +5,10 @@
 use serde::Deserialize;
 
 use super::{CancelSignal, Tool, ToolId, ToolOutput, failure, parse, text_output};
-use crate::approvals::Mode;
+use crate::approvals::{self, Mode};
 use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
+use crate::session::record::Asked;
 
 /// What the model reads after a form the user declined, cancelled or never saw.
 pub const NOT_ANSWERED: &str = "The user did not answer.";
@@ -77,7 +78,8 @@ struct PlanArgs {
 /// Runs one call of a tool that talks to the user, in the thread's `mode`. `ask_user` waits
 /// for the user's answers until `cancel`, which leaves its questions unanswered. A
 /// `propose_plan` that does not fail ends the turn: the engine sends no further request, unless
-/// a steering message waits as the call ends.
+/// a steering message waits as the call ends. Returns the user's answers to `ask_user` too, for
+/// the caller to log before another call runs.
 pub async fn run(
     tool: &Tool,
     call_id: &str,
@@ -85,7 +87,8 @@ pub async fn run(
     mode: Mode,
     sink: &impl Sink,
     cancel: &CancelSignal,
-) -> ToolOutput {
+) -> (ToolOutput, Option<Asked>) {
+    let mut asked = None;
     let result = async {
         match tool.id {
             ToolId::AskUser => {
@@ -98,6 +101,8 @@ pub async fn run(
                 };
                 // Answers read in the same batch as a cancel resolve before the cancel is seen.
                 let answers = answers.filter(|_| !cancel.is_cancelled());
+                asked = (answers.as_deref())
+                    .and_then(|answers| approvals::answered(&questions, answers));
                 Ok(text_output(answer_text(&questions, answers.as_deref())))
             }
             ToolId::TodoWrite => {
@@ -121,7 +126,8 @@ pub async fn run(
             _ => Err(format!("{} does not talk to the user", tool.name)),
         }
     };
-    result.await.unwrap_or_else(failure)
+    let output = result.await.unwrap_or_else(failure);
+    (output, asked)
 }
 
 /// Fails questions the contract's form cannot hold, by the `ask_user` limits.
@@ -146,7 +152,7 @@ fn check(questions: &[Question]) -> Result<(), String> {
 
 /// The model's result: one `<header>: <answer>` line per question, or [`NOT_ANSWERED`] when
 /// the form got no answers.
-fn answer_text(questions: &[Question], answers: Option<&[Option<String>]>) -> String {
+fn answer_text(questions: &[Question], answers: Option<&[Vec<String>]>) -> String {
     let Some(answers) = answers else {
         return NOT_ANSWERED.to_owned();
     };
@@ -154,8 +160,11 @@ fn answer_text(questions: &[Question], answers: Option<&[Option<String>]>) -> St
         .iter()
         .enumerate()
         .map(|(index, question)| {
-            let answer = answers.get(index).and_then(Option::as_deref);
-            format!("{}: {}", question.header, answer.unwrap_or("(no answer)"))
+            let answer = match answers.get(index) {
+                Some(values) if !values.is_empty() => values.join(", "),
+                _ => "(no answer)".to_owned(),
+            };
+            format!("{}: {answer}", question.header)
         })
         .collect();
     lines.join("\n")

@@ -74,22 +74,23 @@ pub fn request<'a>(
     }
 }
 
-/// The answer to each question, from the client's answer to the form: a choice's value, the
-/// user's own text, or several values joined with `, `. `None` for a form the user declined
+/// The answers to each question, from the client's answer to the form: a choice's value or the
+/// user's own text, and none for a question left blank. `None` for a form the user declined
 /// or cancelled, and for an answer cielR cannot read. A field cielR cannot read leaves only its
 /// question unanswered.
-pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Option<String>>> {
+pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Vec<String>>> {
     let ElicitationResponse::Accept { content } = serde_json::from_str(answer.get()).ok()? else {
         return None;
     };
     let answers = (0..questions.len())
         .map(|index| {
-            let text = match content.get(&field_name(index))? {
-                Answer::One(text) => text.trim().to_owned(),
-                Answer::Several(values) => values.join(", "),
-                Answer::Unreadable(_) => return None,
+            let mut values = match content.get(&field_name(index)) {
+                Some(Answer::One(text)) => vec![text.trim().to_owned()],
+                Some(Answer::Several(values)) => values.clone(),
+                Some(Answer::Unreadable(_)) | None => Vec::new(),
             };
-            (!text.is_empty()).then_some(text)
+            values.retain(|value| !value.trim().is_empty());
+            values
         })
         .collect();
     Some(answers)

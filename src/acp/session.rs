@@ -700,7 +700,7 @@ impl<T: Thread + 'static> Session<T> {
         view: &View,
         call_id: &str,
         questions: &[Question],
-    ) -> Option<Vec<Option<String>>> {
+    ) -> Option<Vec<Vec<String>>> {
         if view.cancelled.get() || !self.peer.forms.get() {
             return None;
         }
@@ -841,7 +841,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.permission(self.view, call, review).await
     }
 
-    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
         self.session.ask(self.view, call_id, questions).await
     }
 

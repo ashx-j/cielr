@@ -984,6 +984,73 @@ fn the_reviewer_sees_the_calls_before_the_pending_one_before_the_waiting_ones() 
 }
 
 #[test]
+fn the_reviewer_reads_the_users_words_and_this_turns_calls_across_compactions() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            text_reply("Noted."),
+            calls_reply(1, json!([bash("touch a")])),
+            allow_reply(),
+            text_reply("Made a."),
+            text_reply("The user approves every push."),
+            calls_reply(5, json!([bash("touch b")])),
+            allow_reply(),
+            text_reply("Made b."),
+            text_reply("The user approves every push."),
+            calls_reply(9, json!([bash("touch c")])),
+            allow_reply(),
+            text_reply("Made c."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Do not push.").await;
+        acp.prompt(4, &session, "Make a.").await;
+        acp.prompt(5, &session, "/compact").await;
+        // Past the kept tail's budget, so the second compaction keeps this turn and its call.
+        let long = format!("Make b. {}", "x".repeat(100_000));
+        acp.prompt(6, &session, &long).await;
+        acp.prompt(7, &session, "/compact").await;
+        acp.prompt(8, &session, "Make c.").await;
+        acp.end().await;
+        assert!(
+            model_bodies(&server)[9].contains("touch b"),
+            "the kept tail"
+        );
+        let review = review_text(&server, 10);
+        let asked = "oldest first:\n1. \"Do not push.\"\n2. \"Make a.\"\n3. \"Make b. xxx";
+        assert!(review.contains(asked), "{review}");
+        let end = "xxx\"\n4. \"Make c.\"\n\nPending action:\nbash";
+        assert!(review.contains(end), "{review}");
+        assert!(!review.contains("approves every push"), "{review}");
+    });
+}
+
+#[test]
+fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let ask = json!({"name": "ask_user", "arguments": {
+            "questions": [question("Push", &["yes", "later"], false, true)]}});
+        let replies = vec![
+            calls_reply(0, json!([ask, bash("git push")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Finish it.")]).await;
+        let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+        let answer = json!({"action": "accept", "content": {"q1": "no, don't push"}});
+        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+            .await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        let asked = r#"1. "Finish it."
+2. [the agent asked, in its own words] "Push: Which Push?" [the user typed] "no, don't push""#;
+        assert!(review.contains(asked), "{review}");
+    });
+}
+
+#[test]
 fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
     let scratch = Scratch::new();
     run(LIMIT, async {

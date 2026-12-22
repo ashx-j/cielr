@@ -1441,11 +1441,11 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
         if self.cancel {
             self.thread.interrupt();
         }
-        Some(questions.iter().map(|_| Some("jest".to_owned())).collect())
+        Some(questions.iter().map(|_| vec!["jest".to_owned()]).collect())
     }
 }
 

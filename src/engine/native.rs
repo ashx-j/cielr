@@ -1510,8 +1510,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     if tool.talks_to_user() {
                         let mode = self.thread.state.borrow().want.mode;
                         let (id, arguments) = (&call.call_id, &call.arguments);
-                        let output =
+                        let (mut output, asked) =
                             user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+                        // Before the answer's later calls, whose review reads it.
+                        if let Some(asked) = asked
+                            && let Err(failure) =
+                                self.append(vec![Record::Asked(asked)], false).await
+                        {
+                            output = error_output(failure.message);
+                        }
                         if tool.id == ToolId::ProposePlan && !output.is_error {
                             self.proposed.set(true);
                         }
