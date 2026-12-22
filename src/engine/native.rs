@@ -56,7 +56,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -99,6 +99,13 @@ const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
 
+/// What a block says when the review's log line could not be written.
+const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
@@ -113,8 +120,6 @@ pub struct Config {
     /// The Responses endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
-    /// How long a review in mode `auto` may take: `limits::REVIEW_TIMEOUT` outside tests.
-    pub review_limit: Duration,
 }
 
 /// The native engine of one process. Its threads share its HTTP client and its tool scheduler.
@@ -166,7 +171,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let (used, used_seq) = last_used(&history);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -187,6 +192,7 @@ impl<C: Credentials> Native<C> {
                 latest,
                 used,
                 used_seq,
+                summary_failed: None,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -369,7 +375,24 @@ struct State {
     /// The sequence number of the last record `used` counts. Compaction estimates the records
     /// after it.
     used_seq: u64,
+    /// The context size at which the last summary failed, until a compaction succeeds.
+    summary_failed: Option<u64>,
     turn: Option<Running>,
+}
+
+impl State {
+    /// The settings of the running turn's requests. A model picked during the turn waits for
+    /// the next one, and one without thinking levels leaves this turn's model its level.
+    fn turn_settings(&self) -> Settings {
+        let mut settings = self.want.clone();
+        if let Some(model) = &self.logged.model
+            && *model != settings.model
+        {
+            settings.model = model.clone();
+            settings.effort = settings.effort.or_else(|| self.logged.effort.clone());
+        }
+        settings
+    }
 }
 
 /// The running turn, as `steer` and `interrupt` reach it.
@@ -451,15 +474,36 @@ impl Logged {
     }
 }
 
-/// The `used` of the last `turn_end` record that has one, and that record's sequence number,
-/// or 0 and 0.
-fn last_used(history: &History) -> (u64, u64) {
-    (history.entries().iter().rev())
-        .find_map(|entry| match &entry.record {
-            Record::TurnEnd(end) => end.used.map(|used| (used, entry.seq)),
-            _ => None,
-        })
-        .unwrap_or((0, 0))
+/// The context size a history's last `turn_end` with one gives.
+struct LastUsed {
+    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
+    /// history, or 0.
+    at: u64,
+    used: u64,
+    /// The last record `used` counts.
+    used_seq: u64,
+}
+
+impl LastUsed {
+    fn read(history: &History) -> LastUsed {
+        let entries = history.entries();
+        (entries.iter().rev())
+            .find_map(|entry| match &entry.record {
+                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
+                    at: entry.seq,
+                    used,
+                    used_seq: end.used_seq.unwrap_or(entry.seq),
+                }),
+                _ => None,
+            })
+            .unwrap_or(LastUsed {
+                at: (entries.first())
+                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
+                    .map_or(0, |entry| entry.seq),
+                used: 0,
+                used_seq: 0,
+            })
+    }
 }
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
@@ -542,28 +586,28 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and offered tools again, because the lock reloads a log another process appended
-    /// to since it was read. `used` counts a history that a compaction there replaced, so then
-    /// it is read again too.
+    /// to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let used_seq = self.state.borrow().used_seq;
         let (logged, latest, offers, used) = self
-            .with_log(move |log| {
+            .with_log(|log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
                 let history = &log.history;
-                let replaced = (history.entries().first()).is_some_and(|e| e.seq > used_seq);
-                let used = replaced.then(|| last_used(history));
-                let (logged, latest) = (Logged::read(history), held_blocks(history));
-                Ok::<_, session::Error>((logged, latest, logged_offers(history), used))
+                Ok::<_, session::Error>((
+                    Logged::read(history),
+                    held_blocks(history),
+                    logged_offers(history),
+                    LastUsed::read(history),
+                ))
             })
             .await?;
         self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        if let Some((used, used_seq)) = used {
-            (state.used, state.used_seq) = (used, used_seq);
+        if used.at > state.used_seq {
+            (state.used, state.used_seq) = (used.used, used.used_seq);
         }
         Ok(())
     }
@@ -619,6 +663,7 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
+            rejected: RefCell::new(Vec::new()),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = match work {
@@ -642,6 +687,12 @@ impl<C: Credentials> NativeThread<C> {
             result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
             turn_id: Some(turn.id),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_sync(&self) {
+        let mut log = lock(&self.log);
+        log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
 
     /// Makes every later log write fail, the way a full disk does.
@@ -671,7 +722,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.turn.as_mut().filter(|turn| turn.open) else {
-            return Err(Steer::NoTurn(prompt));
+            return Err(Steer::NoTurn(Box::new(prompt)));
         };
         let size = prompt.size();
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
@@ -834,6 +885,8 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
+    rejected: RefCell<Vec<String>>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -882,12 +935,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .iter()
             .any(|entry| matches!(entry.record, Record::User(_)));
         // Before the prompt is staged, so its repeat check sees the compacted thread.
-        if self.due(prompt.estimate()) {
-            match self.compact("auto", None).await? {
-                Compacted::Done(compacted) => front = compacted,
-                Compacted::Cancelled => return Ok(Stop::Cancelled),
-                Compacted::Nothing => {}
-            }
+        match self.compact_if_due(prompt.estimate()).await? {
+            Compacted::Done(compacted) => front = compacted,
+            Compacted::Cancelled => return Ok(Stop::Cancelled),
+            Compacted::Nothing | Compacted::Failed(_) => {}
         }
         self.stage(prompt).await?;
         if first {
@@ -901,8 +952,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         let mut retried = false;
-        // Set by a compaction before a request, so a request compacts at most once before it
-        // goes out.
+        // Set by a compaction before a request, also a failed one, so a request compacts at most
+        // once before it goes out.
         let mut compacted = false;
         loop {
             if self.cancel.is_cancelled() {
@@ -910,12 +961,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            if !compacted && self.due(0) {
-                match self.compact("auto", None).await? {
+            if !compacted {
+                // Each `continue` takes the steering messages that came while the summary was
+                // made.
+                match self.compact_if_due(0).await? {
                     Compacted::Done(new) => {
                         front = new;
                         compacted = true;
-                        // Takes the steering messages that came while the summary was made.
+                        continue;
+                    }
+                    Compacted::Failed(_) => {
+                        compacted = true;
                         continue;
                     }
                     Compacted::Cancelled => return Ok(Stop::Cancelled),
@@ -933,6 +989,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         Compacted::Done(compacted) => front = compacted,
                         Compacted::Cancelled => return Ok(Stop::Cancelled),
                         Compacted::Nothing => return Err(failure),
+                        Compacted::Failed(failure) => return Err(failure),
                     }
                     continue;
                 }
@@ -1023,11 +1080,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if !self.wrote.get() {
             return Ok(());
         }
-        let end = Record::TurnEnd(TurnEnd {
-            turn_id: self.id.clone(),
-            used: Some(self.thread.state.borrow().used),
-            claude: None,
-        });
+        let end = {
+            let state = self.thread.state.borrow();
+            Record::TurnEnd(TurnEnd {
+                turn_id: self.id.clone(),
+                used: Some(state.used),
+                used_seq: Some(state.used_seq),
+                claude: None,
+            })
+        };
         self.thread
             .with_log(move |log| log.append(vec![end], true))
             .await
@@ -1098,14 +1159,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Adds a prompt to the next request's new input, followed by its held blocks. A block the
-    /// repeat check dropped goes back in when the thread no longer holds it. Its images are
-    /// written to the session's image folder now. An unsent image file costs disk only.
+    /// Adds a prompt to the next request's new input, followed by its held blocks and what the
+    /// user asked for in it. A block the repeat check dropped goes back in when the thread no
+    /// longer holds it. Its images are written to the session's image folder now. An unsent
+    /// image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
+        let asked = prompt.asked.take();
         let body = self
             .thread
             .with_log(move |log| {
@@ -1134,6 +1197,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 dropped: Vec::new(),
             });
         }
+        pending.extend(asked.map(|asked| Pending {
+            record: Record::Asked(asked),
+            prompt: None,
+            dropped: Vec::new(),
+        }));
         Ok(())
     }
 
@@ -1480,6 +1548,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // `in_progress`.
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
+            Target::Own { tool, .. } if !tools::is_object(&call.arguments) => {
+                error_output(format!(
+                    "Invalid arguments for {}: expected a JSON object",
+                    tool.name
+                ))
+            }
             _ => match self.refusal(call, target).await {
                 Some(refused) => refused,
                 None => {
@@ -1506,7 +1580,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return tools::run(tool, id, arguments, &self.thread.context, &self.cancel).await;
         }
         let mode = self.thread.state.borrow().want.mode;
-        let output = user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+        let (mut output, asked) =
+            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+        // Before the answer's later calls, whose review reads it.
+        if let Some(asked) = asked
+            && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
+        {
+            output = error_output(failure.message);
+        }
         if tool.id == ToolId::ProposePlan && !output.is_error {
             self.proposed.set(true);
         }
@@ -1536,21 +1617,38 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if free {
             return None;
         }
-        let asked = event_call(call, target);
-        let review = async |model: &ReviewModel| self.review(call, model).await;
-        let permission = tokio::select! {
+        let (owner, location) = match target {
+            Target::Mcp(found) => (found.owner, None),
+            Target::Own { location, .. } => (Owner::Cielr, location.as_deref()),
+            Target::Unknown => (Owner::Cielr, None),
+        };
+        let lands = self.lands(location).await;
+        let asked = ToolCall {
+            target: lands.as_ref(),
+            ..event_call(call, target)
+        };
+        let review =
+            async |model: &ReviewModel| self.review(call, owner, lands.as_ref(), model).await;
+        // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
+        let mut permission = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => Permission::Cancel,
             permission = self.sink.permission(&asked, review) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
         };
+        // A command still running in the background may have moved a symlink meanwhile.
+        if permission == Permission::Allow && self.lands(location).await != lands {
+            permission = Permission::Reject(MOVED.to_owned());
+        }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
-        let permission = match self.cancel.is_cancelled() {
-            true => Permission::Cancel,
-            false => permission,
-        };
+        if self.cancel.is_cancelled() {
+            permission = Permission::Cancel;
+        }
         match permission {
             Permission::Allow => None,
-            Permission::Reject(reason) => Some(error_output(reason)),
+            Permission::Reject(reason) => {
+                self.rejected.borrow_mut().push(call.call_id.clone());
+                Some(error_output(reason))
+            }
             Permission::Cancel => {
                 self.thread.interrupt();
                 Some(error_output(CANCELLED.to_owned()))
@@ -1600,6 +1698,7 @@ fn event_call<'a>(call: &'a Call, target: &'a Target) -> ToolCall<'a> {
         arguments: &call.arguments,
         tool,
         location,
+        target: None,
     }
 }
 

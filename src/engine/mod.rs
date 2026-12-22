@@ -44,13 +44,13 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::HeldBlock;
+use crate::session::record::{Asked, HeldBlock};
 use crate::tools::user::{Question, Todo};
 use crate::tools::{Tool, ToolOutput};
 
@@ -197,6 +197,9 @@ pub struct Prompt {
     pub held: Vec<HeldBlock>,
     /// The blocks the repeat check took out, with the index of their part.
     pub dropped: Vec<(usize, Dropped)>,
+    /// What the user asked for in it (`approvals::asked`), logged with the message once it is
+    /// kept. The Auto reviewer reads nothing else of a prompt.
+    pub asked: Option<Asked>,
 }
 
 /// Puts each block of `dropped` that `latest` no longer holds back into the text of its part,
@@ -296,7 +299,7 @@ pub struct Ended {
 pub enum Steer {
     /// No turn runs, or the running one already decided to end, was interrupted or failed.
     /// Start a turn with it: `Thread::turn` waits for a turn that is still ending.
-    NoTurn(Prompt),
+    NoTurn(Box<Prompt>),
     /// The queue holds `limits::STEERING_QUEUE_MAX_MESSAGES` messages or
     /// `limits::STEERING_QUEUE_MAX_BYTES`. The prompt fails with class `internal`.
     QueueFull(Failure),
@@ -319,9 +322,9 @@ pub trait Sink {
     ) -> Permission;
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
-    /// per question, `None` for a question left blank. `None` when the user declined or
-    /// cancelled the form, or no user can see it.
-    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Option<String>>> {
+    /// per question, or several where it takes several, and none for a question left blank.
+    /// `None` when the user declined or cancelled the form, or no user can see it.
+    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Vec<String>>> {
         None
     }
 
@@ -434,6 +437,8 @@ pub struct ToolCall<'a> {
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
+    /// Where a `write` or `edit` lands. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub target: Option<&'a Target>,
 }
 
 /// How a turn ended, the contract's stop reasons.

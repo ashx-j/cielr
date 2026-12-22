@@ -155,6 +155,7 @@ fn ruled(thread: &NativeThread<Account>, id: u64, request: &str) -> Prompt {
         dropped: (checked.dropped.into_iter())
             .map(|block| (0, block))
             .collect(),
+        asked: None,
     }
 }
 
@@ -1136,6 +1137,303 @@ fn a_thread_another_process_compacted_does_not_compact_again() {
 
         assert_eq!(say(&resumed, "fourth", &sink).await, Ok(Stop::EndTurn));
         assert!(compactions(&sink.take()).is_empty());
+    });
+}
+
+#[test]
+fn a_refused_summary_fails_the_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let refusal = json!({"type": "message", "id": "msg_1", "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": "I can't help with that."}]});
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            super::answer(&[refusal.to_string()]),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        assert!(thread.compact(None, &sink).await.result.is_err());
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 3);
+        assert!(after.contains("\"first\"") && !after.contains("I can't help"));
+    });
+}
+
+#[test]
+fn a_thread_that_starts_with_a_message_larger_than_the_tail_compacts() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("Read it.", 262_000),
+            answer("SUMMARY", 100),
+            answer("Hashes.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        let log = "d".repeat(500_000);
+        assert_eq!(say(&thread, &log, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "What is it?", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        let after = text_of(&server, 2);
+        assert!(after.contains("SUMMARY") && after.contains("Read it."));
+        assert!(!after.contains(&log));
+    });
+}
+
+#[test]
+fn an_item_too_large_for_the_summary_request_is_shortened_until_it_fits() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let mut replies = vec![answer("Big.", 280_000), overflow(), overflow()];
+        replies.extend([answer("SUMMARY", 100), answer("Done.", 100)]);
+        replies.extend((0..20).map(|_| overflow()));
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let big = format!("START {} END", "b".repeat(1_000_000));
+        let wide = Recorder::new(1_000_000);
+        assert_eq!(say(&thread, &big, &wide).await, Ok(Stop::EndTurn));
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        let shortened = summary_request(&server, 3);
+        assert!(shortened.contains("START") && shortened.contains(" END"));
+        assert!((240_000..260_000).contains(&shortened.len()));
+
+        // One that never fits ends too.
+        assert_eq!(
+            say(&thread, "more", &sink).await.map_err(|f| f.class),
+            Err(ErrorClass::ContextOverflow)
+        );
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        assert!(server.seen().len() < 25, "{}", server.seen().len());
+    });
+}
+
+#[test]
+fn a_failed_summary_past_only_the_ceiling_lets_the_prompt_through_and_waits_to_retry() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let bad = || {
+            let body = r#"{"error":{"code":"invalid_value","message":"no"}}"#;
+            Reply::status(400, &[], body)
+        };
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 300_100),
+            bad(),
+            answer("Three.", 300_200),
+            answer("Four.", 320_200),
+            answer("SUMMARY", 100),
+            answer("Five.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(1_000_000);
+        for (text, expected) in [
+            ("first", &[][..]),
+            ("second", &[]),
+            ("third", &["failed"]),
+            ("fourth", &[]),
+            ("fifth", &["completed"]),
+        ] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(compactions(&sink.take()), expected, "{text}");
+        }
+        assert_eq!(server.seen().len(), 7);
+    });
+}
+
+#[test]
+fn a_thread_another_process_filled_compacts() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 260_000),
+            answer("SUMMARY", 100),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        sink.take();
+
+        assert_eq!(say(&resumed, "third", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+    });
+}
+
+#[test]
+fn a_resume_and_a_fork_count_what_an_interrupted_turn_left() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let delta = r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"x"}"#;
+        let cut_off = Reply::Sse(vec![
+            super::Chunk::Bytes(super::sse_body(&[CREATED, delta])),
+            super::Chunk::Hang,
+        ]);
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            cut_off,
+            answer("SUMMARY-1", 100),
+            answer("SUMMARY-2", 100),
+            answer("Resumed.", 100),
+            answer("SUMMARY-1", 100),
+            answer("SUMMARY-2", 100),
+            answer("Forked.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::Text("x") = event {
+                thread.interrupt();
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        // About 225,000 tokens that no reported usage counts.
+        let large = "b".repeat(900_000);
+        assert_eq!(say(&thread, &large, &sink).await, Ok(Stop::Cancelled));
+        thread.close().await.unwrap();
+
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(&id, None, new).await.unwrap();
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        for thread in [resumed, fork] {
+            let sink = Recorder::new(272_000);
+            let result = say(&thread, &"g".repeat(200_000), &sink).await;
+            assert_eq!(result, Ok(Stop::EndTurn));
+            // The first keeps the large message, the newest one, and the second summarizes it.
+            assert_eq!(compactions(&sink.take()), ["completed", "completed"]);
+        }
+    });
+}
+
+#[test]
+fn a_compaction_whose_sync_failed_is_completed_as_a_resume_reads_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("SUMMARY", 100),
+            answer("Three.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::Compaction {
+                state: CompactionState::InProgress,
+                ..
+            } = event
+            {
+                thread.fail_next_sync();
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        assert!(thread.compact(None, &sink).await.result.is_err());
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        let _ = thread.close().await;
+
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&resumed, "third", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 3);
+        assert!(after.contains("SUMMARY") && !after.contains("\"first\""));
+    });
+}
+
+#[test]
+fn a_kept_tail_leaves_out_an_older_environment_item() {
+    let scratch = Scratch::new();
+    let other = scratch.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("Three.", 100),
+            answer("SUMMARY", 100),
+            answer("Four.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        let large = "p".repeat(70_000);
+        assert_eq!(say(&thread, &large, &sink).await, Ok(Stop::EndTurn));
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: other.to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        // The fork's environment item comes after the large message, inside the kept tail.
+        let fork = engine.fork(thread.id(), None, new).await.unwrap();
+        let text = "t".repeat(20_000);
+        assert_eq!(say(&fork, &text, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(fork.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&fork, "fourth", &sink).await, Ok(Stop::EndTurn));
+        let after = text_of(&server, 4);
+        assert!(after.contains(&large), "the tail holds the fork's place");
+        assert_eq!(after.matches("<environment>").count(), 1);
+    });
+}
+
+#[test]
+fn a_model_without_levels_picked_during_a_turn_leaves_the_turn_its_level() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            call_answer("call_1", "ls", json!({}), 260_000),
+            answer("SUMMARY", 100),
+            answer("Listed.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::ToolRunning { .. } = event {
+                thread.set_model("gpt-plain");
+                thread.set_effort(None);
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "list", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        for index in [2, 3] {
+            let request: Value = serde_json::from_slice(&body(&server, index)).unwrap();
+            assert_eq!(request["model"], "gpt-6.2");
+            assert_eq!(request["reasoning"]["effort"], "medium", "request {index}");
+        }
     });
 }
 

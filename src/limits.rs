@@ -255,17 +255,19 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
 
-/// The user's latest messages the Auto reviewer sees. Older ones are left out.
+/// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;
 
-/// Characters of one user message the Auto reviewer sees. A longer one keeps its start and end.
+/// Characters of a prompt's typed text, and of its other text, that the session log keeps for
+/// the Auto reviewer. A longer one keeps its start and end.
 pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
 
-/// The turn's earlier actions the Auto reviewer sees, the latest ones. Older ones are left out.
-pub const REVIEW_EARLIER_ACTIONS: usize = 20;
+/// The turn's other actions the Auto reviewer sees: the latest ones before the pending one, then
+/// the next ones after it.
+pub const REVIEW_OTHER_ACTIONS: usize = 20;
 
-/// Characters of one earlier action the Auto reviewer sees. A longer one keeps its start and end.
-pub const REVIEW_EARLIER_ACTION_MAX_CHARS: usize = 500;
+/// Characters of one other action the Auto reviewer sees. A longer one keeps its start and end.
+pub const REVIEW_OTHER_ACTION_MAX_CHARS: usize = 500;
 
 /// Characters of the pending action the Auto reviewer sees, its `path`, `command` or `url`
 /// first. A longer one keeps its start and end.
@@ -301,9 +303,17 @@ pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
 /// window does not make every later request 3 times larger.
 pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
 
+/// Tokens the context grows after a failed summary before a thread past the ceiling, but not
+/// past its model's window, tries one again.
+pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
+
 /// Characters of one tool result in a summary request. A longer one keeps its first and last
 /// half of this.
 pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
+
+/// The fewest characters a summary request that overflows on one item shortens the item to. An
+/// overflow past that fails the compaction.
+pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.

@@ -37,7 +37,7 @@ use super::models::{self, Models};
 use super::peer::Peer;
 use super::prompt::{self, Built};
 use super::questions;
-use crate::approvals::{self, Allowed, Decision, Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
 use crate::engine::{
     CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
     ToolCall, new_id,
@@ -58,7 +58,7 @@ pub struct Session<T> {
     /// The client takes `compaction_update`.
     compaction: bool,
     mode: Cell<Mode>,
-    allowed: RefCell<Allowed>,
+    answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
     cancels: Cell<u64>,
     next_prompt: Cell<u64>,
@@ -208,7 +208,7 @@ impl<T: Thread + 'static> Session<T> {
             compaction,
             mode: Cell::new(settings.mode),
             thread,
-            allowed: RefCell::new(Allowed::default()),
+            answers: RefCell::new(Answers::default()),
             cancels: Cell::new(0),
             next_prompt: Cell::new(1),
             delivery: tokio::sync::Mutex::new(()),
@@ -371,7 +371,7 @@ impl<T: Thread + 'static> Session<T> {
                 Err(Steer::QueueFull(failure)) => {
                     return self.answer(request, Err(&failure), Tokens::default(), false, None);
                 }
-                Err(Steer::NoTurn(prompt)) => prompt,
+                Err(Steer::NoTurn(prompt)) => *prompt,
             },
         };
         let view = self.open_view(request, id);
@@ -593,7 +593,7 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Decides whether `call` may run, by the session's mode. In mode `auto` a call that
     /// `allow_always` does not cover goes to `review`, and the user is asked only when the
-    /// reviewer did not approve it.
+    /// reviewer did not approve it, or when they rejected the same call before.
     async fn permission(
         &self,
         view: &View,
@@ -603,27 +603,32 @@ impl<T: Thread + 'static> Session<T> {
         if view.cancelled.get() {
             return Permission::Cancel;
         }
-        let mode = self.mode.get();
-        match self
-            .allowed
-            .borrow()
-            .decide(mode, call.tool, call.arguments)
-        {
-            Decision::Allow => return Permission::Allow,
-            Decision::Refuse(reason) => return Permission::Reject(reason.to_owned()),
-            Decision::Ask => {}
+        let settled = |mode| match self.answers.borrow().decide(mode, call) {
+            Decision::Allow => Some(Permission::Allow),
+            Decision::Refuse(reason) => Some(Permission::Reject(reason.to_owned())),
+            Decision::Ask => None,
+        };
+        let mut mode = self.mode.get();
+        if let Some(permission) = settled(mode) {
+            return permission;
         }
-        let unapproved = match mode {
-            Mode::Auto => {
-                let thread_model = self.thread.settings().model;
-                let model = approvals::review_model(None, &self.models.0, &thread_model);
-                match review(&model).await {
+        let mut unapproved = None;
+        if mode == Mode::Auto && !self.answers.borrow().was_rejected(call) {
+            let thread_model = self.thread.settings().model;
+            let model = approvals::review_model(None, &self.models.0, &thread_model);
+            let verdict = review(&model).await;
+            // The user may have changed the mode while the review ran.
+            mode = self.mode.get();
+            if let Some(permission) = settled(mode) {
+                return permission;
+            }
+            if mode == Mode::Auto {
+                match verdict {
                     Verdict::Allow => return Permission::Allow,
-                    Verdict::Block { reason } => Some(reason),
+                    Verdict::Block { reason } => unapproved = Some(reason),
                 }
             }
-            Mode::Ask | Mode::Full | Mode::Plan => None,
-        };
+        }
         let option = |kind, name: &str| PermissionOption {
             option_id: kind,
             name: name.to_owned(),
@@ -660,20 +665,31 @@ impl<T: Thread + 'static> Session<T> {
         let outcome = answer
             .and_then(|raw| serde_json::from_str::<RequestPermissionResponse>(raw.get()).ok())
             .map(|answer| answer.outcome);
+        // The user may have switched to a mode that refuses the call while the question was open.
+        if let Some(PermissionOutcome::Selected { option_id }) = &outcome
+            && *option_id != PermissionOptionKind::RejectOnce
+            && let Decision::Refuse(reason) = self.answers.borrow().decide(self.mode.get(), call)
+        {
+            return Permission::Reject(reason.to_owned());
+        }
         match outcome {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
                 PermissionOptionKind::AllowAlways => {
-                    if let Some(tool) = call.tool {
-                        self.allowed.borrow_mut().allow_always(tool, call.arguments);
-                    }
+                    self.answers.borrow_mut().allow_always(mode, call);
                     Permission::Allow
                 }
-                PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
+                PermissionOptionKind::RejectOnce => {
+                    self.answers.borrow_mut().reject(call);
+                    Permission::Reject(rejected)
+                }
             },
             Some(PermissionOutcome::Cancelled) => Permission::Cancel,
             // An error answer, or one cielR cannot read, refuses the call.
-            None => Permission::Reject(rejected),
+            None => {
+                self.answers.borrow_mut().reject(call);
+                Permission::Reject(rejected)
+            }
         }
     }
 
@@ -684,7 +700,7 @@ impl<T: Thread + 'static> Session<T> {
         view: &View,
         call_id: &str,
         questions: &[Question],
-    ) -> Option<Vec<Option<String>>> {
+    ) -> Option<Vec<Vec<String>>> {
         if view.cancelled.get() || !self.peer.forms.get() {
             return None;
         }
@@ -825,7 +841,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.permission(self.view, call, review).await
     }
 
-    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
         self.session.ask(self.view, call_id, questions).await
     }
 

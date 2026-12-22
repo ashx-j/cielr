@@ -126,7 +126,6 @@ fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Acc
         route: "chatgpt".to_owned(),
         url,
         timing: fast(),
-        review_limit: Duration::from_secs(1),
     };
     Native::new(config, http_client().unwrap(), move |registration| {
         Account {
@@ -179,6 +178,7 @@ fn prompt(id: u64, text: &str) -> Prompt {
         parts: vec![Part::Text(text.to_owned())],
         held: Vec::new(),
         dropped: Vec::new(),
+        asked: None,
     }
 }
 
@@ -364,6 +364,7 @@ fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
             Record::ToolResult(_) => "tool_result",
             Record::Config(_) => "config",
             Record::TurnEnd(_) => "turn_end",
+            Record::Asked(_) => "asked",
             Record::Review(_) => "review",
             _ => "other",
         })
@@ -952,14 +953,14 @@ impl Sink for AllowWithCancel<'_> {
     }
 }
 
-/// A sink in mode `auto`: it asks the reviewer about every call, runs what it allows and
-/// rejects the rest, and keeps each verdict.
-#[derive(Default)]
-struct Reviewing {
-    verdicts: RefCell<Vec<Verdict>>,
+/// A sink in mode `auto` that breaks the session log before each review, and keeps the reason
+/// of the block it gets.
+struct ReviewOnBrokenLog<'t> {
+    thread: &'t NativeThread<Account>,
+    reason: RefCell<String>,
 }
 
-impl Sink for Reviewing {
+impl Sink for ReviewOnBrokenLog<'_> {
     fn event(&self, _event: Event<'_>) {}
 
     async fn permission(
@@ -967,42 +968,89 @@ impl Sink for Reviewing {
         _call: &super::ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
+        self.thread.break_log();
         let model = ReviewModel {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
-        let verdict = review(&model).await;
-        self.verdicts.borrow_mut().push(verdict.clone());
-        match verdict {
-            Verdict::Allow => Permission::Allow,
-            Verdict::Block { reason } => Permission::Reject(reason),
-        }
+        let Verdict::Block { reason } = review(&model).await else {
+            panic!("a review that cannot be logged is a block");
+        };
+        self.reason.replace(reason.clone());
+        Permission::Reject(reason)
     }
 }
 
 #[test]
-fn a_reviewer_that_times_out_blocks_the_call() {
+fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
+    for (verdict, reason) in [
+        (r#"{"decision":"allow"}"#, ""),
+        (
+            r#"{"decision":"block","reason":"It deletes your home."}"#,
+            "It deletes your home. ",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+                text_answer(verdict, ""),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = ReviewOnBrokenLog {
+                thread: &thread,
+                reason: RefCell::default(),
+            };
+            let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+            assert!(ended.result.is_err());
+            assert_eq!(
+                sink.reason.into_inner(),
+                format!("{reason}cielR could not write the review to the session log.")
+            );
+            assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+/// A sink that points the link `docs` out of the project before it allows a call, as a command
+/// left running could while the user decides.
+#[cfg(unix)]
+struct AllowAfterMove<'t>(&'t Scratch);
+
+#[cfg(unix)]
+impl Sink for AllowAfterMove<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        std::os::unix::fs::symlink("..", self.0.file("docs")).unwrap();
+        Permission::Allow
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_whose_path_moved_after_it_was_approved_does_not_run() {
     let scratch = Scratch::new();
     run(LIMIT, async {
+        let write = json!({"path": "docs/a.md", "content": "x"});
         let server = FakeServer::start(vec![
-            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
-            Reply::Hang,
+            answer(&[call("call_1", "write", write)]),
             text_answer("Not ", "run."),
         ])
         .await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        let sink = Reviewing::default();
-        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        let ended = thread
+            .turn(prompt(1, "write it"), &AllowAfterMove(&scratch))
+            .await;
         assert_eq!(ended.result, Ok(Stop::EndTurn));
-        let reason = "The reviewer did not answer within 1 s.".to_owned();
-        assert_eq!(sink.verdicts.into_inner(), [Verdict::Block { reason }]);
-        assert!(!scratch.file("ran").exists());
-        assert_eq!(server.seen().len(), 3);
-        let review = (kinds(&scratch, thread.id()).iter())
-            .position(|kind| *kind == "review")
-            .unwrap();
-        assert_eq!(kinds(&scratch, thread.id())[review - 1], "tool_call");
+        assert!(!scratch.0.join("a.md").exists());
     });
 }
 
@@ -1090,7 +1138,7 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
             let Err(Steer::NoTurn(next)) = thread.steer(prompt(2, "next")) else {
                 panic!("an interrupted turn takes no steering");
             };
-            thread.turn(next, &Listen::new(|_| {})).await
+            thread.turn(*next, &Listen::new(|_| {})).await
         };
         let ((first, _), second) = join2(turn(&thread, "run it"), next).await;
         assert_eq!(first, Ok(Stop::Cancelled));
@@ -1394,11 +1442,11 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
         if self.cancel {
             self.thread.interrupt();
         }
-        Some(questions.iter().map(|_| Some("jest".to_owned())).collect())
+        Some(questions.iter().map(|_| vec!["jest".to_owned()]).collect())
     }
 }
 

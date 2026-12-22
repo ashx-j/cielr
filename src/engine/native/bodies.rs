@@ -143,6 +143,7 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Compaction(_)
         | Record::Held(_)
         | Record::BackgroundExit(_)
+        | Record::Asked(_)
         | Record::Review(_) => None,
     }
 }

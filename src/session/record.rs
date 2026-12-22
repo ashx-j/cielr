@@ -61,6 +61,9 @@ pub enum Record {
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundExit(BackgroundExit),
+    /// What the user asked for in a kept message, written after its `User` and `Held` records, or
+    /// their answers to an `ask_user` call, written when they come.
+    Asked(Asked),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
 }
@@ -75,8 +78,11 @@ pub enum Record {
 /// - the summary, as a user message,
 /// - a new environment item,
 /// - a `Config` with the mode, unless it is `ask`,
+/// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
+///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
+///   the user's words from nothing else,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
-///   their blocks,
+///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -120,6 +126,10 @@ pub struct TurnEnd {
     /// The tokens in the context window after the turn's last model request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<u64>,
+    /// The sequence number of the last record `used` counts, on native routes. A turn can end
+    /// with records its last model request did not hold, such as tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
@@ -155,6 +165,43 @@ pub struct BackgroundExit {
     /// `None` when cielR killed the command.
     pub exit_code: Option<i32>,
     pub told: bool,
+}
+
+/// The part of a prompt the Auto reviewer reads, or the user's answers to an `ask_user` call,
+/// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
+/// the model reads it, with text the user did not type, so the reviewer never reads that.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The user's own words, a command such as `/fix the parser` as they typed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    /// Text that cannot authorize anything: the command or skill a prompt expanded to, or a
+    /// message another agent or a scheduled task sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
+    /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answered>,
+}
+
+/// A question the model asked and what the user answered. The model wrote `question` and
+/// `options`, and only `typed` is the user's own text.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub question: String,
+    /// One, or several where the question takes several.
+    pub answers: Vec<Answer>,
+}
+
+/// One answer: `typed`, or one of `options` by the label the user saw. The client gives only an
+/// option's value. When that fits several options, or an option and typed text, the answer
+/// holds each it can be.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -231,6 +278,7 @@ impl Record {
             Record::TurnEnd(_)
             | Record::Held(_)
             | Record::BackgroundExit(_)
+            | Record::Asked(_)
             | Record::Review(_) => {}
         }
     }
