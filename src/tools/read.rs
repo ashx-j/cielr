@@ -83,6 +83,22 @@ pub fn image_type(magic: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Whether an image reaches the mark its format ends with. A provider refuses a request with an
+/// image that was cut short, and the image stays in every later request of the thread.
+pub fn has_image_end(mime_type: &str, bytes: &[u8]) -> bool {
+    let holds = |mark: &[u8]| bytes.windows(mark.len()).rev().any(|part| part == mark);
+    match mime_type {
+        "image/png" => holds(b"IEND"),
+        "image/jpeg" => holds(&[0xFF, 0xD9]),
+        // Some writers pad the file after its end.
+        "image/gif" => bytes[bytes.len().saturating_sub(16)..].contains(&b';'),
+        _ => match bytes.get(4..8) {
+            Some(&[a, b, c, d]) => bytes.len() - 8 >= u32::from_le_bytes([a, b, c, d]) as usize,
+            _ => false,
+        },
+    }
+}
+
 fn read_image(
     mut file: File,
     mime_type: &'static str,
@@ -97,6 +113,11 @@ fn read_image(
     let mut bytes = Vec::with_capacity(size);
     file.rewind().map_err(|e| e.to_string())?;
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if !has_image_end(mime_type, &bytes) {
+        return Err(format!(
+            "Image {shown_path} is cut short, so it cannot be shown."
+        ));
+    }
     Ok(ToolOutput {
         content: vec![
             Content::Text(format!("Read image file [{mime_type}]")),
@@ -257,7 +278,7 @@ mod tests {
     use serde_json::json;
 
     use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
-    use crate::tools::{CancelSignal, Content};
+    use crate::tools::{CancelSignal, Content, has_image_end};
 
     #[test]
     fn read_honors_offset_and_limit_and_says_where_it_stopped() {
@@ -355,7 +376,7 @@ mod tests {
     fn read_returns_an_image_as_image_content() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
-            let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+            let png = b"\x89PNG\r\n\x1a\nIEND";
             write_file(&scratch.path("a.png"), png);
             let out = call("read", json!({"path": "a.png"}), &scratch.context()).await;
             assert!(!out.is_error);
@@ -363,10 +384,24 @@ mod tests {
                 out.content[1],
                 Content::Image {
                     mime_type: "image/png",
-                    data: "iVBORw0KGgoBAgM=".into()
+                    data: "iVBORw0KGgpJRU5E".into()
                 }
             );
         });
+    }
+
+    #[test]
+    fn an_image_that_is_cut_short_has_no_end() {
+        for (mime_type, image) in [
+            ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\0IEND".as_slice()),
+            ("image/jpeg", b"\xff\xd8\xff\xe0\0\x02\xff\xd9"),
+            ("image/gif", b"GIF89a\x01\0\x01\0;"),
+            ("image/webp", b"RIFF\x06\0\0\0WEBPVP"),
+        ] {
+            assert!(has_image_end(mime_type, image), "{mime_type}");
+            let cut = &image[..image.len() - 1];
+            assert!(!has_image_end(mime_type, cut), "{mime_type}");
+        }
     }
 
     #[test]
