@@ -169,6 +169,8 @@ mod tests {
             location: None,
             target: None,
             rejected: false,
+            changed: &[],
+            writes: 0,
         }
     }
 

@@ -44,6 +44,7 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
+use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::mcp::toolbox::HttpServer;
@@ -330,9 +331,12 @@ pub trait Sink {
 /// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
-    /// The mode, an earlier `AllowAlways` or the reviewer lets the call run.
+    /// The mode or the reviewer lets the call run.
     Allow,
-    /// The user allowed this one call.
+    /// An earlier `AllowAlways` lets the call run.
+    Covered,
+    /// The user allowed this one call. This and `AllowAlways` also accept the present content of
+    /// the files the review's `Verdict::Block` named, so the request has to name them.
     AllowOnce,
     /// The user allowed the call for the session, which ends an earlier rejection of it.
     AllowAlways,
@@ -441,6 +445,11 @@ pub struct ToolCall<'a> {
     /// The user rejected the same call before in the session, so only they may let it run.
     /// `Sink::permission` gets it, `Event::ToolCall` does not.
     pub rejected: bool,
+    /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
+    /// them, `Event::ToolCall` does not.
+    pub changed: &'a [NamedChange],
+    /// How many `write` and `edit` calls ran without an approval of that very call so far.
+    pub writes: usize,
 }
 
 /// How a turn ended, the contract's stop reasons.

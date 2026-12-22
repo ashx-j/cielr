@@ -1005,7 +1005,7 @@ impl Sink for ReviewOnBrokenLog<'_> {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
-        let Verdict::Block { reason } = review(&model).await else {
+        let Verdict::Block { reason, .. } = review(&model).await else {
             panic!("a review that cannot be logged is a block");
         };
         self.reason.replace(reason.clone());
@@ -1067,7 +1067,7 @@ impl Sink for SteerAfterVerdict<'_> {
         };
         match review(&model).await {
             Verdict::Allow => Permission::Allow,
-            Verdict::Block { reason } => Permission::Reject(reason),
+            Verdict::Block { reason, .. } => Permission::Reject(reason),
         }
     }
 
