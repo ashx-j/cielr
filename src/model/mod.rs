@@ -9,6 +9,7 @@
 )]
 
 use std::fmt;
+use std::ops::Add;
 
 use crate::acp::ErrorClass;
 
@@ -95,4 +96,29 @@ pub struct Usage {
     /// Output tokens, reasoning included.
     pub output: u64,
     pub reasoning: u64,
+}
+
+impl Add for Usage {
+    type Output = Usage;
+
+    fn add(self, other: Usage) -> Usage {
+        Usage {
+            uncached_input: self.uncached_input + other.uncached_input,
+            cached_input: self.cached_input + other.cached_input,
+            output: self.output + other.output,
+            reasoning: self.reasoning + other.reasoning,
+        }
+    }
+}
+
+impl Usage {
+    /// What `self` counts beyond `other`.
+    pub fn beyond(self, other: Usage) -> Usage {
+        Usage {
+            uncached_input: self.uncached_input.saturating_sub(other.uncached_input),
+            cached_input: self.cached_input.saturating_sub(other.cached_input),
+            output: self.output.saturating_sub(other.output),
+            reasoning: self.reasoning.saturating_sub(other.reasoning),
+        }
+    }
 }

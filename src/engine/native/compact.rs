@@ -14,7 +14,7 @@ use super::bodies::{
 };
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode};
+use crate::approvals::Mode;
 use crate::engine::compaction::{self, Due, Plan};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
@@ -26,7 +26,7 @@ use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Requ
 use crate::model::{Credentials, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
-use crate::session::record::{self, Entry, Record, ToolResult, TurnEnd};
+use crate::session::record::{self, Record, ToolResult, TurnEnd};
 use crate::tools;
 
 /// How a compaction ended, when it did not fail.
@@ -248,7 +248,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.push(Record::User(summary_item));
                 start.push(Record::User(environment_item));
                 start.extend(mode_record);
-                start.extend(asked_before(entries, cut));
+                start.extend(compaction::asked_before(entries, cut));
                 start.extend(
                     entries[cut..]
                         .iter()
@@ -327,7 +327,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             match result {
                 Ok(finished) => {
-                    usage.set(Some(add(usage.get().unwrap_or_default(), finished.usage)));
+                    usage.set(Some(usage.get().unwrap_or_default() + finished.usage));
                     previous = Some(answer_text(&finished)?);
                 }
                 Err(error) if error.class == ErrorClass::ContextOverflow && chunk.len() > 1 => {
@@ -354,21 +354,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
         encode_front(prefix, &state.turn_settings())
     }
-}
-
-/// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
-fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
-    let mut last = LastAsked::default();
-    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
-        .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) if last.takes(asked) => Some((index, asked)),
-            _ => None,
-        })
-        .filter(|(index, _)| *index < cut)
-        .map(|(_, asked)| Record::Asked(asked.clone()))
-        .collect();
-    asked.reverse();
-    asked
 }
 
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
@@ -461,15 +446,6 @@ fn answer_text(finished: &Finished) -> Result<String, Failure> {
     match text.trim().is_empty() {
         true => Err(Failure::internal("The summary request returned no text.")),
         false => Ok(text),
-    }
-}
-
-fn add(a: Usage, b: Usage) -> Usage {
-    Usage {
-        uncached_input: a.uncached_input + b.uncached_input,
-        cached_input: a.cached_input + b.cached_input,
-        output: a.output + b.output,
-        reasoning: a.reasoning + b.reasoning,
     }
 }
 

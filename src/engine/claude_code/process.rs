@@ -26,15 +26,18 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::record::Prefix;
 use super::wire::{self, Control, FlagSettings, Line};
 use crate::acp::ErrorClass;
 use crate::engine::Failure;
 use crate::identity::{CLAUDE_PATH_ENV, NAME};
 use crate::limits::{
     CLAUDE_CODE_EXIT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES, CLAUDE_CODE_START_TIMEOUT,
-    CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_TOOL_RESULT_MAX_CHARS,
+    CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_COMPACTION_RESERVE_TOKENS, CLAUDE_TOOL_RESULT_MAX_CHARS,
+    COMPACTION_CEILING_TOKENS,
 };
 use crate::mcp::sdk_server::{self, Asked};
+use crate::model::Usage;
 use crate::proc::{self, Child};
 use crate::status::ClaudeEnv;
 
@@ -168,9 +171,7 @@ pub struct Spec {
     /// The thread's folder, as Ciel sent it: Claude Code files the transcript under it.
     pub cwd: PathBuf,
     pub session: SessionFlags,
-    pub system_prompt: String,
-    /// The `tools/list` result (`sdk_server::tool_list`).
-    pub tools: Box<RawValue>,
+    pub prefix: Prefix,
 }
 
 /// Why a process did not start.
@@ -213,6 +214,11 @@ pub struct Process {
     /// The thinking level Claude Code was last told.
     effort: Option<String>,
     pub session: SessionFlags,
+    /// Claude Code gives the model the system prompt of the thread's first request, and this
+    /// one from the thread's next compaction on.
+    pub prefix: Prefix,
+    /// The tokens `ResultLine::used_so_far` last gave.
+    pub used_so_far: Usage,
     /// The session lacks messages the log holds, and no prompt has brought them yet: all of
     /// them after `SessionFlags::New`, those after the answer after `ResumeAt`.
     pub behind: bool,
@@ -253,7 +259,12 @@ impl Process {
         let (outbox, lines) = mpsc::unbounded_channel();
         tokio::spawn(write(stdin, lines));
         let (sender, output) = mpsc::unbounded_channel();
-        let reader = tokio::spawn(read(stdout, sender, outbox.downgrade(), spec.tools));
+        let reader = tokio::spawn(read(
+            stdout,
+            sender,
+            outbox.downgrade(),
+            spec.prefix.tools.clone(),
+        ));
         let kept = Arc::new(Mutex::new(VecDeque::new()));
         let mut process = Process {
             child,
@@ -265,12 +276,15 @@ impl Process {
             effort: spec.effort,
             behind: !matches!(spec.session, SessionFlags::Resume(_)),
             session: spec.session,
+            prefix: spec.prefix,
+            used_so_far: Usage::default(),
             next_request: 0,
         };
-        process.control(&Control::Initialize {
+        let initialize = wire::Control::Initialize {
             sdk_mcp_servers: [sdk_server::SERVER],
-            system_prompt: &spec.system_prompt,
-        });
+            system_prompt: &process.prefix.system_prompt.clone(),
+        };
+        process.control(&initialize);
         match timeout(CLAUDE_CODE_START_TIMEOUT, process.initialized()).await {
             Ok(Ok(())) => Ok(process),
             Ok(Err(error)) => Err(error),
@@ -519,6 +533,8 @@ fn settings() -> String {
         "permissions": {"deny": ["Read"]},
         // Other sessions of the user could start turns here that no client asked for.
         "crossSessionInbound": "refuse",
+        // `~/.claude.json` can hold an older setting that turns compaction off.
+        "autoCompactEnabled": true,
     });
     settings.to_string()
 }
@@ -541,6 +557,7 @@ fn command(spec: &Spec) -> Result<Command, Failure> {
         .args(["--tools", BUILT_IN_TOOLS])
         .args(["--setting-sources", ""])
         .args(["--settings", &settings()])
+        .args(["--system-prompt-snapshot", "on"])
         .args(["--strict-mcp-config", "--mcp-config", &servers.to_string()])
         .args(["--permission-mode", "dontAsk"])
         .arg("--allowedTools")
@@ -602,6 +619,11 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
         .env(
             "MAX_MCP_OUTPUT_TOKENS",
             CLAUDE_TOOL_RESULT_MAX_CHARS.to_string(),
+        )
+        // Its default compacts at 967,000 tokens on a 1,000,000 token window.
+        .env(
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            (COMPACTION_CEILING_TOKENS + CLAUDE_COMPACTION_RESERVE_TOKENS).to_string(),
         )
         // Labels the thread as cielR's. Ciel's session importer skips labelled threads.
         .env("CLAUDE_CODE_ENTRYPOINT", "cielr");

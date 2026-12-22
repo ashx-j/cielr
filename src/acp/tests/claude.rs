@@ -9,6 +9,8 @@
 //! At most `AT_ONCE` Claude Code processes run at a time. Tests find them as the children of
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
+mod compaction;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,8 +115,10 @@ impl Cielr {
         if let Some(warm) = warm {
             command.env(TEST_CLAUDE_WARM_ENV, warm.as_millis().to_string());
         }
+        let mut acp = Acp::launch(scratch, "claude", command).await;
+        acp.compactions = true;
         Cielr {
-            acp: Acp::launch(scratch, "claude", command).await,
+            acp,
             binary: binary.to_owned(),
         }
     }
@@ -205,10 +209,15 @@ fn message_id() -> String {
 
 /// A streamed answer with these content blocks. It pauses before its end for `pause`.
 fn answer(blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
+    answer_at(100, blocks, stop_reason, pause)
+}
+
+/// `answer` to a request that read `cached` tokens from the cache.
+fn answer_at(cached: u64, blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {
         "id": message_id(), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [], "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1,
-        "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})];
+        "cache_read_input_tokens": cached, "cache_creation_input_tokens": 5}}})];
     for (index, block) in blocks.iter().enumerate() {
         let (start, delta) = match block["type"].as_str() {
             Some("text") => (
@@ -251,10 +260,15 @@ fn say_slowly(text: &str, pause: Duration) -> Reply {
 
 /// An answer that calls cielR's tools: each call's id, tool and input.
 fn call(calls: &[(&str, &str, Value)]) -> Reply {
+    call_at(100, calls)
+}
+
+fn call_at(cached: u64, calls: &[(&str, &str, Value)]) -> Reply {
     let calls = calls.iter().map(|(id, tool, input)| {
         json!({"type": "tool_use", "id": id, "name": format!("mcp__cielr__{tool}"), "input": input})
     });
-    answer(&calls.collect::<Vec<_>>(), "tool_use", Duration::ZERO)
+    let calls: Vec<Value> = calls.collect();
+    answer_at(cached, &calls, "tool_use", Duration::ZERO)
 }
 
 /// A call of `bash` with id `toolu_1`.
@@ -274,6 +288,15 @@ fn requests(server: &FakeServer) -> Vec<Value> {
     seen.filter(|seen| seen.method == "POST" && seen.path.starts_with("/v1/messages"))
         .map(|seen| serde_json::from_slice(&seen.body).unwrap())
         .collect()
+}
+
+/// Waits until the server got `count` model requests.
+async fn wait_for_requests(server: &FakeServer, count: usize) {
+    let started = Instant::now();
+    while requests(server).len() < count {
+        assert!(started.elapsed() < SOON, "no request {count}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// How often the messages of a model request hold `text`.

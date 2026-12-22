@@ -63,7 +63,8 @@ claude -p
   --verbose  --include-partial-messages  --replay-user-messages
   --tools ToolSearch,WebSearch,WebFetch
   --setting-sources ""
-  --settings '{"env":{...},"permissions":{"deny":["Read"]},"crossSessionInbound":"refuse"}'
+  --settings '{"env":{...},"permissions":{"deny":["Read"]},"crossSessionInbound":"refuse","autoCompactEnabled":true}'
+  --system-prompt-snapshot on
   --strict-mcp-config  --mcp-config '{"mcpServers":{"cielr":{"type":"sdk","name":"cielr"}}}'
   --permission-mode dontAsk  --allowedTools mcp__cielr,ToolSearch,WebSearch,WebFetch
   <session flags>
@@ -84,6 +85,7 @@ Session flags:
   - `env` sets every variable that decides where a request goes and who pays for it to an empty string, which Claude Code treats as unset. The list is `PROVIDER_ENV` in `engine/claude_code/process.rs`, taken from 2.1.322. Compare it with a new version's own lists.
   - `permissions.deny: ["Read"]` stops Claude Code from reading a file that a prompt names as `@path` into the message by itself. `--disallowedTools Read` does not.
   - `crossSessionInbound: "refuse"` stops other Claude sessions of the user from sending messages into the thread through a socket, which start a turn of their own.
+  - `autoCompactEnabled: true` wins over an older `autoCompactEnabled: false` in `.claude.json`, which would leave a full thread failing with `prompt_too_long`.
 - `dontAsk` plus `--allowedTools` lets Claude Code call cielR's tools and its tool search without a prompt, and denies everything else. cielR does its own asking in modes `ask` and `plan`.
 - **In mode `auto` the permission flags change** to `--permission-mode auto --permission-prompts host --allowedTools ToolSearch`. Claude Code's own safety check then reviews each call to cielR's tools, and asks cielR about a call it does not approve with a `can_use_tool` control request. cielR turns that into a `session/request_permission` for the user and answers `{"behavior": "allow"}` or `{"behavior": "deny", "message": "<reason>"}`. A change between `auto` and another mode restarts Claude Code with `--resume` between turns.
 - **The Claude Code session id is its own value**, stored in cielR's session log. It starts equal to nothing and changes when the restart rule below picks a new one. The ACP session id never changes.
@@ -106,6 +108,7 @@ Environment: port lunR's allowlist and conflict check from `packages/ai/src/api/
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING` | `1` | Only model requests leave, as in lunR's bridge. |
 | `MAX_MCP_OUTPUT_TOKENS` | `CLAUDE_TOOL_RESULT_MAX_CHARS` of `src/limits.rs` | With `anthropic/maxResultSizeChars` below, a 50 KB tool result reaches the model whole. |
 | `MCP_TOOL_TIMEOUT` | `86400000` | A tool call stays open while a command runs or an approval or question waits, which can be hours. |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `333000` | Claude Code compacts at 300,000 tokens, as cielR does on the ChatGPT route, and not at 967,000. See "Compaction" below. |
 | `CLAUDE_CODE_ENTRYPOINT` | `cielr` | Labels the thread as cielR's. Ciel labels its own Claude threads `t3-code` the same way, and its session importer skips labelled threads. |
 
 Leave out lunR's `DISABLE_AUTO_COMPACT`, `DISABLE_COMPACT`, `CLAUDE_CODE_MAX_RETRIES` and `CLAUDE_CODE_EXTRA_BODY`. They belong to lunR's one-request-per-process bridge.
@@ -173,7 +176,15 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 - **Thinking level.** `--effort` sets `output_config.effort`. `apply_flag_settings` changes it for the next request and adds no text.
 - **Model switch.** `{"subtype":"set_model"}` works and adds 3 text blocks about a `/model` command to the conversation. A restart with `--resume` and a new `--model` adds nothing. cielR restarts.
 - **Slash commands.** A prompt that starts with `/` runs a Claude Code command. `/clear` wipes the thread's history without any error. A space in front sends the text to the model unchanged. In a frame of several text blocks only the last one can run as a command.
-- **Compaction.** `/compact` as a user frame produces, in order: a `system` line with subtype `status` and `status: "compacting"`, a `status` line with `status: null` and `compact_result: "success"`, and a `system` line with subtype `compact_boundary`. The next request starts with the summary. Every ordinary request also sends a `status` line, with `status: "requesting"`, which is not a compaction.
+- **Compaction.** The same on 2.1.306 and 2.1.322.
+  - **When.** Claude Code compacts by itself before a model request, at a prompt's start or between 2 requests of a turn, once the last answer's context reached the window minus 33,000 tokens. The window is the smaller one of the model's and `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. On a 1,000,000 token model that is 967,000 by default: a thread at 966,999 did not compact, one at 967,000 did. Every request of such a thread reads the whole context again, so cielR sets the limit to 300,000. A model with a 200,000 token window still compacts at 167,000.
+  - **After a refusal.** When the provider refuses a prompt as too long, Claude Code compacts once and asks again. A second refusal ends the turn with `prompt_too_long`.
+  - **Lines.** `system` lines, in this order: `status` with `status: "compacting"`, `status` with `status: null` and a `compact_result`, and after a `success` a `compact_boundary` with `compact_metadata`, then the summary as a `user` line with `isSynthetic`. The metadata has the trigger, `pre_tokens`, `post_tokens` and the uuids of the messages it kept. The echo of a prompt it compacted for comes between the result and the boundary. `post_tokens` leaves out the system prompt and the tools. Ordinary requests send `status: "requesting"`.
+  - **What stays.** The next request holds the summary and the messages of the last exchange as they were.
+  - **On request.** `/compact <instructions>` as a user frame, also with several lines. The instructions reach the summary request as "Additional Instructions:". A thread with a single exchange fails with `too_few_groups`. A failed one ends in a `result` with `subtype: "success"`, and only `compact_error` holds the reason.
+  - **The transcript comes last.** Claude Code writes it after these lines, so one killed right after them resumes with the old history.
+  - **While idle** it compacts at 90% of the cache's 1 hour, which a process of cielR's never reaches.
+  - **Cost.** The summary request reads the thread from the prompt cache. On a real sign-in (Haiku 5.5, 2.1.322, 2026-12-22) a `/compact` read 8,459 of its 10,520 input tokens from the cache. The first request after it read 7,647 of 9,387, the system prompt and tools, and the one after that 9,385 of 9,487.
 - **Resume.** `--resume <uuid>` carries the history. `--resume` of an id Claude Code has no transcript for exits with code 1 in 250 to 770 ms, by the machine's load, with "No conversation found" on stderr.
 - **Fork.** `--fork-session --session-id <new>` writes a second session file and leaves the first untouched. Claude Code writes that file during the fork's first turn, not when it starts, so a fork that never ran a turn has no transcript of its own. A fork keeps the message uuids of its source, so a fork of a fork can start from a turn the first fork inherited. A fork from a message older than the source's last compaction fails with "No message found with message.uuid" (a reviewer's offline run). With `--resume-session-at <uuid>`, where the uuid comes from an `assistant` output line, the fork holds the history up to that message and nothing after it. A fork started from a different folder than its source still finds the source by id. A fork works while the source's own process is still running.
 - **After a crash.**
@@ -193,7 +204,7 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 - **Caching.** Claude Code places `cache_control` with a 1 hour TTL on the system prompt and on the last block of the newest message. cielR adds no cache markers.
   On a real sign-in (Haiku 5.5, 2.1.322, 2026-12-22, `CLAUDE_CODE_ENTRYPOINT=cielr`), the requests of a 4-turn thread read 8,459 of 8,462, 8,505 of 8,508 and 8,547 of 8,550 tokens of the request before them from the cache. The second of these came after Claude Code was stopped and started again, the third from a new cielR process. lunR lost this once after a Claude Code update, so it is a gate in `PLAN.md`.
 - **What Claude Code adds.** A billing line and "You are a Claude agent, built on Anthropic's Claude Agent SDK." before cielR's system prompt. A system message with the cwd, whether it is a git repo, the platform, shell, OS version, model and date. So cielR's prompt for this route has no environment block.
-- **The system prompt is frozen per thread.** Claude Code records it on the first request and reuses it on every resume until a compaction (`--system-prompt-snapshot`, on by default). An `AGENTS.md` edit reaches a running Claude thread only after that.
+- **The system prompt is frozen per thread.** Claude Code records it on the first request and reuses it on every resume until a compaction (`--system-prompt-snapshot`, on by default). After one it uses the prompt that process got at `initialize`, so cielR reads the instruction files again at each start. An `AGENTS.md` edit reaches a running Claude thread only after a compaction, and the cache holds until then.
 
 Output lines cielR handles: `system` (subtypes `init`, `status`, `compact_boundary`), `stream_event` (one raw Messages stream event each), `assistant` (a finished message, with a `uuid`), `user` (echoes of user frames and tool results), `result`, `rate_limit_event`, `control_request`, `control_response`, `command_lifecycle`. Skip any other type without failing.
 
@@ -219,7 +230,10 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 6. **Remember each turn's end.** When a turn finishes, write to cielR's log the turn id from the contract, the `uuid` of the turn's last `assistant` line, and the current Claude Code session id. A turn that did not settle gets neither of the last two. A turn with several tool rounds writes several `assistant` lines, and the last one is the fork point. A steer that Claude Code ran as a second turn of its own belongs to the same cielR turn. A compaction is its own record.
 7. **Recover from an exit.** If Claude Code exits during a turn, fail the prompt with class `claude_unavailable` and restart by rule 4 at the next prompt. Do the same for a Claude Code that sent a call or an answer while no turn ran: it is in a turn cielR did not start. Never resend the lost user frame by itself: a tool may already have run.
 8. **Restart only for a model change**, between turns.
-9. **Report compactions.** A `status` line with `status: "compacting"` starts one: send `compaction_update` with `in_progress`. A `status` line with `compact_result` ends it: `success` becomes `completed`, anything else `failed`. `compact_boundary` alone, with no `compacting` line before it, counts as a finished compaction too. Do this for automatic compactions.
+9. **Report compactions, and log them.** `status: "compacting"` starts one: send `compaction_update` with `in_progress`. A `compact_result` other than `success` ends it as `failed`, or as `cancelled` after a cancel. After a `success` it is `completed` once the summary line came, and cielR first writes a `compaction` record: the summary, the token counts before and after, the prefix, the settings, and the log's records of the last exchange. A `compact_boundary` with no `compacting` line before it counts too.
+   - The summary drops Ciel's instruction blocks. cielR forgets which blocks the thread holds, except those in messages Claude Code kept, so the next prompt brings them again. A prompt Claude Code may compact for goes with all of its blocks.
+   - After a kill in a later turn, rule 4 goes back to an answer from before the compaction. Claude Code finds it only when the compaction kept it. When it does not, a fresh session starts with the summary and what the log holds since.
+   - `/compact` fails when the session lacks messages of the log (rule 4), because only a prompt can bring them.
 10. **Start once and stay warm within the budget**, as "When the process runs" says.
 11. **Wake on a background exit.** When a background command ends by itself and no turn is running, write a user frame with the exit notice, starting Claude Code first if it is stopped. That is the one case where cielR starts a turn. Its updates go to Ciel with no prompt open.
 12. **End a plan turn.** After answering the `propose_plan` tool call, send `interrupt`, and report the turn to Ciel as `end_turn`.
@@ -228,7 +242,6 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 ## Unverified, check with a real sign-in
 
 - After the model loads a tool through tool search, the next request still reads the cache for everything before it.
-- The status lines of an automatic compaction match the ones `/compact` produced.
 - What `get_usage` and `rate_limit_event` carry on a real account. The offline `rate_limit_event` lines held only `status` and `isUsingOverage`.
 - `WebSearch` and `WebFetch` work with every other built-in tool off, and how their calls look in the stream. `WebFetch` makes a model call of its own.
 - Whether `apply_flag_settings` can turn Claude Code's fast mode on. If it can, offer it as a config option.

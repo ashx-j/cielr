@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::approvals::LastAsked;
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
@@ -281,6 +282,21 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
         .strip_prefix("\n\n<summary>\n")?
         .strip_suffix("\n</summary>")?;
     Some((index, summary.to_owned()))
+}
+
+/// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
+pub fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
+    let mut last = LastAsked::default();
+    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
+        .filter_map(|(index, entry)| match &entry.record {
+            Record::Asked(asked) if last.takes(asked) => Some((index, asked)),
+            _ => None,
+        })
+        .filter(|(index, _)| *index < cut)
+        .map(|(_, asked)| Record::Asked(asked.clone()))
+        .collect();
+    asked.reverse();
+    asked
 }
 
 /// The text of the history's summary item.

@@ -8,6 +8,7 @@
 //! - **Cards.** A call is announced when its block in the model's answer is complete. Claude
 //!   Code asks for it at once, before the answer has ended, so `Live::early` holds it until the
 //!   answer's usage is known, which the contract sends first.
+//! - **Compactions.** `compact` handles their lines.
 //! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
 //!   not started, then waits until it has let go of every frame. A Claude Code that does not
 //!   is killed.
@@ -29,12 +30,13 @@ use serde_json::value::RawValue;
 use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
 
+use super::compact::Compactions;
 use super::process::{self, Output, Process, SessionFlags};
 use super::wire::{
     self, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage, RateLimit,
     ResultLine, StreamEvent, UserLine,
 };
-use super::{Inner, record};
+use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
 use crate::approvals::Verdict;
 use crate::engine::log::{Log, lock, log_failure};
@@ -46,7 +48,8 @@ use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
 use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
 use crate::model::Usage;
 use crate::model::responses::iso_8601;
-use crate::session::record::{ClaudeTurn, Held, Record, TurnEnd};
+use crate::prompt::repeats::Latest;
+use crate::session::record::{ClaudeTurn, Held, HeldBlock, Record, TurnEnd};
 use crate::tools::{self, CancelSignal, Content, Lane, Tool, ToolOutput, failure, user};
 
 /// The result of a call whose permission request the user cancelled.
@@ -55,8 +58,15 @@ const CANCELLED: &str = "Cancelled by the user.";
 /// The outcome of a call Claude Code never asked cielR to run, or stopped by itself.
 const NOT_RUN: &str = "The call did not run.";
 
+/// Why `/compact` does not run on a session that lacks messages: only a prompt brings them.
+const BEHIND: &str =
+    "Claude Code stopped during an earlier turn. Send a message first, then compact the thread.";
+
 /// Why a call in mode `auto` goes to the user.
 const NO_REVIEWER: &str = "cielR has no reviewer on this route yet";
+
+/// The kind of a failure for want of a sign-in.
+const SIGNED_OUT: &str = "authentication_failed";
 
 /// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
 /// leaves Claude Code in the middle of something, so the process is killed.
@@ -101,13 +111,15 @@ pub(super) struct Turn<'t, S> {
 }
 
 /// A user frame Claude Code has.
-struct Frame {
-    uuid: String,
+pub(super) struct Frame {
+    pub uuid: String,
     prompt: u64,
     /// The prompt's size as `steer` counted it.
     bytes: usize,
-    /// The prompt's log records, until its echo.
-    unlogged: Option<Vec<Record>>,
+    /// The prompt's log records, until its echo. `None` for `/compact`, which has none.
+    pub unlogged: Option<Vec<Record>>,
+    /// The instruction blocks its text holds.
+    pub held: Vec<HeldBlock>,
     /// A `result` came after the echo, or Claude Code dropped the frame.
     done: bool,
     /// Claude Code let go of it.
@@ -148,14 +160,17 @@ enum CardState {
 
 /// What the turn knows of Claude Code's side.
 #[derive(Default)]
-struct Live {
-    frames: Vec<Frame>,
+pub(super) struct Live {
+    pub frames: Vec<Frame>,
     answer: Option<Answer>,
     /// The ids of the last message that streamed, and of the last one that came without a stream.
     streamed: String,
     whole: String,
     /// The usage of the last finished answer, held until it is known whether it ends the turn.
     unsent_usage: Option<(Usage, u64)>,
+    /// The usage of the answers since the last `result`.
+    answered_usage: Usage,
+    pub compactions: Compactions,
     cards: Vec<Card>,
     /// Calls that arrived while their answer still streamed, with their control request's id.
     early: Vec<(String, sdk_server::Call)>,
@@ -167,17 +182,17 @@ struct Live {
     /// Claude Code let go of a frame it never echoed, so its session may hold the prompt.
     untold: bool,
     /// Set once the turn is on its way out.
-    ending: Option<Ending>,
+    pub ending: Option<Ending>,
 }
 
-struct Ending {
-    result: Result<Stop, Failure>,
+pub(super) struct Ending {
+    pub result: Result<Stop, Failure>,
     /// When a Claude Code that has not let go of every frame is killed.
     deadline: Instant,
 }
 
 impl Live {
-    fn end(&mut self, result: Result<Stop, Failure>) {
+    pub fn end(&mut self, result: Result<Stop, Failure>) {
         self.ending.get_or_insert(Ending {
             result,
             deadline: Instant::now() + CLAUDE_CODE_INTERRUPT_WAIT,
@@ -212,7 +227,7 @@ async fn next_done<'c>(calls: &mut Vec<Running<'c>>) -> (Running<'c>, ToolOutput
 }
 
 impl<S: Sink> Turn<'_, S> {
-    fn emit(&self, event: Event<'_>) {
+    pub fn emit(&self, event: Event<'_>) {
         self.sink.event(event);
     }
 
@@ -221,18 +236,61 @@ impl<S: Sink> Turn<'_, S> {
         lease.clean = false;
         self.log_start(lease.process()).await?;
         let mut live = Live::default();
-        let mut calls: Vec<Running<'_>> = Vec::new();
-        let recovered = {
-            let process = lease.process();
-            let since = match &process.session {
-                SessionFlags::ResumeAt { answer, .. } => Some(answer.as_str()),
-                SessionFlags::New(_) | SessionFlags::Resume(_) => None,
-            };
-            let log = lock(&self.thread.log);
-            (process.behind).then(|| record::recovered(&log.history, since))
-        };
-        let recovered = recovered.flatten();
+        let recovered = self.recovered(lease.process());
         self.send(prompt, recovered.as_deref(), &mut live, lease.process());
+        self.follow(live, lease).await
+    }
+
+    /// What the log holds and the process's session lacks, as text for the next prompt.
+    fn recovered(&self, process: &Process) -> Option<String> {
+        let since = match &process.session {
+            SessionFlags::ResumeAt { answer, .. } => Some(answer.as_str()),
+            SessionFlags::New(_) | SessionFlags::Resume(_) => None,
+        };
+        let log = lock(&self.thread.log);
+        (process.behind)
+            .then(|| record::recovered(&log.history, since))
+            .flatten()
+    }
+
+    /// The turn of `/compact`: Claude Code runs it as a command of its own.
+    pub async fn run_compact(
+        &self,
+        instructions: Option<&str>,
+        mut lease: Lease<'_>,
+    ) -> Result<Stop, Failure> {
+        if lease.process().behind {
+            let fresh = matches!(lease.process().session, SessionFlags::New(_));
+            match self.recovered(lease.process()) {
+                Some(_) => return Err(Failure::internal(BEHIND)),
+                None if fresh => return Err(compact::nothing()),
+                None => {}
+            }
+        }
+        lease.clean = false;
+        self.log_start(lease.process()).await?;
+        let mut live = Live {
+            compactions: Compactions::requested(instructions),
+            ..Live::default()
+        };
+        let uuid = new_id();
+        let frame = wire::compact_frame(&uuid, instructions);
+        lease.process().send(frame);
+        live.frames.push(Frame {
+            uuid,
+            prompt: 0,
+            bytes: 0,
+            unlogged: None,
+            held: Vec::new(),
+            done: false,
+            over: false,
+        });
+        self.follow(live, lease).await
+    }
+
+    /// Follows Claude Code until it has let go of every frame and the turn has its end.
+    async fn follow(&self, mut live: Live, mut lease: Lease<'_>) -> Result<Stop, Failure> {
+        let mut calls: Vec<Running<'_>> = Vec::new();
         let mut alive = true;
         loop {
             let settled = !alive || live.frames.iter().all(|frame| frame.done);
@@ -304,6 +362,7 @@ impl<S: Sink> Turn<'_, S> {
                 });
             }
         }
+        self.compaction_lost(&mut live);
         self.report_usage(&mut live, false);
         if let Some(uuid) = live.last_assistant.take().filter(|_| self.settled.get()) {
             self.thread.state.borrow_mut().logged.last_assistant = Some(uuid);
@@ -318,21 +377,20 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
-    /// Logs what this start of the turn changed: the prefix at the thread's first prompt, the
-    /// settings, and the Claude Code session, which a restart after a crash needs on disk. Then
-    /// marks the turn as unsettled.
+    /// Logs what this start of the turn changed: the settings, and with a new Claude Code
+    /// session its id, which a restart after a crash needs on disk, and the prefix it runs with.
+    /// Then marks the turn as unsettled.
     async fn log_start(&self, process: &Process) -> Result<(), Failure> {
         let (records, mark) = {
-            let has_prefix = lock(&self.thread.log).history.prefix().is_some();
             let state = &mut *self.thread.state.borrow_mut();
-            let prefix = state.prefix.as_ref().filter(|_| !has_prefix);
-            let mut records: Vec<Record> = prefix
-                .map(|prefix| Record::Prefix(record::raw(prefix)))
-                .into_iter()
-                .collect();
-            records.extend(state.logged.change(&state.want));
             let session = process.session.id();
-            if state.logged.claude_session.as_deref() != Some(session) {
+            let moved = state.logged.claude_session.as_deref() != Some(session);
+            let mut records = Vec::new();
+            if moved {
+                records.push(Record::Prefix(record::raw(&process.prefix)));
+            }
+            records.extend(state.logged.change(&state.want));
+            if moved {
                 records.push(state.logged.move_to(session));
             }
             (records, state.logged.settle(false))
@@ -397,14 +455,20 @@ impl<S: Sink> Turn<'_, S> {
         self.log(records, self.wrote.get()).await
     }
 
-    /// Sends a prompt as a user frame, with `before` in front of it.
+    /// Sends a prompt as a user frame, with `before` in front of it. A prompt Claude Code may
+    /// compact for goes with the blocks the repeat check took out: the summary replaces the
+    /// messages that hold them.
     fn send(&self, mut prompt: Prompt, before: Option<&str>, live: &mut Live, process: &Process) {
         let bytes = prompt.size();
-        prompt.restore(&self.thread.state.borrow().latest);
+        if before.is_some() || self.compaction_near(&prompt) {
+            prompt.restore(&Latest::new());
+        } else {
+            prompt.restore(&self.thread.state.borrow().latest);
+        }
         let mut records = vec![record::user(&prompt.parts)];
         if !prompt.held.is_empty() {
             records.push(Record::Held(Held {
-                blocks: prompt.held,
+                blocks: prompt.held.clone(),
             }));
         }
         records.extend(prompt.asked.map(Record::Asked));
@@ -415,6 +479,7 @@ impl<S: Sink> Turn<'_, S> {
             prompt: prompt.id,
             bytes,
             unlogged: Some(records),
+            held: prompt.held,
             done: false,
             over: false,
         });
@@ -475,6 +540,13 @@ impl<S: Sink> Turn<'_, S> {
                 process.behind = false;
                 self.echoed(&uuid, live).await?;
             }
+            Line::User(UserLine {
+                synthetic: Some(text),
+                ..
+            }) => self.summarized(&text, live, process).await?,
+            Line::Compacting => self.compacting(live),
+            Line::CompactingEnded { error } => self.compacting_ended(error, live),
+            Line::Compacted(compacted) => self.replaced(compacted, live),
             Line::User(line) => {
                 self.answered_whole(live).await?;
                 self.results(line, live);
@@ -520,12 +592,7 @@ impl<S: Sink> Turn<'_, S> {
         let Some(records) = frame.unlogged.take() else {
             return Ok(());
         };
-        let held: Vec<(String, String)> = (records.iter())
-            .filter_map(|record| match record {
-                Record::Held(held) => Some(&held.blocks),
-                _ => None,
-            })
-            .flatten()
+        let held: Vec<(String, String)> = (frame.held.iter())
             .map(|block| (block.name.clone(), block.hash.clone()))
             .collect();
         // The first frame is the prompt that started the turn.
@@ -571,10 +638,10 @@ impl<S: Sink> Turn<'_, S> {
             live.error = error;
             return Ok(());
         }
-        live.last_assistant = Some(uuid);
         if message.model == wire::SYNTHETIC {
             return Ok(());
         }
+        live.last_assistant = Some(uuid);
         let whole = match &live.answer {
             Some(answer) => answer.whole.is_some(),
             None if live.streamed == message.id => return Ok(()),
@@ -699,6 +766,7 @@ impl<S: Sink> Turn<'_, S> {
                 .unwrap_or(0),
         };
         let used = usage.uncached_input + usage.cached_input + usage.output;
+        live.answered_usage = live.answered_usage + usage;
         if used > 0 {
             live.unsent_usage = Some((usage, used));
         }
@@ -715,7 +783,21 @@ impl<S: Sink> Turn<'_, S> {
         Ok(())
     }
 
-    fn report_usage(&self, live: &mut Live, turn_end: bool) {
+    /// Adds what a compaction used to the turn's usage: what the process used since the last
+    /// `result` and no answer reported.
+    fn count_compactions(&self, result: &ResultLine, live: &mut Live, process: &mut Process) {
+        let so_far = result.used_so_far();
+        let before = mem::replace(&mut process.used_so_far, so_far);
+        let unreported = (so_far.beyond(before)).beyond(mem::take(&mut live.answered_usage));
+        if live.compactions.take_started() && unreported != Usage::default() {
+            let last = live.unsent_usage.take();
+            let (usage, used) =
+                last.unwrap_or_else(|| (Usage::default(), self.thread.state.borrow().used));
+            live.unsent_usage = Some((usage + unreported, used));
+        }
+    }
+
+    pub fn report_usage(&self, live: &mut Live, turn_end: bool) {
         if let Some((usage, used)) = live.unsent_usage.take() {
             self.thread.state.borrow_mut().used = used;
             self.emit(Event::Usage {
@@ -793,7 +875,7 @@ impl<S: Sink> Turn<'_, S> {
     /// The end of one of Claude Code's turns.
     fn result(
         &self,
-        result: ResultLine,
+        mut result: ResultLine,
         live: &mut Live,
         calls: &[Running<'_>],
         process: &mut Process,
@@ -801,11 +883,29 @@ impl<S: Sink> Turn<'_, S> {
         for frame in &mut live.frames {
             frame.done |= frame.unlogged.is_none();
         }
+        self.count_compactions(&result, live, process);
         if live.ending.is_some() {
             return;
         }
         if result.is_error || result.subtype != "success" {
             return self.fail(failed(result, live), live, calls, process);
+        }
+        if live.compactions.requested {
+            return match live.compactions.outcome.take() {
+                Some(Ok(())) => {
+                    self.report_usage(live, true);
+                    live.end(Ok(Stop::EndTurn));
+                }
+                Some(Err(error)) => {
+                    result.api_error_status = compact::status(&error);
+                    if result.api_error_status == Some(401) {
+                        live.error = Some(SIGNED_OUT.to_owned());
+                    }
+                    result.result = Some(error);
+                    self.fail(failed(result, live), live, calls, process);
+                }
+                None => self.fail(compact::nothing(), live, calls, process),
+            };
         }
         // A steer that came during the final answer runs as Claude Code's next turn.
         if live.frames.iter().all(|frame| frame.done) && self.thread.close_if_no_steering() {
@@ -985,7 +1085,7 @@ fn failed(result: ResultLine, live: &Live) -> Failure {
         format!("Claude Code's turn failed ({reason}).")
     });
     let refused = matches!(status, None | Some(429));
-    let class = if live.error.as_deref() == Some("authentication_failed") {
+    let class = if live.error.as_deref() == Some(SIGNED_OUT) {
         ErrorClass::Auth
     } else if refused && (live.limit.is_some() || text.starts_with("You've hit your")) {
         ErrorClass::UsageLimit
