@@ -100,8 +100,8 @@ impl Input {
 }
 
 /// The 1 replacement in `{"path": "a", "edits": "[{\"oldText\">old", "newText": "new"}`, which Haiku
-/// 5.5 sometimes sends: the start of the list is in a string, with `">` in place of `":"`. A wrong
-/// guess changes nothing, since the old text has to be in the file exactly once.
+/// 5.5 sometimes sends: the start of the list is in a string, with `">` in place of `":"`. Not when
+/// a quote or bracket of the list may have ended up in one of the texts, and so in the file.
 fn broken_edit(arguments: &str) -> Option<edit::Args> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -117,10 +117,25 @@ fn broken_edit(arguments: &str) -> Option<edit::Args> {
     let broken: Broken = serde_json::from_str(arguments).ok()?;
     let old_text = broken.edits.strip_prefix(r#"[{"oldText">"#)?.to_owned();
     let new_text = broken.new_text;
+    let holds_field = |text: &str| text.contains(r#""oldText""#) || text.contains(r#""newText""#);
+    if holds_field(&old_text)
+        || holds_field(&new_text)
+        || old_text.starts_with('"') != new_text.starts_with('"')
+        || list_end(&old_text) != list_end(&new_text)
+    {
+        return None;
+    }
     Some(edit::Args {
         path: broken.path,
         edits: vec![edit::Replace { old_text, new_text }],
     })
+}
+
+/// The characters at the end of `text` that could also end a JSON list of objects, the last first.
+fn list_end(text: &str) -> String {
+    let end = text.chars().rev().filter(|c| !c.is_whitespace());
+    end.take_while(|c| matches!(c, '"' | '}' | ']' | ','))
+        .collect()
 }
 
 /// Arguments the tool cannot read, as JSON: what the model sent, or a string of it when that is
@@ -178,7 +193,16 @@ mod tests {
             parse(sent).json(),
             r#"{"path":"a.py","edits":[{"oldText":"    return x","newText":"    return y"}]}"#
         );
+        let same_end =
+            r#"{"path": "a.js", "edits": "[{\"oldText\">f(\"x\")\n}", "newText": "g(\"x\")\n}\n"}"#;
+        assert!(matches!(parse(same_end), Input::Edit(_)));
         for text in [
+            // The rest of the list, or a quote of it, is in the new text or in the old one.
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y\"}]"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y}]"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y\"}, {\"oldText\": \"z\", \"newText\": \"w"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x\"", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">\"x", "newText": "y"}"#,
             r#"{"path": "a.py", "edits": "[{\"oldText\">    return x"}"#,
             r#"{"path": "a.py", "edits": "[{\"oldText\":\"    return x", "newText": "y"}"#,
             r#"{"path": "a.py", "edits": "    return x", "newText": "y"}"#,
