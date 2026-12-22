@@ -15,7 +15,7 @@ import time
 
 
 class Unreadable(Exception):
-    """A living process hides its memory, so nothing can be said about the tree."""
+    """A living process hides its memory, or nobody looked, so nothing can be said about the tree."""
 
 
 def read(path):
@@ -104,7 +104,7 @@ class Sampler(threading.Thread):
                 before = time.time()
                 pss, own = memory(descendants(self.root, self.skip))
                 self.samples.append(((before + time.time()) / 2, pss, own))
-        except Unreadable as error:
+        except Exception as error:
             self.error = error
 
     def stop(self):
@@ -115,13 +115,19 @@ class Sampler(threading.Thread):
 
     def mib_seconds(self, start, end):
         """PSS integrated over time."""
-        points = [(at, pss) for at, pss, _ in self.samples if start <= at <= end]
+        points = [(at, pss) for at, pss, _ in self.between(start, end)]
         points = [(start, points[0][1]), *points, (end, points[-1][1])]
         return sum((b[0] - a[0]) * (a[1] + b[1]) / 2 for a, b in zip(points, points[1:]))
 
     def own(self, start, end):
         """The own memory of each sample between 2 times."""
-        return [own for at, _, own in self.samples if start <= at <= end] or [0]
+        return [own for _, _, own in self.between(start, end)]
+
+    def between(self, start, end):
+        found = [sample for sample in self.samples if start <= sample[0] <= end]
+        if not found:
+            raise Unreadable(f"no sample of the memory in {end - start:.3f} s") from self.error
+        return found
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import tomllib
 
 # The only file that may know a cargo feature. The judge measures a build with it.
 FEATURE_FILE = "src/endpoints.rs"
+LIMITS_FILE = "src/limits.rs"
 # The judge's own files. Main's judge main's and the candidate, so a candidate's never run.
 JUDGE = "scripts/judge"
 # What cargo and the build run or read besides the source.
@@ -16,7 +17,7 @@ TEST_PATHS = re.compile(r"^tests/|/testdata/")
 TEST_CFG = re.compile(r"\bcfg(_attr)?!?\(.*\btest\b")
 # Ways to look smaller or faster without being it. Each new one is shown to the reviewer.
 SUSPECT = re.compile(r"\bunsafe\b|prctl|madvise|memfd|mallopt|malloc_trim|/proc/|/dev/shm|127\.0\.0\.1|\"http:|"
-                     r"process::exit|env::var|cfg\(not\(test\)\)|debug_assertions|sleep\(")
+                     r"process::exit|env::var|env!|target_env|cgroup|provider_url|of_build|api_url|cfg\(not\(test\)\)|debug_assertions|sleep\(")
 
 
 class Repo:
@@ -68,17 +69,27 @@ def build_changes(repo, base, commit):
             yield f"{path} changed, which decides how cielR is built"
 
 
-def test_changes(repo, base, commit):
-    """Changes that can make a gate say something else than it did."""
+def review_changes(repo, base, commit):
+    """Changes that can make a gate say something else than it did, or that no number shows."""
     only_tests = tests_of(repo, base)
     for path in changed(repo, base, commit):
         if only_tests(path):
             yield f"{path} holds tests or what they read"
+        elif path == LIMITS_FILE:
+            yield f"{path} changed, and no scenario reaches most limits"
+        elif path == "Cargo.toml":
+            before, after = (tomllib.loads(repo.text(at, path)).get("dependencies") for at in (base, commit))
+            if before != after:
+                yield "[dependencies] in Cargo.toml changed"
+        elif path == "Cargo.lock":
+            yield f"{path} changed, so a dependency's code is new here"
         elif path.endswith(".rs"):
             before, after = (test_code(repo.text(at, path)) for at in (base, commit))
             if before != after:
                 yield f"{path} changed code that depends on cfg(test)"
-        elif not path.startswith("src/") and path not in ("Cargo.toml", "Cargo.lock") and not BUILD.search(path):
+        elif path.startswith(f"{JUDGE}/"):
+            yield f"{path} changed, which judges later candidates"
+        elif not path.startswith("src/") and not BUILD.search(path):
             yield f"{path} is outside src, where checks and tests read files too"
 
 
@@ -110,12 +121,10 @@ def test_code(text):
 
 def for_the_reader(repo, base, commit):
     """Added lines outside tests that a reviewer should look at."""
-    diff = repo.git("diff", "-U0", base, commit, "--", "src", "Cargo.toml", "Cargo.lock")
+    diff = repo.git("diff", "-U0", base, commit, "--", "src")
     path, only_tests = None, tests_of(repo, base)
     for line in diff.splitlines():
         if line.startswith("+++ "):
             path = line[6:]
-            if path == "Cargo.lock":
-                yield "Cargo.lock changed: a dependency's code is new here"
         elif line.startswith("+") and not only_tests(path) and (found := SUSPECT.search(line)):
             yield f"{path} adds {found[0]!r}: {line[1:].strip()[:100]}"

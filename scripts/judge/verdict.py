@@ -14,7 +14,7 @@ from statistics import median, pstdev
 
 # An allowance is this many standard deviations of what a measurement finds for a number when
 # nothing changed, and at least the slack: percent, or for a `hidden_` number its own unit.
-DEVIATIONS, SLACK, CPU_SLACK, HIDDEN_SLACK = 4, 1, 5, {"hidden_mib": 0.5, "hidden_cpu_ms": 5}
+DEVIATIONS, SLACK, CPU_SLACK, HIDDEN_SLACK = 4, 1, 5, {"hidden_mib": 0.05, "hidden_cpu_ms": 5}
 # And for memory at least 8 pages, which come and go with how threads happen to interleave.
 PAGES_MIB = 0.03125
 # How much worse a time may get, in percent, whatever its noise.
@@ -174,7 +174,11 @@ def one(measure, reference, climb):
             return results, broken(results, reference, climb)
         if last:
             raise NoVerdict(f"the machine is too busy to say whether these times grew by {TIME_LIMIT}%: {', '.join(names)}")
-        results = together(results, measure())
+        extra = measure()
+        if climb and not extra[0]["hold"]:
+            # It stopped early, because no gain could come of it. Its few rounds would count too little.
+            return together(results, extra), [no_gain(gained(extra, reference)[0], reference)]
+        results = together(results, extra)
 
 
 def decide(measure, reference, climb):

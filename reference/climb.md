@@ -10,11 +10,11 @@ How agents improve cielR in a loop, and what the judge leaves to a reviewer. The
 ## One attempt
 
 1. Start a branch from `origin/main` and make one small change. Commit it.
-2. In an up-to-date checkout of main, run `scripts/judge.sh <checkout or ref>`. It calls `agent-build` itself. Without waiting for other builds, a rejected attempt takes about 13 minutes and a kept one about 45.
+2. In an up-to-date checkout of main, run `scripts/judge.sh <checkout or ref>`. It calls `agent-build` itself. Without waiting for other builds, a rejected attempt takes about 13 minutes and a kept one about 45, so start it in the background.
 3. Follow the verdict:
    - **REJECT** says why. Try something else. The same source or the same binary is not judged twice.
    - **KEEP** goes to a reviewer, who reads "Look for this by hand" below, then merges it with nothing else.
-   - **REVIEW** gained as much as a KEEP, but the diff touches tests or files that tests read. The reviewer first decides whether the listed changes make a gate say something else.
+   - **REVIEW** gained as much as a KEEP, but the diff touches tests, files that tests read, `src/limits.rs`, a dependency or the judge. The reviewer first decides whether the listed changes make a gate say something else or cost something no number shows.
    - **REVIEW FIRST** means the diff changes how cielR is built, and nothing of it ran. Someone reads those lines, then runs the judge again with `--reviewed`.
    - **No verdict** means the judge could not do its work, for example because main moved or the machine was too busy.
 4. Merge it before anything else lands on main. Then pull main, run `scripts/judge.sh --accept <record>` there, and commit `scripts/judge/reference.json` to main. Later changes are then held to the gain. The judge gives no verdict until this is done.
@@ -44,7 +44,7 @@ The judge closes what it can measure. It does not see these:
 - **Lost safety.** A missing `fsync`, lock, file mode, limit, retry or timeout. The scratch folder is in memory, where `fsync` is free, and no scenario crashes, fails or races.
 - **Features no scenario runs.** Compaction, Auto mode, MCP servers, forks, images in a prompt, steering, cancelling, errors, the Claude route and the API key routes, `cielr run`, sign-in and Windows. Only the tests cover them.
 - **Tests that say less.** The judge flags changed test code and counts the tests that pass. It does not see that a new test checks nothing.
-- **New dependencies.** Their build scripts and their code run on the user's machine. `Cargo.lock` is listed when it changed.
+- **New dependencies.** Their build scripts and their code run on the user's machine. A changed `Cargo.toml` or `Cargo.lock` is always REVIEW. Look for a feature that a dependency lost.
 - **Code that got worse to read.** No number says so.
 
 ## Open

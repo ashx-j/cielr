@@ -19,7 +19,8 @@ The verdict on a climb attempt is KEEP when all of these hold:
 7. All of it holds again, by itself, on a fresh seed.
 8. fmt and clippy pass, both shipped binaries build, and no fewer tests pass than main's.
 
-It is REVIEW instead when the diff touches tests or what they read. When it touches how cielR is
+It is REVIEW instead when the diff touches tests or what they read, a limit, a dependency or the
+judge. When it touches how cielR is
 built, it is REVIEW before anything of it runs, and `--reviewed` judges it once someone read that.
 `--check` judges a feature: rules 5, 6 and 8 without the sizes of prompts and requests, and it
 says PASS or REJECT. reference/climb.md says what a reviewer still has to look for.
@@ -97,6 +98,12 @@ def read_reference():
     return reference
 
 
+def keys_since(repo, reference, main):
+    """The source keys main had after the reference commit, but for what that one holds already."""
+    commits = repo.git("rev-list", "--first-parent", f"{reference['commit']}..{main}").split()
+    return {diff.source_key(repo, commit) for commit in commits} - {diff.source_key(repo, reference["commit"])}
+
+
 def own(step):
     """Runs a step on main or the reference commit, whose failure says nothing about the candidate."""
     try:
@@ -143,16 +150,16 @@ def judge(target, climb, reviewed):
                 "reference": digest(), "key": diff.source_key(repo, commit), "reasons": [], "review": [], "look": []}
     main_key = diff.source_key(repo, base)
     if climb:
+        merged = keys_since(repo, reference, base)
         for path, earlier in records():
             if earlier["key"] == document["key"]:
                 raise NoVerdict(f"this source was judged before: {earlier['verdict']}, see {path}. "
                                 "Only delete that record when something outside the source broke the run")
-            if earlier["key"] == main_key and earlier.get("held") and path.name not in reference["accepted"] \
-                    and main_key != diff.source_key(repo, reference["commit"]):
+            if earlier.get("held") and path.name not in reference["accepted"] and earlier["key"] in merged:
                 raise NoVerdict(f"main holds a kept gain that reference.json does not. Run judge.sh --accept {path}")
 
     document["look"] = list(diff.for_the_reader(repo, base, commit))
-    document["review"] = list(diff.test_changes(repo, base, commit))
+    document["review"] = list(diff.review_changes(repo, base, commit))
     how_built = list(diff.build_changes(repo, base, commit))
     try:
         if other := list(diff.feature_changes(repo, base, commit)):
@@ -269,12 +276,12 @@ def print_replay(batches, reference):
 
 def accept(path):
     """Holds later candidates to a gain that is on main now."""
-    commit, path, reference = current_main(), Path(path), json.loads(REFERENCE.read_text())
+    commit, path, reference = current_main(), Path(path), read_reference()
     document = json.loads(path.read_text())
     if not document.get("held") or document["verdict"] not in ("KEEP", "REVIEW"):
         raise NoVerdict(f"the record says {document['verdict']}, so there is no gain to hold")
-    if diff.source_key(diff.Repo(git), commit) != document["key"]:
-        raise NoVerdict("main's source is not the judged one. Run it right after the merge")
+    if document["key"] not in keys_since(diff.Repo(git), reference, commit):
+        raise NoVerdict("no commit of main since the reference has the judged source, so the gain was not merged alone")
     if digest() != document["reference"]:
         raise NoVerdict("reference.json is not the one the gain was measured with")
     for name, held in document["held"].items():

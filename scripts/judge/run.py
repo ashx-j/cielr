@@ -101,7 +101,7 @@ class Acp:
         self.started = float(os.read(clock, 64))
         # From here on no sample shows this program's memory, which the child had until its exec.
         self.running = time.time() + 0.002
-        # The updates of this prompt, and of every prompt what the client was shown.
+        # The updates of this prompt, and all the client got: every answer, and every prompt's updates.
         self.lines, self.updates, self.shown, self.id = queue.Queue(), [], [], 0
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -124,6 +124,7 @@ class Acp:
                 self.updates.append((at, message["params"]["update"]))
                 continue
             route.want(message.get("id") == self.id and "result" in message, f"{method}: {message}")
+            self.shown.append([method, message["result"]])
             return sent, at, message["result"]
 
     def initialize(self):
@@ -259,6 +260,12 @@ def neighbours(scratch, cwd):
     return started
 
 
+def childless(pids):
+    """Fails when one of the cielRs beside the measured one has a child, which nothing counts."""
+    children = [child for pid in pids for child in tree.descendants(pid)]
+    route.want(not children, f"an idle cielR beside the measured one has the processes {children}")
+
+
 def cpu_ms():
     """CPU of every child that was waited for, with the children each of them waited for."""
     used = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -370,6 +377,7 @@ def turns(name, scratch, work, rng, write, idle, skip):
     time.sleep(idle / 2)
     numbers["idle_switches"] = tree.switches(pids) - switched
     numbers["idle_own_mib"] = median(sampler.own(half, time.time()))
+    childless(skip)
     numbers["binary_mib"] = tree.file_pages(acp.process.pid, scratch / "cielr")
     numbers["hidden_mib"] = cgroup_mib() - tree.memory(tree.descendants(me, skip))[1]
 

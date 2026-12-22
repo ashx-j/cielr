@@ -16,6 +16,7 @@ ROOT = HERE.parent.parent
 CACHE = HOME / ".cache/cielr-judge"
 # Cargo's home folder: the dependencies every build reads, and only `Commit.fetch` writes.
 DOWNLOADS = CACHE / "downloads"
+ZIG = (HOME / ".local/bin/zig").resolve()
 LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
 # Where every commit finds its own folder inside the sandbox. A binary holds the paths it was
 # built from, so main and a candidate that only adds a comment give the same bytes this way.
@@ -113,14 +114,14 @@ class Commit:
         print(f"  {self.role}: {step} ...", file=sys.stderr, flush=True)
         log = CACHE / f"logs/{self.role}-{step.replace(' ', '-')}.log"
         log.parent.mkdir(exist_ok=True)
-        zig, claude = (HOME / ".local/bin/zig").resolve(), (HOME / ".local/bin/claude").resolve()
+        claude = (HOME / ".local/bin/claude").resolve()
         # The Claude route's tests start the real program against a fake server of their own.
         claude_env = {"CIELR_CLAUDE_PATH": claude} if claude.exists() else {"CIELR_SKIP_CLAUDE_TESTS": 1}
         inside = sandbox(
-            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent, *([claude] if claude.exists() else []),
+            readable=[HOME / ".cargo/bin", HOME / ".rustup", ZIG.parent, *([claude] if claude.exists() else []),
                       *([] if network else [DOWNLOADS])],
             writable={folder or self.folder: INSIDE, **({DOWNLOADS: DOWNLOADS} if network else {})}, network=network,
-            env={"PATH": f"{HOME}/.cargo/bin:/usr/bin:/bin", "RUSTUP_HOME": HOME / ".rustup", "ZIG": zig,
+            env={"PATH": f"{HOME}/.cargo/bin:/usr/bin:/bin", "RUSTUP_HOME": HOME / ".rustup", "ZIG": ZIG,
                  "CARGO_HOME": DOWNLOADS, "CARGO_TARGET_DIR": INSIDE / "target",
                  "ZIG_GLOBAL_CACHE_DIR": INSIDE / "zig", "CIELR_HOME": INSIDE / "no-home",
                  "CARGO_TERM_COLOR": "never", **claude_env, **({} if network else {"CARGO_NET_OFFLINE": "true"})})
@@ -176,9 +177,13 @@ class Commit:
         self.enter("clippy", 20, "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
 
 
+def zig_version():
+    return run(ZIG, "version", check=True, stdout=subprocess.PIPE).stdout.strip()
+
+
 def kept_binary(role, commit, key):
-    """The measured binary of main or the reference commit, built once for its source."""
-    kept = CACHE / f"bin/{role}-{key}"
+    """The measured binary of main or the reference commit, built once for its source and zig."""
+    kept = CACHE / f"bin/{role}-{key}-zig-{zig_version()}"
     if not kept.exists():
         for old in kept.parent.glob(f"{role}-*"):
             old.unlink()

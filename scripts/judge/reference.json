@@ -40,7 +40,7 @@
     "resume.cpu_ms": 11.27,
     "memory": 1.56,
     "cpu_ms": 5.75,
-    "hidden_mib": 0.5,
+    "hidden_mib": 0.05,
     "hidden_cpu_ms": 5,
     "initialize_ms": 25,
     "resume_ms": 25,
