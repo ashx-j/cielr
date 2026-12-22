@@ -294,14 +294,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
         let thread = self.thread;
-        let settings = {
-            let state = thread.state.borrow();
-            Settings {
-                mode: state.logged.mode,
-                ..state.turn_settings()
-            }
-        };
-        let (mode, tools) = (settings.mode, settings.tools);
+        let settings = thread.state.borrow().turn_settings();
+        let tools = settings.tools;
         let summary = match plan.parts.is_empty() {
             true => {
                 Some((plan.previous.clone()).unwrap_or_else(|| compaction::NO_SUMMARY.to_owned()))
@@ -316,15 +310,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             thread.context.cwd.clone(),
             thread.shared.config.homes.clone(),
         );
-        let (system_prompt, environment) = blocking(move || {
+        let read = blocking(move || {
             let prompt = match tools {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
             };
             Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
-        })
-        .await
-        .map_err(Unreplaced::NoSummary)?;
+        });
+        let Some(read) = self.uninterrupted(read).await else {
+            return Ok(None);
+        };
+        let (system_prompt, environment) = read.map_err(Unreplaced::NoSummary)?;
         let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
             let old = prefix_offers(&lock(&thread.log).history);
@@ -339,13 +335,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let summary_text = compaction::summary_message(&summary);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
-        let mode_record = (mode != Mode::default()).then(|| {
-            Record::Config(raw(&ConfigBody {
-                model: None,
-                reasoning: None,
-                mode: Some(mode),
-            }))
-        });
         let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
@@ -367,8 +356,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let tail: Vec<Record> = (entries.iter().enumerate().skip(cut))
                     .filter_map(|(index, entry)| kept(&entry.record, index >= last_round))
                     .collect();
+                // The turn does not know of a change `log_settings` wrote since it started.
+                let mode = Logged::read(&log.history).mode;
                 let mut around = vec![Record::User(environment_item)];
-                around.extend(mode_record);
+                around.extend((mode != Mode::default()).then(|| {
+                    Record::Config(raw(&ConfigBody {
+                        model: None,
+                        reasoning: None,
+                        mode: Some(mode),
+                    }))
+                }));
                 let rest: u64 = (found.iter().chain(&around).chain(&tail))
                     .map(compaction::estimate)
                     .sum();

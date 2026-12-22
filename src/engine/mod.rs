@@ -135,8 +135,9 @@ pub trait Thread {
     fn set_mcp_servers(&self, servers: Vec<HttpServer>);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
-    /// resume restores them. Does nothing while a turn runs, since the turn logs them when it
-    /// ends, or before the thread's first prompt. Takes the session lock if the thread does not hold it yet.
+    /// resume restores them. While a turn runs it logs only the mode, since the turn logs the
+    /// others when it ends. Does nothing before the thread's first prompt. Takes the session lock
+    /// if the thread does not hold it yet.
     /// `close` calls it too.
     async fn log_settings(&self) -> Result<(), Failure>;
 
@@ -616,6 +617,9 @@ fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::E
         ))),
     }
 }
+
+/// The result of a call that came after `propose_plan` in the same answer.
+const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
 /// The result of a write whose path led elsewhere once it was approved.
 const MOVED: &str =

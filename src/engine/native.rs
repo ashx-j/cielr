@@ -82,8 +82,9 @@ use super::changed::{Changes, Granted};
 use super::compaction;
 use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
-    Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt, Settings, Sink,
-    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, restore,
+    AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
+    Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
+    restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -126,9 +127,6 @@ const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session l
 
 /// What a block says when a changed file the review showed is not the same after it.
 const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
-
-/// The result of a call that came after `propose_plan` in the same answer.
-const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
 /// Where the engine keeps its sessions and which provider it talks to.
 pub struct Config {
@@ -445,6 +443,15 @@ impl Logged {
             .collect()
     }
 
+    /// `want` with only its mode changed, for a running turn, which logs the others itself.
+    fn mode_only(&self, want: &Settings) -> Settings {
+        Settings {
+            model: self.model.clone().unwrap_or_else(|| want.model.clone()),
+            effort: self.effort.clone(),
+            ..want.clone()
+        }
+    }
+
     fn read(history: &History) -> Logged {
         let mut logged = Logged::default();
         for entry in history.entries() {
@@ -735,7 +742,7 @@ impl<C: Credentials> NativeThread<C> {
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
         drop(running);
-        // A model or mode change made during the turn is logged only once the turn is over.
+        // A model or level change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
             result,
@@ -822,24 +829,27 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
-        let want = {
+        let (want, in_turn) = {
             let state = self.state.borrow();
-            if state.turn.is_some() {
-                return Ok(());
-            }
-            state.want.clone()
+            (state.want.clone(), state.turn.is_some())
+        };
+        let changed = move |history: &History| {
+            let mut logged = Logged::read(history);
+            let changes = match in_turn {
+                true => logged.changes(&logged.mode_only(&want)),
+                false => logged.changes(&want),
+            };
+            (logged, changes)
         };
         let logged = self
             .with_log(move |log| {
                 if log.history.prefix().is_none() {
                     return Ok(None);
                 }
-                let mut logged = Logged::read(&log.history);
-                let mut changes = logged.changes(&want);
+                let (mut logged, mut changes) = changed(&log.history);
                 if !changes.is_empty() && log.writer.is_none() {
                     log.lock()?;
-                    logged = Logged::read(&log.history);
-                    changes = logged.changes(&want);
+                    (logged, changes) = changed(&log.history);
                 }
                 if !changes.is_empty() {
                     log.append(changes, true)?;
@@ -1130,8 +1140,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         if first {
             let cwd = thread.context.cwd.clone();
-            let text =
-                blocking(move || Ok(environment(&cwd, tools::shell(), SystemTime::now()))).await?;
+            let read = blocking(move || Ok(environment(&cwd, tools::shell(), SystemTime::now())));
+            let Some(text) = self.uninterrupted(read).await else {
+                return Ok(Stop::Cancelled);
+            };
+            let text = text?;
             self.pending.borrow_mut().push(Pending {
                 record: Record::User(message_body("developer", &[PartBody::text(&text)])),
                 prompt: None,
@@ -1310,12 +1323,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
     /// instruction files, unless the thread is offered no tools, and writes the prefix with the
-    /// MCP tools in `new`. Later it offers those after the history. Logs the settings the thread
-    /// had when the turn started, if they changed since the log's last ones.
+    /// MCP tools in `new`. Later it offers those after the history. Logs the mode the thread has
+    /// now and the other settings it had when the turn started, if they changed since the log's
+    /// last ones.
     async fn front(&self, new: Offers) -> Result<Front, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
-        let want = {
+        let mut want = {
             let state = thread.state.borrow();
             let turn = state.turn.as_ref().expect("a running turn has its slot");
             turn.settings.clone()
@@ -1342,7 +1356,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
         }
-        let changes = thread.state.borrow_mut().logged.changes(&want);
+        let changes = {
+            let state = &mut *thread.state.borrow_mut();
+            // `log_settings` wrote nothing while the log had no prefix.
+            want.mode = state.want.mode;
+            state.logged.changes(&want)
+        };
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
@@ -1965,8 +1984,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         if allowed {
             self.accept(cited.take()).await;
-            // So a message the user sent before the answer joins the next request.
-            self.sink.delivered().await;
+            // So a message the user sent before the answer joins the next request. After a cancel it
+            // would wait for a prompt that waits for this turn's end.
+            self.uninterrupted(self.sink.delivered()).await;
         }
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.

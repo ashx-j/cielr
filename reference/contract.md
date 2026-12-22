@@ -167,6 +167,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 
 - Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
 - A change during a turn is accepted and answered with its effective value.
+- A change of the mode is in the thread's log before its answer, also during a turn, so it holds after a crash. When cielR cannot write the log, because the disk is full or another process runs the thread, the answer comes all the same, after at most 3 seconds, and the next turn or the close logs the mode. A thread that never started a turn has no settings in its log.
 - `ultra` and `persistent` are Codex's own names, which OpenAI refuses. cielR never offers them. A client that sets one gets `max`, or the model's highest effort when it has no `max`. So does a thread whose log holds one.
 - A route may add options of its own, such as a service tier or fast mode, when a live check showed the provider accepts them. Ciel shows any select option an agent advertises (`packages/provider-acp/src/server/sessionConfig.ts:60-110`).
 
@@ -268,7 +269,7 @@ Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 **Cancel.** On `session/cancel` cielR interrupts the model request, stops the tools the turn is running, treats every waiting permission request and question as cancelled, and answers the prompt with `cancelled`. Background commands keep running. cielR then accepts a new prompt.
 
 - A permission request answered `cancelled` ends the turn the same way. Ciel answers a waiting permission request `cancelled` and sends `session/cancel` (`adapter.ts:10972, 11001`) from different fibers, so either may arrive first.
-- An answer to a request cielR already treated as cancelled is ignored. That includes Ciel's answer to a permission request or a question that arrives after the `session/cancel`, which already settled the request. A `session/cancel` that arrives while no turn runs does nothing, unless a background command ended and cielR is about to start a turn for it ("Background commands").
+- An answer to a request cielR already treated as cancelled is ignored. That includes Ciel's answer to a permission request or a question that arrives after the `session/cancel`, which already settled the request, also when both come at the same moment. An answer to a permission request that came before the `session/cancel` still counts for later calls: an `allow_always` covers them and a rejection is remembered. The call itself does not run. A `session/cancel` that arrives while no turn runs does nothing, unless a background command ended and cielR is about to start a turn for it ("Background commands").
 - A form answered `cancel` does not end the turn. Ciel sends `cancel` for a form the user dismissed (`adapter.ts:7866-7870, 11082`).
 - **Stop during a question.** Ciel's Stop answers a waiting form `cancel` and then sends `session/cancel` (`adapter.ts:6941-6944, 7895`). The form's `cancel` ends `ask_user` as unanswered, and the `session/cancel` interrupts the model request that follows it. No tool from that request runs. The 2 may arrive in either order. When `session/cancel` arrives first, it ends `ask_user` as unanswered with the same `completed` update, and the form's later `cancel` is ignored.
 
@@ -283,7 +284,7 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
 | `plan` | `write`, `edit`, `bash` with `background`, `bash_stop`, user MCP tools and `mcp.find_tools` are refused without asking. That holds too when the user allows such a call after switching to `plan` while its request was open. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
 
-**`allow_always`** lasts until the session is released. A resumed session and a fork start without any. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
+**`allow_always`** lasts until the session is released. A resumed session and a fork start without any. A `session/resume` of a session that is still open in the process ends them too. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
 
 - In `auto` it covers only the same resolved path.
 - In `ask`, for a file inside the workspace with no hidden folder or dotfile in its path, it covers every such file. For any other file it covers only that resolved path.

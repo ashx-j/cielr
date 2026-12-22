@@ -400,6 +400,11 @@ fn is_text(line: &Value) -> bool {
     kind(line) == "agent_message_chunk"
 }
 
+fn set_mode(id: u64, session: &str, mode: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+        "params": {"sessionId": session, "configId": "mode", "value": mode}})
+}
+
 /// Whether a prompt's answer says the prompt is in the history.
 fn kept(answer: &Value) -> bool {
     let meta = &answer["result"]["_meta"]["cielr"]["kept"];
@@ -641,6 +646,89 @@ fn questions_and_todo_lists_reach_the_client() {
     });
 }
 
+#[test]
+fn a_proposed_plan_ends_the_turn_and_the_thread_goes_on_from_it() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let write = json!({"path": "late.txt", "content": "x\n"});
+        let server = FakeServer::start(vec![
+            call(&[("toolu_1", "propose_plan", json!({"plan": "Check."}))]),
+            call(&[
+                ("toolu_2", "propose_plan", json!({"plan": "Check twice."})),
+                ("toolu_3", "write", write),
+            ]),
+            say("Checked."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "plan").await;
+        let lines = cielr.turn(2, &session, "Plan it.").await;
+        assert_eq!(stop_reason(&lines), "end_turn");
+        assert_eq!(statuses(&lines, "toolu_1").last(), Some(&"completed"));
+        turn_id(&lines);
+        let process = cielr.process();
+
+        let prompt = prompt_request(3, &session, "Plan more.");
+        cielr.acp.send(&[prompt]).await;
+        let mut lines = (cielr.acp.lines_until(|line| kind(line) == "plan_update")).await;
+        // The user accepts the plan as soon as it shows.
+        cielr.acp.send(&[set_mode(4, &session, "full")]).await;
+        lines.extend(cielr.acp.lines_until(answers(3)).await);
+        assert_eq!(stop_reason(&lines), "end_turn");
+        assert_eq!(statuses(&lines, "toolu_3"), ["pending", "failed"]);
+        assert!(!scratch.work().join("late.txt").exists());
+
+        let lines = cielr.turn(5, &session, "Do it.").await;
+        assert_eq!(text(&lines), "Checked.");
+        assert_eq!(cielr.process(), process);
+        cielr.end().await;
+        let requests = requests(&server);
+        assert_eq!(requests.len(), 3);
+        let last = &requests[2];
+        assert_eq!(count(last, "The plan is shown to the user."), 2);
+        assert_eq!(
+            count(last, "The plan was proposed, so this call did not run."),
+            1
+        );
+        assert_eq!(count(last, "interrupted by user"), 0);
+    });
+}
+
+#[test]
+fn a_steer_that_waits_when_a_plan_is_proposed_keeps_the_turn_going() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        scratch.fifo("holds/test");
+        let plan = call(&[
+            ("toolu_1", "bash", json!({"command": "cargo test"})),
+            ("toolu_2", "propose_plan", json!({"plan": "Check."})),
+            ("toolu_3", "todo_write", json!({"todos": []})),
+        ]);
+        let todos = call(&[("toolu_4", "todo_write", json!({"todos": []}))]);
+        let server = FakeServer::start(vec![plan, todos, say("Changed.")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "plan").await;
+        let prompt = prompt_request(2, &session, "Plan it.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        let allow = permission_answer(&asked, "allow_once");
+        let steer = prompt_request(3, &session, "Also the docs.");
+        cielr.acp.send(&[allow, steer]).await;
+        let running = has_status("toolu_1", "in_progress");
+        cielr.acp.lines_until(running).await;
+        scratch.release("holds/test").await;
+        let lines = cielr.acp.lines_until(answers(3)).await;
+        cielr.end().await;
+
+        assert_eq!(statuses(&lines, "toolu_3").last(), Some(&"failed"));
+        assert_eq!(statuses(&lines, "toolu_4").last(), Some(&"completed"));
+        assert_eq!(text(&lines), "Changed.");
+        assert_eq!(count(&requests(&server)[1], "Also the docs."), 1);
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Steering and interrupting
 // ---------------------------------------------------------------------------------------------
@@ -820,6 +908,28 @@ fn an_interrupt_during_a_tool_call_stops_its_command() {
 // ---------------------------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_mode_changed_during_a_turn_survives_a_kill_right_after_its_answer() {
+    with_claude(2, async |binary| {
+        let scratch = Scratch::new();
+        let slow = Duration::from_secs(60);
+        let server = FakeServer::start(vec![say_slowly("One.", slow)]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        let prompt = prompt_request(2, &session, "Go.");
+        cielr.acp.send(&[prompt]).await;
+        wait_for_requests(&server, 1).await;
+        cielr.acp.send(&[set_mode(3, &session, "plan")]).await;
+        cielr.acp.lines_until(answers(3)).await;
+        cielr.acp.child.kill().await.unwrap();
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        assert_eq!(mode_of(&cielr.acp.resume(4, &session).await), "plan");
+        cielr.end().await;
+    });
+}
 
 #[test]
 fn an_effort_change_keeps_the_process_and_a_model_change_restarts_it() {

@@ -188,16 +188,25 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::SetConfigOption(set) => {
                 if let Some(session) = self.session(&id, &set.session_id) {
-                    match session.set_option(&set.config_id, &set.value) {
-                        Ok(config_options) => {
-                            self.peer
-                                .answer(id, ConfigOptionsResponse { config_options });
-                            // A failure here leaves the change to the next turn and to close.
-                            spawn(async move {
-                                let _ = session.thread.log_settings().await;
-                            });
-                        }
-                        Err(error) => self.peer.fail(Some(id), error),
+                    if let Err(error) = session.set_option(&set.config_id, &set.value) {
+                        return self.peer.fail(Some(id), error);
+                    }
+                    let answer = move |session: &Session<E::Thread>| {
+                        let config_options = session.config_options();
+                        (agent.peer).answer(id, ConfigOptionsResponse { config_options });
+                    };
+                    // A log that cannot be written leaves the change to the next turn and to close.
+                    if set.config_id == "mode" {
+                        // After a crash the agent must not have more rights than the client was told.
+                        spawn(async move {
+                            let _ = session.thread.log_settings().await;
+                            answer(&session);
+                        });
+                    } else {
+                        answer(&session);
+                        spawn(async move {
+                            let _ = session.thread.log_settings().await;
+                        });
                     }
                 }
             }
@@ -352,6 +361,7 @@ impl<E: Engine + 'static> Agent<E> {
         servers: Vec<HttpServer>,
     ) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
+            session.forget_allows();
             session.thread.set_mcp_servers(servers);
             let config_options = session.config_options();
             self.peer

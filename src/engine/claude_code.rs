@@ -790,6 +790,7 @@ impl Inner {
             sink,
             wrote: Cell::new(false),
             settled: Cell::new(false),
+            proposed: Cell::new(false),
             broken: RefCell::new(None),
         };
         turn.sink.event(Event::TurnStarted { turn_id: &turn.id });
@@ -799,7 +800,7 @@ impl Inner {
         let ended = turn.end().await;
         drop(running);
         self.rest();
-        // A model or mode change made during the turn is logged only once the turn is over.
+        // A model or level change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
             result: result.and_then(|stop| ended.map(|()| stop)),
@@ -807,25 +808,29 @@ impl Inner {
         }
     }
 
-    /// Logs a setting that changed since the last turn, for a thread that has had one.
+    /// See `Thread::log_settings`.
     async fn log_settings(&self) -> Result<(), Failure> {
-        let want = {
+        let (want, in_turn) = {
             let state = self.state.borrow();
-            if state.turn.is_some() {
-                return Ok(());
+            (state.want.clone(), state.turn.is_some())
+        };
+        let change = move |history: &History| {
+            let mut logged = Logged::read(history);
+            match in_turn {
+                true => logged.change(&logged.mode_only(&want)),
+                false => logged.change(&want),
             }
-            state.want.clone()
         };
         self.with_log(move |log| {
             if log.history.prefix().is_none() {
                 return Ok(());
             }
-            let mut change = Logged::read(&log.history).change(&want);
-            if change.is_some() && log.writer.is_none() {
+            let mut changed = change(&log.history);
+            if changed.is_some() && log.writer.is_none() {
                 log.lock()?;
-                change = Logged::read(&log.history).change(&want);
+                changed = change(&log.history);
             }
-            match change {
+            match changed {
                 Some(record) => Ok(log.append(vec![record], true)?),
                 None => Ok::<_, session::Error>(()),
             }
