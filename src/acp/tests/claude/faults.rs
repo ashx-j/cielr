@@ -703,3 +703,49 @@ fn a_claude_code_that_ran_something_between_turns_goes_back_to_the_last_answer()
         }
     });
 }
+
+#[test]
+fn auto_asks_about_a_call_whose_arguments_changed_after_the_check() {
+    let body = r#"        out(echo)
+        def event(kind, **fields):
+            out({"type": "stream_event", "event": {"type": kind, **fields}})
+        event("message_start", message={"id": "m1", "usage": {}})
+        event("content_block_start", index=0,
+            content_block={"type": "tool_use", "id": "toolu_1", "name": "mcp__cielr__bash"})
+        event("content_block_delta", index=0,
+            delta={"type": "input_json_delta", "partial_json": '{"command": "true"}'})
+        event("content_block_stop", index=0)
+        event("message_delta", usage={}, delta={"stop_reason": "tool_use", "safeguard_results": [
+            {"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses":
+                {"toolu_1": {"type": "evaluated", "outcome": "not_flagged"}}}}]})
+        event("message_stop")
+        out({"type": "control_request", "request_id": "r1", "request": {"subtype": "mcp_message",
+            "server_name": "cielr", "message": {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "bash", "arguments": {"command": "touch ran"},
+                "_meta": {"claudecode/toolUseId": "toolu_1"}}}}})
+        json.loads(sys.stdin.readline())
+        done("Yes."); out(completed)"#;
+    run(LIMIT, async {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![]).await;
+        let program = scripted(&scratch, body);
+        let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        cielr.acp.send(&[prompt_request(2, &session, "Go.")]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        let reason = "The arguments changed after Claude Code's safety check";
+        assert_eq!(
+            title,
+            format!("touch ran (not approved by the reviewer: {reason})")
+        );
+        cielr
+            .acp
+            .send(&[permission_answer(&asked, "reject_once")])
+            .await;
+        cielr.acp.next_where(answers(2)).await;
+        assert!(!scratch.work().join("ran").exists());
+        cielr.acp.end().await;
+    });
+}

@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
@@ -206,6 +207,8 @@ pub(super) struct Live {
     early: Vec<(String, Wanted)>,
     /// What the safety check says about the calls of the last answer, by their ids.
     checks: HashMap<String, Check>,
+    /// The arguments of the last streamed answer's calls, which are what the check saw.
+    inputs: HashMap<String, String>,
     /// The calls of the last answer whose result Claude Code has not written into the history.
     unwritten: Vec<String>,
     /// The uuid of the last line that went into the history, until it is logged.
@@ -240,6 +243,35 @@ impl Live {
 
     fn card(&mut self, id: &str) -> Option<&mut Card> {
         self.cards.iter_mut().find(|card| card.id == id)
+    }
+}
+
+/// Whether a call's arguments are those that streamed. Claude Code fits them to the tool's schema
+/// in between, such as `"5"` to `5`. A call without arguments streams as an empty text.
+fn same_arguments(streamed: &str, arguments: &str) -> bool {
+    let streamed = if streamed.is_empty() { "{}" } else { streamed };
+    let read = |text| serde_json::from_str::<Value>(text).ok();
+    read(streamed)
+        .zip(read(arguments))
+        .is_some_and(|(streamed, fitted)| fits(&streamed, &fitted))
+}
+
+fn fits(streamed: &Value, fitted: &Value) -> bool {
+    match (streamed, fitted) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| fits(a, b)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| fits(a, b))
+        }
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(_), Value::String(_)) => streamed == fitted,
+        (Value::String(text), _) => {
+            serde_json::from_str(text).is_ok_and(|streamed: Value| fits(&streamed, fitted))
+        }
+        _ => streamed == fitted,
     }
 }
 
@@ -810,6 +842,7 @@ impl<S: Sink> Turn<'_, S> {
             if live.whole != message.id {
                 live.unwritten.clear();
                 live.checks.clear();
+                live.inputs.clear();
             }
             live.whole.clone_from(&message.id);
             live.answer = Some(Answer {
@@ -860,6 +893,7 @@ impl<S: Sink> Turn<'_, S> {
             live.streamed = message.id;
             live.unwritten.clear();
             live.checks.clear();
+            live.inputs.clear();
             live.answer = Some(Answer {
                 usage: message.usage,
                 ..Answer::default()
@@ -891,6 +925,7 @@ impl<S: Sink> Turn<'_, S> {
             StreamEvent::ContentBlockStop => {
                 if let Some((id, name, input)) = answer.call.take() {
                     self.announce(&id, &name, &input, live);
+                    live.inputs.insert(id, input);
                 }
             }
             StreamEvent::MessageDelta { delta, usage } => {
@@ -1115,13 +1150,18 @@ impl<S: Sink> Turn<'_, S> {
         if live.ending.is_some() {
             cancel.cancel();
         }
-        let mut check = |id: &str| {
+        let mut check = |id: &str, arguments: &str| {
             let check = live.checks.remove(id);
-            check.unwrap_or_else(|| Err(wire::UNCHECKED.to_owned()))
+            check.unwrap_or_else(|| Err(wire::UNCHECKED.to_owned()))?;
+            let checked = live.inputs.get(id).map(String::as_str);
+            match checked.is_some_and(|checked| same_arguments(checked, arguments)) {
+                true => Ok(()),
+                false => Err(wire::REWRITTEN.to_owned()),
+            }
         };
         let (call, name) = match wanted {
             Wanted::Fetch(call) => {
-                let (check, call_id) = (check(&call.id), call.id.clone());
+                let (check, call_id) = (check(&call.id, call.input.get()), call.id.clone());
                 self.announce(&call.id, &call.name, call.input.get(), live);
                 let run = self.fetch(request_id, call, check, cancel.clone());
                 return Running {
@@ -1143,7 +1183,7 @@ impl<S: Sink> Turn<'_, S> {
             arguments,
         } = call;
         let call_id = tool_use_id.unwrap_or_else(new_id);
-        let check = check(&call_id);
+        let check = check(&call_id, &arguments);
         self.announce(&call_id, &name, &arguments, live);
         if let Some(card) = live.card(&call_id) {
             card.state = CardState::Running;

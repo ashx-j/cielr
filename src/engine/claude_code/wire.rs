@@ -253,6 +253,9 @@ pub type Check = Result<(), String>;
 
 /// Why a call is not approved that the check left out.
 pub const UNCHECKED: &str = "Claude Code's safety check did not run for this call";
+/// Why a call is not approved whose arguments are not those in the model's answer, such as after
+/// a hook of the machine's administrator.
+pub const REWRITTEN: &str = "The arguments changed after Claude Code's safety check";
 /// Why a file change is not approved that a symlink leads elsewhere.
 pub const LED_ELSEWHERE: &str = "Claude Code's safety check did not see where this path leads";
 
