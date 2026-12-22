@@ -398,9 +398,11 @@ impl Inner {
             if !settled {
                 let points = self.state.borrow().logged.resume_points.clone();
                 let claude = ClaudeEnv::from_process();
-                let usable = move || Ok(transcript::without_revived_calls(&claude, points));
-                let points = blocking(usable).await?;
-                self.state.borrow_mut().logged.resume_points = points;
+                let reviving = blocking(move || Ok(transcript::reviving(&claude, &points))).await?;
+                let logged = &mut self.state.borrow_mut().logged;
+                logged
+                    .resume_points
+                    .retain(|point| !reviving.contains(point));
             }
             let spec = {
                 let state = self.state.borrow();

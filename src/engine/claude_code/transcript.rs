@@ -10,51 +10,49 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use super::record::ResumePoint;
 use crate::status::ClaudeEnv;
 
-/// The `points` in whose forks Claude Code brings no call back. One whose transcript cannot be
-/// read stays, because the start then says what is missing. Does file work.
-pub fn without_revived_calls(claude: &ClaudeEnv, mut points: Vec<ResumePoint>) -> Vec<ResumePoint> {
+/// The `points` in whose forks Claude Code brings a call back, from the last one on, up to the first
+/// that is safe. One whose transcript cannot be read counts as safe, because the start then says
+/// what is missing. Does file work.
+pub fn reviving(claude: &ClaudeEnv, points: &[ResumePoint]) -> Vec<ResumePoint> {
     let folder = claude.config_dir.as_ref().map(PathBuf::from);
     let folder = folder.or_else(|| Some(std::env::home_dir()?.join(".claude")));
     let Some(projects) = folder.map(|folder| folder.join("projects")) else {
-        return points;
+        return Vec::new();
     };
-    let mut read: HashMap<String, Option<Transcript>> = HashMap::new();
-    points.retain(|point| {
-        let transcript = (read.entry(point.session.clone()))
+    let mut read: HashMap<&str, Option<Transcript>> = HashMap::new();
+    let newest = points.iter().rev().take_while(|point| {
+        let transcript = (read.entry(&point.session))
             .or_insert_with(|| Transcript::find(&projects, &point.session));
-        !(transcript.as_ref()).is_some_and(|transcript| transcript.revives_a_call(&point.line))
+        (transcript.as_ref()).is_some_and(|transcript| transcript.revives_a_call(&point.line))
     });
-    points
+    newest.cloned().collect()
 }
 
-/// A line of the transcript, as far as it matters here.
+/// A line of the transcript, as far as it matters here. The message stays raw: with a copy of each
+/// text, musl's allocator still held 240 MB after a transcript of 100 MB was read.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Row {
+struct Row<'a> {
     #[serde(rename = "type")]
     kind: String,
     subtype: Option<String>,
     uuid: Option<String>,
-    message: Option<Message>,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
     tool_use_id: Option<String>,
     prompt_uuid: Option<String>,
     last_row_uuid: Option<String>,
 }
 
+/// The message of an `assistant` line.
 #[derive(Deserialize)]
 struct Message {
-    content: Option<Content>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Content {
-    Blocks(Vec<Block>),
-    Other(serde::de::IgnoredAny),
+    content: Vec<Block>,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +100,7 @@ impl Transcript {
                 break;
             }
             // A kill can cut the last line.
-            let Ok(row) = serde_json::from_slice::<Row>(&line) else {
+            let Ok(row) = serde_json::from_slice::<Row<'_>>(&line) else {
                 continue;
             };
             match row.kind.as_str() {
@@ -115,11 +113,12 @@ impl Transcript {
                     }
                 }
                 "assistant" => {
-                    let content = row.message.and_then(|message| message.content);
-                    if let Some(Content::Blocks(blocks)) = content {
-                        let calls = blocks.into_iter().filter(|block| block.kind == "tool_use");
-                        saved.extend(calls.filter_map(|call| call.id));
-                    }
+                    let message = row
+                        .message
+                        .map(|raw| serde_json::from_str::<Message>(raw.get()));
+                    let blocks = message.into_iter().flatten().flat_map(|m| m.content);
+                    let calls = blocks.filter(|block| block.kind == "tool_use");
+                    saved.extend(calls.filter_map(|call| call.id));
                 }
                 "call-started" => {
                     if let (Some(call), Some(prompt)) = (row.tool_use_id, row.prompt_uuid) {
