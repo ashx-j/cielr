@@ -333,7 +333,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let kept = stored_offers(offers, in_prefix);
                 let found = stored_offers(offers, |namespace, name| !in_prefix(namespace, name));
                 let id = thread.paths.id();
-                let prefix = prefix_body(&settings, system_prompt.as_str(), id, kept);
+                let prefix = prefix_body(&settings, &system_prompt, id, kept);
                 (prefix, tools_offered(&found))
             })
         };
@@ -341,11 +341,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
         let mode_record = (mode != Mode::default()).then(|| {
             Record::Config(raw(&ConfigBody {
-                model: None,
-                reasoning: None,
                 mode: Some(mode),
+                ..ConfigBody::default()
             }))
         });
+        let told_record = thread.state.borrow().logged.told_record();
         let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
@@ -369,6 +369,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     .collect();
                 let mut around = vec![Record::User(environment_item)];
                 around.extend(mode_record);
+                around.extend(told_record);
                 let rest: u64 = (found.iter().chain(&around).chain(&tail))
                     .map(compaction::estimate)
                     .sum();

@@ -142,18 +142,68 @@ fn a_profile_of_another_tool_never_replaces_the_sign_in() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_left_out_of_the_prompt_is_announced_once_also_after_a_compaction_and_a_restart() {
+    let is_notice = |line: &Value| line["params"]["update"]["sessionUpdate"] == "notice";
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        scratch.write("key", "secret-of-a-key");
+        std::os::unix::fs::symlink(scratch.dir.join("key"), scratch.work().join("AGENTS.md"))
+            .unwrap();
+        let replies = || {
+            vec![
+                say("One."),
+                say("<summary>\nIt went.\n</summary>"),
+                say("Two."),
+            ]
+        };
+        let server = FakeServer::start(replies()).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let lines = cielr.turn(1, &session, "Go.").await;
+        let notices: Vec<_> = lines.iter().filter(|line| is_notice(line)).collect();
+        assert_eq!(notices.len(), 1, "{lines:#?}");
+        let update = &notices[0]["params"]["update"];
+        assert_eq!(update["severity"], "warning");
+        let description = update["description"].as_str().unwrap();
+        assert!(description.contains("work/AGENTS.md"), "{description}");
+        let lines = cielr.turn(2, &session, "/compact").await;
+        assert!(!lines.iter().any(is_notice));
+        cielr.end().await;
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(2, &session).await;
+        let lines = cielr.turn(3, &session, "Go on.").await;
+        assert_eq!(text(&lines), "Two.");
+        assert!(!lines.iter().any(is_notice));
+        let sent = requests(&server);
+        assert!(
+            sent.iter()
+                .all(|sent| !sent.to_string().contains("secret-of-a-key"))
+        );
+        cielr.end().await;
+    });
+}
+
 /// `get_settings` as Claude Code answers it on a machine whose administrator set these.
 #[cfg(unix)]
 #[test]
 fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
     let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
     let helper = json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper"});
-    let env = json!({"ANTHROPIC_BASE_URL": "https://gateway.example", "ANTHROPIC_API_KEY": ""});
+    let env = json!({"ANTHROPIC_BASE_URL": "https://gateway.example", "ANTHROPIC_API_KEY": "",
+        "OPENAI_API_KEY": "sk-other"});
     let profiles = json!({"ANTHROPIC_CONFIG_DIR": "/etc/anthropic"});
     let of = |env| json!({"env": env});
     let refused = "claude_unavailable";
     let cases = [
-        (&account, of(env), refused, "ANTHROPIC_BASE_URL,"),
+        (
+            &account,
+            of(env),
+            refused,
+            "machine set ANTHROPIC_BASE_URL,",
+        ),
         (&account, of(profiles), refused, "ANTHROPIC_CONFIG_DIR"),
         // Claude Code answered with an error.
         (&account, Value::Null, refused, "did not say"),

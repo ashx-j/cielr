@@ -443,11 +443,13 @@ impl Inner {
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
             };
             let system_prompt = prompt.as_str().to_owned();
+            let not_loaded = prompt.not_loaded().to_vec();
             Ok(match logged {
                 Some(logged) => Prefix {
                     system_prompt,
                     replaces: logged.replaces || (logged.cwd.is_some() && logged.cwd != folder),
                     cwd: folder,
+                    not_loaded,
                     ..logged
                 },
                 None => Prefix {
@@ -456,6 +458,7 @@ impl Inner {
                     own_tools: offered == ToolSet::All,
                     cwd: folder,
                     replaces: false,
+                    not_loaded,
                 },
             })
         })

@@ -11,7 +11,7 @@
 //! have not approved, and one they did not is neither started nor contacted.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -47,6 +47,9 @@ pub struct Folders {
     pub cwd: PathBuf,
 }
 
+/// Why a tool with the full name of another one is left out.
+pub const NAME_TAKEN: &str = "the model calls another server's tool by that name";
+
 /// How the model gets to call a tool that a search found.
 #[derive(Clone, Copy)]
 pub enum Reach {
@@ -62,6 +65,14 @@ impl Reach {
         match self {
             Reach::Call => api.takes_tool(namespace, name),
             Reach::ToolSearch => sdk_server::can_name(namespace, name),
+        }
+    }
+
+    /// Whether the model would call another tool in `offers` by the name it has for this one.
+    pub fn is_taken(self, namespace: &str, name: &str, offers: &Offers) -> bool {
+        match self {
+            Reach::Call => false,
+            Reach::ToolSearch => sdk_server::is_taken(namespace, name, offers),
         }
     }
 }
@@ -387,11 +398,13 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// Runs `find_tools`: the result for the model of `api`, and the tools it found.
+/// Runs `find_tools`: the result for the model of `api`, and the tools it found. `is_taken` says
+/// whether the model already calls another tool by the name it would have for this one.
 pub async fn search(
     servers: &[UserServer],
     api: Api,
     reach: Reach,
+    is_taken: impl Fn(&str, &str) -> bool,
     arguments: &RawValue,
 ) -> (ToolOutput, Offers) {
     #[derive(Deserialize)]
@@ -409,20 +422,29 @@ pub async fn search(
     let lists = join_all(servers.iter().map(UserServer::tools)).await;
     let mut unusable = Vec::new();
     let mut tools = Vec::new();
+    let mut listed = HashSet::new();
     for (server, list) in servers.iter().zip(lists) {
         match list {
             // Not when a list is kept, since threads of every API read that.
             Ok(list) => tools.extend(list.into_iter().filter_map(|tool| {
                 let (namespace, name) = (&*server.namespace, &*tool.name);
-                let takes = reach.takes(api, namespace, name);
-                if !takes {
-                    warn(&format!(
-                        "leaving out tool {} of MCP server {}: this model cannot call it by that name",
-                        server.client.hide(&tool.name),
-                        server.client.name()
-                    ));
-                }
-                takes.then_some((namespace, tool))
+                // The user's own servers come first, so none of a project's takes their names.
+                let why = if !reach.takes(api, namespace, name) {
+                    "this model cannot call it by that name"
+                } else if is_taken(namespace, name)
+                    || (matches!(reach, Reach::ToolSearch)
+                        && !listed.insert(sdk_server::full_name(namespace, name)))
+                {
+                    NAME_TAKEN
+                } else {
+                    return Some((namespace, tool));
+                };
+                warn(&format!(
+                    "leaving out tool {} of MCP server {}: {why}",
+                    server.client.hide(&tool.name),
+                    server.client.name()
+                ));
+                None
             })),
             Err(error) => unusable.push(format!("{error}.")),
         }

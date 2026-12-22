@@ -5,9 +5,8 @@
 //! `$CODEX_HOME/auth.json`. The thread's own output folder is the one exception, so `read` can
 //! open a cut command's full output. The tools that only read may also open the output folders of
 //! the threads a fork came from, since the history it copied names files there. An output folder
-//! that a command replaced with a link is no exception. The skill and command files a prompt loads
-//! are checked the same way, with cielR's own `skills` and `commands` folders as the exceptions,
-//! and so are the instruction files, with cielR's own `AGENTS.md` as the exception.
+//! that a command replaced with a link is no exception. The instruction, skill and command files a
+//! prompt loads are checked the same way, with cielR's own as the exceptions (`prompt::guard`).
 //!
 //! On Linux a process's files in `/proc` that can hold secrets are private too (`PROCESS_FILES`),
 //! cielR's own above all: its environment has the provider keys.
@@ -61,19 +60,9 @@ impl Private {
         Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
-    /// The private paths for the skill and command files a prompt loads.
-    pub fn of_catalog() -> Private {
-        let allowed: Vec<PathBuf> = (identity::home().into_iter())
-            .flat_map(|home| [home.join("skills"), home.join("commands")])
-            .collect();
-        Private::new(&private_paths(), &allowed)
-    }
-
-    /// The private paths for the instruction files, with cielR's own `global` one readable. A link
-    /// in its place is no exception.
-    pub fn of_instructions(global: &Path) -> Private {
-        let allowed = (!global.is_symlink()).then(|| global.to_owned());
-        Private::new(&private_paths(), allowed.as_slice())
+    /// The private paths for the files a prompt loads, but for the `allowed` ones.
+    pub fn of_prompt(allowed: &[PathBuf]) -> Private {
+        Private::new(&private_paths(), allowed)
     }
 
     /// Resolves `paths` and `allowed` once, for every check of the call.
@@ -146,6 +135,15 @@ fn in_process(real: &Path) -> Option<&Path> {
     let in_thread = parts.next().is_some_and(|part| part.as_os_str() == "task")
         && parts.next().is_some_and(|part| is_id(&part));
     Some(if in_thread { parts.as_path() } else { process })
+}
+
+/// Whether `path` leads out of `folder` to a file whose name does not end in `.md`, or nowhere.
+pub fn leads_out(path: &Path, folder: &Path) -> bool {
+    let (Some(path), Some(folder)) = (real(path), real(folder)) else {
+        return true;
+    };
+    let is_md = |end: &OsStr| end.eq_ignore_ascii_case("md");
+    !inside(&path, &folder) && !path.extension().is_some_and(is_md)
 }
 
 /// The private paths, from the environment as the process has it. An empty variable counts as

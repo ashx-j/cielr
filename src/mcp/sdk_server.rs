@@ -29,8 +29,8 @@ pub const SERVER: &str = "cielr";
 /// What Claude Code puts in front of the name of a tool of `SERVER`.
 pub const TOOL_PREFIX: &str = "mcp__cielr__";
 
-/// Between an MCP tool's namespace and its name. No tool of cielR's own has it in its name, and the
-/// toolbox offers no tool whose namespace has.
+/// Between an MCP tool's namespace and its name. No tool of cielR's own has it in its name. A
+/// namespace or an MCP tool's name can.
 const NAMESPACE_END: &str = "__";
 
 /// The MCP version cielR answers when Claude Code names none.
@@ -287,8 +287,7 @@ pub fn with_search(own: &RawValue, offers: &Offers) -> Box<RawValue> {
 }
 
 /// The `tools/list` result with the tools of `own` (`with_search`), each byte for byte, and then
-/// the thread's other MCP tools, deferred. `mcp_tool` reads their names back. Of 2 tools with the
-/// same full name, such as `b` of `a_` and `_b` of `a`, it has the one `mcp_tool` finds.
+/// the thread's other MCP tools, deferred. `mcp_tool` reads their names back.
 pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
     let mut list = ToolList::read(own);
     let has_search = list.tools.iter().any(|tool| is_search(tool));
@@ -297,17 +296,7 @@ pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
             continue;
         }
         let tools = namespace.tools.iter();
-        let entries = tools.filter_map(|tool| {
-            let full = full_name(&namespace.name, &tool.name);
-            if mcp_tool(&full[TOOL_PREFIX.len()..], offers) != Some((&namespace.name, &tool.name)) {
-                warn(&format!(
-                    "leaving out tool {} of MCP server {}: another server's tool has the name {full} too",
-                    tool.name, namespace.name
-                ));
-                return None;
-            }
-            mcp_entry(&namespace.name, tool, false)
-        });
+        let entries = tools.filter_map(|tool| mcp_entry(&namespace.name, tool, false));
         list.tools.extend(entries);
     }
     raw(&list)
@@ -358,13 +347,21 @@ pub fn full_name(namespace: &str, name: &str) -> String {
 }
 
 /// The namespace and the name of the tool in `offers` that `with_offers` calls `name`. Both can
-/// hold `NAMESPACE_END` themselves, so `name` alone does not say where one ends.
+/// hold `NAMESPACE_END` themselves, so `name` alone does not say where one ends. The toolbox offers
+/// only 1 tool of each full name (`is_taken`).
 pub fn mcp_tool<'n>(name: &'n str, offers: &Offers) -> Option<(&'n str, &'n str)> {
     offers.namespaces().iter().find_map(|namespace| {
         let tool = (name.strip_prefix(&*namespace.name)?).strip_prefix(NAMESPACE_END)?;
         let offered = namespace.tools.iter().any(|offered| offered.name == tool);
         offered.then_some((&name[..namespace.name.len()], tool))
     })
+}
+
+/// Whether the full name of a tool leads to another one in `offers`, as that of `server__add` in `my`
+/// leads to `add` in `my__server`.
+pub fn is_taken(namespace: &str, name: &str, offers: &Offers) -> bool {
+    let full = full_name(namespace, name);
+    mcp_tool(&full[TOOL_PREFIX.len()..], offers).is_some_and(|tool| tool != (namespace, name))
 }
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

@@ -5,10 +5,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use super::guard::Guard;
 use crate::identity;
 use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES};
-use crate::mcp::warn;
-use crate::tools::Private;
 
 /// A folder's instruction file names, the winner first.
 const FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -31,16 +30,6 @@ impl Homes {
             user: std::env::home_dir(),
         })
     }
-
-    /// cielR's own global file.
-    fn own_file(&self) -> PathBuf {
-        real(&self.cielr).join("AGENTS.md")
-    }
-
-    /// The paths no instruction file is read from. It resolves them, for `global` and `project`.
-    pub fn private(&self) -> Private {
-        Private::of_instructions(&self.own_file())
-    }
 }
 
 /// One instruction file as read. `cut` says why `text` holds only the file's start.
@@ -62,19 +51,19 @@ pub enum Cut {
 }
 
 /// The global file: `<cielR home>/AGENTS.md`, or `~/.claude/CLAUDE.md` when that one is missing.
-pub fn global(homes: &Homes, private: &Private) -> Option<InstructionFile> {
-    let mut candidates = vec![homes.own_file()];
+pub fn global(homes: &Homes, guard: &Guard) -> Option<InstructionFile> {
+    let mut candidates = vec![real(&homes.cielr).join("AGENTS.md")];
     if let Some(user) = &homes.user {
         candidates.push(real(user).join(".claude").join("CLAUDE.md"));
     }
-    first_present(candidates, private)
+    first_present(candidates, guard)
 }
 
 /// The project's files, outermost first: one per folder from the repository root down to
 /// `cwd`, `AGENTS.md` before `CLAUDE.md` in the same folder. Outside a repository only `cwd`
 /// itself is read, so a thread in a loose folder never picks up files from the folders above.
 /// The walk follows `cwd` with its symlinks resolved, so the paths are the real ones.
-pub fn project(cwd: &Path, private: &Private) -> Vec<InstructionFile> {
+pub fn project(cwd: &Path, guard: &Guard) -> Vec<InstructionFile> {
     let cwd = real(cwd);
     let folders: Vec<&Path> = match repo_root(&cwd) {
         Some(root) => {
@@ -86,7 +75,7 @@ pub fn project(cwd: &Path, private: &Private) -> Vec<InstructionFile> {
     folders
         .into_iter()
         .rev()
-        .filter_map(|folder| first_present(FILE_NAMES.map(|name| folder.join(name)), private))
+        .filter_map(|folder| first_present(FILE_NAMES.map(|name| folder.join(name)), guard))
         .collect()
 }
 
@@ -142,14 +131,14 @@ pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 /// The first of `candidates` that exists. Only a missing file lets the next one be tried. A
-/// file that exists wins even when it is empty, private or cannot be read, and then gives `None`,
+/// file that exists wins even when it is empty, may not load or cannot be read, and then gives `None`,
 /// so an empty `AGENTS.md` hides its folder's `CLAUDE.md`.
 fn first_present(
     candidates: impl IntoIterator<Item = PathBuf>,
-    private: &Private,
+    guard: &Guard,
 ) -> Option<InstructionFile> {
     for path in candidates {
-        match read(&path, private) {
+        match read(&path, guard) {
             Ok(file) if file.text.is_empty() => return None,
             Ok(file) => return Some(file),
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -160,16 +149,11 @@ fn first_present(
 }
 
 /// Reads one instruction file, at most `INSTRUCTION_FILE_MAX_BYTES` of it, without a leading
-/// BOM and trailing whitespace. A path that is not a file, or is private, is an error other than
-/// `NotFound`. A repository can hold a link to a private file, and the user gets a warning.
-fn read(path: &Path, private: &Private) -> io::Result<InstructionFile> {
-    fs::metadata(path)?;
-    if private.denies(path) {
-        warn(&format!(
-            "leaving out {}: it leads to private data of cielR, a sign-in or a process",
-            path.display()
-        ));
-        return Err(io::Error::other("private"));
+/// BOM and trailing whitespace. A path that is not a file, or that `guard` refuses, is an error
+/// other than `NotFound`.
+fn read(path: &Path, guard: &Guard) -> io::Result<InstructionFile> {
+    if guard.refuses(path) {
+        return Err(io::Error::other("refused"));
     }
     let (text, cut) = read_start(path, INSTRUCTION_FILE_MAX_BYTES)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();

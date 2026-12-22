@@ -99,13 +99,14 @@ const CONFLICTING_ENV: [&str; 9] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
-/// Variables without a credential in them that decide who gets a request and who pays for it. From
-/// the lists in 2.1.322. The ones with a credential are in `proc::SECRET_ENV`.
-const PROVIDER_ENV: [&str; 22] = [
+/// Variables that decide who gets a request and who pays for it, but for those in
+/// `proc::CLAUDE_SIGN_IN_ENV`. From the lists in 2.1.322.
+const PROVIDER_ENV: [&str; 23] = [
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
     "ANTHROPIC_FEDERATION_RULE_ID",
     "ANTHROPIC_SERVICE_ACCOUNT_ID",
     "ANTHROPIC_PROFILE",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
     "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
@@ -130,7 +131,7 @@ const PROVIDER_ENV: [&str; 22] = [
 /// variables from the `env` of `.claude.json` in its config folder, so `settings` empties these,
 /// and an empty one counts as unset.
 fn provider_env() -> impl Iterator<Item = &'static str> {
-    proc::SECRET_ENV.into_iter().chain(PROVIDER_ENV)
+    proc::CLAUDE_SIGN_IN_ENV.into_iter().chain(PROVIDER_ENV)
 }
 
 /// The oldest Claude Code cielR works with, and the newest one it was tested with.
@@ -646,6 +647,7 @@ pub async fn report(claude: &ClaudeEnv, cwd: &Path) -> Result<Report, StartError
             own_tools: false,
             cwd: None,
             replaces: false,
+            not_loaded: Vec::new(),
         },
         tools: sdk_server::tool_list([]),
         transcript: false,

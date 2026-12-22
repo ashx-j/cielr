@@ -410,6 +410,25 @@ fn an_instruction_file_that_leads_to_a_private_file_is_left_out_with_a_warning()
 }
 
 #[test]
+#[cfg(unix)]
+fn a_2nd_cielr_home_can_share_the_global_instruction_file_of_the_default_one() {
+    let scratch = Scratch::new();
+    scratch.sign_in();
+    let default = scratch.dir.join("user/.cielr");
+    fs::create_dir_all(&default).unwrap();
+    fs::write(default.join("AGENTS.md"), "GLOBAL-RULE").unwrap();
+    std::os::unix::fs::symlink(default.join("AGENTS.md"), scratch.home().join("AGENTS.md"))
+        .unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("Done.")]).await;
+        let args = ["--route", "chatgpt", "--model", "gpt-6.2"];
+        let ran = cielr_run(&scratch, &server, &args, "Go.").await;
+        assert_eq!(ran.stderr, "", "{ran:?}");
+        assert!(request(&server, 0).to_string().contains("GLOBAL-RULE"));
+    });
+}
+
+#[test]
 fn print_read_only_reads_a_file_and_cannot_write_one() {
     let scratch = Scratch::new();
     scratch.sign_in();

@@ -38,7 +38,7 @@ use serde_json::value::RawValue;
 use tokio::time::timeout;
 
 use super::client::{Client, Error, HttpClients, Timing, Tool};
-use super::user::{self, FIND_TOOLS, Folders, Reach, UserServer};
+use super::user::{self, FIND_TOOLS, Folders, NAME_TAKEN, Reach, UserServer};
 use super::{output, warn};
 use crate::approvals::Owner;
 use crate::identity;
@@ -290,16 +290,27 @@ impl Toolbox {
     }
 
     /// Adds what the searches found to `new`. As with a list, a tool the thread has only takes
-    /// the newer definition.
+    /// the newer definition, and one with the full name of another is left out.
     fn with_found(&self, mut new: Offers) -> Offers {
         let mut offers = self.offers.borrow_mut();
         for (namespace, tool) in self.found.take().into_tools() {
             match offers.get(&namespace, &tool.name) {
+                None if self.is_taken(&namespace, &tool.name, [&*offers, &new]) => {
+                    warn(&format!(
+                        "leaving out tool {} of MCP server {namespace}: {NAME_TAKEN}",
+                        tool.name
+                    ));
+                }
                 None => new.put(&namespace, tool),
                 Some(_) => offers.put(&namespace, tool),
             }
         }
         new
+    }
+
+    /// Whether the model calls another tool in one of `offers` by the name of this one.
+    fn is_taken(&self, namespace: &str, name: &str, offers: [&Offers; 2]) -> bool {
+        (offers.iter()).any(|offers| self.reach.is_taken(namespace, name, offers))
     }
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
@@ -389,7 +400,13 @@ impl Toolbox {
         let sent = Cell::new(false);
         let work = async {
             if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
-                let (output, found) = user::search(&user, self.api, self.reach, arguments).await;
+                let (output, found) = {
+                    let is_taken = |namespace: &str, name: &str| {
+                        let offers = [&*self.offers.borrow(), &*self.found.borrow()];
+                        self.is_taken(namespace, name, offers)
+                    };
+                    user::search(&user, self.api, self.reach, is_taken, arguments).await
+                };
                 let mut waiting = self.found.borrow_mut();
                 for (namespace, tool) in found.into_tools() {
                     waiting.put(&namespace, tool);
@@ -487,6 +504,12 @@ impl Toolbox {
                         "leaving out tool {} of MCP server {name}: MCP server {} has it too",
                         tool.name,
                         owner.client.name()
+                    ));
+                    continue;
+                }
+                if self.is_taken(namespace, tool_name, [&self.offers.borrow(), &new]) {
+                    warn(&format!(
+                        "leaving out tool {tool_name} of MCP server {name}: {NAME_TAKEN}"
                     ));
                     continue;
                 }

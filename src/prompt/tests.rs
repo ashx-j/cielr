@@ -504,6 +504,10 @@ fn a_block_is_compared_with_the_latest_of_its_name_in_the_same_prompt() {
 }
 
 /// Writes a skill folder with a `SKILL.md` of the given description.
+fn skills(cwd: &Path, homes: &Homes) -> Skills {
+    catalog::skills(cwd, homes, &Guard::new(cwd, homes))
+}
+
 fn skill(tmp: &TempDir, folder: &str, name: &str, description: &str) -> PathBuf {
     let text =
         format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nDo {name}.\n");
@@ -568,7 +572,7 @@ fn a_skill_without_frontmatter_takes_its_folder_name_and_first_line() {
     );
     tmp.write("home/.cielr/skills/no-file/README.md", "not a skill");
 
-    let skills = catalog::skills(&tmp.dir("work"), &tmp.homes());
+    let skills = skills(&tmp.dir("work"), &tmp.homes());
 
     let listed: Vec<_> = skills
         .list
@@ -589,7 +593,7 @@ fn a_skill_in_2_folders_is_listed_once_from_the_first_folder() {
     let user = skill(&tmp, "home/.claude/skills", "review", "user review");
     skill(&tmp, "home/.agents/skills", "alpha", "alpha skill");
 
-    let skills = catalog::skills(&cwd, &tmp.homes());
+    let skills = skills(&cwd, &tmp.homes());
 
     let names: Vec<_> = skills.list.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["alpha", "review"]);
@@ -904,7 +908,7 @@ fn a_binary_skill_file_gives_a_description_without_control_characters() {
     let path = tmp.dir("home/.cielr/skills/blob").join("SKILL.md");
     fs::write(&path, b"\x00\x01\xff\xfeA\x07B\x1b[0m\x00\n").unwrap();
 
-    let skills = catalog::skills(&tmp.dir("work"), &tmp.homes());
+    let skills = skills(&tmp.dir("work"), &tmp.homes());
 
     assert_eq!(skills.list[0].description, "\u{fffd}\u{fffd}AB[0m");
 }
@@ -988,4 +992,61 @@ fn a_fifo_is_skipped_without_waiting_for_a_writer() {
     assert!(catalog.skills.list.is_empty());
     assert!(catalog.commands.is_empty());
     assert!(!prompt.as_str().contains("<project_instructions"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_projects_link_out_of_the_repository_loads_only_a_md_file() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new();
+    let (key, notes) = (
+        tmp.write("user/id_ed25519", "KEY"),
+        tmp.write("user/notes.md", "NOTES"),
+    );
+    let inside = tmp.write("repo/docs/agents.txt", "INSIDE");
+    tmp.dir("repo/.git");
+    let cwd = tmp.dir("repo/app/ui");
+    tmp.dir("home/.cielr");
+    let link = |target: &Path, path: &str| {
+        let path = tmp.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(target, &path).unwrap();
+        path.display().to_string()
+    };
+    // The user's own file may lead anywhere.
+    link(&inside, "home/.cielr/AGENTS.md");
+    link(&key, "home/.claude/skills/own/SKILL.md");
+    link(&inside, "repo/AGENTS.md");
+    link(&notes, "repo/app/CLAUDE.md");
+    link(&notes, "repo/app/ui/.claude/skills/kept/SKILL.md");
+    let refused = [
+        link(&key, "repo/app/ui/AGENTS.md"),
+        link(&key, "repo/app/ui/.claude/skills/sent/SKILL.md"),
+    ];
+    link(&key, "repo/app/ui/.claude/commands/sent.md");
+
+    let prompt = SystemPrompt::read(&cwd, &tmp.homes());
+    assert_eq!(texts(&prompt), ["INSIDE", "INSIDE", "NOTES"]);
+    let real = |path: &String| {
+        path.replace(
+            tmp.0.to_str().unwrap(),
+            instructions::real(&tmp.0).to_str().unwrap(),
+        )
+    };
+    assert_eq!(prompt.not_loaded(), refused.each_ref().map(real));
+    let catalog = Catalog::read(&cwd, &tmp.homes());
+    let names: Vec<_> = catalog
+        .skills
+        .list
+        .iter()
+        .map(|skill| &*skill.name)
+        .collect();
+    assert_eq!(names, ["kept", "own"]);
+    assert!(catalog.commands.is_empty());
+
+    // The link changes after the list was made.
+    let skill = tmp.0.join("repo/app/ui/.claude/skills/kept/SKILL.md");
+    fs::remove_file(&skill).unwrap();
+    symlink(&key, &skill).unwrap();
+    assert_eq!(catalog.expand("/kept"), Expanded::Plain);
 }

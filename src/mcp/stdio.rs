@@ -100,7 +100,7 @@ fn look_up(name: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
 /// and what Ciel gave cielR to reach its own thread.
 pub fn is_withheld(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    proc::SECRET_ENV.contains(&&*name)
+    proc::secret_env().any(|secret| secret == name)
         || name == "CIEL_THREAD_ID"
         || name.starts_with("T3_ACP_MCP_")
 }

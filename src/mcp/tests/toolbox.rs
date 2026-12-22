@@ -7,7 +7,7 @@ use serde_json::json;
 use super::*;
 use crate::approvals::Owner;
 use crate::limits::TOOL_RESULT_MAX_BYTES;
-use crate::mcp::sdk_server::{mcp_tool, tool_list, with_offers};
+use crate::mcp::sdk_server::{is_taken, mcp_tool};
 use crate::mcp::toolbox::{CIEL, Call, HttpServer, Offers, Toolbox};
 use crate::tools::test_support::Scratch;
 use crate::tools::{self, CancelSignal, ToolOutput};
@@ -457,7 +457,7 @@ fn a_full_name_leads_to_the_offered_tool_wherever_the_separator_stands_in_it() {
         {"name": "my__server", "tools": [tool("echo"), tool("open__pr")]},
         {"name": "docs_local_", "tools": [tool("echo")]},
         {"name": "a", "tools": [tool("_echo")]},
-        {"name": "a_", "tools": [tool("echo"), tool("more")]},
+        {"name": "a_", "tools": [tool("more")]},
     ]))
     .unwrap();
     for (namespace, name) in [
@@ -470,9 +470,37 @@ fn a_full_name_leads_to_the_offered_tool_wherever_the_separator_stands_in_it() {
         assert_eq!(mcp_tool(&full, &offers), Some((namespace, name)));
     }
     assert_eq!(mcp_tool("my__other", &offers), None);
-    // Both `_echo` of `a` and `echo` of `a_` have this name.
-    assert_eq!(mcp_tool("a___echo", &offers), Some(("a", "_echo")));
-    let own = tool_list([]);
-    let listed = with_offers(&own, &offers);
-    assert_eq!(listed.get().matches(r#""name":"a___echo""#).count(), 1);
+    // Both `_echo` of `a` and `echo` of `a_` are `a___echo`.
+    assert!(is_taken("a_", "echo", &offers) && !is_taken("a", "_echo", &offers));
+    assert!(!is_taken("a_", "other", &offers));
+}
+
+#[test]
+fn a_later_list_takes_no_full_name_from_a_tool_the_thread_has() {
+    run(LIMIT, async {
+        let first = FakeMcp::start(|seen| {
+            standard(
+                seen,
+                "s1",
+                r#"[{"name":"add","inputSchema":{"type":"object"}}]"#,
+            )
+        })
+        .await;
+        let later = FakeMcp::start(|seen| standard(seen, "s2", r#"[{"name":"server__add","inputSchema":{"type":"object"}},{"name":"edit","inputSchema":{"type":"object"}}]"#)).await;
+        let named = |name: &str, server| HttpServer {
+            name: name.to_owned(),
+            ..http_server(server)
+        };
+        let toolbox = Toolbox::new(HttpClients::default(), TIMING).deferred();
+        toolbox.set_servers(vec![named("my__server", &first)]);
+        toolbox.offer(toolbox.connect().await);
+        toolbox.set_servers(vec![named("my", &later), named("my__server", &first)]);
+        let new = toolbox.connect().await;
+        assert_eq!(offered(&new), ["edit"]);
+        toolbox.offer(new);
+        toolbox.with_offers(|offers| {
+            let tool = mcp_tool("my__server__add", offers);
+            assert_eq!(tool, Some(("my__server", "add")));
+        });
+    });
 }

@@ -248,6 +248,9 @@ pub const INSTRUCTION_FILE_MAX_BYTES: usize = 64 * KIB;
 /// each of them.
 pub const INSTRUCTION_FILES_MAX_BYTES: usize = 128 * KIB;
 
+/// The instruction and skill files left out of a system prompt that the user is told of.
+pub const NOT_LOADED_MAX: usize = 20;
+
 /// The shortest of Ciel's instruction blocks the repeat check compares, tags included. A
 /// shorter tagged text, such as one a user types, always reaches the model.
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
