@@ -158,7 +158,7 @@ src/
 
 **Session log.** `~/.cielr/sessions/<session id>.jsonl`, with the thread's images in `<session id>.blobs/` and shell output in `<session id>.out/`. Files have mode 0600.
 
-- Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id. It is written to a temp file and renamed into place.
+- Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id, and for a fork the session whose prompt cache it reads. It is written to a temp file and renamed into place.
 - A `prefix` line holds the exact system prompt and tool list of the thread. It is written at the first prompt and again after each compaction. A resume reuses it byte for byte.
 - Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's exit and whether the model has been told. Stream deltas are never written.
 - A `turn end` line holds the turn id of the contract. On the Claude route it also holds the uuid of the turn's last `assistant` line and the current Claude Code session id.
