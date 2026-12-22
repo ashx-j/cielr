@@ -380,8 +380,8 @@ impl Credentials for FakeCredentials {
         Ok(token)
     }
 
-    fn login_command(&self) -> &str {
-        "cielr login chatgpt"
+    fn remedy(&self) -> &str {
+        "run `cielr login chatgpt`"
     }
 }
 

@@ -833,6 +833,7 @@ pub async fn review<C: Credentials>(
         prompt_cache_key: None,
         system_prompt: REVIEW_SYSTEM_PROMPT,
         tools: &[],
+        uncached: client.can_skip_cache(&model.id),
     });
     let Some(text) = review_text(input) else {
         return Verdict::block("The action is too long to review.");

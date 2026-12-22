@@ -155,7 +155,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 };
                 let size = Size {
                     model: &model,
-                    window: self.sink.window(),
+                    window: self.window(),
                     context,
                     used,
                     used_seq,
@@ -189,6 +189,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// The model's context window, or the route's own limit when the model's is unknown.
+    fn window(&self) -> u64 {
+        match self.sink.window() {
+            0 => self.thread.shared.config.api.unknown_window(),
+            window => window,
+        }
+    }
+
     /// The tokens of the next request: the last request's reported usage and the estimate of the
     /// records written and staged since.
     fn context(&self) -> u64 {
@@ -214,7 +222,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         reason: &str,
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
-        let keep = compaction::budget(self.sink.window()).keep;
+        let keep = compaction::budget(self.window()).keep;
         let plan = {
             let log = lock(&self.thread.log);
             let entries = log.history.entries();
@@ -428,6 +436,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             prompt_cache_key: None,
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
+            uncached: self.thread.client.can_skip_cache(&settings.model),
         });
         let context = self.context();
         let mut previous = plan.previous.clone();
