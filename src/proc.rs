@@ -482,6 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn children_that_do_not_read_leave_the_blocking_pool_free() {
+        run_test(Duration::from_secs(20), async {
+            let mut children = Vec::new();
+            for _ in 0..=BLOCKING_THREADS {
+                let mut command = Command::new(crate::tools::shell());
+                command.args(["-c", "sleep 60"]).stdin(Stdio::piped());
+                let mut child = super::spawn(command).unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                // More than the pipe holds.
+                tokio::spawn(async move { stdin.write_all(&[b'a'; 200 * 1024]).await });
+                children.push(child);
+            }
+            // Lets every write fill its pipe.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let free = tokio::task::spawn_blocking(|| ());
+            let free = tokio::time::timeout(Duration::from_secs(5), free).await;
+            // Also ends a thread that a write still holds, which the runtime would wait for.
+            children.clear();
+            assert!(free.is_ok(), "the writes hold every blocking thread");
+        });
+    }
+
+    #[test]
     fn a_child_that_exited_takes_what_it_left_running_with_it() {
         run_test(Duration::from_secs(20), async {
             let mut command = Command::new(crate::tools::shell());
