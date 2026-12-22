@@ -619,7 +619,7 @@ pub async fn review<C: Credentials>(
         .items
         .iter()
         .filter_map(|item| match responses::view(item) {
-            Ok(ItemView::Message { text }) => Some(text),
+            Ok(ItemView::Message { text, .. }) => Some(text),
             _ => None,
         })
         .collect();

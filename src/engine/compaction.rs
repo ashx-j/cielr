@@ -119,14 +119,22 @@ pub fn budget(window: u64) -> Budget {
     }
 }
 
-/// Whether a context of `context` tokens on a model with `window` must compact: past the
-/// window less the reserve, or past the ceiling.
-pub fn due(context: u64, window: u64) -> bool {
-    let limit = match window {
-        0 => COMPACTION_CEILING_TOKENS,
-        window => (window - budget(window).reserve).min(COMPACTION_CEILING_TOKENS),
-    };
-    context > limit
+/// Which limit a context passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Only the ceiling: the next request still fits the model's window.
+    Ceiling,
+    /// The model's window less the reserve.
+    Window,
+}
+
+/// Whether a context of `context` tokens on a model with `window` must compact.
+pub fn due(context: u64, window: u64) -> Option<Due> {
+    if window != 0 && context > window - budget(window).reserve {
+        Some(Due::Window)
+    } else {
+        (context > COMPACTION_CEILING_TOKENS).then_some(Due::Ceiling)
+    }
 }
 
 /// Tokens a record adds to a request, estimated as 1 per 4 bytes and 1,200 per image.
@@ -174,7 +182,9 @@ pub struct Plan {
 /// Walks back from the newest entry until the kept entries reach `keep`, then cuts at the next
 /// possible cut, as lunR does. When the whole history stays under `keep`, which happens when the
 /// provider counts far more tokens than the bytes suggest, it cuts at the last possible cut
-/// instead of keeping everything, so the compaction still makes room.
+/// instead of keeping everything, so the compaction still makes room. It does the same when
+/// nothing before its cut can be summarized, as when the history starts with a message larger
+/// than `keep`. A history that is only such a message is summarized whole.
 pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     let (start, previous) = match previous_summary(entries) {
         Some((index, summary)) => (index + 1, Some(summary)),
@@ -182,7 +192,8 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     };
     let valid = cut_points(entries);
     let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
-    let mut cut = *candidates.last()?;
+    let last = *candidates.last()?;
+    let mut cut = last;
     let mut kept = 0;
     for index in (start..entries.len()).rev() {
         kept += estimate(&entries[index].record);
@@ -193,10 +204,17 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
             break;
         }
     }
-    let parts: Vec<String> = (entries[start..cut].iter())
-        .filter_map(|entry| serialize(&entry.record))
-        .collect();
-    (!parts.is_empty()).then_some(Plan {
+    // No call waits for its result when a turn compacts, so the end is a possible cut too.
+    let whole = (kept >= keep).then_some(entries.len());
+    let (cut, parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
+        .map(|cut| {
+            let parts: Vec<String> = (entries[start..cut].iter())
+                .filter_map(|entry| serialize(&entry.record))
+                .collect();
+            (cut, parts)
+        })
+        .find(|(_, parts)| !parts.is_empty())?;
+    Some(Plan {
         cut,
         previous,
         parts,
@@ -218,7 +236,7 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
                 Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
             );
             let starts = match entry.record {
-                Record::User(ref body) => !is_developer(body),
+                Record::User(ref body) => !is_environment(body),
                 _ => output && !after_output,
             };
             let valid = starts && open.is_empty();
@@ -233,10 +251,16 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether a message is cielR's own to the model, such as an environment item.
-fn is_developer(message: &RawValue) -> bool {
-    serde_json::from_str::<TextItem>(message.get())
-        .is_ok_and(|item| item.role.as_deref() == Some("developer"))
+/// Whether a message is an environment item (`prompt::environment`).
+pub fn is_environment(message: &RawValue) -> bool {
+    let Ok(item) = serde_json::from_str::<TextItem>(message.get()) else {
+        return false;
+    };
+    let text = item.content.as_deref().and_then(|parts| parts.first());
+    item.role.as_deref() == Some("developer")
+        && text
+            .and_then(|part| part.text.as_deref())
+            .is_some_and(|text| text.starts_with("<environment>"))
 }
 
 /// The summary item of the compaction that starts `entries`, by its index, and its summary.
@@ -265,7 +289,7 @@ pub fn summary_message(summary: &str) -> String {
 
 /// The user message of a summary request.
 pub fn request_text(
-    parts: &[String],
+    parts: &[Cow<'_, str>],
     previous: Option<&str>,
     instructions: Option<&str>,
 ) -> String {
@@ -300,7 +324,7 @@ fn serialize(record: &Record) -> Option<String> {
             ("User", join(item.content.unwrap_or_default(), ""))
         }
         Record::Assistant(body) => match responses::view(body) {
-            Ok(ItemView::Message { text }) => ("Assistant", text),
+            Ok(ItemView::Message { text, .. }) => ("Assistant", text),
             _ => return None,
         },
         Record::Thinking(body) => {
@@ -470,7 +494,7 @@ pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, budget, cut_middle, cut_points, due, plan};
+    use super::{Budget, Due, budget, cut_middle, cut_points, due, plan};
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
         COMPACTION_SUMMARY_RESULT_MAX_CHARS,
@@ -542,11 +566,15 @@ mod tests {
 
     #[test]
     fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
-        assert!(!due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000));
-        assert!(due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000));
-        assert!(!due(COMPACTION_CEILING_TOKENS, 1_000_000));
-        assert!(due(COMPACTION_CEILING_TOKENS + 1, 1_000_000));
-        assert!(due(COMPACTION_CEILING_TOKENS + 1, 0));
+        assert_eq!(due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
+        assert_eq!(
+            due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000),
+            Some(Due::Window)
+        );
+        assert_eq!(due(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let past = COMPACTION_CEILING_TOKENS + 1;
+        assert_eq!(due(past, 1_000_000), Some(Due::Ceiling));
+        assert_eq!(due(past, 0), Some(Due::Ceiling));
     }
 
     #[test]

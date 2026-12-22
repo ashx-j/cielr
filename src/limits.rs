@@ -289,9 +289,17 @@ pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
 /// window does not make every later request 3 times larger.
 pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
 
+/// Tokens the context grows after a failed summary before a thread past the ceiling, but not
+/// past its model's window, tries one again.
+pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
+
 /// Characters of one tool result in a summary request. A longer one keeps its first and last
 /// half of this.
 pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
+
+/// The fewest characters a summary request that overflows on one item shortens the item to. An
+/// overflow past that fails the compaction.
+pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.

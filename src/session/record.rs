@@ -120,6 +120,10 @@ pub struct TurnEnd {
     /// The tokens in the context window after the turn's last model request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<u64>,
+    /// The sequence number of the last record `used` counts, on native routes. A turn can end
+    /// with records its last model request did not hold, such as tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,

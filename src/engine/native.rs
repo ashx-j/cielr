@@ -158,7 +158,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let (used, used_seq) = last_used(&history);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -178,6 +178,7 @@ impl<C: Credentials> Native<C> {
                 latest,
                 used,
                 used_seq,
+                summary_failed: None,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -358,7 +359,24 @@ struct State {
     /// The sequence number of the last record `used` counts. Compaction estimates the records
     /// after it.
     used_seq: u64,
+    /// The context size at which the last summary failed, until a compaction succeeds.
+    summary_failed: Option<u64>,
     turn: Option<Running>,
+}
+
+impl State {
+    /// The settings of the running turn's requests. A model picked during the turn waits for
+    /// the next one, and one without thinking levels leaves this turn's model its level.
+    fn turn_settings(&self) -> Settings {
+        let mut settings = self.want.clone();
+        if let Some(model) = &self.logged.model
+            && *model != settings.model
+        {
+            settings.model = model.clone();
+            settings.effort = settings.effort.or_else(|| self.logged.effort.clone());
+        }
+        settings
+    }
 }
 
 /// The running turn, as `steer` and `interrupt` reach it.
@@ -440,15 +458,36 @@ impl Logged {
     }
 }
 
-/// The `used` of the last `turn_end` record that has one, and that record's sequence number,
-/// or 0 and 0.
-fn last_used(history: &History) -> (u64, u64) {
-    (history.entries().iter().rev())
-        .find_map(|entry| match &entry.record {
-            Record::TurnEnd(end) => end.used.map(|used| (used, entry.seq)),
-            _ => None,
-        })
-        .unwrap_or((0, 0))
+/// The context size a history's last `turn_end` with one gives.
+struct LastUsed {
+    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
+    /// history, or 0.
+    at: u64,
+    used: u64,
+    /// The last record `used` counts.
+    used_seq: u64,
+}
+
+impl LastUsed {
+    fn read(history: &History) -> LastUsed {
+        let entries = history.entries();
+        (entries.iter().rev())
+            .find_map(|entry| match &entry.record {
+                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
+                    at: entry.seq,
+                    used,
+                    used_seq: end.used_seq.unwrap_or(entry.seq),
+                }),
+                _ => None,
+            })
+            .unwrap_or(LastUsed {
+                at: (entries.first())
+                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
+                    .map_or(0, |entry| entry.seq),
+                used: 0,
+                used_seq: 0,
+            })
+    }
 }
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
@@ -531,26 +570,26 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings and
     /// held blocks again, because the lock reloads a log another process appended to since it
-    /// was read. `used` counts a history that a compaction there replaced, so then it is read
-    /// again too.
+    /// was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let used_seq = self.state.borrow().used_seq;
         let (logged, latest, used) = self
-            .with_log(move |log| {
+            .with_log(|log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
                 let history = &log.history;
-                let replaced = (history.entries().first()).is_some_and(|e| e.seq > used_seq);
-                let used = replaced.then(|| last_used(history));
-                Ok::<_, session::Error>((Logged::read(history), held_blocks(history), used))
+                Ok::<_, session::Error>((
+                    Logged::read(history),
+                    held_blocks(history),
+                    LastUsed::read(history),
+                ))
             })
             .await?;
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        if let Some((used, used_seq)) = used {
-            (state.used, state.used_seq) = (used, used_seq);
+        if used.at > state.used_seq {
+            (state.used, state.used_seq) = (used.used, used.used_seq);
         }
         Ok(())
     }
@@ -624,6 +663,12 @@ impl<C: Credentials> NativeThread<C> {
             result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
             turn_id: Some(turn.id),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_sync(&self) {
+        let mut log = lock(&self.log);
+        log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
 
     /// Makes every later log write fail, the way a full disk does.
@@ -857,12 +902,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .iter()
             .any(|entry| matches!(entry.record, Record::User(_)));
         // Before the prompt is staged, so its repeat check sees the compacted thread.
-        if self.due(prompt.estimate()) {
-            match self.compact("auto", None).await? {
-                Compacted::Done(compacted) => front = compacted,
-                Compacted::Cancelled => return Ok(Stop::Cancelled),
-                Compacted::Nothing => {}
-            }
+        match self.compact_if_due(prompt.estimate()).await? {
+            Compacted::Done(compacted) => front = compacted,
+            Compacted::Cancelled => return Ok(Stop::Cancelled),
+            Compacted::Nothing | Compacted::Failed(_) => {}
         }
         self.stage(prompt).await?;
         if first {
@@ -876,8 +919,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             });
         }
         let mut retried = false;
-        // Set by a compaction before a request, so a request compacts at most once before it
-        // goes out.
+        // Set by a compaction before a request, also a failed one, so a request compacts at most
+        // once before it goes out.
         let mut compacted = false;
         loop {
             if self.cancel.is_cancelled() {
@@ -885,12 +928,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            if !compacted && self.due(0) {
-                match self.compact("auto", None).await? {
+            if !compacted {
+                // Each `continue` takes the steering messages that came while the summary was
+                // made.
+                match self.compact_if_due(0).await? {
                     Compacted::Done(new) => {
                         front = new;
                         compacted = true;
-                        // Takes the steering messages that came while the summary was made.
+                        continue;
+                    }
+                    Compacted::Failed(_) => {
+                        compacted = true;
                         continue;
                     }
                     Compacted::Cancelled => return Ok(Stop::Cancelled),
@@ -908,6 +956,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         Compacted::Done(compacted) => front = compacted,
                         Compacted::Cancelled => return Ok(Stop::Cancelled),
                         Compacted::Nothing => return Err(failure),
+                        Compacted::Failed(failure) => return Err(failure),
                     }
                     continue;
                 }
@@ -975,11 +1024,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if !self.wrote.get() {
             return Ok(());
         }
-        let end = Record::TurnEnd(TurnEnd {
-            turn_id: self.id.clone(),
-            used: Some(self.thread.state.borrow().used),
-            claude: None,
-        });
+        let end = {
+            let state = self.thread.state.borrow();
+            Record::TurnEnd(TurnEnd {
+                turn_id: self.id.clone(),
+                used: Some(state.used),
+                used_seq: Some(state.used_seq),
+                claude: None,
+            })
+        };
         self.thread
             .with_log(move |log| log.append(vec![end], true))
             .await

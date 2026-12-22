@@ -202,6 +202,8 @@ impl History {
             sessions: self.paths.dir.clone(),
             next_blob: None,
             broken: false,
+            #[cfg(test)]
+            fail_sync: false,
             _lock: lock,
         })
     }
@@ -261,6 +263,9 @@ pub struct LogWriter {
     /// log, where it fails every load, so every later `append` fails. As the last line,
     /// loading ignores it.
     broken: bool,
+    /// Makes the next `sync` fail, the way a failing disk does.
+    #[cfg(test)]
+    fail_sync: bool,
     _lock: SessionLock,
 }
 
@@ -297,6 +302,11 @@ impl LogWriter {
         self.broken = true;
     }
 
+    #[cfg(test)]
+    pub fn fail_next_sync(&mut self) {
+        self.fail_sync = true;
+    }
+
     fn append_with(
         &mut self,
         history: &mut History,
@@ -326,6 +336,11 @@ impl LogWriter {
     /// unsynced lines, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
         let synced = self.file.sync_data();
+        #[cfg(test)]
+        let synced = match mem::take(&mut self.fail_sync) {
+            true => Err(io::Error::other("the disk failed")),
+            false => synced,
+        };
         self.broken |= synced.is_err();
         synced
     }
