@@ -143,16 +143,48 @@ The shared encoder and decoder against `POST https://api.openai.com/v1/responses
 
 ## Anthropic API key route
 
-`POST https://api.anthropic.com/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`, streamed. lunR's version is `packages/ai/src/api/anthropic-messages.ts` (1343 lines, most of it for other providers). cielR needs:
+Checked against Anthropic's documentation on 2026-12-22. The code is `src/model/anthropic.rs`, and the client with its retries is the one of the Responses routes.
 
-- `max_tokens` on every request.
-- Text, thinking, redacted-thinking and tool-use blocks. Thinking blocks and their signatures are stored and replayed unchanged.
-- Adaptive thinking with an effort level.
-- `cache_control` on the system prompt and on the last block of the newest message.
-- Stop reasons mapped to the contract's 4.
-- Retries as above, with 429 and 529 retryable and an `overloaded_error` event inside a stream treated like a 529.
-- All tool results of one round go in one user message, in the order of the calls.
-- Ciel's tools and the user's MCP tools go in the request in full, marked `defer_loading`, next to the API's tool search tool, so the model loads a schema when it needs one and the tool list at the front never changes. That is why Ciel's flavor lists all its tools on this route. Check <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> for the exact fields before building it.
+**Live requests.** Written by hand in the shape cielR sends, on 2026-12-22, on Haiku 5.5, the first 2 also on Opus 5.6 and Sonnet 5.6:
+
+- A `tool_search_tool_result` without its search gets a 400: "unexpected `tool_use_id` found in `tool_search_tool_result` blocks". A compaction can cut between the two, so cielR leaves such a result out.
+- After a level change the next request read the whole cached conversation, about 13,360 tokens. That was so for a level in a `system` message and for a changed level at the top.
+- The search finds a deferred tool defined inside `messages`, and the model calls it.
+- A search that waits next to a call of cielR's is taken with the call's result alone (200) and refused with a text after it (400).
+- A call cut off by the length, sent with the input `{}`, and a result without content are taken.
+- 25 tools added at once inside `messages`, not deferred, left the cache readable: the next request read all 13,003 tokens of the one before.
+
+`POST https://api.anthropic.com/v1/messages`, streamed, with `x-api-key`, `anthropic-version: 2026-10-21` and 3 `anthropic-beta` values: `mid-conversation-output-config-2026-07-01` for a thinking level inside `messages`, `inline-tools-2026-09-15` for a tool defined inside `messages`, and `thinking-binding-controls-2026-08-01` for the setting on thinking blocks below.
+
+**What the log holds.** Messages, tool results, level changes and found tools have the shape of the Responses API on every route. The model's content blocks are stored as they came. `responses::view` reads the items of both APIs, and the 2 sets of `type` names do not overlap. So the engine, compaction and forks do not ask which route they are on.
+
+**How items become messages.** A run of content blocks is one `assistant` message. What follows it, up to the next run, is one `user` message, then one `system` message:
+
+- The `user` message has the results of the run's calls first, in the order of the calls, also a result that an interrupt left at the end of the log. Then come the texts and images. The API refuses an empty text, so cielR leaves it out. The environment item is text of the first user message.
+- The `system` message has a `tool_addition` for each tool found since, and the last thinking level as `output_config`. After a user message with new input it counts from the answer to that message on. After tool results alone it waits for the next such message.
+- A search of the API's own that waits for the results of cielR's calls goes back only when nothing but those results follows. The API refuses anything else there, so with a steering message the search is left out.
+
+An answer closes everything before it, so a later item changes no earlier byte. The prompt cache needs that, and so does the check on thinking blocks.
+
+**Caching.** The system prompt has a `cache_control` of its own, which covers the tools too. One at the top level makes the API mark the last block of each request, so no mark moves inside the messages. Both last 5 minutes and cost 1.25 times the input price to write. A summary and a review send neither.
+
+**Thinking** is adaptive with summarized text. The first level is in the front, a later one in a `system` message. After a model change the present level is in the front, so each later change rewrites it. Anthropic's documentation says that can miss the cache, but the live requests above read all of it. Thinking blocks go back unchanged. The API ties each to what came before it, so after a compaction or a changed system prompt the kept ones no longer match. `prefix_mismatch_behavior: "drop_block"` makes the API drop those and not refuse the request.
+
+**Tools** have one name each here. cielR's own keep theirs, and an MCP tool is `mcp__<namespace>__<name>`. A tool is left out with a warning when that name has more than 128 characters or does not lead back to one namespace, as with a server called `my__server`. MCP tools are marked `defer_loading`, next to the tool search tool `tool_search_tool_bm25_20251119`. The API keeps their definitions out of the context and of the cached front until a search finds them. That is why Ciel's flavor lists all its tools on this route. A tool found later is deferred too, when the front has the search tool.
+
+**Strict tools.** cielR's own tools are `strict: true` on this route, with `additionalProperties: false` on each object of their schemas. Without it Haiku 5.5 broke the `edits` list of 2 in 12 `edit` calls, and with it none of 12 (measured 2026-12-22). MCP tools are not strict, since a server's schema may not fit.
+
+- Models up to 5.5 take at most 20 strict tools with 24 optional parameters and 16 unions in total. cielR has 10, 13 and none. Later models take 256 strict tools.
+- Those models compile the schemas into a grammar. That makes the first request with them slower. The grammar is kept for 24 hours after its last use, and may be compiled again when the request's set of tools changes.
+- Models after 5.5 can fail to write a call that fits. The answer then ends with `schema_enforcement_failed` and is paid. cielR leaves it out of the log, runs none of its calls, and asks once more (`MODEL_PAID_RESENDS`). After that the turn fails.
+
+**Stop reasons.** `end_turn`, `tool_use` and any unknown one complete the answer. `max_tokens` and `model_context_window_exceeded` cut it off. `refusal` ends the turn as a refusal. The refused input and the partial answer stay out of the log, because the API refuses later requests that hold them. Results of tools that ran stay in. After `pause_turn` the turn sends the blocks back and goes on, at most 5 times in a row (`ANTHROPIC_PAUSES_MAX`), then it fails. `max_tokens` is 64,000 on every request (`ANTHROPIC_MAX_TOKENS`).
+
+**Errors.** Error answers and `error` events have the same shape. `billing_error` and a 429 whose `error.details.error_code` is `enforced_spend_limit_reached` are a usage limit. So is a plain 400 whose message starts with "You have reached your specified", for a limit the user set. `overloaded_error`, `api_error` and `timeout_error` are retried, an `error` event inside the stream once ("Paid retries" above). A context overflow has no code: it is an `invalid_request_error` whose message starts with "prompt is too long", or a `request_too_large`. The request id is in the header `request-id`.
+
+**Models** come from `GET /v1/models?limit=1000`, which says each model's window, effort levels and image input. cielR lists the `active` ones from version 5.1 on. Of the older ones only Opus 5 takes a level inside `messages`. The newest one whose `line` is `opus` is the default. The version comes from the id, because the list has no field for it. The list does not say the default level: it is `medium` on Opus 5.5 and 5.6, Sonnet 5.6 and Haiku 5.5, and `high` on every other model. Every listed model has a window of 1,000,000 tokens, which cielR also takes in `cielr run`, so a thread compacts at the soft ceiling of 300,000.
+
+**Known limits.** Images over 8,000 pixels on a side are refused, and over about 3,000 pixels once a request has more than 20 images. cielR does not resize images. `/compact` frees a thread that is stuck on one from a tool result. Haiku 5.5 costs 5 times more above 100,000 tokens of input, which cielR's compaction does not consider.
 
 ## The loop
 

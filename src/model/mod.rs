@@ -1,14 +1,18 @@
 //! Model provider clients for the native engine. See `reference/native-routes.md`.
 //!
-//! `responses` is the OpenAI Responses client the engine drives on routes `chatgpt` and
-//! `openai`. It asks a `Credentials` for its token, so the sign-in code in `auth/` plugs in
-//! without the client knowing where tokens live.
+//! `responses` is the client the engine drives, and the OpenAI Responses API of routes `chatgpt`
+//! and `openai`. `anthropic` is how the same client speaks the Messages API on route `anthropic`.
+//! The client asks a `Credentials` for its token, so the sign-in code in `auth/` plugs in without
+//! the client knowing where tokens live.
 #![expect(
     dead_code,
     reason = "the ACP layer (phase 2) and the routes of phase 5 use the rest"
 )]
 
 use std::fmt;
+
+use reqwest::RequestBuilder;
+use reqwest::header::HeaderValue;
 
 use crate::acp::ErrorClass;
 use crate::limits;
@@ -50,20 +54,22 @@ pub trait Credentials {
     fn remedy(&self) -> &str;
 }
 
-/// A provider API as one route uses it. The routes on the Responses API share its encoder,
-/// decoder and client, and differ in what this says.
+/// A provider API as one route uses it. Every route shares the client. The routes on the
+/// Responses API also share its encoder and decoder, and differ in what this says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Api {
     /// The documented ChatGPT plan route.
     ChatGpt,
     /// The OpenAI key route.
     OpenAi,
+    /// The Anthropic key route, on the Messages API.
+    Anthropic,
 }
 
 impl Api {
     /// The API of the route with id `route`. `None` on a route cielR does not call itself.
     pub fn parse(route: &str) -> Option<Api> {
-        [Api::ChatGpt, Api::OpenAi]
+        [Api::ChatGpt, Api::OpenAi, Api::Anthropic]
             .into_iter()
             .find(|api| api.route().id() == route)
     }
@@ -72,6 +78,49 @@ impl Api {
         match self {
             Api::ChatGpt => Route::ChatGpt,
             Api::OpenAi => Route::OpenAi,
+            Api::Anthropic => Route::Anthropic,
+        }
+    }
+
+    /// Who runs the API, for messages.
+    pub fn provider(self) -> &'static str {
+        match self {
+            Api::ChatGpt | Api::OpenAi => "OpenAI",
+            Api::Anthropic => "Anthropic",
+        }
+    }
+
+    /// Where model requests go.
+    fn url(self) -> &'static str {
+        match self {
+            Api::ChatGpt | Api::OpenAi => responses::URL,
+            Api::Anthropic => anthropic::URL,
+        }
+    }
+
+    /// Adds the headers every request to the API carries, `token` among them.
+    fn sign(self, request: RequestBuilder, token: &str) -> RequestBuilder {
+        match self {
+            Api::ChatGpt | Api::OpenAi => request.bearer_auth(token),
+            Api::Anthropic => {
+                let request = request.header("anthropic-version", anthropic::VERSION);
+                match HeaderValue::from_str(token) {
+                    Ok(mut key) => {
+                        key.set_sensitive(true);
+                        request.header("x-api-key", key)
+                    }
+                    // Fails the request before it is sent.
+                    Err(_) => request.header("x-api-key", token),
+                }
+            }
+        }
+    }
+
+    /// Whether the model can call an MCP server's tool `name` of `namespace`.
+    pub fn takes_tool(self, namespace: &str, name: &str) -> bool {
+        match self {
+            Api::ChatGpt | Api::OpenAi => true,
+            Api::Anthropic => anthropic::can_name(namespace, name),
         }
     }
 
@@ -80,6 +129,7 @@ impl Api {
         match self {
             Api::ChatGpt => 0,
             Api::OpenAi => catalog::OPENAI_STANDARD_PRICE_WINDOW,
+            Api::Anthropic => catalog::ANTHROPIC_WINDOW,
         }
     }
 
@@ -88,7 +138,7 @@ impl Api {
     fn resends(self) -> u32 {
         match self {
             Api::ChatGpt => limits::MODEL_RETRIES,
-            Api::OpenAi => limits::MODEL_PAID_RESENDS,
+            Api::OpenAi | Api::Anthropic => limits::MODEL_PAID_RESENDS,
         }
     }
 }
