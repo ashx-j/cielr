@@ -48,6 +48,8 @@ impl Input {
                 .map_err(|error| error.to_string())
         }
         let parsed = match tool.map(|tool| tool.id) {
+            // A call of a tool without parameters may come with no text at all.
+            None if arguments.trim().is_empty() => Ok(Input::Other(Map::new())),
             None => read(arguments, Input::Other),
             Some(ToolId::Read) => read(arguments, Input::Read),
             Some(ToolId::Bash) => read(arguments, Input::Bash),

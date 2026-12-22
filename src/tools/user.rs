@@ -2,12 +2,15 @@
 //! questions" and "ACP: plans and todos" in `reference/contract.md`). They reach the user
 //! through the turn's `Sink`, so the engine runs them with [`run`] rather than `tools::run`.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::{CancelSignal, Input, ToolOutput, failure, text_output};
-use crate::approvals::Mode;
+use crate::approvals::{self, Mode};
 use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
+use crate::session::record::Asked;
 
 /// What the model reads after a form the user declined, cancelled or never saw.
 pub const NOT_ANSWERED: &str = "The user did not answer.";
@@ -35,6 +38,23 @@ impl Question {
     pub fn free_text(&self) -> bool {
         self.allow_other || self.options.is_empty()
     }
+}
+
+/// Whether the user may type an answer to every single-choice question of the form. The client's
+/// flag for it is form-wide, so one question that takes free text opens all of them.
+pub fn takes_typed(questions: &[Question]) -> bool {
+    questions.iter().any(Question::free_text)
+}
+
+/// The client's answer to an `ask_user` form.
+#[derive(Debug)]
+pub struct Reply {
+    /// When it came, as `Asked::order`.
+    pub order: u64,
+    /// The client said that the user gave the answers.
+    pub by_user: bool,
+    /// One per question, or several where it takes several, and none for one left blank.
+    pub answers: Vec<Vec<String>>,
 }
 
 /// One option of a question: what the user sees, and what the answer holds.
@@ -77,26 +97,30 @@ pub struct PlanArgs {
 /// Runs one call of a tool that talks to the user, in the thread's `mode`. `ask_user` waits
 /// for the user's answers until `cancel`, which leaves its questions unanswered. A
 /// `propose_plan` that does not fail ends the turn: the engine sends no further request, unless
-/// a steering message waits as the call ends.
+/// a steering message waits as the call ends. Returns the user's answers to `ask_user` too, for
+/// the caller to log before another call runs.
 pub async fn run(
     call_id: &str,
     input: &Input,
     mode: Mode,
     sink: &impl Sink,
     cancel: &CancelSignal,
-) -> ToolOutput {
+) -> (ToolOutput, Option<Asked>) {
+    let mut asked = None;
     let result = async {
         match input {
             Input::AskUser(AskArgs { questions }) => {
                 check(questions)?;
-                let answers = tokio::select! {
+                let reply = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
-                    answers = sink.ask(call_id, questions) => answers,
+                    reply = sink.ask(call_id, questions) => reply,
                 };
                 // Answers read in the same batch as a cancel resolve before the cancel is seen.
-                let answers = answers.filter(|_| !cancel.is_cancelled());
-                Ok(text_output(answer_text(questions, answers.as_deref())))
+                let reply = reply.filter(|_| !cancel.is_cancelled());
+                asked = (reply.as_ref()).and_then(|reply| approvals::answered(questions, reply));
+                let answers = reply.as_ref().map(|reply| &reply.answers[..]);
+                Ok(text_output(answer_text(questions, answers)))
             }
             Input::TodoWrite(TodoArgs { todos }) => {
                 sink.event(Event::Todos(todos));
@@ -117,7 +141,8 @@ pub async fn run(
             _ => Err("This tool does not talk to the user".into()),
         }
     };
-    result.await.unwrap_or_else(failure)
+    let output = result.await.unwrap_or_else(failure);
+    (output, asked)
 }
 
 /// Fails questions the contract's form cannot hold, by the `ask_user` limits.
@@ -136,13 +161,25 @@ fn check(questions: &[Question]) -> Result<(), String> {
                 index + 1
             ));
         }
+        // Ciel trims a label, and shows the value of an option whose label is blank or taken.
+        let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+        let mut labels = HashSet::new();
+        for option in &question.options {
+            let label = option.label.trim_matches(blank);
+            if label.is_empty() || !labels.insert(label) {
+                return Err(format!(
+                    "Question {} has a blank label or 2 options with the same label. Give each option its own label.",
+                    index + 1
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 /// The model's result: one `<header>: <answer>` line per question, or [`NOT_ANSWERED`] when
 /// the form got no answers.
-fn answer_text(questions: &[Question], answers: Option<&[Option<String>]>) -> String {
+fn answer_text(questions: &[Question], answers: Option<&[Vec<String>]>) -> String {
     let Some(answers) = answers else {
         return NOT_ANSWERED.to_owned();
     };
@@ -150,8 +187,11 @@ fn answer_text(questions: &[Question], answers: Option<&[Option<String>]>) -> St
         .iter()
         .enumerate()
         .map(|(index, question)| {
-            let answer = answers.get(index).and_then(Option::as_deref);
-            format!("{}: {}", question.header, answer.unwrap_or("(no answer)"))
+            let answer = match answers.get(index) {
+                Some(values) if !values.is_empty() => values.join(", "),
+                _ => "(no answer)".to_owned(),
+            };
+            format!("{}: {answer}", question.header)
         })
         .collect();
     lines.join("\n")

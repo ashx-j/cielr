@@ -40,7 +40,7 @@ pub const STEERING_QUEUE_MAX_BYTES: usize = 8 * MIB;
 /// Background commands per thread. The next call fails with a tool error.
 pub const BACKGROUND_COMMANDS_PER_THREAD: usize = 8;
 
-/// Read-only tools running at once. The rest wait.
+/// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
 /// Idle Claude Code processes kept warm on a machine.
@@ -212,6 +212,26 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Past it the call's outcome is unknown.
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 
+/// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
+/// the turn runs without that server's new tools, and a later list tries again.
+pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lists tried after one `tool_search`, one after each round of calls, until one works. After
+/// that the next turn tries.
+pub const MCP_LIST_TRIES: u32 = 3;
+
+/// All a closing thread waits for its MCP servers to end their sessions. It is part of
+/// `ACP_EXIT_WAIT` when stdin closed.
+pub const MCP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Characters of an MCP server's JSON-RPC error that are kept. The model reads it: Ciel answers
+/// bad arguments with one that names the arguments the tool takes. A longer one is cut.
+pub const MCP_ERROR_MAX_CHARS: usize = 4_000;
+
+/// The longest name of an MCP tool, the Responses API's limit. A tool with a longer one is left
+/// out, since it would fail every request that offers it.
+pub const MCP_TOOL_NAME_MAX_BYTES: usize = 128;
+
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.
 pub const MCP_LIST_MAX_PAGES: usize = 100;
@@ -280,6 +300,44 @@ pub const REVIEW_REASON_MAX_CHARS: usize = 300;
 /// One Auto review, from send to the end of the answer, retries included. Past it the call
 /// counts as not approved.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tokens a compaction keeps free below a model's context window: a thread compacts when its
+/// context passes the window less this. At most `COMPACTION_RESERVE_MAX_PERCENT` of the window.
+pub const COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+
+/// The largest share of a small context window, in percent, that the compaction reserve takes.
+pub const COMPACTION_RESERVE_MAX_PERCENT: u64 = 25;
+
+/// Tokens of the newest history a compaction keeps as it is, about. At most
+/// `COMPACTION_KEEP_MAX_PERCENT` of the window.
+pub const COMPACTION_KEEP_TOKENS: u64 = 20_000;
+
+/// The largest share of a small context window, in percent, that a compaction keeps.
+pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
+
+/// The context past which a thread compacts whatever its model's window, so a 1,000,000 token
+/// window does not make every later request 3 times larger.
+pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
+
+/// Tokens the context grows after a failed summary before a thread past only the ceiling tries
+/// one again.
+pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
+
+/// The same for a thread in the reserve below its model's window, as a share of the reserve in
+/// percent, so it tries again before the window is full.
+pub const COMPACTION_RETRY_RESERVE_PERCENT: u64 = 50;
+
+/// Characters of one tool result in a summary request. A longer one keeps its first and last
+/// half of this.
+pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
+
+/// The fewest characters a summary request that overflows on one item shortens the item to. An
+/// overflow past that fails the compaction.
+pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
+
+/// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
+/// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.
+pub const COMPACTION_TAIL_RESULT_MAX_BYTES: usize = 20 * KIB;
 
 // The `ask_user` numbers are macros as well, so `concat!` can put them in the tool's description.
 macro_rules! ask_user_max_questions {

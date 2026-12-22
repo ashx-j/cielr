@@ -117,7 +117,7 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | One command's output file | 50 MiB | cielR keeps reading the command's output and drops it, so the command can finish. |
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |
 | Background commands per thread | 8 | The 9th call fails with a tool error. |
-| Read-only tools running at once | 8 | The rest wait. |
+| Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
 | Warm Claude Code processes per machine | 2 | A further one stops 5 s after its turn. |
 | Session data on disk | 30 days since last use | Pruned, see "Session log". |
 
@@ -139,6 +139,8 @@ src/
   tools/             read, grep, find, ls, write, edit, bash, background, ask_user, todo, plan, truncate, registry
   mcp/
     client.rs        cielr as client of Ciel's MCP server and the user's, over HTTP and stdio
+    toolbox.rs       a thread's MCP tools for every engine: servers, tools offered, calls
+    output.rs        an MCP result as a `ToolOutput`
     sdk_server.rs    cielr's tools served to Claude Code over its control channel
   proc.rs            starting, containing and stopping child processes, for every caller
   prompt/            base prompt, instruction files, skills, user commands
@@ -158,7 +160,7 @@ src/
 
 **Session log.** `~/.cielr/sessions/<session id>.jsonl`, with the thread's images in `<session id>.blobs/` and shell output in `<session id>.out/`. Files have mode 0600.
 
-- Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id. It is written to a temp file and renamed into place.
+- Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id, and for a fork the session whose prompt cache it reads. It is written to a temp file and renamed into place.
 - A `prefix` line holds the exact system prompt and tool list of the thread. It is written at the first prompt and again after each compaction. A resume reuses it byte for byte.
 - Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's exit and whether the model has been told. Stream deltas are never written.
 - A `turn end` line holds the turn id of the contract. On the Claude route it also holds the uuid of the turn's last `assistant` line and the current Claude Code session id.

@@ -14,8 +14,8 @@
 //!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
 //!   and `models` reads the route's models.
 //!
-//! Left for later slices of phase 2: `/compact` fails with class `internal`, as the contract
-//! wants a missing feature to answer, and the activation's MCP servers are not connected yet.
+//! Left for later slices of phase 2, each answering as the contract wants a missing feature
+//! to: the activation's MCP servers are not connected yet.
 
 mod agent;
 mod cards;

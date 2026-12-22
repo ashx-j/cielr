@@ -10,8 +10,9 @@
 //!    write error), as the contract wants of an activation.
 //! 2. `Thread::turn` runs one turn to its end and reports it to its `Sink`: `Event::TurnStarted`
 //!    first, then text, thinking, tool calls and one `Event::Usage` per model request. Before a
-//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`, which
-//!    may call the turn's review step in mode `auto`. It returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
+//!    call of a tool that is neither read-only nor Ciel's runs, the turn waits for
+//!    `Sink::permission`, which may call the turn's review step in mode `auto`. It returns the
+//!    turn id and the stop reason, or a `Failure` in the contract's error classes.
 //!    `Listen` is the sink of a caller that only listens and allows every call.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
@@ -24,14 +25,20 @@
 //!
 //! Turn end: when a turn's last step was a model request that finished, that request's
 //! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
-//! request or a tool, a failure) sends none, and the ACP layer sends the marker itself with
-//! `Thread::used`.
+//! request or a tool, a failure, a `/compact` turn) sends none, and the ACP layer sends the
+//! marker itself with `Thread::used`.
+//!
+//! Compaction: a native turn compacts its history when the context grows past its limit or the
+//! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
+//! compaction sends `Event::Compaction` when it starts and when it ends.
 mod claude_code;
+mod compaction;
 pub mod native;
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
+use std::mem;
 use std::path::Path;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -39,11 +46,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
+use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
-use crate::prompt::repeats::Latest;
+use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
 use crate::session::record::{Asked, HeldBlock};
-use crate::tools::user::{Question, Todo};
+use crate::tools::user::{Question, Reply, Todo};
 use crate::tools::{Input, Tool, ToolOutput};
 
 /// Starts, resumes and forks threads on one route.
@@ -109,6 +117,10 @@ pub trait Thread {
     /// Sets the mode from the next tool call on.
     fn set_mode(&self, mode: Mode);
 
+    /// Replaces the MCP servers the thread's tools come from with those of an activation. Sends
+    /// nothing: the next turn lists their tools. The thread keeps every tool it was offered.
+    fn set_mcp_servers(&self, servers: Vec<HttpServer>);
+
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
     /// resume restores them. Does nothing while a turn runs, since the turn logs them when it
     /// ends, or before the thread's first prompt. Takes the session lock if the thread does not hold it yet.
@@ -127,9 +139,10 @@ pub trait Thread {
     /// (`prompt::repeats`). A prompt's `held` blocks join it once the prompt is kept.
     fn latest(&self) -> Latest;
 
-    /// Compacts the history, with the user's instructions for the summary (`/compact`).
-    #[expect(dead_code, reason = "a later slice of phase 2 builds compaction")]
-    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Result<(), Failure>;
+    /// Runs a turn that compacts the history, with the user's instructions for the summary
+    /// (`/compact`). It waits for a running turn to end first, and reports like `turn`, with
+    /// no `Event::Kept`. A thread with nothing to compact fails with class `internal`.
+    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended;
 
     /// A prompt is likely soon (`_cielr/prewarm`): open the provider connection, or start
     /// Claude Code.
@@ -182,9 +195,40 @@ pub struct Prompt {
     /// The instruction blocks its text holds after the repeat check (`repeats::drop_repeats`).
     /// They are logged with the message once it is kept, and join `Thread::latest`.
     pub held: Vec<HeldBlock>,
+    /// The blocks the repeat check took out, with the index of their part.
+    pub dropped: Vec<(usize, Dropped)>,
     /// What the user asked for in it (`approvals::asked`), logged with the message once it is
     /// kept. The Auto reviewer reads nothing else of a prompt.
     pub asked: Option<Asked>,
+}
+
+/// Puts each block of `dropped` that `latest` no longer holds back into the text of its part,
+/// and returns those blocks in order. The others stay in `dropped`, their places moved past the
+/// text put back before them, for a later call.
+fn restore<P>(
+    dropped: &mut Vec<(usize, Dropped)>,
+    latest: &Latest,
+    parts: &mut [P],
+    text: impl for<'p> Fn(&'p mut P) -> Option<&'p mut String>,
+) -> Vec<HeldBlock> {
+    let mut restored = Vec::new();
+    let mut shift = (usize::MAX, 0);
+    for (index, mut block) in mem::take(dropped) {
+        if shift.0 != index {
+            shift = (index, 0);
+        }
+        block.at += shift.1;
+        if latest.get(&block.block.name) == Some(&block.block.hash) {
+            dropped.push((index, block));
+            continue;
+        }
+        if let Some(text) = parts.get_mut(index).and_then(&text) {
+            text.insert_str(block.at, &block.text);
+            shift.1 += block.text.len();
+            restored.push(block.block);
+        }
+    }
+    restored
 }
 
 #[derive(Debug)]
@@ -199,6 +243,22 @@ pub enum Part {
 }
 
 impl Prompt {
+    /// Puts back each dropped block that `latest`, the thread's blocks when the prompt is sent,
+    /// no longer holds, and holds it. So the repeat check sees a compaction that ran after it.
+    fn restore(&mut self, latest: &Latest) {
+        let mut restored = restore(
+            &mut self.dropped,
+            latest,
+            &mut self.parts,
+            |part| match part {
+                Part::Text(text) => Some(text),
+                Part::Image { .. } => None,
+            },
+        );
+        restored.append(&mut self.held);
+        self.held = restored;
+    }
+
     /// Bytes the prompt holds, for the steering queue's limit.
     fn size(&self) -> usize {
         self.parts
@@ -228,7 +288,7 @@ pub struct Ended {
 pub enum Steer {
     /// No turn runs, or the running one already decided to end, was interrupted or failed.
     /// Start a turn with it: `Thread::turn` waits for a turn that is still ending.
-    NoTurn(Prompt),
+    NoTurn(Box<Prompt>),
     /// The queue holds `limits::STEERING_QUEUE_MAX_MESSAGES` messages or
     /// `limits::STEERING_QUEUE_MAX_BYTES`. The prompt fails with class `internal`.
     QueueFull(Failure),
@@ -240,10 +300,10 @@ pub trait Sink {
     /// One event of the turn.
     fn event(&self, event: Event<'_>);
 
-    /// Whether `call` may run. The turn asks before every call of a tool that is not read-only,
-    /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
-    /// wait as `Permission::Cancel`. `review` asks the Auto reviewer with that model, and
-    /// allows a call that needs no review.
+    /// Whether `call` may run. The turn asks before every call of a tool that is neither
+    /// read-only nor Ciel's, after its `Event::ToolCall` and before its `Event::ToolRunning`.
+    /// An interrupt ends the wait as `Permission::Cancel`. `review` asks the Auto reviewer with
+    /// that model, and allows a call that needs no review.
     async fn permission(
         &self,
         call: &ToolCall<'_>,
@@ -254,11 +314,16 @@ pub trait Sink {
     /// for the Auto review, which must not miss one that is still on its way.
     async fn delivered(&self) {}
 
-    /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
-    /// per question, `None` for a question left blank. `None` when the user declined or
-    /// cancelled the form, or no user can see it.
-    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Option<String>>> {
+    /// Asks the user the questions of `ask_user` call `call_id` and waits for the
+    /// answers. `None` when the user declined or cancelled the form, or no user can see it.
+    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Reply> {
         None
+    }
+
+    /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
+    /// below it.
+    fn window(&self) -> u64 {
+        0
     }
 }
 
@@ -318,7 +383,7 @@ pub enum Event<'a> {
         prompt: u64,
     },
     /// A tool call the model made, sent with its response's other calls before that
-    /// response's `Usage`. `tool` is `None` for a tool cielR does not offer, whose call fails.
+    /// response's `Usage`.
     ToolCall(ToolCall<'a>),
     /// The call started running (ACP `in_progress`).
     ToolRunning {
@@ -337,12 +402,27 @@ pub enum Event<'a> {
         plan: &'a str,
     },
     /// A model request's stream ended. `used` is the tokens in the context window after it.
-    /// `turn_end` marks the turn's last update.
+    /// `turn_end` marks the turn's last update. After a compaction's summary requests, one
+    /// event carries their usage together, and `used` is the estimated size of the compacted
+    /// context.
     Usage {
         usage: Usage,
         used: u64,
         turn_end: bool,
     },
+    /// A compaction started, then ended. Every compaction sends both, automatic ones too.
+    Compaction {
+        id: &'a str,
+        state: CompactionState<'a>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionState<'a> {
+    InProgress,
+    Completed { summary: &'a str },
+    Failed { error: &'a str },
+    Cancelled,
 }
 
 #[derive(Debug)]
@@ -352,6 +432,7 @@ pub struct ToolCall<'a> {
     pub name: &'a str,
     /// The model's arguments as `tool` reads them.
     pub input: &'a Input,
+    /// `None` for an MCP tool, and for one the thread is not offered, whose call fails.
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
@@ -376,7 +457,7 @@ pub enum Stop {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {
     pub class: ErrorClass,
-    /// One sentence.
+    /// One sentence, or a few when the user can do something about it.
     pub message: String,
     pub retryable: bool,
     /// ISO 8601, for `usage_limit` when the provider gave one.
@@ -391,11 +472,6 @@ impl Failure {
             retryable: false,
             reset_at: None,
         }
-    }
-
-    /// A stub for a method a later phase builds.
-    pub fn not_built(what: &str) -> Failure {
-        Failure::internal(format!("{what} is not built yet"))
     }
 }
 
