@@ -16,6 +16,7 @@ use super::{Built, ExternalUsage, Sources, State, UsageLimits};
 use crate::acp::ErrorClass;
 use crate::auth::chatgpt::{ChatGpt, has_plan_use};
 use crate::auth::store::{Registration, Store};
+use crate::model::Api;
 use crate::model::catalog;
 use crate::model::responses::{NOT_ELIGIBLE_CODE, USAGE_URL, http_client, iso_8601};
 
@@ -45,7 +46,7 @@ pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, Strin
         Err(error) => return Err(error.message),
     };
     let credentials = chatgpt.credentials(id);
-    match catalog::fetch(&http, &sources.chatgpt_models, &credentials).await {
+    match catalog::fetch(&http, &sources.chatgpt_models, &credentials, Api::ChatGpt).await {
         Ok(models) => Ok(Built {
             state: State::Ready,
             detail: String::new(),

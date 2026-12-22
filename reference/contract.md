@@ -55,7 +55,7 @@ cielR is bundled with Ciel. The user installs nothing extra.
 
 ## Commands
 
-Every command except `--version` and `login` takes `--route <id>`.
+Every command except `--version`, `login` and `logout` takes `--route <id>`.
 
 | Command | Behavior |
 |---|---|
@@ -65,9 +65,10 @@ Every command except `--version` and `login` takes `--route <id>`.
 | `cielr status --json --route <id> --refresh` | Rebuilds the cache first. May start Claude Code and call the network, and may take seconds. Two refreshes at once do the work once. |
 | `cielr skills --json --route <id> --cwd <dir>` | Lists the skills and commands a thread in that folder would have. Reads files only. |
 | `cielr run --print --route <id> --model <id> [--effort <level>] [--read-only --cwd <dir>]` | Reads the prompt from stdin until it closes, at most 8 MiB. No MCP. The thread's log lives in a folder of the run's own under `<cielR home>/print/`, which the run deletes when it ends. Each start also deletes the folders of runs that were killed, so no `--print` thread can be resumed or listed. Without `--read-only` it makes one model request with no tools and a short system prompt with no instruction files. With it, the model may use the read-only tools in that folder. SIGTERM and SIGINT (Ctrl-C on Windows) stop the turn, and the run exits 1. A second signal exits 1 at once, without waiting for a token refresh. Prints only the final answer text on stdout and exits 0. On failure it prints one line on stderr and exits non-zero: 3 when the route or the thread's account is signed out (class `auth`), 2 for a wrong command line or an empty stdin, 1 for anything else. For titles, commit messages and PR descriptions, whose prompts reach 92,000 characters, and for review guides, which need to read the checkout. |
-| `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. |
+| `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. On a key route it asks for the key without showing it, or reads it from stdin when that is no terminal, and saves it unless the provider refuses it. A restricted OpenAI key needs the permission `api.model.read`. Without it the key is saved, but the route has no model list, so `acp` starts no thread. A key as an argument is a usage error. |
+| `cielr logout <route>` | Deletes the route's saved key. On the ChatGPT route it is `cielr login chatgpt --sign-out`. |
 
-**Who fills the cache.** `cielr login`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
+**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
 
 Status document:
 
@@ -106,13 +107,13 @@ Status document:
 - `state`:
   - `ready`.
   - `uninitialized`: no cache yet, or one that another cielR version built. Ciel calls `--refresh` once, and again at most every 5 minutes while the refresh fails and the state stays `uninitialized`.
-  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
+  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. On a key route without a key it names the variable too. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
   - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
   - A route this cielR version has no code for yet is `unavailable` with a "not built yet" `detail`, from no cache. Its `--refresh` fails as below and writes nothing, so Ciel does not refresh it, and the first cielR version that serves the route reports `uninitialized`.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - `--refresh` that cannot learn the route's state, such as a model list it cannot reach or read, prints one line on stderr, prints nothing on stdout, exits 1, and keeps the cache it had. A refresh ends within 50 s, waits for another refresh included, so it fails before Ciel's 60 s limit. `cielr login` refreshes the cache of its route after it changes the saved accounts.
 - The cache is `<CIELR_HOME>/status/<route>.json`, mode 0600, and `status` reads only that file. A path that is not a regular file, or a file over 1 MiB, counts as no cache. `checkedAt` is left out while the state is `uninitialized`.
-- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list.
+- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list, on the OpenAI key route the newest `sol` model, and on the Anthropic key route the newest `opus` model.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
 - `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
@@ -121,7 +122,8 @@ Status document:
 ## Environment
 
 - Ciel sets `CIEL_THREAD_ID` and `T3_ACP_MCP_*` on the cielR process. cielR passes them to every command its `bash` tool runs, so a script can reach its own thread. That is Ciel's intent for an ACP agent's shell (`packages/provider-acp/src/server/adapter.ts:1146-1158`). cielR does not pass them to Claude Code or to a model provider, and removes provider keys and sign-in tokens from every child's environment.
-- `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
+- **A command the agent runs can read the key all the same**, on every route: `bash` has the user's rights, so it can open `auth.json`, and on Linux the environment of the cielR process. What it prints goes to the model and into the session log. Use a separate project key with a spend limit for cielR.
+- `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes. Each goes before the key `cielr login` saved.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
 - On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
@@ -154,7 +156,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
 | `model` | `model` | The route's models, in the route's own order | At the next turn |
-| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request. With a model picked during the same turn, at the next turn |
+| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request, on route `anthropic` at the next one with a new message from the user. With a model picked during the same turn, at the next turn |
 | `mode` | `mode` | `ask`, `auto`, `full`, `plan` | At the next tool call |
 
 - Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
@@ -166,7 +168,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 
 - A session id is a UUID. It stays the same across release and `session/resume`.
 - `session/resume` restores the thread without sending any history to the client.
-- **Activation fails for one reason only: `session_missing`**, when cielR has no readable thread for that id. Ciel answers any failed resume by starting a fresh session and handing the history over as text (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1794-1830`), and that is the right recovery for a missing thread and the wrong one for everything else. So `session/resume` and `session/fork` do no work that can fail for another reason: they do not take the session lock, do not check the sign-in, and do not wait for Claude Code. Those happen at the first `session/prompt`, whose failure keeps the thread.
+- **Activation fails for one reason only: `session_missing`**, when cielR has no readable thread of its route for that id. Ciel answers any failed resume by starting a fresh session and handing the history over as text (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1794-1830`), and that is the right recovery for a missing thread and the wrong one for everything else. So `session/resume` and `session/fork` do no work that can fail for another reason: they do not take the session lock, do not check the sign-in, and do not wait for Claude Code. Those happen at the first `session/prompt`, whose failure keeps the thread.
 - **Turn ids.** Every `session/update` notification of a turn carries `_meta: {"cielr": {"turnId": "<id>"}}` on the notification's params, next to `sessionId` and `update`. A turn id is a UUID, unique across threads and forks. A turn keeps one id from its first update to its last, across steering prompts. The id names a point in the thread that a fork can start from. An update sent outside any turn, such as `available_commands_update` or an exit update that `session/close` causes, carries no turn id. The answer to each `session/prompt` names its turn too ("A turn").
 - `session/fork` follows Ciel's real flow: Ciel starts a **new** cielR process for the fork, calls `session/new` there, may set options, and then calls `session/fork` with the source's id (`ProviderTurnStartService.ts:1029-1046, 1484`, `adapter.ts:8655, 11238`). The source may be open in another cielR process at that moment. So:
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
@@ -210,7 +212,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 
 The answer to `session/prompt` carries the stop reason, `usage` and `kept`. `usage` is summed over model requests: `totalTokens`, `inputTokens` (cached reads included), `cachedReadTokens`, `outputTokens` (thought tokens included) and `thoughtTokens`. Each answer counts only the requests since the previous answer of the same turn, or since the turn's start, because Ciel adds up the answers of a steered turn (`addAcpUsage`, `adapter.ts:359-379`). A compaction's summary request counts. The Auto reviewer's requests do not.
 
-**Kept prompts.** Every answer to `session/prompt` says whether the prompt's message is now in the model's history: `_meta: {"cielr": {"kept": <bool>}}` on a result, `"kept": <bool>` in the error's `data`. A message is kept once it is in the model's history. On the native routes that is when the model's answer to the request it went in began. cielR writes the message to the log when that answer ends, fails or is interrupted. On the Claude route it is when Claude Code accepted it. A prompt is not kept, and leaves no trace in the history, when it fails because of its own content (a context overflow the prompt itself causes, an image that is too large), or before the model got it (`claude_unavailable` at the start, `auth`, `session_busy`, a `usage_limit`, `rate_limit` or `overloaded` refusal before the model's answer began, a cancel before the model's answer began). A `/compact` prompt adds no message and is not kept. "Held" in "Ciel's instructions, once" means "in a kept message".
+**Kept prompts.** Every answer to `session/prompt` says whether the prompt's message is now in the model's history: `_meta: {"cielr": {"kept": <bool>}}` on a result, `"kept": <bool>` in the error's `data`. A message is kept once it is in the model's history. On the native routes that is when the model's answer to the request it went in began. cielR writes the message to the log when that answer ends, fails or is interrupted. On the Claude route it is when Claude Code accepted it. A prompt is not kept, and leaves no trace in the history, when it fails because of its own content (a context overflow the prompt itself causes, an image that is too large), or before the model got it (`claude_unavailable` at the start, `auth`, `session_busy`, a `usage_limit`, `rate_limit` or `overloaded` refusal before the model's answer began, a cancel before the model's answer began). On route `anthropic` it is also not kept when the model refuses it, because a later request with it would be refused too. A `/compact` prompt adds no message and is not kept. "Held" in "Ciel's instructions, once" means "in a kept message".
 
 **Turn end.** The last update of every turn is a `usage_update` whose `_meta.cielr` carries `"turnEnd": true`, and no other update carries it. A turn runs from its first update to its last: a prompt's turn with every steering prompt that joined it, or a wake turn. When the turn's last step was a model request, that request's `usage_update` carries the marker. Otherwise cielR sends one more `usage_update` with the same `used` and `size`. The marker comes before the answer to the turn's last open prompt. A prompt answered early by a steer needs no `usage_update` of its own. A prompt answered as a failure or a cancel before any update of its turn was sent sends none, unless an earlier answer named the turn. Ciel settles a wake run, which has no prompt answer, on the marker.
 
@@ -381,9 +383,9 @@ A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<
 
 | Class | Meaning | Comes from |
 |---|---|---|
-| `session_missing` | cielR has no readable thread for the id, or the turn to fork from is gone. | `session/resume`, `session/fork` |
+| `session_missing` | cielR has no readable thread for the id, the thread belongs to another route, or the turn to fork from is gone. | `session/resume`, `session/fork` |
 | `session_busy` | Another cielR process holds the thread. cielR waited 3 s first. | `session/prompt` |
-| `usage_limit` | The plan's limit is reached. `resetAt` only when the provider gave one. | `session/prompt` |
+| `usage_limit` | The plan's limit, or the credit or spend limit of a key, is reached. `resetAt` only when the provider gave one. | `session/prompt` |
 | `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt` |
 | `rate_limit`, `overloaded` | The provider refused after cielR's own retries. | `session/prompt` |
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
