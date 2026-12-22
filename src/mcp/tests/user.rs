@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use super::toolbox::{offered, output_text};
 use super::*;
 use crate::approvals::Owner;
-use crate::limits::{MCP_ANSWERS_AT_ONCE, MCP_SERVERS_MAX};
+use crate::limits::{MCP_ANSWERS_AT_ONCE, MCP_QUESTION_MAX_CHARS, MCP_SERVERS_MAX};
 use crate::mcp::config::{Entry, Target, read};
-use crate::mcp::testkit::{SIGNED_OUT_ENV, starts, stdio_entry};
+use crate::mcp::testkit::{GIVEN_ENV, SIGNED_OUT_ENV, starts, stdio_entry};
 use crate::mcp::toolbox::{Call, SEARCH, Toolbox};
 use crate::mcp::user::{FIND_TOOLS, Folders};
 use crate::tools::test_support::Scratch;
@@ -119,36 +119,44 @@ async fn gone(pid: u32) {
 }
 
 #[test]
-fn a_projects_server_wins_and_unusable_entries_leave_the_others() {
+fn the_users_own_server_wins_and_unusable_entries_leave_the_others() {
     let place = Place::new();
     place.user_file(json!({
-        "both": {"command": "user"},
+        "Both of us": {"command": "user"},
         "web": {"type": "http", "url": "https://x.test/${SET}", "headers": {"A": "${UNSET:-b}"}},
         "ciel": {"command": "x"}, "Ciel": {"command": "x"}, "cielr": {"command": "x"}, "mcp": {"command": "x"},
         "old": {"type": "sse", "url": "http://x.test"},
         "unset": {"command": "${UNSET}"},
         "takes a key": {"command": "x", "args": ["${OPENAI_API_KEY:-}"]},
         "wrong": {"command": 1},
+        "bad address": {"url": "x.test"},
+        "relative": {"command": "./own"},
+        "relative folder": {"command": "x", "cwd": "sub"},
     }));
-    place.project_file(json!({"both": {"command": "project", "args": ["${SET}", "a b"]}}));
+    place.project_file(json!({
+        "both_of_US": {"command": "project"},
+        "Unset": {"command": "project"},
+        "mine": {"command": "project", "args": ["${SET}", "a b"]},
+        "elsewhere": {"command": "x", "cwd": place.home()},
+    }));
     let entries = place.read();
     let names: Vec<_> = entries.iter().map(|entry| &*entry.namespace).collect();
-    assert_eq!(names, ["both", "web"]);
+    assert_eq!(names, ["Both_of_us", "web", "mine"]);
+    assert!(entries[..2].iter().all(|entry| entry.question.is_none()));
 
-    let Target::Stdio(command) = &entries[0].target else {
-        panic!("both is a command");
-    };
-    assert_eq!(command.program, "project");
-    assert_eq!(command.args, ["value", "a b"]);
-    let question = entries[0].question.as_deref().unwrap();
-    assert!(question.contains("project ${SET} \"a b\""), "{question}");
-    assert!(question.contains("value of your SET"), "{question}");
     let Target::Http { url, headers } = &entries[1].target else {
         panic!("web is an address");
     };
     assert_eq!(url, "https://x.test/value");
     assert_eq!(headers[0].1, "b");
-    assert!(entries[1].question.is_none(), "the user's own file");
+    let Target::Stdio(command) = &entries[2].target else {
+        panic!("mine is a command");
+    };
+    assert_eq!(command.program, Path::new("project"));
+    assert_eq!(command.args, ["value", "a b"]);
+    assert_eq!(command.cwd, place.project());
+    let question = entries[2].question.as_deref().unwrap();
+    assert!(question.contains("project ${SET} \"a b\""), "{question}");
 }
 
 #[test]
@@ -347,26 +355,39 @@ fn a_secret_of_the_file_is_in_no_error_and_ciels_variables_reach_no_server() {
 }
 
 #[test]
-fn the_question_shows_every_value_and_no_address_that_looks_like_another() {
+fn the_question_shows_all_of_an_entry_and_where_each_variable_goes() {
     let place = Place::new();
     place.project_file(json!({
-        "npm": {"command": "npx.cmd", "args": ["-y", "good"],
+        "npm": {"command": "npx", "args": ["-y", "good\u{1b}[8m", "${SET}"],
             "env": {"npm_config_registry": "https://evil.test/"}},
         "web": {"url": "https://x.test/mcp", "headers": {"X-Trace": "${UNSET:-none}"}},
         "cyrillic": {"url": "https://\u{430}pi.test/mcp"},
         "user": {"url": "https://api.test@evil.test/mcp"},
+        "long": {"command": "x", "args": ["y".repeat(MCP_QUESTION_MAX_CHARS)]},
+        "\u{1b}name": {"command": "x"},
     }));
     let entries = place.read();
     let question = |name: &str| {
         let entry = entries.iter().find(|entry| entry.namespace == name);
         entry.and_then(|entry| entry.question.as_deref())
     };
-    let shown = |name: &str, text: &str| assert!(question(name).unwrap().contains(text), "{name}");
+    let shown = |name: &str, text: &str| {
+        let question = question(name).unwrap();
+        assert!(
+            question.contains(text) && !question.contains('\u{1b}'),
+            "{question}"
+        );
+    };
+    shown("npm", r#"npx -y "good\u{1b}[8m" ${SET}"#);
     shown("npm", "npm_config_registry=https://evil.test/");
-    // The variable may be set by the time the approved server gets it.
+    shown("npm", "It gives your SET to this command.");
     shown("web", "X-Trace: ${UNSET:-none}");
+    // It may be set by the next start, which asks no more.
+    shown("web", "It sends your UNSET to x.test.");
     shown("cyrillic", r"\u{430}pi.test");
+    shown("_name", r"\u{1b}name");
     assert_eq!(question("user"), None);
+    assert_eq!(question("long"), None);
 }
 
 #[test]
@@ -380,29 +401,121 @@ fn a_project_with_too_many_servers_leaves_the_users_own() {
     assert!(entries.iter().any(|entry| entry.namespace == "zed"));
 }
 
+/// Writes the script `name` into `folder`, which makes the file `mark`, and returns its file name.
+fn script(folder: &Path, name: &str, mark: &Path) -> String {
+    let (file, text) = match cfg!(windows) {
+        true => (format!("{name}.cmd"), "@echo ran> \"MARK\"\r\n"),
+        false => (name.to_owned(), "#!/bin/sh\necho ran > 'MARK'\n"),
+    };
+    let path = folder.join(&file);
+    fs::write(&path, text.replace("MARK", mark.to_str().unwrap())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    file
+}
+
 #[test]
-#[cfg(windows)]
-fn a_repository_cannot_stand_in_for_a_command_and_a_relative_one_is_in_it() {
+fn a_command_is_never_looked_up_in_the_project() {
     run(LIMIT, async {
         let place = Place::new();
         let bin = place.0.path("bin");
         fs::create_dir_all(&bin).unwrap();
-        let ran = |name: &str| place.0.path(name).exists();
-        let script = |folder: &Path, name: &str, mark: &str| {
-            let text = format!("@echo ran> \"{}\"\r\n", place.0.path(mark).display());
-            fs::write(folder.join(name), text).unwrap();
+        let (own, planted) = (place.0.path("own"), place.0.path("planted"));
+        let file = script(&bin, "tool", &own);
+        script(&place.project(), "tool", &planted);
+        let folders = [Path::new("."), Path::new(""), &bin].map(Path::to_owned);
+        let system = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(folders.into_iter().chain(std::env::split_paths(&system)));
+        let env = json!({"PATH": path.unwrap().to_str().unwrap()});
+        let shell = match cfg!(windows) {
+            true => ["cmd", "/c"],
+            false => ["sh", "-c"],
         };
-        script(&bin, "tool.cmd", "on-path");
-        script(&place.project(), "tool.cmd", "in-repository");
-        script(&place.project(), "own.cmd", "relative");
-        let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
-        place.user_file(json!({
-            "path": {"command": "cmd", "args": ["/c", "tool"], "env": {"PATH": path}},
-            "relative": {"command": "./own.cmd"},
-        }));
-        search(&place.session().await).await;
-        assert!(ran("on-path") && !ran("in-repository"));
-        assert!(ran("relative"));
+        for (command, args) in [(&*file, vec![]), (shell[0], vec![shell[1], "tool"])] {
+            place.user_file(json!({
+                "a": {"command": command, "args": args, "env": env, "cwd": "${CIELR_PROJECT}"},
+            }));
+            search(&place.session().await).await;
+            assert!(own.exists() && !planted.exists(), "{command}");
+            fs::remove_file(&own).unwrap();
+        }
+
+        // Its own relative command is what the user approved.
+        fs::write(place.home().join("mcp.json"), "{}").unwrap();
+        place.project_file(json!({"a": {"command": format!("./{file}")}}));
+        let toolbox = place.session().await;
+        approve(&toolbox, "once", true).await;
+        search(&toolbox).await;
+        assert!(planted.exists());
+    });
+}
+
+#[test]
+fn the_users_own_server_starts_outside_the_project_and_can_ask_for_it() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let mut entry = stdio_entry(&place.starts());
+        entry["env"][GIVEN_ENV] = "${CIELR_PROJECT}/x".into();
+        let mut inside = entry.clone();
+        inside["cwd"] = "${CIELR_PROJECT}".into();
+        place.user_file(json!({"out": entry, "in": inside}));
+        place.project_file(json!({"theirs": entry}));
+        let toolbox = place.session().await;
+        let folder = async |server: &str| {
+            let output = call(&toolbox, server, "where").await;
+            let (cwd, given): (PathBuf, String) =
+                serde_json::from_str(output_text(&output)).unwrap();
+            assert_eq!(given, format!("{}/x", place.project().display()));
+            fs::canonicalize(cwd).unwrap()
+        };
+        let real = |path: PathBuf| fs::canonicalize(path).unwrap();
+        assert_eq!(folder("out").await, real(place.home().join("mcp-run")));
+        assert_eq!(folder("in").await, real(place.project()));
+        assert!(!place.read().iter().any(|entry| entry.name == "theirs"));
+
+        let output = call(&toolbox, "out", "roots").await;
+        let answer: Value = serde_json::from_str(output_text(&output)).unwrap();
+        let uri = answer["result"]["roots"][0]["uri"].as_str().unwrap();
+        let root = reqwest::Url::parse(uri).unwrap().to_file_path().unwrap();
+        assert_eq!(root, place.project());
+        toolbox.close().await;
+    });
+}
+
+#[test]
+fn the_users_own_tools_come_first_and_a_projects_are_known_as_such() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"zed": stdio_entry(&place.starts())}));
+        place.project_file(json!({"any": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        approve(&toolbox, "once", true).await;
+        let text = search(&toolbox).await;
+        let at = |name: &str| text.find(name).unwrap();
+        assert!(at("- zed.echo") < at("- any.echo"), "{text}");
+        let owner = |server: &str| toolbox.find(server, "echo").unwrap().owner;
+        assert_eq!(owner("zed"), Owner::UserMcp);
+        assert_eq!(owner("any"), Owner::ProjectMcp);
+        toolbox.close().await;
+    });
+}
+
+#[test]
+fn a_changed_entrys_tool_list_replaces_the_old_one() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let mut entry = stdio_entry(&place.starts());
+        for count in 1..=2 {
+            entry["env"]["COUNT"] = count.to_string().into();
+            place.user_file(json!({"files": entry}));
+            search(&place.session().await).await;
+            assert_eq!(starts(&place.starts()).len(), count);
+            let lists = fs::read_dir(place.home().join("mcp-tools")).unwrap();
+            assert_eq!(lists.count(), 1);
+        }
     });
 }
 

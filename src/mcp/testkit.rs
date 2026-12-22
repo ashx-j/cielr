@@ -258,6 +258,9 @@ const STARTS_ENV: &str = "CIELR_TEST_MCP_STARTS";
 /// What `stdio_child` gives back only when asked.
 pub const SECRET_ENV: &str = "CIELR_TEST_MCP_SECRET";
 
+/// What the tool `where` returns next to its working folder.
+pub const GIVEN_ENV: &str = "CIELR_TEST_MCP_GIVEN";
+
 /// Set, `stdio_child` lists no tools.
 pub const SIGNED_OUT_ENV: &str = "CIELR_TEST_MCP_SIGNED_OUT";
 
@@ -291,10 +294,11 @@ fn stdio_child() {
         .open(starts)
         .unwrap();
     writeln!(file, "{}", std::process::id()).unwrap();
-    let tools = ["echo", "leave_child", "die", "flood", "hang", "leak", "ask_and_stop_reading"]
+    let tools = ["echo", "leave_child", "die", "flood", "hang", "leak", "ask_and_stop_reading", "where", "roots"]
         .map(|name| serde_json::json!({"name": name, "description": format!("Does {name}."), "inputSchema": {"type": "object"}}));
     let mut stdout = std::io::stdout();
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let text = |text: &str| serde_json::json!({"content": [{"type": "text", "text": text}]});
         let result = match message["method"].as_str().unwrap() {
@@ -335,6 +339,19 @@ fn stdio_child() {
                         serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": error});
                     writeln!(stdout, "{answer}").unwrap();
                     continue;
+                }
+                "where" => {
+                    let cwd = std::env::current_dir().unwrap();
+                    let given = std::env::var(GIVEN_ENV).unwrap_or_default();
+                    text(&serde_json::json!([cwd, given]).to_string())
+                }
+                "roots" => {
+                    writeln!(
+                        stdout,
+                        r#"{{"jsonrpc":"2.0","id":"r","method":"roots/list"}}"#
+                    )
+                    .unwrap();
+                    text(&lines.next().unwrap().unwrap())
                 }
                 name => text(&format!("ran {name}")),
             },

@@ -292,10 +292,13 @@ impl Toolbox {
     pub fn find(&self, namespace: &str, name: &str) -> Option<Found> {
         let offers = self.offers.borrow();
         let tool = offers.get(namespace, name)?;
+        let user = self.user.borrow();
+        let mut projects = user.iter().filter(|server| server.is_projects());
         Some(Found {
             owner: match namespace {
                 CIEL => Owner::Ciel,
                 SEARCH => Owner::Cielr,
+                _ if projects.any(|server| server.namespace == namespace) => Owner::ProjectMcp,
                 _ => Owner::UserMcp,
             },
             read_only: tool.annotations.read_only_hint,

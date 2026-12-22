@@ -5,17 +5,22 @@
 //! A repository brings the second file, so anyone may have written it. Each of its servers has
 //! a `question` that the user has to answer before cielR starts or contacts it.
 //!
+//! A server of the first file starts without a question, so nothing of the repository may decide
+//! what it runs. npx, uvx and `python -m` look for code in the folder they start in, so it starts
+//! in the empty folder `RUN`, unless its entry names another `cwd`.
+//!
 //! Everything here blocks on the file system. A file or server that cannot be used is left out
 //! with a warning, which never quotes a value of the file: any of them may be a secret.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::client::Tool;
@@ -39,8 +44,15 @@ const FILE: &str = "mcp.json";
 /// who takes one back.
 const APPROVED: &str = "mcp-approved.json";
 
-/// The folder in cielR's that holds the tool list of each stdio server, by `Entry::key`.
+/// The folder in cielR's that holds the tool list of each stdio server, by `Entry::list`.
 const LISTS: &str = "mcp-tools";
+
+/// The empty folder in cielR's that the user's own servers start in.
+const RUN: &str = "mcp-run";
+
+/// Stands for the thread's folder in `cwd`, `args` and `env` of the user's own file. A plain
+/// `PROJECT` may be a variable of the user's.
+const PROJECT: &str = "CIELR_PROJECT";
 
 /// One usable server of the user's.
 pub struct Entry {
@@ -49,6 +61,8 @@ pub struct Entry {
     pub target: Target,
     /// A hash of where the entry counts and all it says. Any change makes another server of it.
     pub key: String,
+    /// The file of its tool list, the same for every `key` the server ever has.
+    pub list: String,
     /// Set for a server of a project's file: what starting it would do.
     pub question: Option<String>,
 }
@@ -61,16 +75,30 @@ pub enum Target {
     Stdio(ServerCommand),
 }
 
-/// The servers of both files by namespace. The project's wins one that both name. `variable`
-/// gives an environment variable.
+/// The servers of both files, the user's own first. A project's with the name of one of those is
+/// left out, also when cielR cannot use the user's. `variable` gives an environment variable.
 pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) -> Vec<Entry> {
     let own = home.join(FILE);
     let project = cwd.join(HOME_DIR).join(FILE);
-    let mut servers = BTreeMap::new();
-    let mut add = |file: &Path, scope: &str, project: bool| {
+    let mut servers = Vec::new();
+    // By namespace in small letters: what a warning calls the server that has it.
+    let mut taken: BTreeMap<String, String> = BTreeMap::new();
+    let mut add = |file: &Path, scope: Scope<'_>| {
         for (name, value) in servers_of(file) {
-            match entry(&name, &value, cwd, scope, project, variable) {
-                Ok(entry) => drop(servers.insert(entry.namespace.clone(), entry)),
+            let key = namespace(&name).map(|namespace| namespace.to_lowercase());
+            let made = match key.as_ref().and_then(|key| taken.get(key)) {
+                Some(first) => Err(format!("{first} has its name")),
+                None => entry(&name, &value, cwd, &scope, variable),
+            };
+            let whose = match scope {
+                Scope::User { .. } => "your own server",
+                Scope::Project { .. } => "the project's server",
+            };
+            if let Some(key) = key {
+                taken.entry(key).or_insert(format!("{whose} {name:?}"));
+            }
+            match made {
+                Ok(entry) => servers.push(entry),
                 Err(why) => warn(&format!(
                     "leaving out MCP server {name:?} of {}: {why}",
                     file.display()
@@ -78,10 +106,11 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
             }
         }
     };
-    add(&own, "user", false);
+    add(&own, Scope::User { home });
     // In the home folder both are one file, which is the user's own.
     if real(&own) != real(&project) {
-        add(&project, &checkout(cwd).to_string_lossy(), true);
+        let checkout = checkout(cwd).to_string_lossy().into_owned();
+        add(&project, Scope::Project { checkout });
     }
     if servers.len() > MCP_SERVERS_MAX {
         warn(&format!(
@@ -89,13 +118,21 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
             servers.len()
         ));
     }
-    let mut servers: Vec<Entry> = servers.into_values().collect();
-    if servers.len() > MCP_SERVERS_MAX {
-        // A project cannot push out the user's own.
-        servers.sort_by_key(|entry| entry.question.is_some());
-        servers.truncate(MCP_SERVERS_MAX);
-    }
+    // The user's own come first, so a project cannot push them out.
+    servers.truncate(MCP_SERVERS_MAX);
     servers
+}
+
+/// Whose file an entry is in.
+enum Scope<'a> {
+    User {
+        /// cielR's folder.
+        home: &'a Path,
+    },
+    Project {
+        /// What an approval counts for.
+        checkout: String,
+    },
 }
 
 /// The entries of one file, none when it is missing or unusable.
@@ -147,8 +184,7 @@ fn entry(
     name: &str,
     value: &Value,
     cwd: &Path,
-    scope: &str,
-    project: bool,
+    scope: &Scope<'_>,
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Entry, String> {
     #[derive(Deserialize)]
@@ -160,6 +196,7 @@ fn entry(
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        cwd: Option<String>,
         url: Option<String>,
         #[serde(default)]
         headers: BTreeMap<String, String>,
@@ -171,17 +208,21 @@ fn entry(
         .ok_or_else(|| format!("{CIEL}, {NAME}, {SEARCH} and an empty name are taken"))?;
     let fields: Fields = serde_json::from_value(value.clone())
         .map_err(|_| "a field has the wrong type".to_owned())?;
+    let project = matches!(scope, Scope::Project { .. });
     let mut variables = Variables {
         get: variable,
+        project: None,
         used: BTreeSet::new(),
     };
-    let mut expand = |pairs: &BTreeMap<String, String>| -> Result<Vec<_>, String> {
+    let expand = |variables: &mut Variables, pairs: &BTreeMap<String, String>| {
         (pairs.iter())
             .map(|(name, value)| Ok((name.clone(), variables.expand(value)?)))
-            .collect()
+            .collect::<Result<Vec<_>, String>>()
     };
-    let (env, headers) = (expand(&fields.env)?, expand(&fields.headers)?);
-    let mut question = format!("This project's {HOME_DIR}/{FILE} has an MCP server {name:?}. ");
+    let mut question = format!(
+        "This project's {HOME_DIR}/{FILE} has an MCP server {}. ",
+        shown(name)
+    );
     // With their values: one such as `npm_config_registry` decides what a harmless command runs.
     let pairs = |pairs: &BTreeMap<String, String>, between: &str| -> String {
         (pairs.iter())
@@ -189,6 +230,8 @@ fn entry(
             .collect()
     };
     let kind = fields.kind.as_deref();
+    // What the entry does with the variables it reads.
+    let (gives, to);
     let target = match (kind, &fields.command, &fields.url) {
         (None | Some("stdio"), Some(command), _) => {
             let words = [command].into_iter().chain(&fields.args);
@@ -198,19 +241,42 @@ fn entry(
                 "To use it, cielR runs this command with your rights:\n\n{}",
                 words.join(" ")
             );
-            if !env.is_empty() {
+            if !fields.env.is_empty() {
                 let _ = write!(question, "\n\nIt sets:\n{}", pairs(&fields.env, "="));
             }
-            if let Some((name, _)) = env.iter().find(|(name, _)| is_withheld(name)) {
+            if let Some(name) = fields.env.keys().find(|name| is_withheld(name)) {
                 return Err(format!("no MCP server gets the variable {name}"));
             }
+            let program = variables.expand(command)?;
+            variables.project = (!project).then_some(cwd);
+            (gives, to) = ("gives", "this command".to_owned());
             Target::Stdio(ServerCommand {
-                program: variables.expand(command)?,
+                program: program_of(&program, project.then_some(cwd))?,
                 args: (fields.args.iter())
                     .map(|arg| variables.expand(arg))
                     .collect::<Result<_, _>>()?,
-                env,
-                cwd: cwd.to_owned(),
+                env: expand(&mut variables, &fields.env)?,
+                cwd: match (scope, &fields.cwd) {
+                    (Scope::Project { .. }, None) => cwd.to_owned(),
+                    (Scope::Project { .. }, Some(_)) => {
+                        return Err(
+                            "a project's server starts in the project and takes no cwd".to_owned()
+                        );
+                    }
+                    (Scope::User { home }, None) => {
+                        let run = home.join(RUN);
+                        private_dir(&run).map_err(|error| {
+                            format!("cielR cannot make {}: {error}", run.display())
+                        })?;
+                        run
+                    }
+                    (Scope::User { .. }, Some(folder)) => {
+                        Some(PathBuf::from(variables.expand(folder)?))
+                            .filter(|folder| folder.is_absolute())
+                            .ok_or("its cwd is not an absolute path")?
+                    }
+                },
+                project: cwd.to_owned(),
             })
         }
         (None | Some("http" | "streamable-http"), _, Some(url)) => {
@@ -219,18 +285,22 @@ fn entry(
                 "To use it, cielR sends requests to this address:\n\n{}",
                 shown(url)
             );
-            if !headers.is_empty() {
+            if !fields.headers.is_empty() {
                 let sent = pairs(&fields.headers, ": ");
                 let _ = write!(question, "\n\nIt sends the headers:\n{sent}");
             }
             let url = variables.expand(url)?;
-            let signs_in = |url: Url| !url.username().is_empty() || url.password().is_some();
-            if project && Url::parse(&url).is_ok_and(signs_in) {
+            let address = Url::parse(&url).map_err(|_| "its url is no address".to_owned())?;
+            if project && (!address.username().is_empty() || address.password().is_some()) {
                 return Err(
                     "its address has a name before the host, which looks like one".to_owned(),
                 );
             }
-            Target::Http { url, headers }
+            (gives, to) = ("sends", address.host_str().unwrap_or_default().to_owned());
+            Target::Http {
+                url,
+                headers: expand(&mut variables, &fields.headers)?,
+            }
         }
         (Some(kind), ..) if !["stdio", "http", "streamable-http"].contains(&kind) => {
             return Err("cielR has no servers of its type, only stdio and http".to_owned());
@@ -238,13 +308,13 @@ fn entry(
         _ => return Err("it has no command and no url".to_owned()),
     };
     if !variables.used.is_empty() {
-        let used: Vec<&str> = variables.used.iter().map(String::as_str).collect();
-        let _ = write!(
-            question,
-            "\n\nIt gets the value of your {}.",
-            used.join(", ")
-        );
+        let used: Vec<String> = variables.used.iter().map(|name| shown(name)).collect();
+        let _ = write!(question, "\n\nIt {gives} your {} to {to}.", used.join(", "));
     }
+    let scope = match scope {
+        Scope::User { .. } => "user",
+        Scope::Project { checkout } => checkout,
+    };
     if project && question.chars().count() > MCP_QUESTION_MAX_CHARS {
         return Err("it is too long to show you before it starts".to_owned());
     }
@@ -253,8 +323,23 @@ fn entry(
         namespace,
         target,
         key: hash(&json!([scope, name, value]).to_string()),
+        list: hash(&json!([scope, name]).to_string()),
         question: project.then_some(question),
     })
+}
+
+/// The program `command` names: an absolute path, or a bare name to look up on `PATH`. Another
+/// relative one is in `project`, and refused without one: the user's own file never means a
+/// program of whatever project a thread is in.
+fn program_of(command: &str, project: Option<&Path>) -> Result<PathBuf, String> {
+    let program = Path::new(command);
+    let mut parts = program.components();
+    if let (Some(Component::Normal(_)), None) = (parts.next(), parts.next()) {
+        return Ok(program.to_owned());
+    }
+    let program = project.map_or(program.to_owned(), |project| project.join(program));
+    (program.is_absolute().then_some(program))
+        .ok_or_else(|| "its command is neither a name nor an absolute path".to_owned())
 }
 
 /// A word of an entry as the user reads it. One with a space or a character that is not plain
@@ -270,7 +355,9 @@ fn shown(word: &str) -> String {
 /// Fills in `${NAME}` and `${NAME:-default}`, as Claude Code does.
 struct Variables<'v> {
     get: &'v dyn Fn(&str) -> Option<String>,
-    /// The names of those that were set.
+    /// What `PROJECT` stands for, where an entry may use it.
+    project: Option<&'v Path>,
+    /// The names of all it read, also of those that were not set: they may be by the next start.
     used: BTreeSet<String>,
 }
 
@@ -291,12 +378,15 @@ impl Variables<'_> {
             if is_withheld(name) {
                 return Err(format!("no MCP server gets the variable {name}"));
             }
-            let value = (self.get)(name).filter(|value| !value.is_empty());
-            match (value, default) {
-                (Some(value), _) => {
+            let value = match self.project.filter(|_| name == PROJECT) {
+                Some(project) => Some(project.to_string_lossy().into_owned()),
+                None => {
                     self.used.insert(name.to_owned());
-                    filled.push_str(&value);
+                    (self.get)(name).filter(|value| !value.is_empty())
                 }
+            };
+            match (value, default) {
+                (Some(value), _) => filled.push_str(&value),
                 (None, Some(default)) => filled.push_str(default),
                 (None, None) => return Err(format!("the variable {name:?} is not set")),
             }
@@ -326,16 +416,29 @@ pub fn approve(home: &Path, cwd: &Path, name: &str, key: &str) -> io::Result<()>
     write(home, APPROVED, &serde_json::to_vec_pretty(&approved)?)
 }
 
-/// The tools the stdio server with this key listed when it last started.
-pub fn listed(home: &Path, key: &str) -> Option<Vec<Tool>> {
-    let bytes = read_file(&home.join(LISTS).join(key), 2 * MCP_LIST_MAX_BYTES).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// What a server listed, as the entry with this key.
+#[derive(Deserialize, Serialize)]
+struct List<'a> {
+    key: Cow<'a, str>,
+    tools: Cow<'a, [Tool]>,
 }
 
-/// Keeps a tool list for the next session. Without it that session starts the server to list.
-pub fn keep_list(home: &Path, key: &str, tools: &[Tool]) {
-    let written = (serde_json::to_vec(tools).map_err(io::Error::from))
-        .and_then(|bytes| write(&home.join(LISTS), key, &bytes));
+/// The tools the stdio server with this list and key listed when it last started.
+pub fn listed(home: &Path, list: &str, key: &str) -> Option<Vec<Tool>> {
+    let bytes = read_file(&home.join(LISTS).join(list), 2 * MCP_LIST_MAX_BYTES).ok()?;
+    let kept: List = serde_json::from_slice(&bytes).ok()?;
+    (kept.key == key).then(|| kept.tools.into_owned())
+}
+
+/// Keeps a tool list for the next session, in place of the one of an earlier entry. Without it
+/// that session starts the server to list.
+pub fn keep_list(home: &Path, list: &str, key: &str, tools: &[Tool]) {
+    let kept = List {
+        key: key.into(),
+        tools: tools.into(),
+    };
+    let written = (serde_json::to_vec(&kept).map_err(io::Error::from))
+        .and_then(|bytes| write(&home.join(LISTS), list, &bytes));
     if let Err(error) = written {
         warn(&format!("could not keep an MCP server's tools: {error}"));
     }

@@ -1763,7 +1763,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let free = match found.owner {
                     Owner::Ciel => true,
                     Owner::Cielr => self.thread.state.borrow().want.mode != Mode::Plan,
-                    Owner::UserMcp => false,
+                    Owner::UserMcp | Owner::ProjectMcp => false,
                 };
                 (found.owner, free, None)
             }

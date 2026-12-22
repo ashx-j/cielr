@@ -508,7 +508,7 @@ impl Client {
         #[serde(rename_all = "camelCase")]
         struct Params {
             protocol_version: &'static str,
-            capabilities: Empty,
+            capabilities: serde_json::Value,
             client_info: Info,
         }
         #[derive(Serialize)]
@@ -525,7 +525,7 @@ impl Client {
         self.transport.forget_session();
         let params = Params {
             protocol_version: PROTOCOL_VERSION,
-            capabilities: Empty {},
+            capabilities: self.transport.capabilities(),
             client_info: Info {
                 name: identity::NAME,
                 version: identity::VERSION,
@@ -640,7 +640,7 @@ impl Client {
     }
 }
 
-/// `{}`, for params and capabilities with nothing in them.
+/// `{}`, for params with nothing in them.
 #[derive(Serialize)]
 struct Empty {}
 
@@ -710,6 +710,15 @@ impl Transport {
         match self {
             Self::Http(_) => &PROTOCOL_VERSIONS,
             Self::Stdio(_) => &STDIO_VERSIONS,
+        }
+    }
+
+    /// What cielR tells a server it can answer. A child may ask for its roots, the thread's folder.
+    /// A server elsewhere has no use for that path.
+    fn capabilities(&self) -> serde_json::Value {
+        match self {
+            Self::Http(_) => json!({}),
+            Self::Stdio(_) => json!({"roots": {}}),
         }
     }
 
@@ -967,8 +976,8 @@ impl Http {
     }
 }
 
-/// The answer to the server's own request, as Ciel's ACP bridge gives it. cielR declares no
-/// capabilities, so a server has nothing else to ask of it.
+/// The answer to the server's own request, as Ciel's ACP bridge gives it. Only a child is told of
+/// a capability, its roots, which `stdio` answers.
 pub(super) fn answer_to_server(id: serde_json::Value, method: &str) -> serde_json::Value {
     if method == "ping" {
         return json!({"jsonrpc": "2.0", "id": id, "result": {}});
