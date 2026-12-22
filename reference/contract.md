@@ -124,6 +124,7 @@ Status document:
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
+- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize
@@ -240,7 +241,8 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 
 - `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`. cielR parses the arguments once, and the title, `rawInput`, the review and the run all use the result. So a field the tool does not know is in none of them. Arguments the tool cannot read, such as ones that are not a JSON object, fail the call before anyone is asked. The `rawInput` of such a call is what the model sent, as a string when it is not JSON.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
-- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
@@ -425,6 +427,7 @@ The fixtures are for route `chatgpt`, where phase 2 records them: its model ids 
 - A second `initialize` in a file starts a new cielR process with the same `CIELR_HOME`. Both id counters start again. The earlier process stays alive until its stdin closes, and the lines after the `initialize` belong to the new one.
 - `"<any>"` as a whole value matches any value that nothing refers to again.
 - A named placeholder `"<kind:label>"` as a whole value, such as `"<session:src>"`, `"<turn:1>"`, `"<tool:build>"`, `"<task:build>"` or `"<compaction:auto>"`, binds to the value at its first occurrence in the file. Every later occurrence must equal the bound value, and 2 different labels of the same kind must have different values. Every session id, turn id, `toolCallId`, task id and compaction id that occurs more than once in a file is a named placeholder.
+- Paths are written with `/`. On Windows cielR's paths have `\`, and its replay reads those as `/`.
 - Inside a longer string, `<any>` matches any run of characters, and the whole string must match, anchored at both ends: `"<any>/README.md"` matches a path that ends in `/README.md`. `<text:label>` inside a string also matches any run of characters, and binds like a named placeholder.
 - Key sets must match exactly. A line has no keys beyond the fixture's, and `null` differs from a missing key.
 - Requests and notifications keep file order within each direction, and so does every line of cielR's. A response from the client may arrive anywhere after the request it answers, earlier or later than its place in the file, because Ciel answers cielR's requests from other fibers than the one that sends its own messages. In `background-wake`, a person may approve the permission request before typing the prompt that comes first in the file. Between the 2 directions the file shows one possible order.

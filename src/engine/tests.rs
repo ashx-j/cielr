@@ -28,6 +28,7 @@ use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
+use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
 
 mod compaction;
@@ -580,12 +581,15 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn an_interrupt_kills_the_tool_process_group() {
     let scratch = Scratch::new();
     let pid_file = scratch.file("grandchild.pid");
-    let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+    let command = format!(
+        "sleep 300 & echo {} > {}; wait",
+        os_pid("$!"),
+        in_shell(&pid_file)
+    );
     run(LIMIT, async {
         let server = FakeServer::start(vec![answer(&[call(
             "call_1",
@@ -610,7 +614,7 @@ fn an_interrupt_kills_the_tool_process_group() {
             .trim()
             .parse()
             .unwrap();
-        while !crate::tools::test_support::dead(grandchild) {
+        while !dead(grandchild) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
@@ -706,6 +710,32 @@ fn cielr_killed_right_after_a_write_ran() {
         let result = output_of(&input(&server, 0), "call_1");
         assert_eq!(result["output"], INTERRUPTED);
         assert_eq!(result["namespace"], "cielr");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_resumed_thread_removes_the_command_file_a_killed_cielr_left() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+
+        let out = crate::session::Paths::new(&scratch.home(), &id)
+            .unwrap()
+            .out();
+        fs::create_dir_all(&out).unwrap();
+        let [command, log] = ["call_1.command", "call_1.log"].map(|name| out.join(name));
+        fs::write(&command, "sleep 60").unwrap();
+        fs::write(&log, "output").unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+        assert!(!command.exists());
+        assert!(log.exists());
     });
 }
 
@@ -1080,10 +1110,8 @@ fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs()
 
 /// A sink that points the link `docs` out of the project before it allows a call, as a command
 /// left running could while the user decides.
-#[cfg(unix)]
 struct AllowAfterMove<'t>(&'t Scratch);
 
-#[cfg(unix)]
 impl Sink for AllowAfterMove<'_> {
     fn event(&self, _event: Event<'_>) {}
 
@@ -1092,12 +1120,11 @@ impl Sink for AllowAfterMove<'_> {
         _call: &super::ToolCall<'_>,
         _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        std::os::unix::fs::symlink("..", self.0.file("docs")).unwrap();
+        link_folder(&self.0.0, &self.0.file("docs"));
         Permission::Allow
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_write_whose_path_moved_after_it_was_approved_does_not_run() {
     let scratch = Scratch::new();
@@ -1185,7 +1212,7 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
     let scratch = Scratch::new();
     let started = scratch.file("started");
     run(LIMIT, async {
-        let command = format!("touch {}; sleep 30", started.display());
+        let command = format!("touch {}; sleep 30", in_shell(&started));
         let server = FakeServer::start(vec![
             answer(&[call("call_1", "bash", json!({"command": command}))]),
             text_answer("o", "k"),
@@ -1282,7 +1309,7 @@ fn a_call_a_dropped_turn_left_gets_the_result_interrupted() {
     let scratch = Scratch::new();
     let started = scratch.file("started");
     run(LIMIT, async {
-        let command = format!("touch {}; sleep 30", started.display());
+        let command = format!("touch {}; sleep 30", in_shell(&started));
         let server = FakeServer::start(vec![
             answer(&[call("call_1", "bash", json!({"command": command}))]),
             text_answer("o", "k"),

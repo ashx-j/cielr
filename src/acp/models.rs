@@ -28,18 +28,10 @@ impl Models {
     }
 
     /// Makes sure `id` is offered, for a thread whose model the list does not hold, such as one
-    /// made before the list changed. Only its id is known.
+    /// made before the list changed.
     pub fn include(&mut self, id: &str) {
         if !id.is_empty() && self.get(id).is_none() {
-            self.0.push(ModelInfo {
-                id: id.to_owned(),
-                label: id.to_owned(),
-                default: false,
-                context_window: None,
-                efforts: None,
-                default_effort: None,
-                images: None,
-            });
+            self.0.push(ModelInfo::unlisted(id));
         }
     }
 }

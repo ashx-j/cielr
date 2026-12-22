@@ -28,6 +28,8 @@ use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
+use crate::prompt::instructions::without_verbatim_prefix;
+use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.
@@ -87,25 +89,23 @@ fn replay_permission_always() {
     replay("permission-always");
 }
 
+/// Unix only: a FIFO as `.ignore` holds the search, and Windows has none.
 #[cfg(unix)]
 #[test]
 fn replay_steer() {
     replay("steer");
 }
 
-#[cfg(unix)]
 #[test]
 fn replay_cancel() {
     replay("cancel");
 }
 
-#[cfg(unix)]
 #[test]
 fn replay_set_config_option() {
     replay("set-config-option");
 }
 
-#[cfg(unix)]
 #[test]
 fn replay_auto_approved() {
     replay("auto-approved");
@@ -183,6 +183,7 @@ fn script(parts: &[&str]) -> String {
     parts.join("\n")
 }
 
+/// Unix only, as `replay_steer`.
 #[cfg(unix)]
 #[test]
 fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
@@ -389,13 +390,16 @@ fn a_thread_another_process_holds_resumes_and_its_prompt_fails_busy_after_3_s() 
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let pid_file = scratch.work().join("pid");
-        let command = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+        let command = format!(
+            "sleep 30 & echo {} > {}; wait",
+            os_pid("$!"),
+            in_shell(&pid_file)
+        );
         let server = FakeServer::start(vec![reply(
             &serde_json::from_value(
                 json!({"calls": [{"name": "bash", "arguments": {"command": command}}], "usage": [1, 0, 1, 0]}),
@@ -414,14 +418,7 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
         acp.next().await;
         acp.send(&[prompt_request(1073741827, &session, "Wait.")])
             .await;
-        while !fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let pid: u32 = fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let pid = read_pid(&pid_file).await;
         let closed = Instant::now();
         drop(acp.stdin.take());
         let status = tokio::time::timeout(Duration::from_secs(1), acp.child.wait())
@@ -430,8 +427,73 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
             .unwrap();
         assert!(status.success(), "{status}");
         assert!(closed.elapsed() < Duration::from_secs(1));
-        assert!(crate::tools::test_support::dead(pid), "the command is gone");
+        assert!(dead(pid), "the command is gone");
     });
+}
+
+/// The process id a command wrote into `file`, once its line is whole.
+async fn read_pid(file: &Path) -> u32 {
+    loop {
+        match fs::read_to_string(file) {
+            Ok(pid) if pid.ends_with('\n') => return pid.trim().parse().unwrap(),
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+/// Windows only: on Linux, Ciel ends what a killed cielR leaves behind ("Child processes" in
+/// `PLAN.md`). `taskkill` is how Ciel ends a provider on Windows.
+#[cfg(windows)]
+#[test]
+fn no_command_outlives_a_cancel_a_close_or_a_killed_cielr() {
+    for end in ["cancel", "close", "kill", "taskkill"] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let [shell_file, child_file] = ["shell", "child"].map(|name| scratch.work().join(name));
+            let command = format!(
+                "sleep 300 & echo {} > {}; echo {} > {}; wait",
+                os_pid("$!"),
+                in_shell(&child_file),
+                os_pid("$$"),
+                in_shell(&shell_file),
+            );
+            let server = FakeServer::start(vec![call_reply(&command)]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(3, &session, "mode", "full").await;
+            acp.send(&[prompt_request(4, &session, "Wait.")]).await;
+            let pids = [read_pid(&child_file).await, read_pid(&shell_file).await];
+            assert!(!pids.into_iter().any(dead), "{end}");
+            match end {
+                "cancel" => {
+                    acp.send(&[cancel(&session)]).await;
+                    acp.next_where(|line| line["id"] == 4).await;
+                }
+                "close" => {
+                    let close = json!({"jsonrpc": "2.0", "id": 5, "method": "session/close",
+                        "params": {"sessionId": session}});
+                    acp.send(&[close]).await;
+                    acp.next_where(|line| line["id"] == 5).await;
+                }
+                "kill" => acp.child.kill().await.unwrap(),
+                _ => {
+                    let pid = acp.child.id().unwrap().to_string();
+                    let ended = tokio::process::Command::new("taskkill")
+                        .args(["/PID", &pid, "/T", "/F"])
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(ended.status.success(), "{ended:?}");
+                    acp.child.wait().await.unwrap();
+                }
+            }
+            let ended = Instant::now();
+            while !pids.into_iter().all(dead) {
+                assert!(ended.elapsed() < Duration::from_secs(2), "{end}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
 }
 
 #[test]
@@ -473,7 +535,6 @@ fn auto_mode_runs_an_edit_inside_the_workspace_with_no_review_request() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn auto_mode_runs_a_command_the_reviewer_allows_with_no_permission_request() {
     let scratch = Scratch::new();
@@ -500,7 +561,6 @@ fn auto_mode_runs_a_command_the_reviewer_allows_with_no_permission_request() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
     let scratch = Scratch::new();
@@ -537,7 +597,6 @@ fn auto_mode_asks_with_the_reviewers_reason_and_a_rejection_carries_it() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn the_reviewers_request_holds_the_user_messages_and_the_pending_action_and_no_tool_result() {
     let scratch = Scratch::new();
@@ -580,14 +639,17 @@ fn the_reviewers_request_holds_the_user_messages_and_the_pending_action_and_no_t
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn auto_mode_checks_a_write_against_the_workspace_right_before_it_runs() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         // The link does not exist yet when the answer arrives, so the write looks safe then.
+        let link = match cfg!(windows) {
+            true => r"cmd //c mklink //J escape '..\user'",
+            false => "ln -s ../user escape",
+        };
         let calls = json!([
-            {"name": "bash", "arguments": {"command": "ln -s ../user escape"}},
+            {"name": "bash", "arguments": {"command": link}},
             {"name": "write", "arguments": {"path": "escape/x.rs", "content": "fn main() {}\n"}},
         ]);
         let block = json!({"decision": "block", "reason": "It writes outside the project."});
@@ -604,22 +666,26 @@ fn auto_mode_checks_a_write_against_the_workspace_right_before_it_runs() {
         acp.send(&[prompt_request(1073741827, &session, "Add x.rs.")])
             .await;
         let asked = acp.next_where(asks_permission).await;
-        let landing = scratch.dir.canonicalize().unwrap().join("user/x.rs");
-        let landing = landing.to_str().unwrap();
+        let landing = without_verbatim_prefix(scratch.dir.canonicalize().unwrap());
+        let landing = landing.join("user").join("x.rs");
         assert_eq!(
             asked["params"]["toolCall"]["title"],
             format!(
-                "Write escape/x.rs (resolves to {landing}, outside the project) (not approved by the reviewer: It writes outside the project)"
+                "Write escape/x.rs (resolves to {}, outside the project) (not approved by the reviewer: It writes outside the project)",
+                landing.display()
             )
         );
         acp.send(&[permission_answer(&asked, "reject_once")]).await;
         acp.next_where(|line| line["id"] == 1073741827).await;
         acp.end().await;
         let review = review_text(&server, 2);
-        let told = format!("it changes \"{landing}\", which is outside the project.");
+        let told = format!(
+            "it changes \"{}\", which is outside the project.",
+            in_json(&landing)
+        );
         assert!(review.contains(&told), "{review}");
         assert_eq!(server.seen().len(), 4);
-        assert!(scratch.work().join("escape").is_symlink());
+        assert!(scratch.work().join("escape").read_link().is_ok());
         assert!(!scratch.dir.join("user/x.rs").exists());
     });
 }
@@ -769,7 +835,6 @@ fn a_mode_change_during_a_review_decides_the_call() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_steering_message_that_waits_or_arrives_during_a_review_is_reviewed() {
     let scratch = Scratch::new();
@@ -1114,13 +1179,12 @@ fn a_call_with_an_array_of_arguments_does_not_run() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         fs::create_dir_all(scratch.dir.join("user")).unwrap();
-        std::os::unix::fs::symlink("../user", scratch.work().join("escape")).unwrap();
+        link_folder(&scratch.dir.join("user"), &scratch.work().join("escape"));
         let replies = vec![
             calls_reply(0, json!([write_call("missing/../escape/new")])),
             block_reply(),
@@ -1857,7 +1921,6 @@ fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn a_mode_changed_during_a_turn_survives_a_kill_after_the_turn() {
     let scratch = Scratch::new();
@@ -1940,6 +2003,7 @@ fn a_resumed_turn_cancelled_during_its_first_request_reports_the_logged_context_
     });
 }
 
+/// Unix only: on Windows a file link needs an administrator or Developer Mode.
 #[cfg(unix)]
 #[test]
 fn a_command_file_that_resolves_to_a_private_file_is_never_loaded() {
@@ -2004,7 +2068,6 @@ fn a_cancel_while_a_permission_request_waits_unanswered_ends_the_turn_and_runs_n
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn a_close_during_a_turn_answers_after_the_turn_ended() {
     let scratch = Scratch::new();
@@ -2133,7 +2196,6 @@ fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn a_fork_while_the_source_runs_a_turn_in_another_process_holds_its_last_finished_turn() {
     let scratch = Scratch::new();
@@ -2343,6 +2405,29 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
 }
 
 #[test]
+fn a_fork_after_the_newest_session_had_a_prompt_drops_none() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Still here."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let older = acp.new_session(&scratch).await;
+        let newest = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &newest, "Hello.").await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/fork",
+            "params": {"sessionId": newest, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(1073741830, &older, "And you?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+        acp.end().await;
+    });
+}
+
+#[test]
 fn a_fork_resumed_before_its_first_prompt_is_in_ask_mode() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -2531,7 +2616,10 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
                 let current = processes.last_mut().expect("a line before initialize");
                 // Client lines written one after another go out in one write, as Ciel's would.
                 current.send(&std::mem::take(&mut waiting)).await;
-                let actual = current.next().await;
+                let mut actual = current.next().await;
+                if cfg!(windows) {
+                    with_slashes(&mut actual);
+                }
                 let mut message = message.clone();
                 if sidecar.estimates.contains(&number)
                     && let Some(used) = message.pointer_mut("/params/update/used")
@@ -2594,6 +2682,22 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
             text,
             "{path}"
         );
+    }
+}
+
+/// Writes every path of cielR's `line` with `/`, as the fixtures do.
+fn with_slashes(line: &mut Value) {
+    match line {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value {
+                    Value::String(path) if key == "path" => *path = path.replace('\\', "/"),
+                    value => with_slashes(value),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(with_slashes),
+        _ => {}
     }
 }
 
@@ -2827,13 +2931,26 @@ impl Scratch {
         assert!(made.success());
     }
 
-    #[cfg(not(unix))]
-    fn fifo(&self, _path: &str) {
-        panic!("FIFOs need Unix");
+    /// Windows has no FIFOs, so a plain file holds the fake `cargo` until it is gone.
+    #[cfg(windows)]
+    fn fifo(&self, path: &str) {
+        assert!(path.starts_with("holds/"), "{path} needs a FIFO");
+        self.write(path, "");
+    }
+
+    /// Lets the fake `cargo` go on, once it waits.
+    #[cfg(windows)]
+    async fn release(&self, path: &str) {
+        let path = self.dir.join(path);
+        while !path.with_extension("waits").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::remove_file(path).unwrap();
     }
 
     /// Lets the reader of a FIFO go on: opens it for writing, which waits for the reader, and
     /// closes it.
+    #[cfg(unix)]
     async fn release(&self, path: &str) {
         let path = self.dir.join(path);
         tokio::task::spawn_blocking(move || drop(fs::OpenOptions::new().write(true).open(path)))
@@ -2877,9 +2994,15 @@ impl Scratch {
     /// has a FIFO for waits until the FIFO is released. Any other run sleeps.
     fn fake_cargo(&self) {
         let holds = self.dir.join("holds");
+        let wait = match cfg!(windows) {
+            true => {
+                r#"[ -e "$hold" ] && : > "$hold.waits"; while [ -e "$hold" ]; do sleep 0.05; done"#
+            }
+            false => r#"[ -p "$hold" ] && cat "$hold" > /dev/null"#,
+        };
         let script = format!(
-            "#!/bin/sh\nhold=\"{}/$(printf %s \"$*\" | tr ' ' _)\"\n[ -p \"$hold\" ] && cat \"$hold\" > /dev/null\ncase \"$*\" in\n  test) printf 'test result: ok. 12 passed\\n' ;;\n  clippy) printf 'No warnings.\\n' ;;\n  *) sleep 30 ;;\nesac\n",
-            holds.display()
+            "#!/bin/sh\nhold=\"{}/$(printf %s \"$*\" | tr ' ' _)\"\n{wait}\ncase \"$*\" in\n  test) printf 'test result: ok. 12 passed\\n' ;;\n  clippy) printf 'No warnings.\\n' ;;\n  *) sleep 30 ;;\nesac\n",
+            in_shell(&holds)
         );
         self.command("cargo", &script);
     }
@@ -2890,6 +3013,12 @@ impl Scratch {
             "git",
             "#!/bin/sh\n[ \"$*\" = 'status --short' ] && printf ' M CHANGELOG.md\\n'\n",
         );
+        // Git Bash puts its own `git` first on `PATH`, and bash reads this file after that.
+        let path = format!(
+            "PATH=\"$(cygpath '{}'):$PATH\"\n",
+            in_shell(&self.dir.join("bin"))
+        );
+        fs::write(self.dir.join("bash-env"), path).unwrap();
     }
 
     /// Writes the script of command `name` into `bin/`.
@@ -2938,7 +3067,11 @@ impl Acp {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        if cfg!(windows) {
+            command.env("BASH_ENV", scratch.dir.join("bash-env"));
+        }
+        let mut child = command
             .args([
                 "acp::tests::acp_child",
                 "--exact",
@@ -2949,6 +3082,7 @@ impl Acp {
             .env(ARGS_ENV, json!(["--route", "chatgpt"]).to_string())
             .env(HOME_ENV, scratch.home())
             .env("HOME", scratch.dir.join("user"))
+            .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env(TEST_RESPONSES_URL_ENV, server.url())
             .current_dir(scratch.work())

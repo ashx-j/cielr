@@ -606,7 +606,7 @@ pub(super) fn prefix_body(
 
 /// Encodes the front of a turn's requests from the thread's `prefix` record and its current
 /// model. While the thread keeps its first model, the top-level thinking level stays the
-/// prefix's first one, so a level change keeps the cached front. Another model changes the
+/// prefix's first one, or missing if it has none, so a level change keeps the cached front. Another model changes the
 /// front anyway, and sends the current level, which the new model may need. So does a thread
 /// whose first level the model does not offer: `efforts` holds those it does, `None` when unknown.
 /// A model without levels sends none.
@@ -624,15 +624,21 @@ pub(super) fn encode_front(
         .flat_map(|namespace| &namespace.tools)
         .filter_map(|function| tools::find(&function.name))
         .collect();
-    let first_effort = (body.effort.as_deref())
-        .filter(|level| want.model == body.model && takes_level(efforts, level));
+    let effort = want.effort.as_deref().and_then(|now| {
+        if want.model != body.model {
+            return Some(now);
+        }
+        let first = body.effort.as_deref()?;
+        Some(if takes_level(efforts, first) {
+            first
+        } else {
+            now
+        })
+    });
     let bytes = with_namespaces(&body.tools, |tools| {
         responses::encode_prefix(&responses::Prefix {
             model: &want.model,
-            effort: want
-                .effort
-                .as_deref()
-                .map(|now| first_effort.unwrap_or(now)),
+            effort,
             prompt_cache_key: body
                 .prompt_cache_key
                 .as_deref()

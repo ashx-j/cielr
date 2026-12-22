@@ -6,7 +6,8 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, prompt, settings,
+    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, new_thread_with, open,
+    prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, ReviewModel, Verdict};
@@ -15,6 +16,7 @@ use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt,
 use crate::engine::{Thread, ToolCall};
 use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::repeats::drop_repeats;
+use crate::tools::test_support::in_json;
 
 use super::Account;
 
@@ -992,8 +994,8 @@ fn a_compacted_thread_forked_into_another_cwd_goes_on_there_and_compacts_again()
         let after = text_of(&server, 5);
         assert!(after.contains("SUMMARY-2") && after.contains("Three."));
         assert!(after.contains("Indent with spaces.") && !after.contains("Indent with tabs."));
-        assert!(after.contains(&format!("cwd: {}\\n", other.display())));
-        assert!(!after.contains(&format!("cwd: {}\\n", scratch.cwd().display())));
+        assert!(after.contains(&format!("cwd: {}\\n", in_json(&other))));
+        assert!(!after.contains(&format!("cwd: {}\\n", in_json(&scratch.cwd()))));
     });
 }
 
@@ -1548,6 +1550,45 @@ fn a_kept_tail_leaves_out_an_older_environment_item() {
         let after = text_of(&server, 4);
         assert!(after.contains(&large), "the tail holds the fork's place");
         assert_eq!(after.matches("<environment>").count(), 1);
+    });
+}
+
+#[test]
+fn a_fork_of_an_unanswered_thread_has_its_environment_item_after_the_first_message() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let refused = Reply::status(400, &[], r#"{"error":{"code":"bad","message":"no"}}"#);
+        let server = FakeServer::start(vec![refused, answer("Hi.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert!(turn(&thread, "one").await.0.is_err());
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(thread.id(), None, new).await.unwrap();
+        assert_eq!(turn(&fork, "two").await.0, Ok(Stop::EndTurn));
+        let input = input(&server, 1);
+        let roles: Vec<&Value> = input.iter().map(|item| &item["role"]).collect();
+        assert_eq!(roles[roles.len() - 2..], ["user", "developer"]);
+        assert_eq!(text_of(&server, 1).matches("<environment>").count(), 1);
+    });
+}
+
+#[test]
+fn a_thread_that_began_without_a_level_keeps_its_front_when_it_gets_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer("One.", 100), answer("Two.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        assert_eq!(turn(&thread, "one").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("high"));
+        assert_eq!(turn(&thread, "two").await.0, Ok(Stop::EndTurn));
+        assert!(body(&server, 1).starts_with(open(&body(&server, 0))));
+        assert!(text_of(&server, 1).contains(r#""effort":"high""#));
     });
 }
 

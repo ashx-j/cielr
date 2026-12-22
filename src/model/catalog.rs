@@ -70,6 +70,20 @@ pub fn takes_level(efforts: Option<&[String]>, level: &str) -> bool {
 }
 
 impl ModelInfo {
+    /// The model `id` when no list holds it, with what `KNOWN` says about it.
+    pub fn unlisted(id: &str) -> ModelInfo {
+        let known = Known::of(id);
+        ModelInfo {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            default: false,
+            context_window: known.map(|known| known.context_window),
+            efforts: known.map(Known::efforts),
+            default_effort: None,
+            images: known.map(|known| known.images),
+        }
+    }
+
     /// Leaves out the `LOCAL_LEVELS`. A default among them becomes `max` if the model has it.
     pub fn drop_local_levels(&mut self) {
         if let Some(efforts) = &mut self.efforts {
@@ -94,6 +108,19 @@ const KNOWN: [Known; 8] = [
     known("gpt-5.6-luna", EFFORTS),
     known("gpt-5.5", &["low", "medium", "high", "xhigh"]),
 ];
+
+impl Known {
+    fn of(slug: &str) -> Option<&'static Known> {
+        KNOWN.iter().find(|known| known.slug == slug)
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        self.efforts
+            .iter()
+            .map(|&effort| effort.to_owned())
+            .collect()
+    }
+}
 
 /// Every model in `KNOWN` has a 272,000 token window and reads images.
 const fn known(slug: &'static str, efforts: &'static [&'static str]) -> Known {
@@ -205,7 +232,7 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
         if row["visibility"].as_str() != Some("list") || models.iter().any(|m| m.id == slug) {
             continue;
         }
-        let known = KNOWN.iter().find(|known| known.slug == slug);
+        let known = Known::of(slug);
         let efforts: Option<Vec<String>> = row["supported_reasoning_levels"]
             .as_array()
             .map(|levels| {
@@ -215,7 +242,7 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
                     .map(str::to_owned)
                     .collect()
             })
-            .or_else(|| known.map(|known| known.efforts.iter().map(|&e| e.to_owned()).collect()));
+            .or_else(|| known.map(Known::efforts));
         let mut model = ModelInfo {
             id: slug.to_owned(),
             label: row["display_name"]
@@ -260,7 +287,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{fetch, parse};
+    use super::{ModelInfo, fetch, parse};
     use crate::model::responses::http_client;
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 
@@ -328,5 +355,12 @@ mod tests {
         let models = parse(&rows).unwrap();
         assert_eq!(models[0].efforts.as_deref().unwrap(), ["low", "max"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn a_model_no_list_holds_has_the_levels_the_table_knows() {
+        let model = ModelInfo::unlisted("gpt-5.5");
+        assert_eq!(model.efforts.unwrap(), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(ModelInfo::unlisted("gpt-unknown").efforts, None);
     }
 }

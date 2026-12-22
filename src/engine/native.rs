@@ -372,6 +372,8 @@ impl Log {
             return Ok(());
         }
         self.writer = Some(self.history.lock()?);
+        #[cfg(windows)]
+        crate::tools::remove_command_files(&self.history.paths().out());
         let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some(asked.order),
             _ => None,
@@ -593,11 +595,14 @@ fn fork_records(
         }
         body.effort = logged.effort.as_deref().map(Cow::Borrowed);
         records.push(Record::Prefix(raw(&body)));
-        let text = environment(cwd, tools::shell(), SystemTime::now());
-        records.push(Record::User(message_body(
-            "developer",
-            &[PartBody::text(&text)],
-        )));
+        // Without a message yet, the first prompt adds the item after itself.
+        if (history.entries().iter()).any(|entry| matches!(entry.record, Record::User(_))) {
+            let text = environment(cwd, tools::shell(), SystemTime::now());
+            records.push(Record::User(message_body(
+                "developer",
+                &[PartBody::text(&text)],
+            )));
+        }
     }
     if logged.mode != mode {
         records.push(Record::Config(raw(&ConfigBody {
@@ -1014,11 +1019,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(Stop::Cancelled);
         };
         let mut front = self.front(new).await?;
-        let first = !lock(&thread.log)
-            .history
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.record, Record::User(_)));
+        let first = !lock(&thread.log).history.entries().iter().any(
+            |entry| matches!(&entry.record, Record::User(body) if compaction::is_environment(body)),
+        );
         self.stage(prompt).await?;
         if first {
             let cwd = thread.context.cwd.clone();

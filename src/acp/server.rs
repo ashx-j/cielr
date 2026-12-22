@@ -55,9 +55,8 @@ pub struct Agent {
     sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
-    /// The sessions `session/new` made that have had no prompt yet, the newest last. A fork drops
-    /// that one.
-    unprompted: RefCell<Vec<String>>,
+    /// The session the last `session/new` made, until it has a prompt. A fork drops it.
+    unprompted: RefCell<Option<String>>,
 }
 
 impl Agent {
@@ -77,7 +76,7 @@ impl Agent {
             route,
             sessions: RefCell::new(HashMap::new()),
             compaction: Cell::new(false),
-            unprompted: RefCell::new(Vec::new()),
+            unprompted: RefCell::new(None),
         }
     }
 
@@ -258,7 +257,7 @@ impl Agent {
             Ok(thread) => {
                 thread.set_mcp_servers(servers);
                 let session = self.open(thread, models, catalog);
-                self.unprompted.borrow_mut().push(session.id().to_owned());
+                *self.unprompted.borrow_mut() = Some(session.id().to_owned());
                 self.answer_new(request, &session);
             }
             Err(failure) => self
@@ -270,7 +269,7 @@ impl Agent {
     /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
     /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
-        let replaced = self.unprompted.borrow().last().cloned();
+        let replaced = self.unprompted.borrow().clone();
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
         let registration = self.chatgpt.current_registration().await.ok();
         let thread = NewThread {
@@ -318,12 +317,10 @@ impl Agent {
         blocking(move || prune::delete(&home, &id)).await.ok();
     }
 
-    /// Takes session `id` out of the unprompted ones. Returns whether it was one.
+    /// Forgets that session `id` is the unprompted one. Returns whether it was.
     fn no_longer_unprompted(&self, id: &str) -> bool {
         let mut unprompted = self.unprompted.borrow_mut();
-        let before = unprompted.len();
-        unprompted.retain(|other| other != id);
-        unprompted.len() < before
+        unprompted.take_if(|newest| newest == id).is_some()
     }
 
     async fn resume(

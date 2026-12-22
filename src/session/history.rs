@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 use super::lock::SessionLock;
 use super::record::{Entry, Header, Kind, LOG_VERSION, Line, Peek, Record, ToolCall, ToolResult};
 use super::{Error, Paths, private_dir, private_file, sync_dir};
+use crate::auth::store::rename_retrying;
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -584,7 +585,7 @@ pub(super) fn write_new_log(
         file.write_all(&header.0)?;
         body(&mut file)?;
         file.sync_all()?;
-        fs::rename(&temp, paths.log())?;
+        rename_retrying(&temp, &paths.log())?;
         Ok(())
     })();
     if written.is_err() {

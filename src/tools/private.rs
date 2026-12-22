@@ -122,19 +122,23 @@ fn private_paths() -> Vec<PathBuf> {
 }
 
 /// Why a path `real` cannot follow fails.
-pub const UNREACHABLE: &str =
-    "The path is too long or goes through too many symlinks, so the call did not run.";
+pub const UNREACHABLE: &str = if cfg!(windows) {
+    "The path is too long, goes through too many symlinks or names a file stream (`name:stream`), so the call did not run."
+} else {
+    "The path is too long or goes through too many symlinks, so the call did not run."
+};
 
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
 /// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`.
+/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, and for an
+/// NTFS stream. On Windows the result starts with `\\?\`, and `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
     let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
     // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
     let path = std::path::absolute(path)
         .ok()
-        .filter(|path| !too_long(path))?;
+        .filter(|path| !too_long(path) && !names_stream(path))?;
     let parts = |path: &Path| -> Vec<OsString> {
         let parts = path.components().rev();
         parts.map(|part| part.as_os_str().to_owned()).collect()
@@ -185,6 +189,16 @@ pub fn real(path: &Path) -> Option<PathBuf> {
     Some(real)
 }
 
+/// Whether a part of `path` names an NTFS stream, as in `a.txt:x` and `a.txt::$DATA`. No tool opens
+/// one: it is a second name for a file or holds data no folder listing shows.
+fn names_stream(path: &Path) -> bool {
+    let colon = |part: &OsStr| part.as_encoded_bytes().contains(&b':');
+    cfg!(windows)
+        && path
+            .components()
+            .any(|part| matches!(part, Component::Normal(name) if colon(name)))
+}
+
 /// Whether a failed `read_link` leaves no link to follow. Without permission to look, the tool
 /// cannot reach the file either.
 fn is_no_link(error: &io::Error) -> bool {
@@ -207,17 +221,32 @@ fn inside(path: &Path, folder: &Path) -> bool {
     }
 }
 
-/// Whether 2 file names name the same file, as the OS matches names.
-fn same_name(a: &OsStr, b: &OsStr) -> bool {
-    if cfg!(windows) {
-        windows_parts(Path::new(a)) == windows_parts(Path::new(b))
-    } else {
-        a == b
+/// Whether 2 absolute paths are the same, as the OS matches names. It does not follow symlinks.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match cfg!(windows) {
+        true => windows_parts(a) == windows_parts(b),
+        false => a == b,
     }
 }
 
+/// What to compare a path from `real` by, since Windows ignores case and a file that does not
+/// exist yet has no spelling of its own. 2 files never share a key, unless their folder was set
+/// to tell names apart by case.
+pub fn file_key(real: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => real.to_string_lossy().to_lowercase().into(),
+        false => real.to_owned(),
+    }
+}
+
+/// Whether 2 file names name the same file, as the OS matches names.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    same_path(Path::new(a), Path::new(b))
+}
+
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots
-/// and spaces Windows drops from the end of a name, and with a drive's admin share on any
+/// and spaces Windows drops from the end of a name or the stream after its `:` (`a.txt::$DATA`
+/// is `a.txt`), and with a drive's admin share on any
 /// host (`\\host\C$\`, `\\?\UNC\host\C$\`) read as the drive. It reads the path as text,
 /// so its tests run on every OS.
 fn windows_parts(path: &Path) -> Vec<String> {
@@ -237,7 +266,11 @@ fn windows_parts(path: &Path) -> Vec<String> {
     };
     let mut parts: Vec<String> = rest
         .split(['\\', '/'])
-        .map(|part| part.trim_end_matches(['.', ' ']).to_lowercase())
+        .map(|part| match part.split_once(':') {
+            Some((name, stream)) if !stream.is_empty() => name,
+            _ => part,
+        })
+        .map(|name| name.trim_end_matches(['.', ' ']).to_lowercase())
         .filter(|part| !part.is_empty())
         .collect();
     if unc && parts.len() >= 2 {
@@ -260,7 +293,7 @@ fn windows_parts(path: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::test_support::Scratch;
+    use crate::tools::test_support::{Scratch, link_folder};
 
     /// A private folder `cielr` holding `auth.json`, with its own output folder inside it.
     fn private(scratch: &Scratch) -> Private {
@@ -291,11 +324,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_symlink_after_a_missing_folder_and_back_is_followed() {
         let scratch = Scratch::new();
         let private = private(&scratch);
-        std::os::unix::fs::symlink("cielr", scratch.path("escape")).unwrap();
+        link_folder(&scratch.path("cielr"), &scratch.path("escape"));
         let sneaky = scratch.path("a/../b/../escape/new/x");
         assert_eq!(
             real(&sneaky).unwrap(),
@@ -311,7 +343,8 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(real(&path), real(&scratch.0));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        let path = scratch.path(&"a/../".repeat(limits::PATH_MAX_BYTES / 5));
+        // Parts Windows does not collapse before it looks at the length, as it does with `a/..`.
+        let path = scratch.path(&"abcd/".repeat(limits::PATH_MAX_BYTES / 5));
         assert_eq!(real(&path), None);
         assert!(private(&scratch).check(&path, "x").is_err());
     }
@@ -355,6 +388,8 @@ mod tests {
             r"\\?\C:\Users\Ash\.cielr. \auth.json",
             r"\\?\UNC\localhost\C$\Users\Ash\.cielr\auth.json",
             r"\\127.0.0.1\c$\Users\Ash\.cielr",
+            r"\\?\C:\Users\Ash\.cielr::$INDEX_ALLOCATION\auth.json",
+            r"\\?\C:\Users\Ash\.cielr::$DATA",
         ] {
             assert!(parts(path).starts_with(&home), "{path}");
         }
