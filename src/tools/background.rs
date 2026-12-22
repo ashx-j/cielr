@@ -63,6 +63,8 @@ struct Shared {
     list: Mutex<Vec<Command>>,
     /// Signalled when a command ends.
     changed: Notify,
+    /// The foreground commands that left processes running, each with its process group.
+    left: Mutex<Vec<(u32, String)>>,
 }
 
 #[derive(Debug)]
@@ -331,11 +333,23 @@ impl Commands {
         }
     }
 
-    /// The commands that run and may run or load a project file that changes now.
+    /// The foreground command `script` ended. Its process group `group` may still run something.
+    pub(super) fn left(&self, group: u32, script: &str) {
+        if proc::group_runs(group) {
+            lock(&self.0.left).push((group, script.to_owned()));
+        }
+    }
+
+    /// The commands that run and may run or load a project file that changes now, with those whose
+    /// foreground call ended and left something running.
     pub fn rerunning(&self) -> Vec<String> {
+        let mut left = lock(&self.0.left);
+        left.retain(|(group, _)| proc::group_runs(*group));
+        let left = left.iter().map(|(_, script)| script.clone());
         (self.list().iter())
             .filter(|command| command.ended.is_none() && command.reruns)
             .map(|command| command.command.clone())
+            .chain(left)
             .collect()
     }
 

@@ -142,7 +142,6 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
 
 impl Child {
     /// The child's process id, which on Unix is also its process group id.
-    #[cfg(all(test, target_os = "linux"))]
     pub fn id(&self) -> Option<u32> {
         self.inner.id()
     }
@@ -193,6 +192,22 @@ impl Child {
         self.job.terminate();
         let _ = self.inner.start_kill();
     }
+}
+
+/// Whether a process still runs in the group that the reaped child `group` led. It can be another
+/// group once that one is gone and the id was given out again.
+#[cfg(unix)]
+pub fn group_runs(group: u32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
+    let found = unsafe { libc::killpg(group as libc::pid_t, 0) } == 0;
+    // A process of another user, as `sudo` starts one.
+    found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Dropping the [`Child`] ended everything it started.
+#[cfg(windows)]
+pub fn group_runs(_group: u32) -> bool {
+    false
 }
 
 /// Whether child `pid` has not exited yet.
