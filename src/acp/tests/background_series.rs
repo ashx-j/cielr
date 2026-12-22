@@ -375,10 +375,43 @@ fn pids(scratch: &Scratch, number: usize) -> Vec<u32> {
     pids.lines().filter_map(|pid| pid.parse().ok()).collect()
 }
 
+/// Whether `pid` belongs to a process that started after `file` got its last pid. Windows gives a
+/// pid to another process soon after its own one ended.
+#[cfg(windows)]
+fn reused(pid: u32, file: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let written = fs::metadata(file).unwrap().modified().unwrap();
+    // 100 ns steps from 1601 to 1970.
+    let written = written.duration_since(UNIX_EPOCH).unwrap().as_nanos() / 100;
+    let written = written as u64 + 116_444_736_000_000_000;
+    let mut times = [FILETIME::default(); 4];
+    let [created, ended, kernel, user] = &mut times;
+    // SAFETY: plain Win32 calls on a handle this function owns.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        GetProcessTimes(process, created, ended, kernel, user);
+        CloseHandle(process);
+    }
+    (u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime)) > written
+}
+
+#[cfg(unix)]
+fn reused(_pid: u32, _file: &Path) -> bool {
+    false
+}
+
 /// Waits until command `number` and everything it started are gone.
 async fn all_gone(scratch: &Scratch, number: usize) {
     let started = Instant::now();
-    while let Some(pid) = pids(scratch, number).into_iter().find(|pid| !dead(*pid)) {
+    let file = scratch.dir.join(format!("pids/{number}"));
+    let left = |pid: &u32| !dead(*pid) && !reused(*pid, &file);
+    while let Some(pid) = pids(scratch, number).into_iter().find(left) {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{pid} of command {number} is left"
