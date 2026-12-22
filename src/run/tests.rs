@@ -200,6 +200,7 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
