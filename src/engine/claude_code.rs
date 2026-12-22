@@ -11,7 +11,7 @@
 //!
 //! **When the process runs** is what this route costs: Claude Code holds nearly all of the
 //! memory. A thread has at most one process, in `Inner::process`. It starts at a prompt that
-//! finds none, and ahead of the prompt after a `session/resume` or a `prewarm`. Each turn ends
+//! finds none, and ahead of the prompt after a `session/resume`, a `session/fork` or a `prewarm`. Each turn ends
 //! by setting a timer (`Inner::rest`) that stops it: after `Timing::warm` when a warm slot was
 //! free, else after `Timing::cold`. The next turn stops the timer and frees the slot. One task
 //! at a time, `Inner::upkeep`, starts ahead or waits for that timer.
@@ -51,7 +51,6 @@ use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
     new_id, of_route,
 };
-use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections};
 use crate::limits;
 use crate::mcp::client::{self, HttpClients};
@@ -61,6 +60,7 @@ use crate::model::{Api, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
+use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
@@ -85,7 +85,7 @@ pub struct Config {
 /// How long a Claude Code process lives while no turn runs.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// From `session/resume` to a start ahead of the prompt.
+    /// From `session/resume` or `session/fork` to a start ahead of the prompt.
     pub start_after_resume: Duration,
     /// How long a process started ahead waits for a prompt.
     pub unused: Duration,
@@ -188,6 +188,30 @@ impl ClaudeCode {
     }
 }
 
+impl ClaudeCode {
+    /// A thread with a log from before. `fallback` gives the settings of one that never had a
+    /// prompt. For another one Claude Code starts ahead of the next prompt.
+    fn reopen(&self, history: History, fallback: Settings) -> ClaudeThread {
+        let logged = Logged::read(&history);
+        let prompted = logged.model.is_some();
+        let want = match logged.model {
+            Some(model) => Settings {
+                model,
+                effort: logged.effort,
+                tools: fallback.tools,
+                mode: logged.mode,
+            },
+            None => fallback,
+        };
+        let thread = self.open(history, want, prompted);
+        if prompted {
+            let delay = self.shared.config.timing.start_after_resume;
+            thread.0.start_ahead(delay);
+        }
+        thread
+    }
+}
+
 impl Engine for ClaudeCode {
     type Thread = ClaudeThread;
 
@@ -218,38 +242,49 @@ impl Engine for ClaudeCode {
             History::load(&home, &id, record::interrupted_result)
         })
         .await?;
-        let logged = Logged::read(&history);
-        let prompted = logged.model.is_some();
-        let want = match logged.model {
-            Some(model) => Settings {
-                model,
-                effort: logged.effort,
-                tools: fallback.tools,
-                mode: logged.mode,
-            },
-            None => fallback,
-        };
-        let thread = self.open(history, want, prompted);
-        if prompted {
-            let delay = self.shared.config.timing.start_after_resume;
-            thread.0.start_ahead(delay);
-        }
-        Ok(thread)
+        Ok(self.reopen(history, fallback))
     }
 
-    /// Fails with class `session_missing`, on which Ciel hands the thread over as text.
+    /// Copies the log only. Claude Code forks its session at the first start, from the last line to
+    /// go back to in the copy, as it does for a thread that crashed (`Inner::start`).
     async fn fork(
         &self,
-        _source: &str,
-        _turn: Option<&str>,
-        _thread: NewThread,
+        source: &str,
+        turn: Option<&str>,
+        thread: NewThread,
     ) -> Result<ClaudeThread, Failure> {
-        Err(Failure {
-            class: ErrorClass::SessionMissing,
-            message: "cielR cannot fork a thread of the Claude route yet.".to_owned(),
-            retryable: false,
-            reset_at: None,
+        let home = self.shared.config.home.clone();
+        let (source, turn) = (source.to_owned(), turn.map(str::to_owned));
+        let NewThread {
+            id, cwd, settings, ..
+        } = thread;
+        let mode = settings.mode;
+        let history = blocking(move || {
+            let route = Route::Claude.id();
+            of_route(&history::read_header(&home, &source)?, route, "fork")?;
+            let header = Header {
+                version: LOG_VERSION,
+                session_id: id,
+                cwd,
+                route: route.to_owned(),
+                registration: None,
+                cache_session: None,
+                parent: Some(source.clone()),
+            };
+            let mut later = Vec::new();
+            let history = fork::fork(
+                &home,
+                &source,
+                header,
+                turn.as_deref(),
+                ForkCopy::SinceCompaction(&mut later),
+                record::interrupted_result,
+            )?;
+            let own = record::forked(&history, &later, turn.is_none(), mode);
+            fork::finish(&home, history, Ok(own.into_iter().collect()))
         })
+        .await?;
+        Ok(self.reopen(history, settings))
     }
 }
 
@@ -288,7 +323,7 @@ struct State {
     used: u64,
     /// The running Claude Code's session holds what the log does, since the last turn's end.
     in_step: bool,
-    /// A `session/resume` opened the thread, and nothing has started its Claude Code since.
+    /// A `session/resume` or `session/fork` opened the thread, and nothing has started its Claude Code since.
     resumed: bool,
     turn: Option<Running>,
 }
@@ -375,7 +410,8 @@ impl Inner {
     }
 
     /// What Claude Code starts with: the instruction files as they are now, which reach the
-    /// model at the thread's first request and at each compaction, and the thread's tools.
+    /// model at the thread's first request and at each compaction, and the thread's tools. A fork
+    /// into another folder keeps the instructions of its first start until a compaction.
     async fn prefix(&self) -> Result<Prefix, Failure> {
         let logged = lock(&self.log).history.prefix().map(ToOwned::to_owned);
         let logged = logged.map(|prefix| serde_json::from_str::<Prefix>(prefix.get()));
@@ -393,6 +429,11 @@ impl Inner {
         }));
         let tools = (self.mcp).with_offers(|offers| sdk_server::with_search(&tools, offers));
         blocking(move || {
+            let folder = Some(cwd.to_string_lossy().into_owned());
+            let logged = match logged {
+                Some(logged) if logged.replaces && logged.cwd == folder => return Ok(logged),
+                logged => logged,
+            };
             let prompt = match offered {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
@@ -401,12 +442,16 @@ impl Inner {
             Ok(match logged {
                 Some(logged) => Prefix {
                     system_prompt,
+                    replaces: logged.replaces || (logged.cwd.is_some() && logged.cwd != folder),
+                    cwd: folder,
                     ..logged
                 },
                 None => Prefix {
                     system_prompt,
                     tools,
                     own_tools: offered == ToolSet::All,
+                    cwd: folder,
+                    replaces: false,
                 },
             })
         })

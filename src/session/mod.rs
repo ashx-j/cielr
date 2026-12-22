@@ -46,7 +46,7 @@ pub enum Error {
     /// Class `session_missing`: no readable thread for the id. The message names the file.
     Missing(String),
     /// Class `session_missing`: the thread has no finished turn to fork from with the id, or
-    /// (`ForkCopy::TurnEnds`) a compaction follows it. The message names the file.
+    /// (`ForkCopy::SinceCompaction`) a compaction follows it. The message names the file.
     NoTurn(String),
     /// Class `session_busy`: another process held the lock for the whole wait.
     Busy,

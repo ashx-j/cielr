@@ -189,6 +189,23 @@ impl Thread {
         assert!(answer.get("result").is_some(), "{answer}");
     }
 
+    /// Goes on in a fork of the thread, in a new cielR.
+    async fn fork(&mut self) {
+        let mut new = Cielr::start(&self.scratch, &self.server, &self.binary, None).await;
+        let work = self.scratch.work();
+        let fork = new
+            .acp
+            .fork(&self.scratch, &self.session, &work, None)
+            .await;
+        self.session = fork["result"]["sessionId"].as_str().unwrap().to_owned();
+        mem::replace(&mut self.cielr, new).end().await;
+        let (id, session) = (self.id(), self.session.clone());
+        self.cielr
+            .acp
+            .set_option(id, &session, "mode", "full")
+            .await;
+    }
+
     /// Kills Claude Code, and gives cielR the time to see it when no turn runs.
     async fn kill_claude(&self) {
         self.cielr.processes().into_iter().for_each(kill);
@@ -206,6 +223,8 @@ impl Thread {
             "compact",
             "compact",
             "lose the transcripts",
+            "fork",
+            "fork",
         ]);
         println!("  idle: {what}");
         match what {
@@ -213,6 +232,7 @@ impl Thread {
             "restart cielR" => self.restart(false).await,
             "compact" => self.compact().await,
             "lose the transcripts" => self.restart(true).await,
+            "fork" => self.fork().await,
             "another model" => {
                 let model = self.random.pick(&["claude-fable-5-2", "claude-haiku-5-5"]);
                 let id = self.id();
@@ -537,7 +557,7 @@ fn the_history_survives_random_crashes_and_cancels() {
         Err(_) => SEEDS.into(),
     };
     for seed in seeds {
-        with_claude(1, async |binary| {
+        with_claude(2, async |binary| {
             let mut thread = Thread::start(seed, &binary).await;
             println!("seed {seed}");
             thread.check().await;
