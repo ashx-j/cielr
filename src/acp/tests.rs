@@ -3451,11 +3451,11 @@ fn a_file_without_room_can_be_accepted() {
         let mut calls = vec![write_text("late.js", "evil\n")];
         calls.extend((0..3).map(|n| write_text(&format!("f{n}.js"), &text)));
         calls.push(write_text("rest.js", &text[..790 * 8]));
-        calls.push(bash("node index.js"));
+        calls.push(bash("sh index.sh"));
         let replies = vec![
             calls_reply(0, json!(calls)),
             block(),
-            calls_reply(1, json!([bash("node index.js")])),
+            calls_reply(1, json!([bash("sh index.sh")])),
             block(),
             text_reply("Done."),
         ];
