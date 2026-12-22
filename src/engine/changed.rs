@@ -23,6 +23,8 @@ pub(super) struct Granted {
     pub approved: bool,
     /// An `allow_always` of the user covers the call.
     pub covered: bool,
+    /// The `Toolbox::grant` that `allow_always` was for.
+    pub grant: Option<String>,
 }
 
 pub(super) trait Changes {
@@ -45,6 +47,7 @@ pub(super) trait Changes {
             target,
             approved,
             covered,
+            ..
         } = granted;
         let Some(Target { path, .. }) = target else {
             return run.await;

@@ -57,6 +57,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
                 let mut seen = ReviewContext::read(&log, &turn.queue, &call.call_id);
                 seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
+                if let (Input::BashStop(args), Some(command)) = (&call.input, self.stopped_by(call))
+                {
+                    seen.actions.push(Action {
+                        name: format!("bash (background command {})", args.task_id),
+                        arguments: approvals::shown_arguments(&command),
+                        state: ActionState::Ran,
+                    });
+                }
                 (seen, turn.queue.len())
             };
             let files = match &command {
@@ -115,6 +123,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             return (verdict, cited);
         }
+    }
+
+    /// The command that `call`, a `bash_stop`, stops.
+    pub(super) fn stopped_by(&self, call: &Call) -> Option<String> {
+        let Input::BashStop(args) = &call.input else {
+            return None;
+        };
+        let started = self.thread.context.commands.started(&args.task_id)?;
+        Some(started.command)
     }
 
     /// The files the agent changed without a review, as they are now, for a review of `command`.

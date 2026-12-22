@@ -16,7 +16,7 @@ use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
-use crate::mcp::toolbox::{CIEL, Offers};
+use crate::mcp::toolbox::{CIEL, Offers, SEARCH};
 use crate::model::Api;
 use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
@@ -24,7 +24,7 @@ use crate::model::schema;
 use crate::session::Paths;
 use crate::session::history::{History, LogWriter};
 use crate::session::record::{self, Entry, Record, ToolResult, ToolsOffered};
-use crate::tools::{self, TOOLS, Tool, ToolOutput};
+use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -158,6 +158,7 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::TurnEnd(_)
         | Record::Compaction(_)
         | Record::Held(_)
+        | Record::BackgroundStart(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
         | Record::Rejection(_)
@@ -480,6 +481,7 @@ pub(super) fn stored_offers(
             name: Cow::Borrowed(&namespace.name),
             description: Cow::Borrowed(match &*namespace.name {
                 CIEL => "Ciel's tools.",
+                SEARCH => "The user's MCP servers.",
                 _ => "An MCP server's tools.",
             }),
             tools: (namespace.tools.iter())
@@ -599,7 +601,8 @@ pub(super) fn prefix_body(
         .iter()
         .filter(|tool| match settings.tools {
             ToolSet::All => true,
-            ToolSet::ReadOnly => tool.read_only,
+            // `bash_output` has nothing to read without `bash`.
+            ToolSet::ReadOnly => tool.read_only && tool.id != ToolId::BashOutput,
             ToolSet::None => false,
         })
         .map(|tool| StoredFunction {

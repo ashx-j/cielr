@@ -94,6 +94,7 @@ const WEB_FETCH: &str = "WebFetch";
 
 /// The kind of a failure for want of a sign-in.
 const SIGNED_OUT: &str = "authentication_failed";
+const NO_BACKGROUND: &str = "This thread cannot run commands in the background yet. Run it without background, with a timeout.";
 
 /// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
 /// leaves Claude Code in the middle of something, so the process is killed.
@@ -988,7 +989,9 @@ impl<S: Sink> Turn<'_, S> {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
+            grant: None,
         }));
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
@@ -1173,7 +1176,9 @@ impl<S: Sink> Turn<'_, S> {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
+            grant: None,
         };
         let mode = self.thread.state.borrow().want.mode;
         let refused = match mode {
@@ -1212,7 +1217,9 @@ impl<S: Sink> Turn<'_, S> {
                     target: None,
                     rejected: false,
                     changed: &[],
+                    stops: None,
                     writes: 0,
+                    grant: None,
                 };
                 self.run_tool(tool, &asked, check, &cancel).await
             }
@@ -1241,6 +1248,9 @@ impl<S: Sink> Turn<'_, S> {
         let run = async {
             if let Input::Invalid { error, .. } = call.input {
                 return failure(error.clone());
+            }
+            if call.input.is_background() {
+                return failure(NO_BACKGROUND.to_owned());
             }
             let granted = match self.granted(call, check, cancel).await {
                 Ok(granted) => granted,
@@ -1369,6 +1379,7 @@ impl<S: Sink> Turn<'_, S> {
                 target,
                 approved: by_user || reviewed.get(),
                 covered,
+                grant: None,
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => Err(reason),
             Permission::Cancel => {

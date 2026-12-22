@@ -31,6 +31,7 @@ use crate::tools::Content;
 use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
 
+mod background;
 mod compaction;
 mod mcp;
 mod recovery;
@@ -214,6 +215,8 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         | Event::Todos(_)
         | Event::PlanProposed { .. }
         | Event::Window { .. }
+        | Event::BackgroundStarted { .. }
+        | Event::BackgroundExited(_)
         | Event::Notice { .. }
         | Event::Compaction { .. } => return,
         Event::Kept { prompt } => Seen::Kept(*prompt),

@@ -14,6 +14,8 @@ use crate::limits;
 pub enum ToolId {
     Read,
     Bash,
+    BashOutput,
+    BashStop,
     Edit,
     Write,
     Grep,
@@ -41,7 +43,7 @@ pub struct Tool {
 
 /// Every tool, in the fixed order requests list them. The numbers in the descriptions are the
 /// constants in `limits.rs`.
-pub static TOOLS: [Tool; 10] = [
+pub static TOOLS: [Tool; 12] = [
     Tool {
         id: ToolId::Read,
         name: "read",
@@ -53,8 +55,24 @@ pub static TOOLS: [Tool; 10] = [
     Tool {
         id: ToolId::Bash,
         name: "bash",
-        description: "Run a bash command in the working folder. Returns stdout and stderr: the last 2000 lines or 50KB, and the full output's file path when cut. A timeout or interrupt kills the command's process group; a process that daemonizes out of its group is not stopped.",
-        parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command"},"timeout":{"type":"number","description":"Seconds from the start, default 120"}},"required":["command"]}"#,
+        description: "Run a bash command in the working folder. Returns stdout and stderr: the last 2000 lines or 50KB, and the full output's file path when cut. A timeout or interrupt kills the command's process group; a process that daemonizes out of its group is not stopped. With background it returns at once with a task id and the command runs on, also after your turn: for servers, watchers and long jobs. You get a notice when it ends, so never wait or poll for it. It ends when its shell does, and then everything it left running is stopped, so do not add '&'.",
+        parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command"},"timeout":{"type":"number","description":"Seconds from the start, default 120, or none with background"},"background":{"type":"boolean","description":"Run it in the background"}},"required":["command"]}"#,
+        read_only: false,
+        kind: "execute",
+    },
+    Tool {
+        id: ToolId::BashOutput,
+        name: "bash_output",
+        description: "Read what a background command printed so far: the last 2000 lines or 50KB, and how it ended if it has.",
+        parameters: r#"{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}"#,
+        read_only: true,
+        kind: "read",
+    },
+    Tool {
+        id: ToolId::BashStop,
+        name: "bash_stop",
+        description: "Stop a background command and everything it started.",
+        parameters: r#"{"type":"object","properties":{"taskId":{"type":"string"}},"required":["taskId"]}"#,
         read_only: false,
         kind: "execute",
     },
@@ -214,7 +232,7 @@ impl Scheduler {
 }
 
 /// Polls every future until all are done; outputs in input order.
-async fn join_all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+pub async fn join_all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut futures: Vec<Pin<Box<F>>> = futures.map(Box::pin).collect();
     let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
     poll_fn(|cx| {

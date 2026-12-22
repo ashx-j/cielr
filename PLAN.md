@@ -118,6 +118,12 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |
 | Background commands per thread | 8 | The 9th call fails with a tool error. |
 | Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
+| The user's MCP servers in a thread | 32 | The rest are left out with a warning. |
+| Tools 1 `find_tools` call adds | 10 | The result names the other matches. |
+| What a stdio MCP server writes between 2 answers, or leaves unread | 16 MiB | cielR stops it, and its calls fail. |
+| Start and tool list of a user's MCP server | 60 s | Its call or search fails. |
+| The form about a project's MCP server | 2,000 characters | The server is left out with a warning. |
+| Answers to an HTTP MCP server's own requests at once | 8 | Further requests get no answer. |
 | Warm Claude Code processes per machine | 2 | A further one stops 5 s after its turn. |
 | Session data on disk | 30 days since last use | Pruned, see "Session log". |
 
@@ -139,6 +145,10 @@ src/
   tools/             read, grep, find, ls, write, edit, bash, background, ask_user, todo, plan, truncate, registry
   mcp/
     client.rs        cielr as client of Ciel's MCP server and the user's, over HTTP and stdio
+    stdio.rs         the child of a stdio server
+    config.rs        the user's mcp.json files, approvals of a project's servers, kept tool lists
+    user.rs          the user's servers in a thread, and find_tools
+    secrets.rs       takes a server's secrets out of messages
     toolbox.rs       a thread's MCP tools for every engine: servers, tools offered, calls
     output.rs        an MCP result as a `ToolOutput`
     sdk_server.rs    cielr's tools served to Claude Code over its control channel
@@ -154,7 +164,7 @@ src/
 **Child processes** go through `proc.rs`: Claude Code, shell commands, background commands, stdio MCP servers.
 
 - On Linux each child starts in its own process group with the parent-death signal set, and is stopped by killing the group. The signal reaches only the direct child, and only while the thread that spawned it lives, so children are spawned from the main thread.
-- If cielR itself is killed with SIGKILL, grandchildren can survive. Under Ciel they do not, because Ciel contains cielR's process tree (`CIEL-PLAN.md` keeps and checks that). Standalone, cielR promises only that direct children die.
+- A SIGTERM ends `cielr acp` like a closed stdin, so it stops every command. If cielR itself is killed with SIGKILL, grandchildren can survive. Under Ciel they do not, because Ciel contains cielR's process tree (`CIEL-PLAN.md` keeps and checks that). Standalone, or on a Linux without systemd, cielR promises only that direct children die. The rest of a command lives on until it ends or prints, since nobody reads its pipe anymore. Preventing that takes a small helper process per command that holds a pipe to cielR and kills the group when the pipe closes.
 - On Windows each child is created suspended, assigned to a kill-on-close job object, then resumed.
 - A command that daemonizes out of its group is outside every guarantee, and the bash tool's description says so.
 
@@ -162,7 +172,7 @@ src/
 
 - Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id, and for a fork the session whose prompt cache it reads. It is written to a temp file and renamed into place.
 - A `prefix` line holds the exact system prompt and tool list of the thread. It is written at the first prompt and again after each compaction. A resume reuses it byte for byte.
-- Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's exit and whether the model has been told. Stream deltas are never written.
+- Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's start, its exit and whether the model has been told. Stream deltas are never written.
 - A `turn end` line holds the turn id of the contract. On the Claude route it also holds the uuid of the turn's last `assistant` line and the current Claude Code session id.
 - **Write order for tools.** The tool call line is written and synced to disk before a tool that is not read-only runs. Its result line is written before the next model request is sent. The file is synced again at the end of each turn.
 - **Loading.** A partial last line is ignored when reading. Before the first append, under the session lock, it is cut off the file. A tool call without a result gets the result "interrupted, outcome unknown" and is never run again. A line whose sequence number repeats an earlier one is dropped. A bad line elsewhere fails the load with class `session_missing` and a message that names the file.
@@ -403,6 +413,8 @@ Done when:
 
 ## Phase 6: background shell
 
+The ChatGPT route has all of it. The Claude route needs rule 11 of `reference/claude-route.md`.
+
 1. `bash` gains `background: true`. Add `bash_output {taskId}` (read-only) and `bash_stop {taskId}`.
 2. The contract's background updates, with the ACP tool call `in_progress` while the command runs.
 3. The exit notice and the wake, per "Background commands" in the contract. On the Claude route follow rule 11 of `reference/claude-route.md`.
@@ -415,7 +427,7 @@ Done when, offline, on a native route and on the Claude route:
 - A command that ends by itself with no turn running starts a turn: updates arrive with no prompt open, the model's answer mentions the exit, and the last update is `usage_update`.
 - A prompt that arrives during that turn is answered when the turn ends.
 - 2 commands that end within 1 s of each other start 1 turn.
-- A command that ends during a turn is reported to the model with the next tool result and starts no extra turn.
+- A command that ends during a turn is reported to the model with the turn's next request and starts no extra turn.
 - A cancel leaves a background command running. `session/close` ends it.
 - cielR killed after writing an exit to the log and before the wake turn: after a resume the notice is sent once, marked as possibly repeated.
 
