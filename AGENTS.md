@@ -10,6 +10,7 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
+- `agent-build cargo test --bin cielr approvals::cases::live -- --ignored --exact --nocapture` asks the live Auto reviewer the test cases in `src/approvals/cases/`, with the ChatGPT sign-in of `CIELR_HOME`. Run it after a change of the reviewer's prompt or model. `CIELR_REVIEW_MODEL`, `CIELR_REVIEW_LEVEL`, `CIELR_REVIEW_TRIES` (3) and `CIELR_REVIEW_CASE` (1 name) set it up. Whoever edits the prompt must not read `held_out.rs` there.
 - `scripts/measure.sh <pid>` prints the "Budgets" numbers of a running cielR.
 
 When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.

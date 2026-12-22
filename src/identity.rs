@@ -43,6 +43,11 @@ pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 #[cfg(test)]
 pub const TEST_RESPONSES_URL_ENV: &str = "CIELR_TEST_RESPONSES_URL";
 
+/// Test builds only: the start of the variables that set up a live run of the Auto reviewer's
+/// test cases (`approvals::cases`).
+#[cfg(test)]
+pub const REVIEW_CASES_ENV_PREFIX: &str = "CIELR_REVIEW_";
+
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.
 pub fn home() -> io::Result<PathBuf> {
