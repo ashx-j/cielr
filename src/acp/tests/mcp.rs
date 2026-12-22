@@ -335,7 +335,7 @@ fn a_servers_token_is_in_no_result_definition_log_or_saved_output() {
             let tools = json!([
                 {"name": "fail", "description": format!("Sends {TOKEN}."), "inputSchema": {"type": "object"}},
                 {"name": "list", "inputSchema": {"type": "object",
-                    "properties": {"with": {"type": "string", "default": TOKEN}}}},
+                    "properties": {"with": {"type": "string", "default": TOKEN}, "sessionid": {}}}},
                 {"name": "link", "inputSchema": {"type": "object"}},
             ]);
             if seen.method() != "tools/call" {
@@ -347,13 +347,14 @@ fn a_servers_token_is_in_no_result_definition_log_or_saved_output() {
                     {"type": "text", "text": format!("401 for Authorization: Bearer {TOKEN}")}]}),
                 "list" => json!({"content": [{"type": "text", "text": long}]}),
                 _ => json!({"content": [{"type": "resource_link", "uri": format!("x://{TOKEN}"), "name": "x"}],
-                    "structuredContent": {"sent": {TOKEN: [TOKEN]}}}),
+                    "structuredContent": {"size": "1e400", "sent": [TOKEN]}}),
             };
-            McpReply::result(seen, &result.to_string().replace('/', "\\/"))
+            let result = result.to_string().replace("\"1e400\"", "1e400");
+            McpReply::result(seen, &result.replace('/', "\\/"))
         })
         .await;
         let servers = json!({"mcpServers": {"web": {"type": "http", "url": web.url(),
-            "headers": {"Authorization": format!("Bearer {TOKEN}")}}}});
+            "headers": {"Authorization": format!("Bearer {TOKEN}"), "Cookie": "sessionid=crumbs-of-sam"}}}});
         scratch.write("home/mcp.json", &servers.to_string());
         let calls = ["fail", "list", "link"]
             .map(|name| json!({"namespace": "web", "name": name, "arguments": {}}));
@@ -378,6 +379,7 @@ fn a_servers_token_is_in_no_result_definition_log_or_saved_output() {
             "401 for Authorization: [hidden]",
             "x://[hidden]",
             "Sends [hidden].",
+            "sessionid",
         ] {
             assert!(last.contains(shown), "{shown}");
         }

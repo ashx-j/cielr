@@ -408,7 +408,7 @@ impl Client {
                     }
                     Ok(tool) => tools.push(Tool {
                         description: (tool.description).map(|d| self.secrets.hide_credentials(d)),
-                        input_schema: self.secrets.hide_credentials_in(tool.input_schema),
+                        input_schema: self.secrets.hide_credentials_in_schema(tool.input_schema),
                         ..tool
                     }),
                     Err(error) => super::warn(&format!(
