@@ -56,8 +56,8 @@ use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections};
 use crate::limits;
 use crate::mcp::client::{self, HttpClients};
-use crate::mcp::sdk_server;
 use crate::mcp::toolbox::{HttpServer, Offers, Toolbox};
+use crate::mcp::{self, sdk_server};
 use crate::model::{Api, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
@@ -162,7 +162,7 @@ impl ClaudeCode {
         };
         let mcp = Toolbox::new(self.shared.mcp.clone(), client::Timing::default());
         // The names Claude takes are the same here.
-        let mcp = mcp.on(Api::Anthropic);
+        let mcp = mcp.on(Api::Anthropic).deferred();
         mcp.restore(record::offers(&history));
         ClaudeThread(Rc::new(Inner {
             shared: self.shared.clone(),
@@ -385,6 +385,14 @@ impl Inner {
         })?;
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let offered = self.state.borrow().want.tools;
+        let tools = sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
+            // `Turn::run_tool` starts no background command yet.
+            _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
+            ToolSet::All => true,
+            ToolSet::ReadOnly => tool.read_only,
+            ToolSet::None => false,
+        }));
+        let tools = (self.mcp).with_offers(|offers| sdk_server::with_search(&tools, offers));
         blocking(move || {
             let prompt = match offered {
                 ToolSet::None => SystemPrompt::plain(),
@@ -398,13 +406,7 @@ impl Inner {
                 },
                 None => Prefix {
                     system_prompt,
-                    tools: sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
-                        // `Turn::run_tool` starts no background command yet.
-                        _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
-                        ToolSet::All => true,
-                        ToolSet::ReadOnly => tool.read_only,
-                        ToolSet::None => false,
-                    })),
+                    tools,
                     own_tools: offered == ToolSet::All,
                 },
             })
@@ -844,6 +846,10 @@ impl Thread for ClaudeThread {
 
     fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
         self.0.mcp.set_servers(servers);
+        self.0.mcp.use_folders(mcp::user::Folders {
+            home: self.0.shared.config.home.clone(),
+            cwd: self.0.context.cwd.clone(),
+        });
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
@@ -902,8 +908,8 @@ impl Thread for ClaudeThread {
 
     async fn close(&self) -> Result<(), Failure> {
         self.0.set_upkeep(None);
-        self.0.stop_process().await;
-        self.0.mcp.close().await;
+        // At once, since Claude Code may take longer to exit than cielR waits for both.
+        tokio::join!(self.0.stop_process(), self.0.mcp.close());
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         self.0

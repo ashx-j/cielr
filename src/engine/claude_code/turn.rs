@@ -40,7 +40,7 @@ use super::wire::{
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
-use crate::approvals::{Owner, Verdict};
+use crate::approvals::{Mode, Owner, Verdict};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
     Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
@@ -1163,14 +1163,15 @@ impl<S: Sink> Turn<'_, S> {
             if call.input.is_background() {
                 return failure(NO_BACKGROUND.to_owned());
             }
-            if let Some(refused) = self.refusal(callee, call, cancel).await {
-                return refused;
-            }
+            let grant = match self.permitted(callee, call, cancel).await {
+                Ok(grant) => grant,
+                Err(refused) => return failure(refused),
+            };
             self.emit(Event::ToolRunning {
                 call_id: call.call_id,
             });
             let Callee::Own(tool) = callee else {
-                return self.run_mcp(call, offering, cancel).await;
+                return self.run_mcp(call, grant.as_deref(), offering, cancel).await;
             };
             if tool.talks_to_user() {
                 let mode = self.thread.state.borrow().want.mode;
@@ -1201,11 +1202,13 @@ impl<S: Sink> Turn<'_, S> {
         output
     }
 
-    /// Runs a call of an MCP tool. The tools a server lists after its `tool_search` reach Claude
-    /// Code before the call's result does, so the next model request names them.
+    /// Runs a call of an MCP tool, with `grant` as in `toolbox::Call`. The tools a server lists
+    /// after its `tool_search`, or a `find_tools` found, reach Claude Code before the call's result
+    /// does, so the next model request names them.
     async fn run_mcp(
         &self,
         call: &ToolCall<'_>,
+        grant: Option<&str>,
         mut offering: Offering,
         cancel: &CancelSignal,
     ) -> ToolOutput {
@@ -1215,13 +1218,14 @@ impl<S: Sink> Turn<'_, S> {
             namespace: call.namespace.unwrap_or_default(),
             name: call.name,
             arguments: &arguments,
-            grant: None,
+            grant,
         };
         let output_dir = &thread.context.output_dir;
         let output = thread.mcp.call(&request, output_dir, cancel).await;
         let search = async {
             let new = thread.mcp.find_new().await;
-            if !new.is_empty() {
+            // A search also brings the new definitions of tools the thread has.
+            if !new.is_empty() || request.namespace == toolbox::SEARCH {
                 thread.offer(new).await?;
                 (thread.mcp.with_offers(|offers| offering.update(offers))).await;
             }
@@ -1237,31 +1241,59 @@ impl<S: Sink> Turn<'_, S> {
         output
     }
 
-    /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
-    /// cielR's, and every one of Ciel's. Returns the failed result of a call that may not. A
-    /// cancelled permission request interrupts the turn.
-    async fn refusal(
+    /// Asks about the project's server a call needs, and then whether the call may run
+    /// (`granted`), so the mode that holds after the form decides.
+    async fn permitted(
         &self,
         callee: Callee,
         call: &ToolCall<'_>,
         cancel: &CancelSignal,
-    ) -> Option<ToolOutput> {
+    ) -> Result<Option<String>, String> {
+        if matches!(callee, Callee::Mcp(_)) && self.thread.state.borrow().want.mode != Mode::Plan {
+            let ask = async |question: &user::Question| {
+                let questions = std::slice::from_ref(question);
+                self.sink.ask(call.call_id, questions).await
+            };
+            let namespace = call.namespace.unwrap_or_default();
+            tokio::select! {
+                approved = self.thread.mcp.approve(namespace, ask) => approved?,
+                () = cancel.cancelled() => return Err("Operation aborted".to_owned()),
+            }
+        }
+        self.granted(callee, call, cancel).await
+    }
+
+    /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
+    /// cielR's, `find_tools` outside mode `plan`, and every one of Ciel's. Returns the
+    /// `Toolbox::grant` of a call that only an earlier `allow_always` lets run, and fails with the
+    /// text of the failed result of one that may not. A cancelled permission request interrupts
+    /// the turn.
+    async fn granted(
+        &self,
+        callee: Callee,
+        call: &ToolCall<'_>,
+        cancel: &CancelSignal,
+    ) -> Result<Option<String>, String> {
         let free = match callee {
             Callee::Own(tool) => tool.read_only,
-            Callee::Mcp(found) => found.owner == Owner::Ciel,
+            Callee::Mcp(found) => match found.owner {
+                Owner::Ciel => true,
+                Owner::Cielr => self.thread.state.borrow().want.mode != Mode::Plan,
+                Owner::UserMcp | Owner::ProjectMcp => false,
+            },
             Callee::Unknown => false,
         };
         if free {
-            return None;
+            return Ok(None);
         }
         let review = async |_: &_| Verdict::block(NO_REVIEWER);
         let cwd = &self.thread.context.cwd;
-        let target = match lands_in(call.location, cwd).await {
-            Ok(target) => target,
-            Err(reason) => return Some(failure(reason)),
-        };
+        let target = lands_in(call.location, cwd).await?;
+        let namespace = call.namespace.unwrap_or_default();
+        let grant = self.thread.mcp.grant(namespace, call.name);
         let mut asked = ToolCall {
             target: target.as_ref(),
+            grant: grant.as_deref(),
             ..*call
         };
         let subject = Subject::of(&asked);
@@ -1290,8 +1322,8 @@ impl<S: Sink> Turn<'_, S> {
             // A log that takes no more lines fails the turn at the call's result.
             let _ = self.append(vec![Record::Rejection(rejection)], false).await;
         }
-        let allowed =
-            ended || allowed_once || matches!(permission, Permission::Allow | Permission::Covered);
+        let covered = permission == Permission::Covered;
+        let allowed = ended || allowed_once || covered || permission == Permission::Allow;
         // A command still running in the background may have moved a symlink meanwhile.
         if allowed && lands_in(call.location, cwd).await != Ok(target.clone()) {
             permission = Permission::Refuse(MOVED.to_owned());
@@ -1304,11 +1336,11 @@ impl<S: Sink> Turn<'_, S> {
             Permission::Allow
             | Permission::Covered
             | Permission::AllowOnce
-            | Permission::AllowAlways => None,
-            Permission::Reject(reason) | Permission::Refuse(reason) => Some(failure(reason)),
+            | Permission::AllowAlways => Ok(grant.filter(|_| covered)),
+            Permission::Reject(reason) | Permission::Refuse(reason) => Err(reason),
             Permission::Cancel => {
                 self.thread.interrupt();
-                Some(failure(CANCELLED.to_owned()))
+                Err(CANCELLED.to_owned())
             }
         }
     }
