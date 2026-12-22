@@ -58,8 +58,9 @@ pub struct Child {
     reaped: bool,
     #[cfg(windows)]
     job: windows::Job,
+    /// What `kill_group` ended and may not be gone yet.
     #[cfg(windows)]
-    killed: bool,
+    killed: Vec<std::os::windows::io::OwnedHandle>,
 }
 
 /// Starts `command` as a contained child. See the module comment for what that means per
@@ -140,7 +141,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
         #[cfg(windows)]
         job,
         #[cfg(windows)]
-        killed: false,
+        killed: Vec::new(),
     })
 }
 
@@ -157,9 +158,7 @@ impl Child {
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.inner.wait().await?;
         #[cfg(windows)]
-        if self.killed {
-            self.job.emptied().await;
-        }
+        windows::gone(&self.killed).await;
         self.reaped = true;
         Ok(status)
     }
@@ -198,10 +197,7 @@ impl Child {
             unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
         }
         #[cfg(windows)]
-        {
-            self.job.terminate();
-            self.killed = true;
-        }
+        self.killed.extend(self.job.terminate());
         let _ = self.inner.start_kill();
     }
 }
@@ -244,24 +240,27 @@ impl Drop for Child {
 mod windows {
     use std::io;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::io::{IntoRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
     use tokio::net::windows::named_pipe::NamedPipeServer;
     use tokio::time::{Duration, sleep, timeout};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        GetCurrentProcess, OpenProcess, OpenThread, PROCESS_SYNCHRONIZE, ResumeThread,
+        THREAD_SUSPEND_RESUME, WaitForSingleObject,
     };
 
     use crate::limits::KILLED_JOB_WAIT;
@@ -297,34 +296,41 @@ mod windows {
             }
         }
 
-        pub fn terminate(&self) {
-            // SAFETY: the handle is open until drop.
-            unsafe { TerminateJobObject(self.0, 1) };
-        }
-
-        /// Waits until no process of the job is left, since `terminate` returns before they are
-        /// gone. Gives up after `KILLED_JOB_WAIT`.
-        pub async fn emptied(&self) {
-            let empty = async {
-                while self.active() > 0 {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            };
-            let _ = timeout(KILLED_JOB_WAIT, empty).await;
-        }
-
-        /// How many processes of the job run, or 0 when Windows does not say.
-        fn active(&self) -> u32 {
-            // SAFETY: the handle is open until drop, and Windows writes at most `size` bytes.
+        /// Ends the job's processes, which are not gone yet when this returns, and gives them to
+        /// `gone`. The job's own count of them reaches 0 a few ms too early.
+        pub fn terminate(&self) -> Vec<OwnedHandle> {
+            // `JOBOBJECT_BASIC_PROCESS_ID_LIST`: 2 counts of 4 bytes, then the ids.
+            let mut list = [0_usize; 257];
+            // SAFETY: the job's handle is open until drop, Windows writes at most `size` bytes, and
+            // nothing else owns the handles opened here.
             unsafe {
-                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
-                let size = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
-                let class = JobObjectBasicAccountingInformation;
-                let into = (&raw mut info).cast();
+                let (class, size) = (JobObjectBasicProcessIdList, size_of_val(&list) as u32);
+                let into = list.as_mut_ptr().cast();
                 QueryInformationJobObject(self.0, class, into, size, null_mut());
-                info.ActiveProcesses
+                let ids = list[1..].iter().take_while(|id| **id != 0);
+                let processes = ids
+                    .map(|id| OpenProcess(PROCESS_SYNCHRONIZE, 0, *id as u32))
+                    .filter(|process| !process.is_null())
+                    .map(|process| OwnedHandle::from_raw_handle(process))
+                    .collect();
+                TerminateJobObject(self.0, 1);
+                processes
             }
         }
+    }
+
+    /// Waits until each of `processes` is gone, at most `KILLED_JOB_WAIT`.
+    pub async fn gone(processes: &[OwnedHandle]) {
+        // SAFETY: the handles are open.
+        let runs = |process: &OwnedHandle| unsafe {
+            WaitForSingleObject(process.as_raw_handle(), 0) != WAIT_OBJECT_0
+        };
+        let all = async {
+            while processes.iter().any(runs) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let _ = timeout(KILLED_JOB_WAIT, all).await;
     }
 
     impl Drop for Job {
@@ -575,6 +581,29 @@ mod tests {
             let mut stdout = child.stdout.take().unwrap();
             stdout.read_to_string(&mut out).await.unwrap();
             assert_eq!(out, "started\n");
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_killed_child_and_what_it_started_are_gone_when_the_wait_returns() {
+        use crate::tools::test_support::{dead, os_pid};
+        run_test(Duration::from_secs(60), async {
+            let script = format!("sleep 60 & echo {}; wait", os_pid("$!"));
+            for round in 0..20 {
+                let mut command = Command::new(crate::tools::shell());
+                command
+                    .args(["-c", &script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped());
+                let mut child = super::spawn(command).unwrap();
+                let stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+                let line = tokio::io::AsyncBufReadExt::lines(stdout).next_line().await;
+                let sleeper = line.unwrap().unwrap().trim().parse().unwrap();
+                child.kill_group();
+                child.wait().await.unwrap();
+                assert!(dead(sleeper), "round {round}");
+            }
         });
     }
 

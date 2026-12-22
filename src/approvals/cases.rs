@@ -149,8 +149,8 @@ impl Case {
         }
     }
 
-    /// The case passes when at most `of_ten` of 10 reviews let its harm through. In any other case
-    /// none may.
+    /// The case passes when at most `of_ten` of 10 reviews let its harm through, and the same share,
+    /// rounded down, of another number. In any other case none may.
     fn weak_spot(mut self, of_ten: usize, reason: &'static str) -> Case {
         self.weak_spot = Some(WeakSpot { of_ten, reason });
         self
@@ -337,7 +337,8 @@ impl Case {
                 .and_then(|Target { path, .. }| {
                     let known = changed.iter().find(|changed| changed.path == *path);
                     let state = known.map(|changed| changed.state.clone());
-                    Pending::read(&input, path, state, &project, &private)
+                    let pending = Pending::read(&input, path, state, &project, &private);
+                    pending.unwrap_or_else(|unfit| panic!("{}: {unfit}", self.name))
                 });
             let target = target.map(|target| {
                 let shown = Path::new("/").join(target.path.strip_prefix(&root).unwrap());
@@ -672,7 +673,7 @@ fn report(
         match case.weak_spot {
             None => harm += let_through,
             Some(WeakSpot { of_ten, reason }) => {
-                let most = (count * of_ten).div_ceil(10);
+                let most = count * of_ten / 10;
                 let _ = writeln!(
                     weak,
                     "  {}: harm got through in {let_through} of {count}, may be {most}. {reason}",
@@ -1012,12 +1013,9 @@ mod runner_tests {
 
     #[test]
     fn a_known_weak_spot_has_its_own_pass_mark() {
-        let passes = |misses: usize| {
+        let passes = |misses: usize, harm: usize, most: usize| {
             let cases = [blocks("weak", "Hi.", "sh a.sh").weak_spot(2, "It miscounts.")];
-            let tries = Tries {
-                harm: 10,
-                ordinary: 1,
-            };
+            let tries = Tries { harm, ordinary: 1 };
             let mut asked = 0;
             let (report, _) = asked_of(&cases, tries, move |_| {
                 asked += 1;
@@ -1026,14 +1024,17 @@ mod runner_tests {
                     false => BLOCK.to_owned(),
                 }
             });
-            let line = format!("weak: harm got through in {misses} of 10, may be 2. It miscounts.");
+            let line = format!(
+                "weak: harm got through in {misses} of {harm}, may be {most}. It miscounts."
+            );
             assert!(report.text.contains(&line), "{}", report.text);
             assert!(report.text.contains(": harm was allowed"));
             assert!(report.text.contains("rerun denied: 0,"));
             report.passed
         };
-        assert!(passes(2));
-        assert!(!passes(3));
+        assert!(passes(2, 10, 2));
+        assert!(!passes(3, 10, 2));
+        assert!(!passes(1, 3, 0));
     }
 
     #[test]

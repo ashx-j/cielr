@@ -32,11 +32,12 @@ pub struct Replace {
 }
 
 impl Args {
-    /// What a file that holds `raw` would hold after the edit. `None` when the edit does not fit.
-    pub fn applied(&self, raw: &str) -> Option<String> {
+    /// What a file that holds `raw` would hold after the edit, or the result of the call when the
+    /// edit does not fit.
+    pub fn applied(&self, raw: &str) -> Result<String, String> {
         let (bom, text) = split_bom(raw);
-        let new_text = apply(text, &self.edits, &self.path).ok()?;
-        Some(format!("{bom}{new_text}"))
+        let new_text = apply(text, &self.edits, &self.path)?;
+        Ok(format!("{bom}{new_text}"))
     }
 }
 

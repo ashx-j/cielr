@@ -30,6 +30,24 @@ pub(super) struct Reviewed {
     pub cited: Vec<Content>,
     /// The hash of the content the call would give its file, when any command may run that.
     pub judged: Option<String>,
+    /// The result of an `edit` that does not fit its file, which must not run: the file may change
+    /// so that it fits.
+    pub unfit: Option<String>,
+}
+
+impl Reviewed {
+    /// Allowed without a review.
+    fn unasked(unfit: Option<String>) -> Reviewed {
+        Reviewed {
+            verdict: Verdict::Allow {
+                safe: Vec::new(),
+                reruns: true,
+            },
+            cited: Vec::new(),
+            judged: None,
+            unfit,
+        }
+    }
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -56,15 +74,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let loaded =
             matches!(call.input, Input::Write(_) | Input::Edit(_)) && !rerunning.is_empty();
         if !needs_review(&action, target) && !loaded {
-            return Reviewed {
-                verdict: Verdict::Allow {
-                    safe: Vec::new(),
-                    reruns: true,
-                },
-                cited: Vec::new(),
-                judged: None,
-            };
+            return Reviewed::unasked(None);
         }
+        let lands = target.filter(|target| loaded && target.is_ordinary());
         let namespace = call.namespace.as_deref().unwrap_or_default();
         let description = (thread.mcp).with_offers(|offers| {
             let tool = offers.get(namespace, &call.name)?;
@@ -97,11 +109,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
             };
-            let pending = match target {
-                Some(target) if loaded && target.is_ordinary() => {
-                    self.pending(&call.input, &target.path).await
-                }
-                _ => None,
+            let pending = match self.pending(&call.input, lands).await {
+                Ok(pending) => pending,
+                Err(unfit) => return Reviewed::unasked(Some(unfit)),
             };
             let input = ReviewInput {
                 workspace: &thread.context.cwd,
@@ -120,11 +130,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let mut verdict =
                 approvals::review(&thread.client, model, &input, Patience::default()).await;
             // A process an earlier command left running may have changed them during the review.
-            if let Some(command) = &command
-                && matches!(verdict, Verdict::Allow { .. })
-                && self.changed_files(command).await != files
-            {
-                verdict = Verdict::block(CHANGED_MEANWHILE);
+            if matches!(verdict, Verdict::Allow { .. }) {
+                let changed = match &command {
+                    Some(command) => self.changed_files(command).await != files,
+                    None => self.pending(&call.input, lands).await.as_ref() != Ok(&pending),
+                };
+                if changed {
+                    verdict = Verdict::block(CHANGED_MEANWHILE);
+                }
             }
             let mut cited = files.cited(&verdict);
             // `accept` compares it, also for a file that was only listed by its path.
@@ -164,6 +177,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 verdict,
                 cited,
                 judged,
+                unfit: None,
             };
         }
     }
@@ -183,8 +197,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         files.unwrap_or_default()
     }
 
-    /// The file at `path` as `input` would leave it.
-    async fn pending(&self, input: &Input, path: &Path) -> Option<Pending> {
+    /// `Pending::read` for the file `input` changes at `target`.
+    async fn pending(
+        &self,
+        input: &Input,
+        target: Option<&Target>,
+    ) -> Result<Option<Pending>, String> {
+        let Some(Target { path, .. }) = target else {
+            return Ok(None);
+        };
         let state = self.change_state(path);
         let (input, path, context) = (input.clone(), path.to_owned(), self.thread.context.clone());
         let read = blocking(move || {
@@ -192,7 +213,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let private = Private::of(&context);
             Ok(Pending::read(&input, &path, state, &workspace, &private))
         });
-        read.await.ok().flatten()
+        read.await.unwrap_or(Ok(None))
     }
 
     /// The files the command of `call` may name that hold changes no review saw.

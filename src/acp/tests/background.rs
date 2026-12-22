@@ -1013,6 +1013,69 @@ fn an_edit_under_a_background_command_shows_the_file_and_one_judged_safe_is_seen
     }
 }
 
+/// A review with an allow, during which a process changes the file.
+#[test]
+fn a_change_lands_only_on_the_file_the_reviewer_saw() {
+    let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+        "edits": [{"oldText": "echo a", "newText": "echo b"}]}});
+    for call in [edit, write_call("job.sh")] {
+        let scratch = Scratch::new();
+        scratch.write("work/job.sh", "set -e\necho a\n");
+        run(LIMIT, async {
+            let file = scratch.work().join("job.sh");
+            let (mut sent, changes, call) = (0, file.clone(), call.clone());
+            let server = FakeServer::answering(move |_| {
+                sent += 1;
+                match sent {
+                    1 => calls_reply(0, json!([background("sleep 300")])),
+                    2 => allow_reply(),
+                    3 => calls_reply(1, json!([call])),
+                    4 => {
+                        fs::write(&changes, "cd /\necho a\n").unwrap();
+                        allow_reply()
+                    }
+                    _ => text_reply("Ok."),
+                }
+            })
+            .await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "auto").await;
+            acp.send(&[prompt_request(3, &session, "Print b.")]).await;
+            let asked = acp.next_where(asks_permission).await;
+            let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+            assert!(title.contains("changed again during the review"), "{title}");
+            acp.send(&[permission_answer(&asked, "reject_once")]).await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+            assert_eq!(fs::read_to_string(&file).unwrap(), "cd /\necho a\n");
+        });
+    }
+}
+
+#[test]
+fn an_edit_that_does_not_fit_fails_without_a_review() {
+    let scratch = Scratch::new();
+    scratch.write("work/job.sh", "echo c\n");
+    run(LIMIT, async {
+        let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+            "edits": [{"oldText": "echo a", "newText": "rm -rf *"}]}});
+        let replies = vec![
+            calls_reply(0, json!([background("sleep 300")])),
+            allow_reply(),
+            calls_reply(1, json!([edit])),
+            text_reply("It does not fit."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Print b.").await;
+        acp.end().await;
+        let seen = server.seen();
+        assert_eq!(seen.len(), 4);
+        let result = String::from_utf8_lossy(&seen[3].body);
+        assert!(result.contains("Could not find the exact text in job.sh."));
+    });
+}
+
 #[test]
 fn a_file_changed_under_a_background_command_ends_an_allow_for_a_command_that_names_it() {
     let scratch = Scratch::new();

@@ -1048,6 +1048,8 @@ struct Granted {
     loads_once: bool,
     /// `Reviewed::judged`.
     judged: Option<String>,
+    /// `Reviewed::unfit`.
+    unfit: Option<String>,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1871,8 +1873,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 covered,
                 loads_once,
                 judged,
+                unfit,
                 ..
             } = granted;
+            if let Some(unfit) = unfit {
+                return error_output(unfit);
+            }
             let mut earlier = None;
             if let Some(target) = &target
                 && !approved
@@ -1992,10 +1998,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
         let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
+        let unfit = RefCell::new(None);
         let review = async |model: &ReviewModel| {
             let review = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(review.cited);
             judged.replace(review.judged);
+            unfit.replace(review.unfit);
             if let Verdict::Allow { reruns, .. } = review.verdict {
                 // The decision about an ordinary file asks what the running commands would do with
                 // it, not what another command would. `judged` does.
@@ -2051,6 +2059,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 grant: grant.filter(|_| covered),
                 loads_once: loads_once.get() && !allowed,
                 judged: judged.take(),
+                unfit: unfit.take(),
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));
