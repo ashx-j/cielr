@@ -2,6 +2,7 @@
 
 mod toolbox;
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -152,7 +153,7 @@ fn a_call_answered_with_json() {
         let client = client(&server, &[], TIMING);
 
         let result = client
-            .call_tool("preview", &args(r#"{"url": "http://x"}"#))
+            .call_tool("preview", &args(r#"{"url": "http://x"}"#), &Cell::default())
             .await
             .unwrap();
         assert_eq!(text(&result.content), "ran preview");
@@ -184,7 +185,10 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
         .await;
         let client = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let result = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert!(result.is_error);
         let structured = result.structured_content.as_ref().map(|raw| raw.get());
         assert_eq!(structured, Some(r#"{"ok": true}"#));
@@ -240,7 +244,10 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
             ("refused", false, "403 Forbidden: why"),
             ("gateway", true, "502 Bad Gateway: why"),
         ] {
-            let error = client.call_tool(name, &args("{}")).await.unwrap_err();
+            let error = client
+                .call_tool(name, &args("{}"), &Cell::default())
+                .await
+                .unwrap_err();
             assert_eq!(
                 matches!(error, Error::OutcomeUnknown(_)),
                 may_have_run,
@@ -267,7 +274,10 @@ fn a_json_answer_past_its_size_limit_is_outcome_unknown() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
             panic!("expected an unknown outcome, got {error:?}");
         };
@@ -301,9 +311,15 @@ fn an_event_streams_size_limit_counts_its_answer_not_the_events_before_it() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let result = client.call_tool("run", &args("{}")).await.unwrap();
+        let result = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(text(&result.content), "done");
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
             panic!("expected an unknown outcome, got {error:?}");
         };
@@ -328,7 +344,10 @@ fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again()
         .await;
         let first = client(&server, &[], TIMING);
 
-        let error = first.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = first
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::OutcomeUnknown(message) = error else {
             panic!("expected an unknown outcome, got {error:?}");
         };
@@ -337,7 +356,10 @@ fn a_list_starts_a_new_session_after_a_404_once_and_a_call_is_never_sent_again()
         let methods = [&handshake[..], &["tools/call"]].concat();
         assert_eq!(server.methods(), methods);
 
-        let result = first.call_tool("run", &args("{}")).await.unwrap();
+        let result = first
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(text(&result.content), "ran run");
         let methods = [&methods[..], &methods].concat();
         assert_eq!(server.methods(), methods);
@@ -473,7 +495,10 @@ fn a_call_whose_connection_drops_is_outcome_unknown_and_not_sent_again() {
         let client = client(&server, &[], TIMING);
 
         for _ in 0..2 {
-            let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+            let error = client
+                .call_tool("run", &args("{}"), &Cell::default())
+                .await
+                .unwrap_err();
             let Error::OutcomeUnknown(message) = error else {
                 panic!("expected an unknown outcome, got {error:?}");
             };
@@ -505,7 +530,10 @@ fn a_call_past_its_time_limit_is_outcome_unknown() {
         client.list_tools().await.unwrap();
 
         let start = Instant::now();
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
         assert!(start.elapsed() >= timing.call, "the call has its own limit");
         let call = server.seen().pop().unwrap();
@@ -527,7 +555,8 @@ fn a_call_dropped_while_it_runs_is_cancelled() {
         client.list_tools().await.unwrap();
 
         let arguments = args("{}");
-        let call = client.call_tool("run", &arguments);
+        let sent = Cell::default();
+        let call = client.call_tool("run", &arguments, &sent);
         let stopped = tokio::time::timeout(Duration::from_millis(300), call).await;
         assert!(stopped.is_err(), "the call still waited");
         let call = server.seen().pop().unwrap();
@@ -611,7 +640,10 @@ fn a_call_that_cannot_connect_failed_without_running() {
         server.stop();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::Failed(message) = error else {
             panic!("expected a failure, got {error:?}");
         };
@@ -632,7 +664,10 @@ fn the_activation_headers_go_out_unchanged_with_every_request() {
         ];
         let client = client(&server, &headers, TIMING);
         client.list_tools().await.unwrap();
-        client.call_tool("run", &args("{}")).await.unwrap();
+        client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap();
 
         let protocol = [
             "host",
@@ -681,7 +716,10 @@ fn a_failed_initialize_is_an_error_and_the_next_call_tries_again() {
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
+        let error = client
+            .call_tool("run", &args("{}"), &Cell::default())
+            .await
+            .unwrap_err();
         let Error::Failed(message) = error else {
             panic!("expected a failure, got {error:?}");
         };

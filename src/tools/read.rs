@@ -34,7 +34,7 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let path = resolve(&ctx.cwd, &args.path);
-    let private = Private::of(ctx);
+    let private = Private::of_reader(ctx);
     let cancel = cancel.clone();
     blocking(move || {
         private.check(&path, &args.path)?;

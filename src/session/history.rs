@@ -32,6 +32,7 @@ pub struct History {
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
     interrupted: InterruptedResult,
+    parent_outputs: Vec<PathBuf>,
 }
 
 impl History {
@@ -53,6 +54,7 @@ impl History {
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
             interrupted,
+            parent_outputs: Vec::new(),
         })
     }
 
@@ -125,6 +127,7 @@ impl History {
         }
 
         Ok(History {
+            parent_outputs: parent_outputs(&paths, &header),
             header,
             entries,
             next_seq,
@@ -141,6 +144,12 @@ impl History {
 
     pub fn paths(&self) -> &Paths {
         &self.paths
+    }
+
+    /// The output folders of the threads this one was forked from, as far back as their logs are
+    /// still there, the nearest first.
+    pub fn parent_outputs(&self) -> &[PathBuf] {
+        &self.parent_outputs
     }
 
     /// The items since the last compaction, in log order, the compaction first. The records of
@@ -221,6 +230,26 @@ impl History {
 /// the file.
 pub fn read_header(home: &Path, id: &str) -> Result<Header, Error> {
     LogReader::open(&Paths::new(home, id)?).map(|(_, header)| header)
+}
+
+fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
+    let mut outputs = Vec::new();
+    let home = paths.dir.parent().expect("sessions are in cielR's folder");
+    let mut parent = header.parent.clone();
+    while let Some(id) = parent {
+        let Ok(paths) = Paths::new(home, &id) else {
+            break;
+        };
+        // A log that names a thread twice would never end.
+        if outputs.contains(&paths.out()) {
+            break;
+        }
+        outputs.push(paths.out());
+        parent = LogReader::open(&paths)
+            .ok()
+            .and_then(|(_, header)| header.parent);
+    }
+    outputs
 }
 
 /// Adds an entry to a history in memory. A compaction clears it first, and the records of its

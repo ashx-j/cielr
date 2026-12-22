@@ -36,7 +36,7 @@ What a Ciel user gets on an cielR thread, and where the contract defines it.
 
 Not offered, with the reason:
 
-- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
+- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output, and for `read`, `grep`, `find` and `ls` also that of the threads a fork came from), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
 - **Native goals.** Ciel routes them to 2 hard-coded drivers (`apps/server/src/orchestration-v2/Orchestrator.ts:1705-1716`), and cielR has no goal feature.
 - **Idle compaction on return.** Only Ciel's Claude adapter has it, through a dialog of its own (`ClaudeAdapterV2.ts:13386`).
 - **Native subagents.** cielR delegates through Ciel's `delegate_task`, so a subagent is a Ciel thread with its own cielR process.
@@ -244,7 +244,7 @@ Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
 **Steering.** A second `session/prompt` during a turn is a steering message. cielR answers the running prompt with `end_turn` as soon as its message is kept, which is at once when it already is, and carries the turn on under the new prompt, leaving running tools alone. The new prompt is answered when the turn ends. Every prompt is answered exactly once. This is what Ciel's `steersWithPrompt` expects (`adapter.ts:620-626`).
 
-**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client.
+**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client. On the native routes it also takes the images out of tool results, so it helps a thread whose requests fail because of one.
 
 **Other text that starts with `/` or `$`.** `/<name>` or `$<name>` where a skill or a user command has that name runs it. Anything else reaches the model as plain text. A user command's template, without its frontmatter, replaces the prompt's text, with every `$ARGUMENTS` replaced by the text after the name, or that text appended after `ARGUMENTS: ` when the template has no `$ARGUMENTS`. A skill's `SKILL.md`, without its frontmatter, replaces the name, in a `<skill name="<name>" path="<file>">` tag followed by the text after the name. When the template is empty, or filling it gives empty text, the prompt reaches the model as plain text. A user command wins over a skill of the same name. When 2 folders of `PLAN.md` phase 2 item 6 hold a skill or command of the same name, the earlier folder wins. A skill or command name holds only ASCII letters, digits, `.`, `_`, `:` and `-`. Other names, and the name `compact`, are left out, so `/compact` is always the built-in and `$compact` is plain text.
 
@@ -387,7 +387,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - cielR remembers which tools it offered a thread and keeps offering them after a resume. Ciel forgets its per-session list when it restarts, and it never refuses a call to an unlisted tool (`apps/server/src/mcp/McpHttpServer.ts:1318-1320`).
 - cielR holds no open stream to Ciel between calls, and lists tools after the first prompt arrived, never before answering an activation.
 - If the connection fails, cielR writes a warning on stderr and runs the turn without those tools.
-- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again.
+- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again. So is a call that the user stops after it was sent. One stopped before that is reported as aborted.
 
 **The user's MCP servers.** cielR reads `~/.cielr/mcp.json` and `<cwd>/.cielr/mcp.json`, in the format of Claude Code's `.mcp.json`, with HTTP and stdio servers. Their tools are deferred the same way as Ciel's. A stdio server is started at the first call to one of its tools and stopped with the session.
 

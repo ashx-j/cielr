@@ -352,15 +352,21 @@ impl Client {
         )))
     }
 
-    /// Runs the tool `name` with `arguments`, a JSON object, sent byte for byte.
-    pub async fn call_tool(&self, name: &str, arguments: &RawValue) -> Result<CallResult, Error> {
+    /// Runs the tool `name` with `arguments`, a JSON object, sent byte for byte. When the caller
+    /// drops the call, `sent` then says whether the server may have received it.
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: &RawValue,
+        sent: &Cell<bool>,
+    ) -> Result<CallResult, Error> {
         #[derive(Serialize)]
         struct Params<'a> {
             name: &'a str,
             arguments: &'a RawValue,
         }
         let params = Params { name, arguments };
-        self.request(Kind::Call, "tools/call", &params, self.timing.call)
+        self.request(Kind::Call(sent), "tools/call", &params, self.timing.call)
             .await
     }
 
@@ -368,7 +374,7 @@ impl Client {
     /// reads its `result` as `T`.
     async fn request<T: DeserializeOwned>(
         &self,
-        kind: Kind,
+        kind: Kind<'_>,
         method: &str,
         params: &impl Serialize,
         limit: Duration,
@@ -485,7 +491,7 @@ impl Client {
     /// `None` for a notification.
     async fn exchange(
         &self,
-        kind: Kind,
+        kind: Kind<'_>,
         method: &str,
         params: &impl Serialize,
         limit: Duration,
@@ -536,7 +542,7 @@ impl Client {
     fn error(&self, kind: Kind, failure: Failure) -> Error {
         match failure {
             Failure::Unknown(_) | Failure::Broke(_) | Failure::SessionEnded
-                if kind == Kind::Call =>
+                if matches!(kind, Kind::Call(_)) =>
             {
                 Error::OutcomeUnknown(format!(
                     "{}. The request was sent, so its outcome is unknown",
@@ -564,19 +570,20 @@ struct Empty {}
 
 /// Which message an exchange sends.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+enum Kind<'a> {
     /// Sent without a session id, and its answer may set one. Never cancelled, as the spec
     /// says.
     Initialize,
     /// `tools/list`.
     List,
-    /// `tools/call`, which may run a tool.
-    Call,
+    /// `tools/call`, which may run a tool. Set to true once its send ends, if the server may have
+    /// received it.
+    Call(&'a Cell<bool>),
     /// Gets no JSON-RPC answer.
     Notification,
 }
 
-impl Kind {
+impl Kind<'_> {
     /// The request changes nothing on the server, so it can go again after its answer was
     /// lost.
     fn can_resend(self) -> bool {
@@ -612,7 +619,7 @@ impl Transport {
         &self,
         body: &Bytes,
         id: Option<u64>,
-        kind: Kind,
+        kind: Kind<'_>,
         deadline: Instant,
     ) -> Result<Option<Box<RawValue>>, Failure> {
         match self {
@@ -688,7 +695,7 @@ impl Http {
         &self,
         body: &Bytes,
         id: Option<u64>,
-        kind: Kind,
+        kind: Kind<'_>,
         deadline: Instant,
     ) -> Result<Option<Box<RawValue>>, Failure> {
         let asked = Arc::new(AtomicBool::new(false));
@@ -696,6 +703,10 @@ impl Http {
             http: self,
             id,
             asked: asked.clone(),
+            sent: match kind {
+                Kind::Call(sent) => Some(sent),
+                _ => None,
+            },
             armed: true,
         });
         let result = self.round_trip(body, id, kind, deadline, &asked).await;
@@ -748,7 +759,7 @@ impl Http {
         &self,
         body: &Bytes,
         id: Option<u64>,
-        kind: Kind,
+        kind: Kind<'_>,
         deadline: Instant,
         asked: &Arc<AtomicBool>,
     ) -> Result<Option<Box<RawValue>>, Failure> {
@@ -864,12 +875,18 @@ struct Cancel<'a> {
     http: &'a Http,
     id: u64,
     asked: Arc<AtomicBool>,
+    /// Of a `Kind::Call`.
+    sent: Option<&'a Cell<bool>>,
     armed: bool,
 }
 
 impl Drop for Cancel<'_> {
     fn drop(&mut self) {
-        if self.armed && self.asked.load(Ordering::Relaxed) {
+        let asked = self.asked.load(Ordering::Relaxed);
+        if let (true, Some(sent)) = (asked, self.sent) {
+            sent.set(true);
+        }
+        if self.armed && asked {
             let params = json!({"requestId": self.id, "reason": "cielR stopped waiting"});
             let message =
                 json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});

@@ -1747,6 +1747,50 @@ fn a_fork_of_a_fork_starts_from_a_turn_it_inherited() {
 }
 
 #[test]
+fn a_fork_of_a_fork_reads_the_output_of_its_parents_and_nothing_else_of_theirs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(["One.", "Two."].map(text_reply).into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        let answer = acp.fork(&scratch, &src, &scratch.work(), None).await;
+        let first = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &first, "Go on.").await;
+        acp.end().await;
+
+        scratch.write(
+            &format!("home/sessions/{src}.out/call_1.log"),
+            "ALL OF IT\n",
+        );
+        let sessions = scratch.home().join("sessions");
+        let output = sessions.join(format!("{src}.out")).join("call_1.log");
+        let calls = json!([
+            {"name": "read", "arguments": {"path": output}},
+            {"name": "read", "arguments": {"path": sessions.join(format!("{src}.jsonl"))}},
+            {"name": "write", "arguments": {"path": output, "content": "x"}},
+        ]);
+        let server = FakeServer::start(vec![calls_reply(0, calls), text_reply("Done.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &first, &scratch.work(), None).await;
+        let second = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.set_option(1073741827, &second, "mode", "full").await;
+        acp.prompt(1073741828, &second, "Read it.").await;
+        acp.end().await;
+
+        let body: Value = serde_json::from_str(&model_bodies(&server)[1]).unwrap();
+        let results: Vec<&str> = (body["input"].as_array().unwrap().iter())
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| item["output"].as_str().unwrap())
+            .collect();
+        assert!(results[0].contains("ALL OF IT"), "{results:?}");
+        for denied in &results[1..] {
+            assert!(denied.starts_with("Access denied"), "{results:?}");
+        }
+    });
+}
+
+#[test]
 fn a_thread_and_the_forks_after_it_name_one_session_for_the_prompt_cache() {
     let scratch = Scratch::new();
     run(LIMIT, async {

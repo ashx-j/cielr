@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::bodies::{
-    ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
+    ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
@@ -30,6 +30,13 @@ use crate::prompt::repeats::hash;
 use crate::session::history::History;
 use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
+
+/// What takes the place of an image a compaction takes out of a tool result.
+const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
+
+/// The summary of a compaction with nothing to summarize.
+const NO_SUMMARY: &str =
+    "Nothing was summarized. The compaction only removed the images from tool results.";
 
 /// What a turn did so far to make its next request fit. An answered request starts over.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +100,21 @@ struct CompactionInfo<'a> {
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+    /// A failed request's error for the user. When the thread holds images from tool results and
+    /// the provider refused the request for good, one of them may be why, and it would be in every
+    /// later request too.
+    pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
+        let refused = failure.class == ErrorClass::Internal && !failure.retryable;
+        if !refused || !has_result_images(lock(&self.thread.log).history.entries()) {
+            return failure;
+        }
+        let message = format!(
+            "{}. If an image in a tool result is the cause, /compact removes those images.",
+            failure.message.trim_end_matches('.')
+        );
+        Failure { message, ..failure }
+    }
+
     /// The turn of `/compact`: logs a changed setting as a turn does, then compacts.
     pub(super) async fn run_compact(&self, instructions: Option<&str>) -> Result<Stop, Failure> {
         let thread = self.thread;
@@ -195,7 +217,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
         let keep = compaction::budget(self.sink.window()).keep;
-        let plan = compaction::plan(lock(&self.thread.log).history.entries(), keep);
+        let plan = {
+            let log = lock(&self.thread.log);
+            let entries = log.history.entries();
+            let images = || reason == "request" && has_result_images(entries);
+            compaction::plan(entries, keep)
+                .or_else(|| images().then(|| compaction::keep_all(entries)))
+        };
         let Some(plan) = plan else {
             return Ok(Compacted::Failed(nothing_to_compact()));
         };
@@ -245,10 +273,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
+    /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes the `compaction` record: the
     /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
     /// the MCP tools offered since, the summary, a new environment item, the mode, and the kept
-    /// tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// tail without the images `kept` takes out. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -264,10 +292,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
         };
         let (mode, tools) = (settings.mode, settings.tools);
-        let summary = self
-            .summarize(&plan, &settings, &info, requests)
-            .await
-            .map_err(Unreplaced::NoSummary)?;
+        let summary = match plan.parts.is_empty() {
+            true => Some((plan.previous.clone()).unwrap_or_else(|| NO_SUMMARY.to_owned())),
+            false => (self.summarize(&plan, &settings, &info, requests).await)
+                .map_err(Unreplaced::NoSummary)?,
+        };
         let Some(summary) = summary else {
             return Ok(None);
         };
@@ -305,6 +334,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 mode: Some(mode),
             }))
         });
+        let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
         let synced = thread
@@ -318,10 +348,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(asked_before(entries, cut));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
+                let last_round = match all_images {
+                    true => entries.len(),
+                    false => last_round(entries),
+                };
+                let tail = entries.iter().enumerate().skip(cut);
                 start.extend(
-                    entries[cut..]
-                        .iter()
-                        .filter_map(|entry| kept(&entry.record)),
+                    tail.filter_map(|(index, entry)| kept(&entry.record, index >= last_round)),
                 );
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)?;
@@ -509,10 +542,23 @@ fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     asked
 }
 
+fn has_result_images(entries: &[Entry]) -> bool {
+    let mut results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
+    results.any(|entry| has_images(&entry.record))
+}
+
+/// Where the results of the last round of tool calls start. The model may not have seen them yet.
+fn last_round(entries: &[Entry]) -> usize {
+    let last_call = (entries.iter()).rposition(|e| matches!(e.record, Record::ToolCall(_)));
+    last_call.map_or(0, |index| index + 1)
+}
+
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
-/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts. The prefix
-/// environment item and offered tools are written anew in front of the tail.
-fn kept(record: &Record) -> Option<Record> {
+/// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts, and one
+/// without `images` holds a line of text for each image. So an image the provider refuses does
+/// not stay in the thread. The prefix environment item and offered tools are written anew in
+/// front of the tail.
+fn kept(record: &Record, images: bool) -> Option<Record> {
     match record {
         Record::Prefix(_)
         | Record::Compaction(_)
@@ -526,10 +572,13 @@ fn kept(record: &Record) -> Option<Record> {
             ..end.clone()
         })),
         Record::User(body) if compaction::is_environment(body) => None,
-        Record::ToolResult(result)
-            if result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES =>
-        {
-            let item = shortened(&result.item).unwrap_or_else(|| result.item.clone());
+        Record::ToolResult(result) => {
+            let long = result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES;
+            if !long && (images || !has_images(record)) {
+                return Some(record.clone());
+            }
+            let item = shortened(&result.item, long, images);
+            let item = item.unwrap_or_else(|| result.item.clone());
             Some(Record::ToolResult(ToolResult {
                 item,
                 ..result.clone()
@@ -540,8 +589,9 @@ fn kept(record: &Record) -> Option<Record> {
 }
 
 /// A stored tool result whose texts keep only their first and last
-/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters.
-fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
+/// `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters if it is `long`, and which keeps its
+/// images only with `images`.
+fn shortened(item: &RawValue, long: bool, images: bool) -> Option<Box<RawValue>> {
     #[derive(Deserialize)]
     struct Stored<'a> {
         #[serde(borrow)]
@@ -560,7 +610,11 @@ fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
         Parts(#[serde(borrow)] Vec<PartBody<'a>>),
     }
     let cut = |text: &str| {
-        let text = compaction::cut_middle(text, COMPACTION_SUMMARY_RESULT_MAX_CHARS);
+        let max = match long {
+            true => COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+            false => usize::MAX,
+        };
+        let text = compaction::cut_middle(text, max);
         PartBody::InputText {
             text: Cow::Owned(text.into_owned()),
         }
@@ -571,6 +625,7 @@ fn shortened(item: &RawValue) -> Option<Box<RawValue>> {
         StoredOutput::Parts(parts) => (parts.into_iter())
             .map(|part| match part {
                 PartBody::InputText { text } => cut(&text),
+                PartBody::InputImage { .. } if !images => PartBody::text(IMAGE_REMOVED),
                 image => image,
             })
             .collect(),
