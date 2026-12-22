@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -951,6 +951,19 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
     Ok(command)
 }
 
+/// Why this Claude Code is too old, if it is, before `claude auth` runs: an old one may not know the
+/// command. Blocks.
+pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command.arg("--version").stdin(Stdio::null());
+    let printed = command.into_std().output().ok()?;
+    match supported(Some(&String::from_utf8_lossy(&printed.stdout))) {
+        Err(StartError::Refused(_, failure)) => Some(failure.message),
+        _ => None,
+    }
+}
+
 /// The command of Claude Code's own `claude auth <action>`, for a terminal.
 pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
     let mut command = Command::new(executable(claude));
@@ -1018,7 +1031,7 @@ fn environment(command: &mut Command, claude: &ClaudeEnv) {
 }
 
 /// Writes the queued lines to stdin, and closes it when the last sender is gone.
-async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write(mut stdin: proc::Stdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
     while let Some(line) = lines.recv().await {
         if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
             return;
@@ -1028,7 +1041,7 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>
 
 /// Reads stdout to its end. Answers what needs no turn, and hands on the rest.
 async fn read(
-    stdout: ChildStdout,
+    stdout: proc::Stdout,
     output: mpsc::UnboundedSender<Output>,
     outbox: mpsc::WeakUnboundedSender<Vec<u8>>,
     tools: Arc<Mutex<ToolList>>,
@@ -1094,7 +1107,7 @@ async fn read(
 }
 
 /// Drains stderr, so Claude Code never blocks on it, and keeps its end.
-async fn keep_end(mut stderr: ChildStderr, kept: Arc<Mutex<VecDeque<u8>>>) {
+async fn keep_end(mut stderr: proc::Stderr, kept: Arc<Mutex<VecDeque<u8>>>) {
     let mut buffer = [0; 1024];
     while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
         let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);

@@ -68,17 +68,17 @@ const NOT_RUN: &str = "The call did not run.";
 const BEHIND: &str =
     "Claude Code no longer has all of this thread. Send a message first, then compact it.";
 
-/// Claude Code's advice after 3 compactions that each left too little room, and cielR's in its
-/// place: `/clear` does nothing here.
-const CLEAR: &str = "Try reading in smaller chunks, or use /clear to start fresh.";
-const INSTEAD_OF_CLEAR: &str =
-    "Ask for smaller parts of large files and shorter command output, or go on in a new thread.";
+/// The `terminal_reason` of a turn Claude Code ends after 3 compactions that each left too little
+/// room, and cielR's text for it. Claude Code's own recommends `/clear`, which does nothing here.
+const REFILLED: &str = "rapid_refill_breaker";
+const FULL_AGAIN: &str = "The context was full again right after each of 3 compactions. Ask for smaller parts of large files and shorter command output, or go on in a new thread.";
 
 /// Why a call in mode `auto` goes to the user.
 const NO_REVIEWER: &str = "cielR has no reviewer on this route yet";
 
 /// The kind of a failure for want of a sign-in.
 const SIGNED_OUT: &str = "authentication_failed";
+const NO_BACKGROUND: &str = "This thread cannot run commands in the background yet. Run it without background, with a timeout.";
 
 /// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
 /// leaves Claude Code in the middle of something, so the process is killed.
@@ -836,7 +836,11 @@ impl<S: Sink> Turn<'_, S> {
             StreamEvent::MessageStop { cut } => {
                 let answer = live.answer.take().expect("an answer streams");
                 match cut {
-                    true => self.log_text(answer.text).await?,
+                    true => {
+                        let bytes = answer.streaming.len();
+                        self.emit(Event::TextLost { bytes });
+                        self.log_text(answer.text).await?;
+                    }
                     false => self.answered(answer, live).await?,
                 }
             }
@@ -926,7 +930,9 @@ impl<S: Sink> Turn<'_, S> {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
+            grant: None,
         }));
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
@@ -1118,7 +1124,9 @@ impl<S: Sink> Turn<'_, S> {
                     target: None,
                     rejected: false,
                     changed: &[],
+                    stops: None,
                     writes: 0,
+                    grant: None,
                 };
                 self.run_tool(callee, &asked, offering, &cancel).await
             }
@@ -1151,6 +1159,9 @@ impl<S: Sink> Turn<'_, S> {
         let run = async {
             if let Input::Invalid { error, .. } = call.input {
                 return failure(error.clone());
+            }
+            if call.input.is_background() {
+                return failure(NO_BACKGROUND.to_owned());
             }
             if let Some(refused) = self.refusal(callee, call, cancel).await {
                 return refused;
@@ -1204,6 +1215,7 @@ impl<S: Sink> Turn<'_, S> {
             namespace: call.namespace.unwrap_or_default(),
             name: call.name,
             arguments: &arguments,
+            grant: None,
         };
         let output_dir = &thread.context.output_dir;
         let output = thread.mcp.call(&request, output_dir, cancel).await;
@@ -1346,13 +1358,14 @@ fn read(tool: Option<&'static Tool>, arguments: &str) -> Input {
 /// The failure a `result` line reports, in the contract's classes.
 fn failed(result: ResultLine, live: &Live) -> Failure {
     let status = result.api_error_status;
-    let text = result.result.map_or_else(
-        || {
-            let reason = result.terminal_reason.as_deref().unwrap_or(&result.subtype);
+    let text = match (result.terminal_reason.as_deref(), result.result) {
+        (Some(REFILLED), _) => FULL_AGAIN.to_owned(),
+        (_, Some(text)) => text,
+        (reason, None) => {
+            let reason = reason.unwrap_or(&result.subtype);
             format!("Claude Code's turn failed ({reason}).")
-        },
-        |text| text.replace(CLEAR, INSTEAD_OF_CLEAR),
-    );
+        }
+    };
     let refused = matches!(status, None | Some(429));
     let class = if live.error.as_deref() == Some(SIGNED_OUT) {
         ErrorClass::Auth

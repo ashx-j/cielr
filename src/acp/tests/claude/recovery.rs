@@ -214,7 +214,7 @@ impl Thread {
             "compact" => self.compact().await,
             "lose the transcripts" => self.restart(true).await,
             "another model" => {
-                let model = self.random.pick(&["claude-opus-5-5", "claude-sonnet-5-5"]);
+                let model = self.random.pick(&["claude-fable-5-2", "claude-haiku-5-5"]);
                 let id = self.id();
                 let session = self.session.clone();
                 self.cielr

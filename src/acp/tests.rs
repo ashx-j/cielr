@@ -6,11 +6,11 @@
 //! lines are sent in order, with their placeholders filled, and each of cielR's lines must
 //! match its pattern. A case's sidecar, `reference/wire/<case>.model.json`, holds what the wire
 //! does not show (`Sidecar`): the fake model's answers, what the model requests must hold, and
-//! the files and held commands the case needs.
+//! the files and held commands the case needs. `background` tests background commands and
+//! wakes, and `background_series` runs random ones.
 //!
 //! The tests of route `claude` are in `claude`.
 
-#[cfg(target_os = "linux")]
 mod claude;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +35,10 @@ use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
 use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
+
+mod background;
+mod background_series;
+mod mcp;
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.
@@ -159,6 +163,30 @@ fn replay_repeated_instructions() {
 #[test]
 fn replay_compaction() {
     replay("compaction");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background() {
+    replay("background");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_wake() {
+    replay("background-wake");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_wake_error() {
+    replay("background-wake-error");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_stop() {
+    replay("background-stop");
 }
 
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
@@ -394,6 +422,35 @@ fn a_thread_another_process_holds_resumes_and_its_prompt_fails_busy_after_3_s() 
         other.end().await;
         holder.end().await;
         assert_eq!(server.seen().len(), 1);
+    });
+}
+
+#[test]
+fn a_close_answers_every_prompt_that_waits_before_the_close() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![Reply::Hang]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        wait_for_requests(&server, 1).await;
+        // The prompts behind a `/compact` wait with it for the turn's end.
+        let mut lines = vec![prompt_request(4, &session, "/compact")];
+        lines.extend((5..10).map(|id| prompt_request(id, &session, "And this.")));
+        acp.send(&lines).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 10, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        let answers = acp.lines_until(|line| line["id"] == 10).await;
+        let mut ids: Vec<u64> = (answers.iter())
+            .filter_map(|line| line["id"].as_u64())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, (3..=10).collect::<Vec<_>>());
+        acp.end().await;
     });
 }
 
@@ -2720,7 +2777,8 @@ fn model_bodies(server: &FakeServer) -> Vec<String> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Sidecar {
-    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`).
+    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`). One
+    /// in `bin/` is a command cielR's shell finds first.
     #[serde(default)]
     files: BTreeMap<String, String>,
     /// FIFOs to make before the run, by path under the scratch folder. A tool that opens one
@@ -2751,7 +2809,7 @@ struct Sidecar {
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct ReplySpec {
     thinking: Option<String>,
@@ -2767,12 +2825,33 @@ struct ReplySpec {
     body: Option<Value>,
 }
 
-#[derive(Deserialize)]
+impl ReplySpec {
+    /// Puts the task ids that the request `body` names into the calls that use them.
+    fn name_tasks(&mut self, body: &str) {
+        for (index, id) in started_tasks(body).enumerate() {
+            let placeholder = format!("<task:{index}>");
+            for call in &mut self.calls {
+                if call.arguments["taskId"] == *placeholder {
+                    call.arguments["taskId"] = id.into();
+                }
+            }
+        }
+    }
+}
+
+/// The ids of the background commands that results in the text of a request started.
+fn started_tasks(body: &str) -> impl Iterator<Item = &str> {
+    let results = body.split("Started background command ").skip(1);
+    results.map(|rest| &rest[..8])
+}
+
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CallSpec {
     #[serde(default = "own_namespace")]
     namespace: String,
     name: String,
+    /// `"<task:N>"` in it is the id of the thread's background command N, counted from 0.
     arguments: Value,
 }
 
@@ -2802,15 +2881,25 @@ fn replay_inline(lines: &str, sidecar: Value) {
 /// Plays `lines` against `cielr acp` processes, then checks the sidecar's requests and files.
 async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
     for (path, text) in &sidecar.files {
-        scratch.write(path, text);
+        match path.strip_prefix("bin/") {
+            Some(name) => scratch.command(name, text),
+            None => scratch.write(path, text),
+        }
     }
     for fifo in &sidecar.fifos {
         scratch.fifo(fifo);
     }
-    let replies = (sidecar.replies.iter().enumerate())
-        .map(|(index, spec)| reply(spec, index))
-        .collect();
-    let server = FakeServer::start(replies).await;
+    let replies = sidecar.replies.clone();
+    let mut sent = 0;
+    let server = FakeServer::answering(move |seen| {
+        let Some(mut spec) = replies.get(sent).cloned() else {
+            return Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+        };
+        spec.name_tasks(&String::from_utf8_lossy(&seen.body));
+        sent += 1;
+        reply(&spec, sent - 1)
+    })
+    .await;
     let mut fill = Fill::new(scratch);
     let mut processes: Vec<Acp> = Vec::new();
     let mut waiting: Vec<Value> = Vec::new();
@@ -3253,8 +3342,26 @@ impl Scratch {
     }
 }
 
+/// The processes that work in `dir`.
+#[cfg(unix)]
+fn processes_in(dir: &Path) -> Vec<libc::pid_t> {
+    (fs::read_dir("/proc").into_iter().flatten().flatten())
+        .filter(|entry| {
+            fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(dir))
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 impl Drop for Scratch {
+    /// Ends what the test's commands started too. A test that fails kills cielR before it can
+    /// stop them, and a process left behind holds the lock of `agent-build`.
     fn drop(&mut self) {
+        #[cfg(unix)]
+        for pid in processes_in(&self.dir) {
+            // SAFETY: `kill` takes no pointers.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

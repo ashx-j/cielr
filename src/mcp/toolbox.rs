@@ -16,7 +16,14 @@
 //!    and `call` runs it. A call that failed, or whose outcome nobody knows, is a failed
 //!    `ToolOutput` for the model.
 //!
-//! 5. When the thread closes, `close` ends the servers' sessions.
+//! 5. When the thread closes, `close` ends the servers' sessions and stops their children.
+//!
+//! The user's own servers (`user`) join with `use_folders`. `connect` reads their files once and
+//! offers the model `find_tools`, which it answers itself. The next `find_new` returns what a
+//! search found. The engine calls `approve` before `call`, which asks the user about a server
+//! that a project's file brought. Such a server never has Ciel's trust: `find` gives that to
+//! the namespace `CIEL`, which `config` lets no entry have, and calls of it only ever go to an
+//! activation's server.
 //!
 //! A server that fails costs its tools and a warning on stderr, never the turn. The next turn
 //! tries it again.
@@ -31,17 +38,22 @@ use serde_json::value::RawValue;
 use tokio::time::timeout;
 
 use super::client::{Client, Error, HttpClients, Timing, Tool};
+use super::user::{self, FIND_TOOLS, Folders, UserServer};
 use super::{output, warn};
 use crate::approvals::Owner;
 use crate::identity;
 use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
 use crate::model::{Api, schema};
+use crate::tools::user::{Question, Reply};
 use crate::tools::{CancelSignal, ToolOutput, failure};
 
 /// The namespace of Ciel's tools, and the name Ciel gives its server in every activation
 /// (`packages/provider-acp/src/server/adapter.ts`, `acpMcpContext`). It sends no other server.
 /// Its tools run without a permission, so a server of the user's own must never get this name.
 pub const CIEL: &str = "ciel";
+
+/// The namespace of cielR's `find_tools`.
+pub const SEARCH: &str = "mcp";
 
 /// Ciel's tool that makes its server list more tools.
 const TOOL_SEARCH: &str = "tool_search";
@@ -114,7 +126,8 @@ impl Offers {
 /// What `Toolbox::find` says about a tool the thread is offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Found {
-    /// `Owner::Ciel` runs in every mode without a permission or a review.
+    /// `Owner::Ciel` runs in every mode without a permission or a review. `Owner::Cielr` is
+    /// `find_tools`, which runs the same way except in mode `plan`: it may start a server.
     pub owner: Owner,
     /// The server says the tool changes nothing, so it may run next to other such calls.
     pub read_only: bool,
@@ -128,6 +141,9 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The model's arguments, as text. Empty text counts as no arguments.
     pub arguments: &'a str,
+    /// Of a call that runs only because the user allowed its tool for the session: the
+    /// `Toolbox::grant` they allowed. The call fails when that is no longer the tool's.
+    pub grant: Option<&'a str>,
 }
 
 struct Server {
@@ -152,6 +168,12 @@ pub struct Toolbox {
     servers: RefCell<Rc<[Server]>>,
     /// Every tool the thread is offered, with the latest definition a server gave.
     offers: RefCell<Offers>,
+    /// Where the user's servers are read from, until the first `connect` did.
+    folders: RefCell<Option<Folders>>,
+    has_folders: Cell<bool>,
+    user: RefCell<Rc<[UserServer]>>,
+    /// What searches found and no `find_new` returned yet.
+    found: RefCell<Offers>,
 }
 
 impl Toolbox {
@@ -163,6 +185,18 @@ impl Toolbox {
             api: Api::ChatGpt,
             servers: RefCell::new(Rc::new([])),
             offers: RefCell::default(),
+            folders: RefCell::default(),
+            has_folders: Cell::new(false),
+            user: RefCell::new(Rc::new([])),
+            found: RefCell::default(),
+        }
+    }
+
+    /// Adds the user's own servers. The first `connect` reads their files. A later activation
+    /// changes nothing, so a running child and the user's answers stay.
+    pub fn use_folders(&self, folders: Folders) {
+        if !self.has_folders.replace(true) {
+            self.folders.replace(Some(folders));
         }
     }
 
@@ -219,10 +253,23 @@ impl Toolbox {
     }
 
     /// Lists the servers that have no list yet or failed to give one, and returns the tools the
-    /// thread was not offered. Call it when a turn starts.
+    /// thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
+    /// turn starts.
     pub async fn connect(&self) -> Offers {
-        self.list(|server| server.stale.get() || server.tries.get() > 0)
-            .await
+        let folders = self.folders.borrow().clone();
+        if let Some(folders) = folders {
+            let user = user::read(folders, &self.http, self.timing).await;
+            self.user.replace(user);
+            self.folders.take();
+        }
+        let user = self.user.borrow().clone();
+        if !user.is_empty() {
+            let find_tools = user::find_tools(&user);
+            let mut found = self.found.borrow_mut();
+            found.put(SEARCH, find_tools);
+        }
+        let new = self.list(|server| server.stale.get() || server.tries.get() > 0);
+        self.with_found(new.await)
     }
 
     /// Lists again the servers whose `tool_search` ran since their last list, and returns the
@@ -230,7 +277,21 @@ impl Toolbox {
     /// when no `tool_search` ran. When the list fails, the next `MCP_LIST_TRIES - 1` calls try
     /// again.
     pub async fn find_new(&self) -> Offers {
-        self.list(|server| server.tries.get() > 0).await
+        let new = self.list(|server| server.tries.get() > 0);
+        self.with_found(new.await)
+    }
+
+    /// Adds what the searches found to `new`. As with a list, a tool the thread has only takes
+    /// the newer definition.
+    fn with_found(&self, mut new: Offers) -> Offers {
+        let mut offers = self.offers.borrow_mut();
+        for (namespace, tool) in self.found.take().into_tools() {
+            match offers.get(&namespace, &tool.name) {
+                None => new.put(&namespace, tool),
+                Some(_) => offers.put(&namespace, tool),
+            }
+        }
+        new
     }
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
@@ -247,13 +308,39 @@ impl Toolbox {
     pub fn find(&self, namespace: &str, name: &str) -> Option<Found> {
         let offers = self.offers.borrow();
         let tool = offers.get(namespace, name)?;
+        let user = self.user.borrow();
+        let mut projects = user.iter().filter(|server| server.is_projects());
         Some(Found {
             owner: match namespace {
                 CIEL => Owner::Ciel,
+                SEARCH => Owner::Cielr,
+                _ if projects.any(|server| server.namespace == namespace) => Owner::ProjectMcp,
                 _ => Owner::UserMcp,
             },
             read_only: tool.annotations.read_only_hint,
         })
+    }
+
+    /// What it covers when the user allows this tool of one of their servers for the session. It
+    /// changes with the server's entry and with the tool's definition. `None` for a tool of any
+    /// other server.
+    pub fn grant(&self, namespace: &str, name: &str) -> Option<String> {
+        let (user, offers) = (self.user.borrow(), self.offers.borrow());
+        let server = user.iter().find(|s| s.namespace == namespace)?;
+        Some(server.grant(offers.get(namespace, name)?))
+    }
+
+    /// Asks the user, with `ask`, about each server of a project's file that `call` would start
+    /// or contact and they have not decided on. Call it before `call`, which uses none without
+    /// their approval.
+    pub async fn approve(&self, call: &Call<'_>, ask: impl AsyncFn(&Question) -> Option<Reply>) {
+        let user = self.user.borrow().clone();
+        for server in user.iter() {
+            let used = [SEARCH, &server.namespace].contains(&call.namespace);
+            if used && !server.allow(&ask).await {
+                return;
+            }
+        }
     }
 
     /// Runs a call of a tool `find` found. A long result is cut, and `output_dir` then holds
@@ -278,19 +365,36 @@ impl Toolbox {
                 ));
             }
         };
-        let servers = self.servers.borrow().clone();
-        let Some(server) = pick(&servers, call) else {
-            return failure(format!(
-                "No MCP server with the tool {} is connected.",
-                call.name
-            ));
-        };
-        if call.namespace == CIEL && call.name == TOOL_SEARCH {
-            server.tries.set(MCP_LIST_TRIES);
-        }
+        let (servers, user) = (self.servers.borrow().clone(), self.user.borrow().clone());
         let sent = Cell::new(false);
+        let work = async {
+            if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
+                let (output, found) = user::search(&user, self.api, arguments).await;
+                let mut waiting = self.found.borrow_mut();
+                for (namespace, tool) in found.into_tools() {
+                    waiting.put(&namespace, tool);
+                }
+                return Err(output);
+            }
+            if let Some(server) = user.iter().find(|s| s.namespace == call.namespace) {
+                return Ok(server.call(call, arguments, &sent).await);
+            }
+            let Some(server) = pick(&servers, call) else {
+                return Err(failure(format!(
+                    "No MCP server with the tool {} is connected.",
+                    call.name
+                )));
+            };
+            if call.namespace == CIEL && call.name == TOOL_SEARCH {
+                server.tries.set(MCP_LIST_TRIES);
+            }
+            Ok(server.client.call_tool(call.name, arguments, &sent).await)
+        };
         let result = tokio::select! {
-            result = server.client.call_tool(call.name, arguments, &sent) => result,
+            result = work => match result {
+                Ok(result) => result,
+                Err(output) => return output,
+            },
             () = cancel.cancelled() => match sent.get() {
                 true => Err(Error::OutcomeUnknown("The user stopped the call after it was sent".to_owned())),
                 false => return failure("Operation aborted".to_owned()),
@@ -309,9 +413,11 @@ impl Toolbox {
     /// closes and none of its calls runs. The toolbox has no servers afterwards.
     pub async fn close(&self) {
         let servers = self.servers.replace(Rc::new([]));
+        let user = self.user.replace(Rc::new([]));
         // Each task runs on its own, so a server that hangs does not keep the others waiting.
         let ending: Vec<_> = (servers.iter())
             .filter_map(|server| server.client.end_session())
+            .chain(user.iter().filter_map(UserServer::end_session))
             .collect();
         let _ = timeout(MCP_CLOSE_TIMEOUT, async {
             for task in ending {
@@ -382,14 +488,14 @@ impl Toolbox {
     }
 }
 
-/// The namespace of the server an activation calls `name`: that name, in the characters a
-/// provider takes. `None` when it has no name, or cielR's own, whose tools are cielR's.
-fn namespace(name: &str) -> Option<String> {
+/// The namespace of the server an activation or the user calls `name`: that name, in the
+/// characters a provider takes. `None` when it has no name, or one of cielR's own namespaces.
+pub(super) fn namespace(name: &str) -> Option<String> {
     let taken = |c: char| if is_name_char(c) { c } else { '_' };
     let namespace: String = (name.chars().map(taken))
         .take(MCP_TOOL_NAME_MAX_BYTES)
         .collect();
-    (!namespace.is_empty() && namespace != identity::NAME).then_some(namespace)
+    (!["", identity::NAME, SEARCH].contains(&&*namespace)).then_some(namespace)
 }
 
 /// The server that owns a tool, if one listed it.
@@ -407,7 +513,7 @@ fn pick<'s>(servers: &'s [Server], call: &Call<'_>) -> Option<&'s Server> {
 
 /// Whether every provider takes `name` as a tool's name. One that is not taken would fail each
 /// later request of the thread.
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     (1..=MCP_TOOL_NAME_MAX_BYTES).contains(&name.len()) && name.chars().all(is_name_char)
 }
 
