@@ -70,7 +70,7 @@ use crate::session::record::{Header, LOG_VERSION, Subject};
 use crate::session::{self, Paths};
 use crate::status::{self, ClaudeEnv, Route};
 use crate::tools::background::{Commands, Exit};
-use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext};
+use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext, ToolId};
 
 /// Where the engine keeps its sessions, and how long its processes live.
 pub struct Config {
@@ -439,7 +439,8 @@ impl Inner {
         let offered = self.state.borrow().want.tools;
         let tools = sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
             ToolSet::All => true,
-            ToolSet::ReadOnly => tool.read_only,
+            // `bash_output` has nothing to read without `bash`.
+            ToolSet::ReadOnly => tool.read_only && tool.id != ToolId::BashOutput,
             ToolSet::None => false,
         }));
         let tools = (self.mcp).with_offers(|offers| sdk_server::with_search(&tools, offers));
