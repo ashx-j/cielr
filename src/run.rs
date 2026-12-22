@@ -51,7 +51,7 @@ use std::process::ExitCode;
 
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode};
-use crate::auth::chatgpt::{self, ChatGpt, HeaderCredentials};
+use crate::auth::route::SignIn;
 use crate::auth::store::Store;
 use crate::engine::native::{Config, Native};
 use crate::engine::{
@@ -59,8 +59,8 @@ use crate::engine::{
 };
 use crate::identity::{self, NAME};
 use crate::limits;
-use crate::model::ModelError;
 use crate::model::responses::{self, Timing, http_client};
+use crate::model::{Api, ModelError};
 use crate::prompt::instructions::Homes;
 use crate::tools::Content;
 use print::PrintHome;
@@ -74,7 +74,7 @@ const EXIT_SIGNED_OUT: u8 = 3;
 
 const USAGE: &str = "usage: cielr run [--print] --route <id> --model <id> [--effort <level>] [--read-only] [--cwd <dir>] [--resume <session id>]";
 
-/// The routes of the contract. Only `chatgpt` runs so far.
+/// The routes of the contract. `Api::parse` knows the ones that run so far.
 const ROUTES: [&str; 4] = ["claude", "chatgpt", "anthropic", "openai"];
 
 /// Characters of a tool result's first line that a `done` line shows.
@@ -192,12 +192,12 @@ fn parse(args: &[&str]) -> Result<Options, String> {
 }
 
 fn run(options: Options) -> Result<(), Exit> {
-    if options.route != "chatgpt" {
+    let Some(api) = Api::parse(&options.route) else {
         return Err(Exit::new(
             EXIT_FAILED,
             format!("route {} is not built yet", options.route),
         ));
-    }
+    };
     let prompt = read_prompt()?;
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
     let cwd = match &options.cwd {
@@ -224,7 +224,7 @@ fn run(options: Options) -> Result<(), Exit> {
         .as_ref()
         .map_or(home.as_path(), |print| print.dir())
         .to_owned();
-    let result = runtime.block_on(run_turn(options, home, thread_home, cwd, prompt));
+    let result = runtime.block_on(run_turn(options, api, home, thread_home, cwd, prompt));
     // A blocking task can outlive the turn, such as a token refresh that waits for another
     // process's lock. Dropping the runtime would wait for it without end.
     runtime.shutdown_timeout(limits::RUN_SHUTDOWN_WAIT);
@@ -260,6 +260,7 @@ fn read_prompt() -> Result<String, Exit> {
 /// refreshes. `home` holds the sign-ins.
 async fn run_turn(
     options: Options,
+    api: Api,
     home: PathBuf,
     thread_home: PathBuf,
     cwd: PathBuf,
@@ -268,21 +269,17 @@ async fn run_turn(
     let internal = |error: io::Error| Exit::new(EXIT_FAILED, error.to_string());
     let mut stop = pin!(stop_signal().map_err(internal)?);
     let http = http_client().map_err(|error| Exit::new(EXIT_FAILED, error.to_string()))?;
-    let chatgpt = ChatGpt::new(
-        Store::new(&home),
-        http.clone(),
-        chatgpt::Endpoints::of_build(),
-    );
+    let sign_in = SignIn::of(api, Store::new(&home), http.clone());
     let config = Config {
         home: thread_home,
         homes: Homes::detect().map_err(internal)?,
-        route: options.route.clone(),
-        url: responses::url().map_err(|message| Exit::new(EXIT_USAGE, message))?,
+        api,
+        url: responses::url(api).map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
     };
-    let signed_in = chatgpt.clone();
+    let threads = sign_in.clone();
     let engine = Native::new(config, http, move |registration| {
-        HeaderCredentials::of(&signed_in, registration)
+        threads.credentials(registration)
     });
 
     let settings = Settings {
@@ -299,11 +296,11 @@ async fn run_turn(
     let thread = match &options.resume {
         Some(id) => engine.resume(id, settings).await?,
         None => {
-            let registration = chatgpt.current_registration().await?;
+            let registration = sign_in.registration().await?;
             let thread = NewThread {
                 id: crate::engine::new_id(),
                 cwd: cwd.to_string_lossy().into_owned(),
-                registration: Some(registration.to_string()),
+                registration,
                 settings,
             };
             engine.create(thread).await?
@@ -332,7 +329,7 @@ async fn run_turn(
         (stopped, ended.result.map(|stop| (stop, String::new())))
     };
     let closed = thread.close().await;
-    chatgpt.finish_refreshes().await;
+    sign_in.finish_refreshes().await;
 
     let (stop, answer) = result?;
     closed?;
@@ -437,6 +434,10 @@ impl Answer {
             Event::Usage {
                 turn_end: false, ..
             } => self.text.clear(),
+            // Stdout is for the answer alone.
+            Event::Notice { title, description } => {
+                eprintln!("{NAME} run: {title}. {description}");
+            }
             _ => {}
         }
     }
@@ -516,6 +517,7 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             usage.output,
             usage.reasoning
         ),
+        Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::Text(_)
         | Event::Thinking(_)

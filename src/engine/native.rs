@@ -1,5 +1,5 @@
-//! The engine where cielR runs the model loop itself: route `chatgpt` over the Responses client,
-//! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
+//! The engine where cielR runs the model loop itself: routes `chatgpt` and `openai` over the
+//! Responses client. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
 //! How a thread's history becomes a request (`bodies`):
@@ -56,7 +56,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -70,27 +70,30 @@ use self::bodies::{
 };
 use self::compact::{Fit, Room};
 use super::compaction;
+use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id, restore,
+    Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, lands_in, new_id, of_route, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::limits::{
+    ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
-use crate::model::Credentials;
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
+use crate::model::{Api, Credentials};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History, LogWriter};
+use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
@@ -113,10 +116,6 @@ const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session l
 /// What a block says when a changed file the review showed is not the same after it.
 const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
 
-/// The result of a write whose path led elsewhere once it was approved.
-const MOVED: &str =
-    "The path leads to another file than when this call was approved, so it did not run.";
-
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
@@ -126,9 +125,9 @@ pub struct Config {
     pub home: PathBuf,
     /// Where the global instruction file is looked up.
     pub homes: Homes,
-    /// The route id written into each new thread's header, such as `chatgpt`.
-    pub route: String,
-    /// The Responses endpoint: `responses::URL` outside tests.
+    /// The route it serves. Each new thread's header names it.
+    pub api: Api,
+    /// The API's endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
 }
@@ -181,12 +180,13 @@ impl<C: Credentials> Native<C> {
             credentials,
             config.timing,
         )
+        .on(config.api)
         .for_session(header.cache_session());
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want, config.api);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -197,7 +197,8 @@ impl<C: Credentials> Native<C> {
                 parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
-            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
+            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default())
+                .on(config.api),
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
@@ -228,7 +229,7 @@ impl<C: Credentials> Engine for Native<C> {
             version: LOG_VERSION,
             session_id: thread.id,
             cwd: thread.cwd,
-            route: self.shared.config.route.clone(),
+            route: self.shared.config.api.route().id().to_owned(),
             registration: thread.registration,
             parent: None,
             cache_session: None,
@@ -240,7 +241,12 @@ impl<C: Credentials> Engine for Native<C> {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history = blocking(move || History::load(&home, &id, interrupted_result)).await?;
+        let route = self.shared.config.api.route().id();
+        let history = blocking(move || {
+            of_route(&history::read_header(&home, &id)?, route, "resume")?;
+            History::load(&home, &id, interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let want = match logged.model.clone() {
             Some(model) => Settings {
@@ -263,7 +269,7 @@ impl<C: Credentials> Engine for Native<C> {
         let config = &self.shared.config;
         let (home, homes) = (config.home.clone(), config.homes.clone());
         let (route, source, turn) = (
-            config.route.clone(),
+            config.api.route().id().to_owned(),
             source.to_owned(),
             turn.map(str::to_owned),
         );
@@ -276,12 +282,7 @@ impl<C: Credentials> Engine for Native<C> {
         let mode = settings.mode;
         let history = blocking(move || {
             let from = history::read_header(&home, &source)?;
-            if from.route != route {
-                return Err(session::Error::Missing(format!(
-                    "session {source} is a thread of route {}, which a {route} process cannot fork",
-                    from.route
-                )));
-            }
+            of_route(&from, &route, "fork")?;
             let header = Header {
                 version: LOG_VERSION,
                 session_id: id.clone(),
@@ -356,53 +357,6 @@ pub struct NativeThread<C> {
     turn_ended: Notify,
     /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
-}
-
-/// The history and, from the first prompt on, the writer that holds the session lock.
-struct Log {
-    history: History,
-    writer: Option<LogWriter>,
-    /// The highest `Asked::order` the log held when this process took its lock. What the client
-    /// sent comes after it in the order it arrived.
-    order_base: u64,
-}
-
-impl Log {
-    /// Takes the session lock, unless this process holds it.
-    fn lock(&mut self) -> Result<(), session::Error> {
-        if self.writer.is_some() {
-            return Ok(());
-        }
-        self.writer = Some(self.history.lock()?);
-        #[cfg(windows)]
-        crate::tools::remove_command_files(&self.history.paths().out());
-        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some(asked.order),
-            _ => None,
-        });
-        self.order_base = orders.max().unwrap_or(0);
-        Ok(())
-    }
-
-    fn writer(&mut self) -> io::Result<&mut LogWriter> {
-        self.writer.as_mut().ok_or_else(not_locked)
-    }
-
-    /// Appends all of `records` in order or, when that fails, none, then syncs when `sync` is
-    /// set. Gives each `Asked` its place in the thread.
-    fn append(&mut self, mut records: Vec<Record>, sync: bool) -> io::Result<()> {
-        let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in &mut records {
-            if let Record::Asked(asked) = record {
-                asked.order += self.order_base;
-            }
-        }
-        writer.append_all(&mut self.history, records)?;
-        if sync {
-            writer.sync()?;
-        }
-        Ok(())
-    }
 }
 
 struct State {
@@ -538,7 +492,7 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History, want: &Settings) -> LastUsed {
+    fn read(history: &History, want: &Settings, api: Api) -> LastUsed {
         let reported = history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
@@ -560,7 +514,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want, None).ok());
+                .and_then(|prefix| encode_front(prefix, want, None, api).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -631,23 +585,6 @@ fn environment_cwd(history: &History) -> Option<String> {
     cwd.map(str::to_owned)
 }
 
-/// The latest block of each name the `Held` records of `history` name.
-fn held_blocks(history: &History) -> Latest {
-    let mut latest = Latest::new();
-    for entry in history.entries() {
-        hold(&mut latest, &entry.record);
-    }
-    latest
-}
-
-/// Makes the blocks of a `Held` record the latest of their names.
-fn hold(latest: &mut Latest, record: &Record) {
-    if let Record::Held(held) = record {
-        let blocks = held.blocks.iter();
-        latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
-    }
-}
-
 impl<C: Credentials> NativeThread<C> {
     /// Runs `work` on the log on the blocking pool. The log stays in its mutex, so a caller
     /// that is dropped while it waits loses nothing. Operations run in the order they were
@@ -657,16 +594,7 @@ impl<C: Credentials> NativeThread<C> {
         &self,
         work: impl FnOnce(&mut Log) -> R + Send + 'static,
     ) -> R {
-        let order = self.log_order.clone().lock_owned().await;
-        let log = self.log.clone();
-        let work = move || {
-            let _order = order;
-            work(&mut lock(&log))
-        };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        ordered(&self.log, &self.log_order, work).await
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
@@ -674,6 +602,7 @@ impl<C: Credentials> NativeThread<C> {
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
+        let api = self.shared.config.api;
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
@@ -683,7 +612,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     logged_offers(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want),
+                    LastUsed::read(history, &want, api),
                 ))
             })
             .await?;
@@ -814,9 +743,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
             || turn.queued_bytes + size > STEERING_QUEUE_MAX_BYTES
         {
-            return Err(Steer::QueueFull(Failure::internal(format!(
-                "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
-            ))));
+            return Err(Steer::queue_full());
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
@@ -1037,6 +964,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
+        let mut unfinished = 0;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
@@ -1070,10 +998,26 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
-            let calls = self.log_answer(items).await?;
+            let calls = match status {
+                // In the history, the refused input and what it got would have every later request
+                // refused too.
+                Status::Refused => {
+                    self.pending.borrow_mut().clear();
+                    Vec::new()
+                }
+                Status::Mismatched => Vec::new(),
+                _ => self.log_answer(items).await?,
+            };
+            // How often in a row the turn asks for the rest of such an answer, or for a new one.
+            let again = match status {
+                Status::Paused => Some(ANTHROPIC_PAUSES_MAX),
+                Status::Mismatched => Some(MODEL_PAID_RESENDS),
+                _ => None,
+            };
             // The one place a turn decides whether a waiting steering message joins it.
-            let complete = status == Status::Completed;
-            let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
+            let complete = again.is_some() || status == Status::Completed;
+            let ends =
+                again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
             let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
@@ -1100,8 +1044,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     {
                         Stop::Refusal
                     }
+                    Status::Refused => Stop::Refusal,
                     Status::Incomplete { .. } => Stop::MaxTokens,
-                    Status::Completed => Stop::EndTurn,
+                    Status::Completed | Status::Paused | Status::Mismatched => Stop::EndTurn,
                 });
             }
             if complete && !calls.is_empty() {
@@ -1118,6 +1063,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     return Ok(Stop::Cancelled);
                 };
                 self.offer(new).await?;
+            }
+            unfinished = if again.is_some() { unfinished + 1 } else { 0 };
+            if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
+                // The model had the prompt, so the thread keeps it.
+                self.answered.set(true);
+                let how = match status {
+                    Status::Paused => "paused its answer without finishing it",
+                    _ => "wrote a tool call that does not fit the tool",
+                };
+                return Err(Failure::internal(format!(
+                    "The model {how}, {unfinished} times in a row."
+                )));
             }
         }
     }
@@ -1211,7 +1168,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        encode_front(prefix, &want, self.sink.efforts())
+        let api = self.thread.shared.config.api;
+        encode_front(prefix, &want, self.sink.efforts(), api)
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
@@ -1234,7 +1192,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
     /// user asked for in it. A block the repeat check dropped goes back in when the thread and the
     /// input staged before it do not hold it as the latest of its name. Its images are written to
-    /// the session's image folder now. An unsent image file costs disk only.
+    /// the session's image folder now. An unsent image file costs disk only. Of the
+    /// messages other agents sent only the thread's first keeps its `Asked::opening`.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let mut latest = self.thread.latest();
         for pending in &*self.pending.borrow() {
@@ -1244,7 +1203,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
-        let asked = prompt.asked.take();
+        let mut asked = prompt.asked.take();
+        let is_message = |record: &Record| matches!(record, Record::User(_));
+        let started = (self.pending.borrow().iter()).any(|pending| is_message(&pending.record))
+            || (lock(&self.thread.log).history.entries().iter())
+                .any(|entry| is_message(&entry.record));
+        if let (true, Some(asked)) = (started, &mut asked) {
+            asked.opening = None;
+        }
         let body = self
             .thread
             .with_log(move |log| {
@@ -1492,7 +1458,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         input: Input::parse(tool, &arguments),
                     })
                 }
-                Ok(ItemView::Reasoning) => Kind::Reasoning,
+                Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
                     self.answered.set(true);
@@ -1739,7 +1705,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if free {
             return Ok(Granted::default());
         }
-        let target = self.target(location).await?;
+        let cwd = &self.thread.context.cwd;
+        let target = lands_in(location, cwd).await?;
         let changed = self.named_changes(call).await;
         let mut asked = ToolCall {
             target: target.as_ref(),
@@ -1755,7 +1722,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(files);
             reviewed.set(
-                verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
+                matches!(verdict, Verdict::Allow { .. })
+                    && !target.as_ref().is_some_and(Target::is_ordinary),
             );
             verdict
         };
@@ -1785,7 +1753,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
-            && self.target(location).await != Ok(target.clone())
+            && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
         }
@@ -1899,26 +1867,4 @@ fn shown_name(call: &Call) -> String {
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")
-}
-
-fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
-    log.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn not_locked() -> io::Error {
-    io::Error::other("the session log is not locked")
-}
-
-fn log_failure(error: io::Error) -> Failure {
-    Failure::internal(format!("cannot write the session log: {error}"))
-}
-
-/// Runs file work on the blocking pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
-) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }

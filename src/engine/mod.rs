@@ -1,5 +1,5 @@
 //! The engines that run a thread's turns. `--route` picks one: `native::Native` on the routes
-//! where cielR runs the model loop itself, and (phase 3) `claude_code` where Claude Code runs it.
+//! where cielR runs the model loop itself, and `claude_code` where Claude Code runs it.
 //! Tools, approvals, MCP, the prompt builder, the session log and ACP are shared.
 //!
 //! The ACP layer and `cielr run` drive an engine the same way:
@@ -31,8 +31,9 @@
 //! Compaction: a native turn compacts its history when the context grows past its limit or the
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
-mod claude_code;
+pub mod claude_code;
 mod compaction;
+mod log;
 pub mod native;
 #[cfg(test)]
 mod tests;
@@ -47,13 +48,14 @@ use crate::acp::ErrorClass;
 use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::{Asked, HeldBlock};
+use crate::session::record::{Asked, Header, HeldBlock};
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput};
+use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -199,7 +201,8 @@ pub struct Prompt {
     /// The blocks the repeat check took out, with the index of their part.
     pub dropped: Vec<(usize, Dropped)>,
     /// What the user asked for in it (`approvals::asked`), logged with the message once it is
-    /// kept. The Auto reviewer reads nothing else of a prompt.
+    /// kept. The Auto reviewer reads nothing else of a prompt, and a compaction keeps the user's
+    /// words from it.
     pub asked: Option<Asked>,
 }
 
@@ -295,6 +298,14 @@ pub enum Steer {
     QueueFull(Failure),
 }
 
+impl Steer {
+    fn queue_full() -> Steer {
+        Steer::QueueFull(Failure::internal(format!(
+            "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
+        )))
+    }
+}
+
 /// Where a turn reports its events and asks whether a call may run. The ACP layer sends each
 /// event as a `session/update` and asks the user with `session/request_permission`.
 pub trait Sink {
@@ -388,7 +399,8 @@ pub enum Event<'a> {
     Text(&'a str),
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
-    /// session log and the model's answer to the request it went in began.
+    /// session log and the model's answer to the request it went in began. On route `claude`,
+    /// Claude Code took it into its own history.
     Kept {
         prompt: u64,
     },
@@ -419,6 +431,11 @@ pub enum Event<'a> {
         usage: Usage,
         used: u64,
         turn_end: bool,
+    },
+    /// Something the user has to know, such as that a turn costs extra.
+    Notice {
+        title: &'a str,
+        description: &'a str,
     },
     /// A compaction started, then ended. Every compaction sends both, automatic ones too.
     Compaction {
@@ -521,6 +538,35 @@ impl From<session::Error> for Failure {
             message,
             reset_at: None,
         }
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
+    }
+}
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
+/// Where a `write` or `edit` of `location` in a thread of `cwd` lands as the file system is now.
+/// `Ok(None)` for a call without a location, such as `bash`. Fails for a path that leads nowhere.
+async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>, String> {
+    let Some(path) = location.map(Path::to_owned) else {
+        return Ok(None);
+    };
+    let cwd = cwd.to_owned();
+    let target = log::blocking(move || Ok(Target::of(&path, &cwd))).await;
+    match target.ok().flatten() {
+        None => Err(UNREACHABLE.to_owned()),
+        target => Ok(target),
     }
 }
 

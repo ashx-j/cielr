@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
@@ -57,6 +57,8 @@ struct Scratch {
     dir: PathBuf,
     /// The cielR home's folder name.
     home: &'static str,
+    /// The child's key, for whichever key route it runs.
+    key: Option<&'static str>,
 }
 
 impl Scratch {
@@ -75,7 +77,11 @@ impl Scratch {
         for folder in [home, "user", "claude-config", "codex-home", "work"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
         }
-        Scratch { dir, home }
+        Scratch {
+            dir,
+            home,
+            key: None,
+        }
     }
 
     fn home(&self) -> PathBuf {
@@ -117,7 +123,7 @@ impl Scratch {
                 current: Some(1),
                 registrations: vec![registration],
             }),
-            other: Map::new(),
+            ..AuthFile::default()
         };
         Store::new(&self.home())
             .lock()
@@ -196,6 +202,8 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude-config"))
         .env("CODEX_HOME", scratch.dir.join("codex-home"))
         .env(TEST_RESPONSES_URL_ENV, server.url())
+        .env("OPENAI_API_KEY", scratch.key.unwrap_or_default())
+        .env("ANTHROPIC_API_KEY", scratch.key.unwrap_or_default())
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -418,6 +426,86 @@ fn signed_out_exits_3_and_sends_nothing() {
         assert!(server.seen().is_empty());
     });
     assert_eq!(scratch.sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn a_key_reaches_only_the_header_it_signs_in_with() {
+    let command = json!({"command": "env && echo listed"});
+    let refused = json!({"error": {"code": "invalid_api_key", "type": "invalid_request_error",
+        "message": "Incorrect API key provided: sk-proj-***et-1. Find yours in the dashboard."}});
+    a_key_stays_in_its_header(
+        "openai",
+        "gpt-6.2-sol",
+        ("authorization", "Bearer sk-secret-1"),
+        vec![
+            answer("", &[call("call_1", "bash", command.clone())]),
+            text_answer("Hi."),
+            Reply::status(401, &[], &refused.to_string()),
+        ],
+    );
+    let refused = json!({"type": "error", "error": {"type": "authentication_error",
+        "message": "invalid x-api-key sk-secret-1. Find yours in the Console."}});
+    a_key_stays_in_its_header(
+        "anthropic",
+        "claude-opus-5-6",
+        ("x-api-key", "sk-secret-1"),
+        vec![
+            Reply::blocks(
+                &[json!({"type": "tool_use", "id": "call_1", "name": "bash", "input": command})],
+                "tool_use",
+            ),
+            Reply::blocks(&[json!({"type": "text", "text": "Hi."})], "end_turn"),
+            Reply::status(401, &[], &refused.to_string()),
+        ],
+    );
+}
+
+/// `replies` are a turn that lists the environment, and a refusal of the key.
+fn a_key_stays_in_its_header(
+    route: &str,
+    model: &str,
+    (header, value): (&str, &str),
+    replies: Vec<Reply>,
+) {
+    const KEY: &str = "sk-secret-1";
+    let mut scratch = Scratch::new();
+    let args = ["--route", route, "--model", model];
+    run(LIMIT, async {
+        let server = FakeServer::start(replies).await;
+        let ran = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(ran.code, i32::from(EXIT_SIGNED_OUT), "{ran:?}");
+        let login = format!("`cielr login {route}`");
+        assert!(ran.stderr.contains(&login), "{ran:?}");
+        assert!(server.seen().is_empty());
+
+        scratch.key = Some(KEY);
+        let worked = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(worked.code, 0, "{worked:?}");
+        let failed = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(failed.code, i32::from(EXIT_SIGNED_OUT), "{failed:?}");
+        assert!(failed.stderr.contains("Find yours"), "{failed:?}");
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3, "a refused key is not tried again");
+        for request in &seen {
+            let holds_key = |(_, value): &&(String, String)| value.contains(KEY);
+            let keys: Vec<_> = request.headers.iter().filter(holds_key).collect();
+            assert_eq!(keys, [&(header.to_owned(), value.to_owned())]);
+            assert!(!String::from_utf8_lossy(&request.body).contains("sk-"));
+        }
+        for ran in [worked, failed] {
+            assert!(
+                !ran.stdout.contains("sk-") && !ran.stderr.contains("sk-"),
+                "{ran:?}"
+            );
+        }
+        for id in scratch.sessions() {
+            let log = scratch.home().join("sessions").join(format!("{id}.jsonl"));
+            assert!(!fs::read_to_string(log).unwrap().contains("sk-"));
+        }
+        let listed = String::from_utf8_lossy(&seen[1].body);
+        assert!(listed.contains("\\nlisted"), "bash ran: {listed}");
+    });
 }
 
 #[test]
@@ -807,4 +895,60 @@ fn the_file_tools_never_open_private_data() {
     });
     assert!(!real_home.join("planted.txt").exists());
     assert!(!planted.exists());
+}
+
+#[test]
+fn a_thread_is_resumed_only_on_its_own_route() {
+    let mut scratch = Scratch::new();
+    scratch.sign_in();
+    scratch.key = Some("sk-proj-secret-1");
+    run(LIMIT, async {
+        for (made, other) in [("chatgpt", "openai"), ("openai", "chatgpt")] {
+            let server = FakeServer::start(vec![text_answer("Hi."), text_answer("Paid.")]).await;
+            let before = scratch.sessions();
+            let args = ["--route", made, "--model", "gpt-6.2-sol"];
+            assert_eq!(cielr_run(&scratch, &server, &args, "Hello").await.code, 0);
+            let sessions = scratch.sessions();
+            let id = sessions.iter().find(|id| !before.contains(id)).unwrap();
+            let args = ["--route", other, "--model", "gpt-6.2-sol", "--resume", id];
+            let ran = cielr_run(&scratch, &server, &args, "Again").await;
+            assert_eq!(ran.code, i32::from(EXIT_FAILED), "{ran:?}");
+            assert!(
+                ran.stderr.contains(&format!("is a thread of route {made}")),
+                "{ran:?}"
+            );
+            assert_eq!(server.seen().len(), 1);
+        }
+    });
+}
+
+#[test]
+fn a_run_on_a_key_compacts_before_the_double_price() {
+    let mut scratch = Scratch::new();
+    scratch.key = Some("sk-proj-secret-1");
+    run(LIMIT, async {
+        let full = json!({"type": "response.completed", "response": {"status": "completed",
+            "usage": {"input_tokens": 260_000, "output_tokens": 5}}});
+        let first = Reply::sse(&[CREATED, &done(&message("Hi.")), &full.to_string()]);
+        let server =
+            FakeServer::start(vec![first, text_answer("A summary."), text_answer("Hi.")]).await;
+        let args = ["--route", "openai", "--model", "gpt-6.2-sol"];
+        let long = "word ".repeat(40_000);
+        assert_eq!(cielr_run(&scratch, &server, &args, &long).await.code, 0);
+        let id = scratch.sessions().remove(0);
+        let args = [
+            "--route",
+            "openai",
+            "--model",
+            "gpt-6.2-sol",
+            "--resume",
+            &id,
+        ];
+        assert_eq!(cielr_run(&scratch, &server, &args, "Again").await.code, 0);
+        assert_eq!(server.seen().len(), 3);
+        assert_eq!(
+            request(&server, 1)["prompt_cache_options"]["mode"],
+            "explicit"
+        );
+    });
 }

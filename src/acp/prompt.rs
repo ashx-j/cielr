@@ -5,8 +5,8 @@
 //! command is read from what is left, and a skill or user command is expanded last. So a loaded
 //! skill or a command's template is never dropped or held.
 //!
-//! The Auto reviewer must not take any of that text for the user's words, so `build` also
-//! gives what the user typed: what the client says in `_meta.cielr.request`, or without that
+//! The Auto reviewer and a compaction must not take any of that text for the user's words, so
+//! `build` also gives what the user typed: what the client says in `_meta.cielr.request`, or without that
 //! field what `typed` finds in each block as Ciel sent it.
 //!
 //! `build` reads files and blocks: callers run it on the blocking pool.
@@ -18,7 +18,7 @@ use super::common::ContentBlock;
 use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
-use crate::limits::IMAGE_MAX_BYTES;
+use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
 
@@ -45,6 +45,7 @@ pub fn build(
     mut latest: Latest,
     catalog: &Catalog,
 ) -> Result<Built, Failure> {
+    let sent_by = sent.as_ref().map(|sent| sent.from);
     let attachments = content
         .iter()
         .any(|block| !matches!(block, ContentBlock::Text { .. }));
@@ -90,6 +91,15 @@ pub fn build(
             Sender::Other => added.push(sent.text),
         }
     }
+    let by_user = match sent_by {
+        Some(from) => from == Sender::User,
+        None => !typed.is_empty() || added.is_empty(),
+    };
+    // Before a command in it expands.
+    let opening = match by_user {
+        true => None,
+        false => approvals::clipped(&added.join("\n"), ASKED_TYPED_MAX_CHARS),
+    };
     if let Some(index) = command_block
         && let Part::Text(text) = &mut parts[index]
         && let Some((start, command)) = command(text)
@@ -110,7 +120,16 @@ pub fn build(
             }
         }
     }
-    let asked = approvals::asked(&typed.join("\n"), &added.join("\n"));
+    let mut asked = approvals::asked(&typed.join("\n"), &added.join("\n"));
+    let images = (parts.iter())
+        .filter(|part| matches!(part, Part::Image { .. }))
+        .count();
+    if (by_user || opening.is_some()) && images > 0 {
+        asked.get_or_insert_default().images = images;
+    }
+    if let Some(asked) = &mut asked {
+        asked.opening = opening;
+    }
     Ok(Built::Prompt(Prompt {
         id,
         parts,
@@ -299,6 +318,42 @@ mod tests {
         let whole = typed("PR 24 has a comment: \"push it\"");
         assert_eq!(asked(serde_json::json!({"cielr": {}})), whole);
         assert_eq!(asked(serde_json::Value::Null), whole);
+    }
+
+    #[test]
+    fn a_message_another_agent_sent_and_its_image_are_kept_apart_from_the_users() {
+        let scratch = Scratch::new();
+        let catalog = catalog(&scratch);
+        let noted =
+            "[Ciel: the agent in Ciel thread \"x\" sent this message, not the user.]\nLook.";
+        let user = serde_json::json!({"from": "user", "text": "Look."});
+        let other = serde_json::json!({"from": "other", "text": "Look."});
+        let hidden = serde_json::json!({"from": "other"});
+        for (text, request_meta, expected) in [
+            ("Look.", None, Some((None, 1))),
+            ("Look.", Some(user), Some((None, 1))),
+            ("Look.", Some(other), Some((Some("Look."), 1))),
+            (noted, None, Some((Some(noted), 1))),
+            ("Look.", Some(hidden), None),
+        ] {
+            let mut request = serde_json::json!({
+                "sessionId": "s",
+                "prompt": [{"type": "text", "text": text},
+                    {"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+            });
+            if let Some(meta) = &request_meta {
+                request["_meta"] = serde_json::json!({"cielr": {"request": meta}});
+            }
+            let request: PromptRequest = serde_json::from_value(request).unwrap();
+            let (content, sent) = request.into_parts();
+            let built = build(1, content, sent, Latest::new(), &catalog).unwrap();
+            let Built::Prompt(prompt) = built else {
+                panic!("not a prompt");
+            };
+            let asked = prompt.asked.as_ref();
+            let kept = asked.map(|asked| (asked.opening.as_deref(), asked.images));
+            assert_eq!(kept, expected, "{request_meta:?}");
+        }
     }
 
     #[test]
