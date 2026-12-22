@@ -1080,7 +1080,7 @@ impl Sink for SteerAfterVerdict<'_> {
             effort: None,
         };
         match review(&model).await {
-            Verdict::Allow => Permission::Allow,
+            Verdict::Allow { .. } => Permission::Allow,
             Verdict::Block { reason, .. } => Permission::Reject(reason),
         }
     }

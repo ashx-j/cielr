@@ -44,7 +44,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             input: &call.input,
         };
         if !needs_review(&action, target) {
-            return (Verdict::Allow, Vec::new());
+            return (Verdict::Allow { safe: Vec::new() }, Vec::new());
         }
         // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
         let command = match &call.input {
@@ -88,12 +88,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
             // A process an earlier command left running may have changed them during the review.
             if let Some(command) = &command
-                && verdict == Verdict::Allow
+                && matches!(verdict, Verdict::Allow { .. })
                 && self.changed_files(command).await != files
             {
                 verdict = Verdict::block(CHANGED_MEANWHILE);
             }
-            let cited = files.cited(&verdict);
+            let mut cited = files.cited(&verdict);
+            // `accept` compares it, also for a file that was only listed by its path.
+            for content in cited.iter_mut().filter(|content| content.hash.is_none()) {
+                content.hash = self.hash(&content.path).await;
+            }
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
             self.sink.delivered().await;
@@ -105,8 +109,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if queued > waiting {
                 continue;
             }
-            let logged = match verdict {
-                Verdict::Allow if logged.is_ok() => self.append(files.into_seen(), false).await,
+            let logged = match &verdict {
+                Verdict::Allow { safe } if logged.is_ok() => {
+                    self.append(files.judged_safe(safe), false).await
+                }
                 _ => logged,
             };
             if let (Err(_), Verdict::Block { reason, .. }) = (&logged, &verdict) {
@@ -183,23 +189,29 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user.
+    /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user,
+    /// except the ones a process changed while the request was open.
     pub(super) async fn accept(&self, cited: Vec<Content>) {
-        let records = cited.into_iter().map(Content::into_seen).collect();
+        let mut records = Vec::new();
+        for content in cited {
+            if self.hash(&content.path).await == content.hash {
+                records.push(content.into_seen());
+            }
+        }
         // Without these lines cielR asks once more.
         let _ = self.append(records, false).await;
     }
 
-    /// Logs that the call about to change the file at `path` was not reviewed, unless the log
-    /// already says so. `covered` when an `allow_always` of the user covers it. Returns what
+    /// Logs that the call about to change the file at `path` was not reviewed. A file with unseen
+    /// changes keeps its `before` and becomes the latest one, which a review shows first. `covered` when an `allow_always` of the user covers it. Returns what
     /// `log_failed` needs when the call then fails.
     pub(super) async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (before, hash) = self.content(path).await?;
-        let state = match self.change_state(path) {
-            Some(ChangeState::Unseen { .. }) => None,
-            state => Some(state.unwrap_or(ChangeState::Unchanged)),
+        let (now, hash) = self.content(path).await?;
+        let (before, state) = match self.change_state(path) {
+            Some(ChangeState::Unseen { before }) => (before, None),
+            state => (now, Some(state.unwrap_or(ChangeState::Unchanged))),
         };
-        if state.is_some() {
+        if state.is_some() || !self.changed_last(path) {
             self.log_change(path, ChangeState::Unseen { before })
                 .await?;
         }
@@ -227,6 +239,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
     }
 
+    /// The hash of the file at `path`. `None` when it cannot be read.
+    async fn hash(&self, path: &Path) -> Option<String> {
+        self.content(path).await.ok().and_then(|(_, hash)| hash)
+    }
+
     async fn log_change(&self, path: &Path, state: ChangeState) -> Result<(), Failure> {
         let path = path.to_owned();
         self.append(vec![Record::Changed(Changed { path, state })], false)
@@ -249,11 +266,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ => None,
         })
     }
+
+    /// Whether the log's latest `changed` record is about `path`.
+    fn changed_last(&self, path: &Path) -> bool {
+        let log = lock(&self.thread.log);
+        let mut entries = log.history.entries().iter().rev();
+        let last = entries.find_map(|entry| match &entry.record {
+            Record::Changed(changed) => Some(changed.path == path),
+            _ => None,
+        });
+        last == Some(true)
+    }
 }
 
 /// A file right before a call that changes it without a review.
 pub(super) struct Earlier {
-    /// The state its record replaced, if it wrote one.
+    /// The state to go back to. `None` when the file had unseen changes already.
     state: Option<ChangeState>,
     hash: Option<String>,
 }
