@@ -82,8 +82,8 @@ pub async fn run(
             ctx.cwd.display()
         ));
     }
-    let mut command = shell::command(&args.command)?;
     let output_path = output_path(&ctx.output_dir, call_id);
+    let (mut command, _command_file) = shell::command(&args.command, &output_path).await?;
     let mut sink = Sink::open(&ctx.output_dir, &output_path).await?;
 
     command
@@ -416,6 +416,21 @@ mod tests {
             let out = call("bash", args, &scratch.context()).await;
             assert_eq!(text(&out), "Command terminated by signal 9");
             assert_eq!(out.raw_output, Some(json!({ "exitCode": null })));
+        });
+    }
+
+    #[test]
+    fn a_long_command_runs_to_its_last_line_and_leaves_no_file() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let line = "0123456789 \\ \"q\" $x\n";
+            let body = line.repeat(20_000 / line.len());
+            let command = format!("cat >long.txt <<'E'\n{body}E\nwc -c <long.txt; exit 3");
+            let out = call("bash", json!({ "command": command }), &ctx).await;
+            let expected = format!("{}\n\nCommand exited with code 3", body.len());
+            assert_eq!(text(&out).trim_start(), expected);
+            assert_eq!(std::fs::read_dir(&ctx.output_dir).unwrap().count(), 0);
         });
     }
 

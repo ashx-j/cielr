@@ -61,6 +61,8 @@ fn find(
     };
     let glob = GlobBuilder::new(&pattern)
         .literal_separator(true)
+        // Off by default on Windows.
+        .backslash_escape(true)
         .case_insensitive(!pattern.chars().any(char::is_uppercase))
         .build()
         .map_err(|e| e.to_string())?

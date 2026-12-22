@@ -214,11 +214,14 @@ fn windows_verbatim_prefixes_are_left_out() {
         plain(r"\\?\UNC\host\share\repo"),
         PathBuf::from(r"\\host\share\repo")
     );
-    // A verbatim path with no drive letter has no shorter form.
-    assert_eq!(
-        plain(r"\\?\Volume{x}\repo"),
-        PathBuf::from(r"\\?\Volume{x}\repo")
-    );
+    // One path has no drive letter, and the others name something else without the prefix.
+    for kept in [
+        r"\\?\Volume{x}\repo",
+        r"\\?\C:\repo\w7.md.",
+        r"\\?\C:\repo \w7.md",
+    ] {
+        assert_eq!(plain(kept), PathBuf::from(kept));
+    }
 }
 
 #[test]

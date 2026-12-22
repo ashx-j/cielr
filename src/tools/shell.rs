@@ -28,37 +28,73 @@ pub fn shell() -> &'static str {
 
 /// `bash -c <text>`.
 #[cfg(not(windows))]
-pub fn command(text: &str) -> Result<Command, String> {
+pub async fn command(text: &str, _output_path: &Path) -> Result<(Command, CommandFile), String> {
     let mut command = Command::new(path()?);
     command.arg("-c").arg(text);
-    Ok(command)
+    Ok((command, CommandFile))
 }
 
-/// `bash -c <text>`.
+/// A shell that runs `text` as `bash -c` would. It reads `text` from a file next to
+/// `output_path`: Git Bash keeps only the first 8,186 characters of an argument, and changes
+/// backslashes and characters outside the user's locale in it.
 #[cfg(windows)]
-pub fn command(text: &str) -> Result<Command, String> {
-    let quoted = quoted(text);
-    if quoted.encode_utf16().count() > crate::limits::WINDOWS_COMMAND_MAX_CHARS {
-        return Err(format!(
-            "The command is too long: Windows takes about {} characters, and each backslash and double quote counts twice. Write it to a script file and run that.",
-            crate::limits::WINDOWS_COMMAND_MAX_CHARS
-        ));
+pub async fn command(text: &str, output_path: &Path) -> Result<(Command, CommandFile), String> {
+    let bash = path()?;
+    // bash would run only what comes before it.
+    if text.contains('\0') {
+        return Err("Could not start bash: the command holds a NUL character".into());
     }
-    let mut command = Command::new(path()?);
-    command.raw_arg("-c").raw_arg(quoted);
+    let fail = |e: std::io::Error| format!("Could not save the command for bash: {e}");
+    let file = output_path.with_extension(COMMAND_FILE_EXTENSION);
+    let file = CommandFile(std::path::absolute(file).map_err(fail)?);
+    if let Some(folder) = file.0.parent() {
+        tokio::fs::create_dir_all(folder).await.map_err(fail)?;
+    }
+    tokio::fs::write(&file.0, text).await.map_err(fail)?;
+    let name = file.0.to_string_lossy();
+    let name = name.replace('\\', "/").replace('\'', r"'\''");
+    let mut command = Command::new(bash);
+    command
+        .arg("-c")
+        .arg(format!("mapfile -d '' <'{name}' && eval \"$MAPFILE\""));
     if PYTHON_ENCODING_ENV.map(std::env::var_os) == [None, None] {
         command.env(PYTHON_UTF8_ENV, "1");
     }
-    Ok(command)
+    Ok((command, file))
 }
 
-/// `text` as one argument of an MSYS program. MSYS reads a command line its own way: it takes a
-/// backslash before any backslash as an escape, where Windows programs do so only before a
-/// quote, and it expands `*`, `'` and `@file` in an argument without quotes around it.
-#[cfg(any(windows, test))]
-fn quoted(text: &str) -> String {
-    let escaped = text.replace('\\', r"\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+#[cfg(windows)]
+const COMMAND_FILE_EXTENSION: &str = "command";
+
+/// The file a shell reads its command from, removed on drop. Only Windows needs one.
+#[cfg(windows)]
+pub struct CommandFile(PathBuf);
+
+#[cfg(not(windows))]
+pub struct CommandFile;
+
+#[cfg(windows)]
+impl Drop for CommandFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Removes the command files a killed cielR left in a thread's output folder. Call it only while
+/// the thread runs no command.
+#[cfg(windows)]
+pub fn remove_command_files(output_dir: &Path) {
+    let Ok(files) = std::fs::read_dir(output_dir) else {
+        return;
+    };
+    for file in files.flatten().map(|file| file.path()) {
+        if file
+            .extension()
+            .is_some_and(|e| e == COMMAND_FILE_EXTENSION)
+        {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 /// The shell, looked up until it is found once, so a Git installed after a failed call works.
@@ -154,65 +190,53 @@ mod tests {
         assert_eq!(found("WSL"), None);
     }
 
-    #[test]
-    fn an_msys_argument_doubles_every_backslash() {
-        assert_eq!(quoted(r#"a\b "c\\" *"#), r#""a\\b \"c\\\\\" *""#);
-    }
-
     #[cfg(windows)]
     #[test]
     fn bash_gets_every_command_byte_for_byte() {
         use std::time::Duration;
         crate::tools::test_support::run_test(Duration::from_secs(20), async {
             let scratch = Scratch::new();
-            write_file(&scratch.path("a.txt"), "");
+            let output_path = scratch.path("it's a grüße 日 folder/call_1.log");
             for text in [
                 r"echo${IFS}'*'",
                 r#"{printf,%s,'a"b\\c\'}"#,
                 r"printf %s '\\server\share\\' '\' '\\\'",
                 r#"printf %s '\"' '\\"' "\"q\"" '%PATH%' '^' '@a.txt'"#,
-                "cat <<'E'\ngrüße 日本 🎉\t$HOME `x` \\d \\\\d\nE\n",
+                "cat <<'E'\ngrüße 日本 🎉\t$HOME `x` \\d \\\\d\nE\n\n",
             ] {
-                // bash prints the text it was given as `$BASH_EXECUTION_STRING`.
-                let probe = format!("printf %s \"$BASH_EXECUTION_STRING\"; exit\n{text}");
-                let out = command(&probe).unwrap().current_dir(&scratch.0).output();
-                let out = out.await.unwrap();
+                // bash prints the text it read, which `command` has it keep in `$MAPFILE`.
+                let probe = format!("printf %s \"$MAPFILE\"; exit\n{text}");
+                let (mut print, _file) = command(&probe, &output_path).await.unwrap();
+                let out = print
+                    .env("LANG", "de_DE.ISO-8859-1")
+                    .output()
+                    .await
+                    .unwrap();
                 assert_eq!(String::from_utf8_lossy(&out.stdout), probe);
 
-                // The first 2 have no space, so only the quotes keep MSYS from expanding them.
-                let run = command(text).unwrap().current_dir(&scratch.0).output();
-                let run = run.await.unwrap();
+                let (mut run, _file) = command(text, &output_path).await.unwrap();
+                let run = run.output().await.unwrap();
                 assert!(run.status.success(), "{text}: {run:?}");
             }
-            let globbed = command(r"echo${IFS}'*'")
-                .unwrap()
-                .current_dir(&scratch.0)
-                .output();
-            assert_eq!(globbed.await.unwrap().stdout, b"*\n");
+            assert!(command("echo a\0b", &output_path).await.is_err());
         });
     }
 
     #[cfg(windows)]
     #[test]
     fn python_runs_in_utf_8_mode_unless_the_user_chose_an_encoding() {
+        use std::time::Duration;
         let set = PYTHON_ENCODING_ENV.map(|name| std::env::var(name).ok());
         let expected = match &set {
             [None, None] => "1|".to_owned(),
             set => set.each_ref().map(|v| v.as_deref().unwrap_or("")).join("|"),
         };
-        let print = "printf %s \"$PYTHONUTF8|$PYTHONIOENCODING\"";
-        let out = command(print).unwrap().into_std().output().unwrap();
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_command_over_the_windows_limit_is_refused_with_a_way_out() {
-        let longest = "x".repeat(crate::limits::WINDOWS_COMMAND_MAX_CHARS - 2);
-        let mut fits = command(&format!(": {}", &longest[2..])).unwrap().into_std();
-        let status = fits.status();
-        assert!(status.unwrap().success());
-        let error = command(&format!("{longest}x")).unwrap_err();
-        assert!(error.contains("script file"), "{error}");
+        crate::tools::test_support::run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let print = "printf %s \"$PYTHONUTF8|$PYTHONIOENCODING\"";
+            let (mut print, _file) = command(print, &scratch.path("call_1.log")).await.unwrap();
+            let out = print.output().await.unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+        });
     }
 }

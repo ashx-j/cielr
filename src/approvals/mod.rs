@@ -108,11 +108,8 @@ const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan i
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
         match (call.target, call.input) {
-            // Windows ignores case, and a file that does not exist yet has no spelling of its own.
-            (Some(target), _) if cfg!(windows) => {
-                Subject::File(target.path.to_string_lossy().to_lowercase().into())
-            }
-            (Some(target), _) => Subject::File(target.path.clone()),
+            // A file that does not exist yet has no spelling of its own.
+            (Some(target), _) => Subject::File(tools::file_key(&target.path)),
             (None, Input::Bash(args)) => Subject::Command(args.command.clone()),
             (None, input) => {
                 let namespace = call.namespace.unwrap_or_default();

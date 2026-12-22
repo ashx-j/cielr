@@ -215,6 +215,15 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// One path for every spelling of a resolved path that names the same file, as the OS matches
+/// names.
+pub fn file_key(path: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => windows_parts(path).join(r"\").into(),
+        false => path.to_owned(),
+    }
+}
+
 /// Whether 2 file names name the same file, as the OS matches names.
 fn same_name(a: &OsStr, b: &OsStr) -> bool {
     same_path(Path::new(a), Path::new(b))

@@ -336,6 +336,15 @@ mod tests {
             assert_eq!(text(&out), "src/a.rs:1: here");
             let out = call("find", json!({"pattern": r"src\*.rs"}), &ctx).await;
             assert_eq!(text(&out), "src/a.rs");
+
+            std::fs::create_dir_all(scratch.path("app/[id]")).unwrap();
+            write_file(&scratch.path("app/[id]/page.tsx"), "here\n");
+            for glob in [r"app/\[id\]/*.tsx", r"app\\[id\]\*.tsx"] {
+                let out = call("grep", json!({"pattern": "here", "glob": glob}), &ctx).await;
+                assert_eq!(text(&out), "app/[id]/page.tsx:1: here", "{glob}");
+                let out = call("find", json!({"pattern": glob}), &ctx).await;
+                assert_eq!(text(&out), "app/[id]/page.tsx", "{glob}");
+            }
         });
     }
 

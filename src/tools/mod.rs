@@ -43,13 +43,15 @@ use tokio::sync::watch;
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
 
+#[cfg(windows)]
+pub use shell::remove_command_files;
 pub use shell::shell;
 
 pub use input::Input;
 
 pub use saved::cut_result;
 
-pub use private::{Private, UNREACHABLE, real, same_path};
+pub use private::{Private, UNREACHABLE, file_key, real, same_path};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -251,9 +253,24 @@ fn relative(root: &Path, path: &Path) -> String {
 /// the next character.
 fn with_slashes(glob: &str) -> Cow<'_, str> {
     match cfg!(windows) {
-        true => glob.replace('\\', "/").into(),
+        true => windows_glob_with_slashes(glob).into(),
         false => glob.into(),
     }
+}
+
+/// A `\` before a bracket stays the escape it is in `app/\[id\]/*.tsx`. Before a brace it is one
+/// only when the closing brace has one too, since `src\{a,b}\*.rs` names folders.
+fn windows_glob_with_slashes(glob: &str) -> String {
+    let braces = glob.contains(r"\}");
+    let next = glob.chars().skip(1).chain(std::iter::once(' '));
+    (glob.chars().zip(next))
+        .map(|pair| match pair {
+            ('\\', '[' | ']') => '\\',
+            ('\\', '{' | '}') if braces => '\\',
+            ('\\', _) => '/',
+            (other, _) => other,
+        })
+        .collect()
 }
 
 /// Ends a search tool's text with lunR's notice line, `[first. second]`, when there are notices.
@@ -312,7 +329,19 @@ fn count(value: Option<&Number>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::from_git_bash;
+    use super::{from_git_bash, windows_glob_with_slashes};
+
+    #[test]
+    fn a_backslash_in_a_windows_glob_is_a_slash_unless_it_escapes_a_bracket() {
+        for (glob, expected) in [
+            (r"src\**\*.rs", "src/**/*.rs"),
+            (r"app/\[id\]/*.tsx", r"app/\[id\]/*.tsx"),
+            (r"src\{a,b}\*.rs", "src/{a,b}/*.rs"),
+            (r"src/\{a\}\*.rs", r"src/\{a\}/*.rs"),
+        ] {
+            assert_eq!(windows_glob_with_slashes(glob), expected);
+        }
+    }
 
     #[test]
     fn git_bash_paths_become_windows_paths() {

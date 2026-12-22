@@ -713,6 +713,32 @@ fn cielr_killed_right_after_a_write_ran() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn a_resumed_thread_removes_the_command_file_a_killed_cielr_left() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+
+        let out = crate::session::Paths::new(&scratch.home(), &id)
+            .unwrap()
+            .out();
+        fs::create_dir_all(&out).unwrap();
+        let [command, log] = ["call_1.command", "call_1.log"].map(|name| out.join(name));
+        fs::write(&command, "sleep 60").unwrap();
+        fs::write(&log, "output").unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+        assert!(!command.exists());
+        assert!(log.exists());
+    });
+}
+
 #[test]
 fn a_resume_sends_the_same_prefix_after_agents_md_changed() {
     let scratch = Scratch::new();
