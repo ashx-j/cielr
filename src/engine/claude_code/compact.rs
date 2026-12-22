@@ -163,6 +163,7 @@ impl<S: Sink> Turn<'_, S> {
             (self.thread.mcp).with_offers(|offers| sdk_server::with_search(&prefix.tools, offers));
         let front = prefix.system_prompt.len() + prefix.tools.get().len();
         let used = compacted.post_tokens + front as u64 / 4;
+        self.thread.forgot_running.set(true);
         let info = CompactionInfo {
             id: id.clone(),
             reason: match live.compactions.requested {

@@ -255,6 +255,17 @@ pub fn notice(untold: &[Untold], wake: Option<u32>) -> String {
     text
 }
 
+/// The notice that names the commands that run, for a model that may have lost their ids. `None`
+/// when none runs.
+pub fn still_running(running: &[(String, String)]) -> Option<String> {
+    (!running.is_empty()).then(|| {
+        format!(
+            "{LEAD}\n\nThese background commands run now, by task id:{}\n</background_commands>",
+            listed(running)
+        )
+    })
+}
+
 pub fn is_notice(text: &str) -> bool {
     text.starts_with(LEAD)
 }
@@ -327,15 +338,21 @@ pub fn with_running(environment: String, running: &[(String, String)]) -> String
     let (Some(inner), false) = (environment.strip_suffix(END), running.is_empty()) else {
         return environment;
     };
-    let mut text = format!("{inner}\nbackground commands that run now, by task id:");
-    for (id, command) in running {
+    format!(
+        "{inner}\nbackground commands that run now, by task id:{}{END}",
+        listed(running)
+    )
+}
+
+/// A line for each of `running`, with its task id and command.
+fn listed(running: &[(String, String)]) -> String {
+    let line = |(id, command): &(String, String)| {
         let command: String = (command.chars())
             .take(BACKGROUND_NOTICE_COMMAND_MAX_CHARS)
             .collect();
-        text.push_str(&format!("\n- {id}: {}", serde_json::json!(command)));
-    }
-    text.push_str(END);
-    text
+        format!("\n- {id}: {}", serde_json::json!(command))
+    };
+    running.iter().map(line).collect()
 }
 
 #[cfg(test)]

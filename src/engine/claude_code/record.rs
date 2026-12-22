@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::approvals::{Mode, Rejections};
+use crate::engine::background;
 use crate::engine::compaction::{asked_before, cut_middle};
 use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
@@ -334,6 +335,7 @@ pub fn compaction(
     start.extend(asked_before(entries, cut, &[]));
     let rejections = Rejections::read(&entries[..cut]).into_records();
     start.extend(rejections.into_iter().map(Record::Rejection));
+    start.extend(background::carried(entries, cut));
     let still_there = |entry: &Entry| match &entry.record {
         Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
         Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) | Record::ToolsOffered(_) => {
@@ -491,6 +493,11 @@ pub fn user(parts: &[Part]) -> Record {
     Record::User(raw(&Message { text }))
 }
 
+/// A notice of cielR's own to the model.
+pub fn notice(text: &str) -> Record {
+    Record::User(raw(&Message { text: text.into() }))
+}
+
 pub fn assistant(text: &str) -> Record {
     Record::Assistant(raw(&Message { text: text.into() }))
 }
@@ -557,7 +564,10 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
                 .unwrap_or_default()
         };
         let line = match &entry.record {
-            Record::User(body) => format!("User: {}", message(body)),
+            Record::User(body) => match message(body) {
+                notice if background::is_notice(&notice) => notice,
+                text => format!("User: {text}"),
+            },
             Record::Assistant(body) => format!("You: {}", message(body)),
             Record::ToolCall(call) => {
                 let arguments = serde_json::from_str::<Arguments>(call.item.get());

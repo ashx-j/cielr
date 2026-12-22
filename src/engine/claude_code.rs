@@ -4,7 +4,8 @@
 //! turn. `reference/claude-route.md` is the specification.
 //!
 //! - `process` is one Claude Code process and its pipes, `wire` the lines on them.
-//! - `turn` follows one turn on a process, `compact` the compactions in it.
+//! - `turn` follows one turn on a process, `compact` the compactions in it, and `commands` tells
+//!   the model of background commands. They run in cielR, so they outlive the process.
 //! - `models` lists the route's models.
 //! - `record` is what the session log holds, `warm` the machine's warm slots.
 //! - This file is the thread, and it decides when the process runs.
@@ -23,6 +24,7 @@
 //! process, and logs the new ones. cielR serves them next to its own (`sdk_server::with_offers`),
 //! also in a process started ahead, which has those of the log. `Offering` adds later ones to a
 //! running process.
+mod commands;
 mod compact;
 pub mod models;
 pub mod process;
@@ -46,6 +48,7 @@ use tokio::time::sleep;
 use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
+use super::background::{self, Wakes};
 use super::log::{Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
@@ -66,7 +69,7 @@ use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
 use crate::status::{self, ClaudeEnv, Route};
 use crate::tools::background::{Commands, Exit};
-use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext, ToolId};
+use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext};
 
 /// Where the engine keeps its sessions, and how long its processes live.
 pub struct Config {
@@ -184,6 +187,9 @@ impl ClaudeCode {
             starting: Cell::new(false),
             upkeep: RefCell::new(None),
             turn_ended: Notify::new(),
+            wakes: Wakes::default(),
+            logging_exits: tokio::sync::Mutex::new(()),
+            forgot_running: Cell::new(false),
         }))
     }
 }
@@ -280,8 +286,9 @@ impl Engine for ClaudeCode {
                 ForkCopy::SinceCompaction(&mut later),
                 record::interrupted_result,
             )?;
-            let own = record::forked(&history, &later, turn.is_none(), mode);
-            fork::finish(&home, history, Ok(own.into_iter().collect()))
+            let mut own = background::forked(history.entries());
+            own.extend(record::forked(&history, &later, turn.is_none(), mode));
+            fork::finish(&home, history, Ok(own))
         })
         .await?;
         Ok(self.reopen(history, settings))
@@ -308,6 +315,12 @@ struct Inner {
     upkeep: RefCell<Option<JoinHandle<()>>>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
+    wakes: Wakes,
+    /// Held while exits go to the log, so each goes there once.
+    logging_exits: tokio::sync::Mutex<()>,
+    /// A compaction or a lost session may have dropped the ids of the background commands that
+    /// run, so the next notice names them.
+    forgot_running: Cell<bool>,
 }
 
 struct State {
@@ -421,8 +434,6 @@ impl Inner {
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let offered = self.state.borrow().want.tools;
         let tools = sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
-            // `Turn::run_tool` starts no background command yet.
-            _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
             ToolSet::All => true,
             ToolSet::ReadOnly => tool.read_only,
             ToolSet::None => false,
@@ -687,12 +698,26 @@ impl Inner {
         if let Some(turn) = &mut self.state.borrow_mut().turn {
             turn.cancel.cancel();
             turn.open = false;
+        } else if self.context.commands.waking().is_some() {
+            self.wakes.hold();
+            // `wake_due` waits for this too.
+            self.turn_ended.notify_waiters();
         }
     }
 
     /// Runs a turn up to its end, without the `turn_end` record.
     async fn run<S: Sink>(&self, turn: &Turn<'_, S>, work: Work<'_>) -> Result<Stop, Failure> {
+        let wake = match work {
+            Work::Wake => self.wakes.begin(),
+            Work::Prompt(_) | Work::Compact(_) => {
+                self.wakes.reset();
+                None
+            }
+        };
         let moved = self.lock_log().await?;
+        if matches!(work, Work::Wake) && turn.ends_silently(wake).await? {
+            return Ok(Stop::EndTurn);
+        }
         let empty = self.state.borrow().logged.claude_session.is_none();
         if empty && matches!(work, Work::Compact(_)) {
             return Err(compact::nothing());
@@ -709,7 +734,8 @@ impl Inner {
             lease = start => lease?,
         };
         match work {
-            Work::Prompt(prompt) => turn.run(prompt, lease).await,
+            Work::Prompt(prompt) => turn.run(Some(prompt), None, lease).await,
+            Work::Wake => turn.run(None, wake, lease).await,
             Work::Compact(instructions) => turn.run_compact(instructions, lease).await,
         }
     }
@@ -717,7 +743,7 @@ impl Inner {
     /// Runs `work` as a turn. A prompt fails while another turn runs that takes steering, and
     /// `/compact` waits for its end.
     async fn turn(self: &Rc<Self>, work: Work<'_>, sink: &impl Sink) -> Ended {
-        let steerable = matches!(work, Work::Prompt(_));
+        let steerable = !matches!(work, Work::Compact(_));
         let (cancel, wake) = (CancelSignal::default(), Rc::new(Notify::new()));
         let id = new_id();
         loop {
@@ -759,20 +785,33 @@ impl Inner {
             wake,
             sink,
             wrote: Cell::new(false),
-            settled: Cell::new(false),
+            settled: Cell::new(self.state.borrow().in_step),
             broken: RefCell::new(None),
+            closed: Cell::new(false),
         };
         turn.sink.event(Event::TurnStarted { turn_id: &turn.id });
-        let result = self.run(&turn, work).await;
+        let stop = tokio::select! {
+            stop = self.run(&turn, work) => stop,
+            never = turn.follow_exits() => match never {},
+        };
+        let stop = match turn.cancel.is_cancelled() {
+            true => stop.and(Ok(Stop::Cancelled)),
+            false => stop,
+        };
+        if !matches!(stop, Ok(stop) if stop != Stop::Cancelled) {
+            self.context.commands.quiet();
+        }
         // Ended, failed or interrupted: a steer from here on starts a new turn.
         self.close_steering();
         let ended = turn.end().await;
+        let result = stop.and_then(|stop| ended.map(|()| stop));
+        sink.ended(result.as_ref().copied());
         drop(running);
         self.rest();
         // A model or mode change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
-            result: result.and_then(|stop| ended.map(|()| stop)),
+            result,
             turn_id: Some(turn.id),
         }
     }
@@ -808,6 +847,8 @@ impl Inner {
 /// What a turn does.
 enum Work<'a> {
     Prompt(Prompt),
+    /// Tells the model of the background commands that ended.
+    Wake,
     /// `/compact`, with the user's instructions for the summary.
     Compact(Option<&'a str>),
 }
@@ -840,6 +881,7 @@ impl Thread for ClaudeThread {
         turn.waiting_bytes += size;
         turn.queue.push_back(prompt);
         turn.wake.notify_one();
+        self.0.wakes.reset();
         Ok(turn.id.clone())
     }
 
@@ -906,30 +948,38 @@ impl Thread for ClaudeThread {
         self.0.turn(Work::Compact(instructions), sink).await
     }
 
-    /// No background command runs on this route yet, so nothing wakes the thread.
     async fn wake_due(&self) {
-        std::future::pending().await
+        let inner = &self.0;
+        // A log that takes no more lines fails the wake.
+        let log_exits = async || drop(inner.log_exits().await);
+        let runs = || inner.state.borrow().turn.is_some();
+        let commands = &inner.context.commands;
+        background::wake_due(commands, &inner.wakes, runs, &inner.turn_ended, log_exits).await;
     }
 
     fn wakes(&self) -> bool {
-        false
+        self.0.state.borrow().turn.is_none() && self.0.context.commands.waking().is_some()
     }
 
-    async fn wake(&self, _sink: &impl Sink) -> Ended {
-        Ended {
-            turn_id: None,
-            result: Err(Failure::internal(
-                "cielR cannot wake a thread of the Claude route yet.",
-            )),
-        }
+    async fn wake(&self, sink: &impl Sink) -> Ended {
+        self.0.turn(Work::Wake, sink).await
     }
 
     async fn stop_command(&self, task_id: &str) -> Result<Option<Exit>, String> {
-        Err(format!("There is no background command {task_id}."))
+        let commands = &self.0.context.commands;
+        commands.stop_for_user(task_id).await?;
+        if commands.waking().is_none() {
+            // Else a hold for this command would last until the next one ends.
+            self.0.wakes.release();
+        }
+        // A log that takes no more lines fails the next turn.
+        let _ = self.0.log_exits().await;
+        Ok(commands.unshown_exit(task_id))
     }
 
     async fn stop_commands(&self) -> Vec<Exit> {
-        Vec::new()
+        self.0.end_commands().await;
+        self.0.context.commands.unshown()
     }
 
     fn prewarm(&self) {
@@ -942,8 +992,13 @@ impl Thread for ClaudeThread {
 
     async fn close(&self) -> Result<(), Failure> {
         self.0.set_upkeep(None);
-        // At once, since Claude Code may take longer to exit than cielR waits for both.
-        tokio::join!(self.0.stop_process(), self.0.mcp.close());
+        // At once, since Claude Code may take longer to exit than cielR waits for all. It takes no
+        // exit: a `stop_command` that waits for one reports it before it is answered.
+        tokio::join!(
+            self.0.end_commands(),
+            self.0.stop_process(),
+            self.0.mcp.close()
+        );
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         self.0
