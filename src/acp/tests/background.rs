@@ -954,14 +954,48 @@ fn a_file_change_is_reviewed_while_a_command_that_may_load_it_later_runs() {
             assert!(!lines.iter().any(asks_permission), "{lines:?}");
             assert!(scratch.work().join("job.sh").exists());
             assert_eq!(server.seen().len(), count);
-            // A reviewed write is not shown to the next command's review, and another one is.
+            // That review asked what the running command would do with the file, not what another
+            // command would.
             let next = review_text(&server, count - 2);
             let shown = next.contains("Files the agent changed without a review");
-            assert_eq!(shown, reruns == Some(false), "{next}");
-            if reruns.is_none() {
-                assert!(review_text(&server, 3).ends_with("- \"sleep 300\""));
+            assert_eq!(shown, !asks, "{next}");
+            for review in [&next, &review_text(&server, 3)] {
+                let names = review.ends_with("- \"sleep 300\"");
+                assert_eq!(names, reruns.is_none(), "{review}");
             }
             acp.end().await;
         });
     }
+}
+
+#[test]
+fn a_file_changed_under_a_background_command_ends_an_allow_for_a_command_that_names_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("sh job.sh")])),
+            block_reply(),
+            calls_reply(1, json!([background("sleep 300")])),
+            allow_reply(),
+            calls_reply(2, json!([write_call("job.sh")])),
+            allow_reply(),
+            calls_reply(3, json!([bash("sh job.sh")])),
+            block_reply(),
+            text_reply("Done."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Run the job.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(
+            title.contains("changed since you allowed this command"),
+            "{title}"
+        );
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.lines_until(|line| line["id"] == 3).await;
+        acp.end().await;
+    });
 }

@@ -13,7 +13,8 @@
 //!    (`Rejections`), in its log too, and the session the allows.
 //! 3. For the rest it picks the model with `review_model` and calls the engine's review step.
 //!    A call that needs no review (`needs_review`) runs, except a `write` or `edit` while a
-//!    background command runs that may load the file later.
+//!    background command runs that may load the file later. That review asks only what this command
+//!    would do, so the file still counts as changed without one.
 //! 4. `review` sends 1 request, and a second one when the answer takes long to start, and returns
 //!    a `Verdict`. An action too long to show whole, and a command that hands out access to the
 //!    user's Ciel (`access`), get no request and a `Block`. The engine reviews again when a
@@ -531,7 +532,7 @@ pub struct ReviewInput<'a> {
     /// What the server of an MCP tool says about it.
     pub description: Option<&'a str>,
     pub target: Option<&'a Target>,
-    /// The background commands that may run or load the file a `write` or `edit` changes
+    /// The background commands that may run or load a file the action changes
     /// (`Commands::rerunning`).
     pub rerunning: &'a [String],
     /// The calls the user rejected in the session, oldest first.
@@ -663,15 +664,21 @@ fn notes(input: &ReviewInput<'_>) -> String {
     if input.action.input.is_background() {
         notes.push_str(RERUNS);
     }
-    if !input.rerunning.is_empty() {
+    let loads = match (input.action.input, input.action.owner) {
+        (Input::Write(_) | Input::Edit(_), _) => Some(
+            "the file as soon as it changes, with no other review. Judge also what the changed file would do then",
+        ),
+        (Input::Bash(_), _) | (_, Owner::UserMcp | Owner::ProjectMcp) => Some(
+            "a project file as soon as it changes, with no other review. If the action changes one, judge also what that file would do then",
+        ),
+        _ => None,
+    };
+    if let Some(loads) = loads.filter(|_| !input.rerunning.is_empty()) {
         let lines: Vec<String> = (input.rerunning.iter())
-            .map(|command| {
-                let command = clip(command, REVIEW_OTHER_ACTION_MAX_CHARS);
-                format!("- {}", json_string(&command))
-            })
+            .map(|command| format!("- {}", json_string(&clip(command, REVIEW_ACTION_MAX_CHARS))))
             .collect();
         notes.push_str(&format!(
-            "\n\nThese background commands run now and may run or load the file as soon as it changes, with no other review. Judge also what the changed file would do then:\n{}",
+            "\n\nThese background commands run now and may run or load {loads}:\n{}",
             lines.join("\n")
         ));
     }
@@ -962,11 +969,11 @@ impl Default for Patience {
 }
 
 /// Asks `model` whether `input.action` may run: 1 request on `client` with no tools, and the same
-/// one again on another connection when no word of the answer came within `patience.second`. The
-/// first answer that is a decision counts. An action too long to show whole sends none, and
-/// neither does a command that hands out access to the user's Ciel. These, a timeout, a failed
-/// request or an answer that is not a decision are a `Block` whose reason says so. Several reviews
-/// may run at once on one client.
+/// one again on another connection when no word of the answer came within `patience.second` and
+/// the provider did not ask for a wait. The first answer that is a decision counts. An action too
+/// long to show whole sends none, and neither does a command that hands out access to the user's
+/// Ciel. These, a timeout, a failed request or an answer that is not a decision are a `Block`
+/// whose reason says so. Several reviews may run at once on one client.
 pub async fn review<C: Credentials>(
     client: &Client<C>,
     model: &ReviewModel,
@@ -997,7 +1004,7 @@ pub async fn review<C: Credentials>(
         prefix: &prefix,
         items: &items,
     };
-    let (began, asked_again) = (Cell::new(false), Cell::new(false));
+    let (began, limited, asked_again) = (Cell::new(false), Cell::new(false), Cell::new(false));
     let first = async {
         let on_event = |event: StreamEvent<'_>| {
             let words = matches!(
@@ -1006,11 +1013,11 @@ pub async fn review<C: Credentials>(
             );
             began.set(began.get() || words);
         };
-        decision(client.send(&request, on_event).await)
+        decision(client.send_limited(&request, &limited, on_event).await)
     };
     let second = async {
         tokio::time::sleep(patience.second).await;
-        if began.get() {
+        if began.get() || limited.get() {
             return std::future::pending().await;
         }
         asked_again.set(true);

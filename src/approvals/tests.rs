@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use super::*;
 use crate::limits::REVIEW_TIMEOUT;
@@ -901,7 +903,7 @@ async fn review_slowly(command: &str, replies: Vec<Reply>) -> (Verdict, FakeServ
     let server = FakeServer::start(replies).await;
     let credentials = FakeCredentials::new("t");
     let timing = Timing {
-        max_retries: 0,
+        max_retries: 1,
         ..Timing::default()
     };
     let client = Client::new(http_client().unwrap(), server.url(), credentials, timing);
@@ -950,6 +952,91 @@ fn a_silent_review_is_asked_again_on_another_connection() {
         let (verdict, server) = review_slowly("make", vec![Reply::Sse(parts)]).await;
         assert_eq!((verdict, server.seen().len()), (allowed(true), 1));
     });
+}
+
+#[test]
+fn a_provider_that_asks_for_a_wait_gets_no_second_request() {
+    run(Duration::from_secs(10), async {
+        let slow_down = r#"{"error":{"type":"rate_limit_exceeded","message":"slow down"}}"#;
+        let limited = Reply::status(429, &[("retry-after-ms", "300")], slow_down);
+        let allow = answer(r#"{"decision":"allow"}"#);
+        let (verdict, server) = review_slowly("make", vec![limited, allow]).await;
+        assert_eq!(verdict, allowed(true));
+        // The retry of the first one.
+        assert_eq!(server.seen()[1].header("session-id"), Some("thread"));
+    });
+}
+
+#[test]
+fn both_connections_are_closed_once_a_review_is_decided() {
+    run(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = Client::new(
+            http_client().unwrap(),
+            url,
+            FakeCredentials::new("t"),
+            Timing::default(),
+        );
+        let model = ReviewModel {
+            id: "gpt-test".to_owned(),
+            effort: None,
+        };
+        let command = input("bash", json!({"command": "make"}));
+        let patience = Patience {
+            second: Duration::from_millis(100),
+            total: Duration::from_secs(5),
+        };
+        let asked = alone(own("bash", &command));
+        let serve = async {
+            let (mut silent, _) = listener.accept().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            let Reply::Sse(parts) = answer(r#"{"decision":"allow"}"#) else {
+                unreachable!()
+            };
+            second.write_all(head.as_bytes()).await.unwrap();
+            for part in parts {
+                let Part::Bytes(bytes) = part else {
+                    unreachable!()
+                };
+                second.write_all(&bytes).await.unwrap();
+            }
+            for connection in [&mut silent, &mut second] {
+                // A reset counts as closed too.
+                let _ = connection.read_to_end(&mut Vec::new()).await;
+            }
+        };
+        let (verdict, ()) = tokio::join!(review(&client, &model, &asked, patience), serve);
+        assert_eq!(verdict, allowed(true));
+    });
+}
+
+#[test]
+fn a_running_background_command_is_shown_whole_and_to_a_command_that_may_change_files() {
+    let dots = "echo waiting for the export; ".repeat(40);
+    let waits = format!("{dots}sh job.sh; {dots}");
+    let rerunning = [waits.clone()];
+    let shown = format!("- {}", json_string(&waits));
+    let note_on = |owner, name, arguments: Value| {
+        let input = input(name, arguments);
+        note(ReviewInput {
+            rerunning: &rerunning,
+            ..alone(Call {
+                owner,
+                name,
+                input: &input,
+            })
+        })
+    };
+    let write = json!({"path": "job.sh", "content": "true"});
+    assert!(note_on(Owner::Cielr, "write", write).ends_with(&shown));
+    let copy = json!({"command": "cp a.sh job.sh"});
+    assert!(note_on(Owner::Cielr, "bash", copy).ends_with(&shown));
+    let save = json!({"path": "job.sh"});
+    assert!(note_on(Owner::UserMcp, "files.save", save).ends_with(&shown));
+    let page = json!({"url": "https://example.com"});
+    assert_eq!(note_on(Owner::Cielr, "web_fetch", page), "");
 }
 
 #[test]

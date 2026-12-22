@@ -28,8 +28,6 @@ pub(super) struct Reviewed {
     pub verdict: Verdict,
     /// The changed files the block is about, which `Verdict::Block` names.
     pub cited: Vec<Content>,
-    /// The reviewer decided, so the call was not one that needs no review.
-    pub asked: bool,
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -52,18 +50,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             name: &name,
             input: &call.input,
         };
-        let rerunning = match &call.input {
-            Input::Write(_) | Input::Edit(_) => thread.context.commands.rerunning(),
-            _ => Vec::new(),
-        };
-        if !needs_review(&action, target) && rerunning.is_empty() {
+        let rerunning = thread.context.commands.rerunning();
+        let loaded =
+            matches!(call.input, Input::Write(_) | Input::Edit(_)) && !rerunning.is_empty();
+        if !needs_review(&action, target) && !loaded {
             return Reviewed {
                 verdict: Verdict::Allow {
                     safe: Vec::new(),
                     reruns: true,
                 },
                 cited: Vec::new(),
-                asked: false,
             };
         }
         let namespace = call.namespace.as_deref().unwrap_or_default();
@@ -150,11 +146,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if let Verdict::Block { files, .. } = &mut verdict {
                 *files = cited.iter().map(|content| content.name.clone()).collect();
             }
-            return Reviewed {
-                verdict,
-                cited,
-                asked: true,
-            };
+            return Reviewed { verdict, cited };
         }
     }
 

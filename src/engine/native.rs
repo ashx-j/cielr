@@ -1986,7 +1986,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let review = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(review.cited);
             if let Verdict::Allow { reruns, .. } = review.verdict {
-                reviewed.set(review.asked);
+                // A review of an ordinary file asks what the running commands would do with it, not
+                // what another command would.
+                reviewed.set(!target.as_ref().is_some_and(Target::is_ordinary));
                 loads_once.set(!reruns);
             }
             review.verdict

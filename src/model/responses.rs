@@ -17,6 +17,7 @@
 //! usage limits never retried, and 1 token refresh after a 401.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
@@ -1227,6 +1228,10 @@ struct Way<'a> {
     http: &'a reqwest::Client,
     /// `Client::session`.
     session: Option<&'a str>,
+    /// Another request may use the connection after this one.
+    kept: bool,
+    /// Set when the provider's rate limit was hit or it asked for a wait before the next attempt.
+    limited: Option<&'a Cell<bool>>,
 }
 
 /// How `Client::attempt` got no answer from `send`.
@@ -1294,11 +1299,31 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
+        self.send_on(self.way(), request, on_event).await
+    }
+
+    /// Like `send`. Sets `limited` when the provider's rate limit was hit or it asked for a wait,
+    /// so the caller does not send another request meanwhile.
+    pub async fn send_limited(
+        &self,
+        request: &Request<'_>,
+        limited: &Cell<bool>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
         let way = Way {
-            http: &self.http,
-            session: self.session.as_deref(),
+            limited: Some(limited),
+            ..self.way()
         };
         self.send_on(way, request, on_event).await
+    }
+
+    fn way(&self) -> Way<'_> {
+        Way {
+            http: &self.http,
+            session: self.session.as_deref(),
+            kept: true,
+            limited: None,
+        }
     }
 
     /// Like `send`, on a connection of its own and without the thread's session, for a second try
@@ -1313,6 +1338,8 @@ impl<C: Credentials> Client<C> {
         let way = Way {
             http: &http,
             session: None,
+            kept: false,
+            limited: None,
         };
         self.send_on(way, request, on_event).await
     }
@@ -1346,6 +1373,10 @@ impl<C: Credentials> Client<C> {
                         .map_err(|error| before_stream(error, reached))?;
                 }
                 Next::Retry(asked) if retries < self.timing.max_retries => {
+                    let asks = asked.is_some() || failure.error.class == ErrorClass::RateLimit;
+                    if let Some(limited) = way.limited.filter(|_| asks) {
+                        limited.set(true);
+                    }
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
                 }
@@ -1416,7 +1447,9 @@ impl<C: Credentials> Client<C> {
                 got_event = true;
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
-                    drain(response, self.timing.between_events);
+                    if way.kept {
+                        drain(response, self.timing.between_events);
+                    }
                     return Ok(finished);
                 }
             }
