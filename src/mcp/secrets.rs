@@ -58,6 +58,16 @@ const SCHEMA_TEXTS: [&str; 6] = [
     "title",
 ];
 
+/// The parts of a schema whose properties are names of parameters or schemas, such as a parameter
+/// `title`, and not the schema's own.
+const SCHEMA_NAMES: [&str; 5] = [
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+
 const BETWEEN_PARTS: &str = "=&?/@:,;";
 
 /// What JavaScript's `encodeURIComponent` encodes.
@@ -124,12 +134,17 @@ impl Secrets {
     }
 
     /// Reads `json` as text, since a `Value` cannot hold all of JSON, such as `1e400`. Only the
-    /// strings and numbers under a property that `is_text` change, and no property's name.
+    /// strings and numbers under a property that `is_text` change, at any depth, and no property's
+    /// name.
     fn clean(&self, json: Box<RawValue>, is_text: impl Fn(&str) -> bool) -> Box<RawValue> {
         let text = json.get();
         let bytes = text.as_bytes();
         let (mut clean, mut copied) = (String::new(), 0);
         let (mut name, mut at) = ("", 0);
+        // Of each open object or list, whether it is one of `SCHEMA_NAMES`.
+        let mut open = Vec::new();
+        // How many were open with the outermost one under a property that `is_text`.
+        let mut text_depth = None;
         while at < bytes.len() {
             let start = at;
             at += 1;
@@ -140,7 +155,12 @@ impl Secrets {
                 }
                 at += 1;
                 if text[at..].trim_start().starts_with(':') {
-                    name = &text[start + 1..at - 1];
+                    let of_names = open.last().is_some_and(|names| *names);
+                    name = if of_names {
+                        ""
+                    } else {
+                        &text[start + 1..at - 1]
+                    };
                     continue;
                 }
             } else if matches!(bytes[start], b'-' | b'0'..=b'9') {
@@ -149,9 +169,23 @@ impl Secrets {
                     .take_while(|b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
                     .count();
             } else {
+                match bytes[start] {
+                    b'{' | b'[' => {
+                        open.push(SCHEMA_NAMES.contains(&name));
+                        if text_depth.is_none() && is_text(name) {
+                            text_depth = Some(open.len());
+                        }
+                    }
+                    b'}' | b']' => {
+                        text_depth = text_depth.filter(|text| *text != open.len());
+                        open.pop();
+                        name = "";
+                    }
+                    _ => {}
+                }
                 continue;
             }
-            if !is_text(name) {
+            if text_depth.is_none() && !is_text(name) {
                 continue;
             }
             let token = &text[start..at];
@@ -447,6 +481,27 @@ mod tests {
         let schema = |text: &str| {
             json!({"type": "object", "description": format!("Use {text}."), "required": ["password"],
                 "properties": {"password": {"type": "string", "default": text, "enum": ["password"]}}})
+        };
+        let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
+        assert_eq!(clean.get(), schema("[hidden]").to_string());
+    }
+
+    #[test]
+    fn a_schema_loses_credentials_at_any_depth_of_an_example_or_default() {
+        let secrets = Secrets::of([("DB_PASSWORD", "password")]);
+        let schema = |text: &str| {
+            json!({
+                "examples": [{"password": text, "of": [{"title": "a"}, text]}, text],
+                "anyOf": [
+                    {"default": {"login": {"password": text}}},
+                    {"const": "password", "title": text},
+                    {"enum": [["password"], "password"]},
+                ],
+                "properties": {
+                    "default": {"required": ["password"], "default": text},
+                    "properties": {"title": text, "enum": ["password"]},
+                },
+            })
         };
         let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
         assert_eq!(clean.get(), schema("[hidden]").to_string());
