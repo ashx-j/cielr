@@ -12,6 +12,7 @@ use super::bodies::{
     ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
+use super::images::left_out;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{LastAsked, Mode, Rejections};
@@ -348,6 +349,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(asked_before(entries, cut));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
+                let left_out = left_out(entries);
+                if !left_out.is_empty() {
+                    let mut names: Vec<String> = left_out.into_iter().collect();
+                    names.sort();
+                    start.push(Record::ImagesLeftOut(names));
+                }
                 let last_round = match all_images {
                     true => entries.len(),
                     false => last_round(entries),
@@ -548,7 +555,7 @@ fn has_result_images(entries: &[Entry]) -> bool {
 }
 
 /// Where the results of the last round of tool calls start. The model may not have seen them yet.
-fn last_round(entries: &[Entry]) -> usize {
+pub(super) fn last_round(entries: &[Entry]) -> usize {
     let last_call = (entries.iter()).rposition(|e| matches!(e.record, Record::ToolCall(_)));
     last_call.map_or(0, |index| index + 1)
 }
@@ -556,14 +563,15 @@ fn last_round(entries: &[Entry]) -> usize {
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
 /// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts, and one
 /// without `images` holds a line of text for each image. So an image the provider refuses does
-/// not stay in the thread. The prefix environment item and offered tools are written anew in
-/// front of the tail.
+/// not stay in the thread. The prefix environment item, offered tools and images left out are
+/// written anew in front of the tail.
 fn kept(record: &Record, images: bool) -> Option<Record> {
     match record {
         Record::Prefix(_)
         | Record::Compaction(_)
         | Record::ToolsOffered(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
         // The Auto reviewer finds the turn's first call by it. Its token counts are of the
         // history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {

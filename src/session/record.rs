@@ -82,6 +82,8 @@ pub enum Record {
     Review(Review),
     /// A request that did not fit, or a summary request.
     Recovery(Recovery),
+    /// Image files that requests leave out from here on, by the names the items hold.
+    ImagesLeftOut(Vec<String>),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -102,6 +104,7 @@ pub enum Record {
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
 ///   Its `Recovery` records go, since they are about the old history,
+/// - one `ImagesLeftOut` with every image left out so far,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -381,7 +384,8 @@ impl Record {
             | Record::Asked(_)
             | Record::Rejection(_)
             | Record::Review(_)
-            | Record::Recovery(_) => {}
+            | Record::Recovery(_)
+            | Record::ImagesLeftOut(_) => {}
         }
     }
 }

@@ -263,7 +263,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Asked(_)
         | Record::Rejection(_)
         | Record::Review(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 
