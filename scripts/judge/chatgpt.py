@@ -221,8 +221,9 @@ def plain(item):
 
 def thread_150k(home, cwd, rng, prose):
     """Writes the log of a thread of 150,000 tokens at 4 bytes each: 400 items in 40 turns and
-    the environment item, with 120 tool results of up to 50 KB and 2 images of 1 MiB. Sizes, order and content follow `rng`,
-    and the total stays the same. Returns the session's id, its items and its front.
+    the environment item, with 120 tool results of up to 50 KB and 2 images of 1 MiB. Sizes,
+    order and content follow `rng`, and the total stays the same. Returns the session's id, its
+    items and its front.
     """
     id = f"judge-{rng.getrandbits(64):016x}"
     limit = 50 * 1024
