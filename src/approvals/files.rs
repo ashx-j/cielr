@@ -22,9 +22,9 @@ use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 
-use super::{Verdict, clip, json_string};
+use super::{Verdict, clip, json_string, path_text};
 use ring::digest::{Context, SHA256};
 
 use crate::limits::{
@@ -77,7 +77,9 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
         hash: None,
     };
     let found = fs::symlink_metadata(path).map_err(|_| unread())?;
-    if !found.is_file() || tools::real(path).as_deref() != Some(path) || private.denies(path) {
+    let moved =
+        tools::real(path).is_none_or(|real| tools::file_key(&real) != tools::file_key(path));
+    if !found.is_file() || moved || private.denies(path) {
         return Err(unread());
     }
     let mut bytes = Vec::new();
@@ -106,13 +108,14 @@ fn is_missing(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| missing.contains(&error.kind()))
 }
 
-/// A path as the reviewer and the user read it, a JSON string: relative inside `workspace`.
+/// A path as the reviewer and the user read it, a JSON string: relative inside `workspace`. On
+/// Windows it has `/` too, so the reviewer can give it back without escapes.
 fn shown_path(path: &Path, workspace: &Path) -> String {
-    let path = path.strip_prefix(workspace).unwrap_or(path);
-    json_string(&clip(
-        &path.to_string_lossy(),
-        REVIEW_OTHER_ACTION_MAX_CHARS,
-    ))
+    let mut path = path_text(path.strip_prefix(workspace).unwrap_or(path));
+    if cfg!(windows) {
+        path = path.replace('\\', "/");
+    }
+    json_string(&clip(&path, REVIEW_OTHER_ACTION_MAX_CHARS))
 }
 
 /// A file a command names, with changes no review saw.
@@ -138,6 +141,23 @@ pub struct Content {
 }
 
 impl Content {
+    /// Whether the reviewer means this file by `path`. On Windows it may use `\\`, another case or
+    /// the whole path in place of the name it got.
+    fn is_at(&self, path: &str) -> bool {
+        if !cfg!(windows) {
+            return self.name == json_string(path);
+        }
+        let plain = |path: &str| {
+            let path = path.to_lowercase().replace('\\', "/");
+            json_string(path.strip_prefix("./").unwrap_or(&path))
+        };
+        let path = match tools::from_git_bash(path) {
+            Some(path) => plain(&path.to_string_lossy()),
+            None => plain(path),
+        };
+        path == self.name.to_lowercase() || path == plain(&path_text(&self.path))
+    }
+
     /// The record that marks the file as seen.
     pub fn into_seen(self) -> Record {
         Record::Changed(Changed {
@@ -149,31 +169,45 @@ impl Content {
 
 /// The files of `changed` with unseen changes that `command`, run in `workspace`, may name. It
 /// takes a file name anywhere in the command and every word whose path, or an end of it, leads
-/// to the file, since a file it misses keeps an `allow_always` in force.
+/// to the file, since a file it misses keeps an `allow_always` in force. On Windows it takes no
+/// word that starts with a host, since Windows would sign in there to look for the file.
 pub fn named(
     changed: &[Changed],
     command: &str,
     workspace: &Path,
     _: &Private,
 ) -> Vec<NamedChange> {
-    let unescaped = command.replace('\\', "");
+    let folded = folded(command);
+    let unescaped = folded.replace('\\', "");
     let targets = LazyCell::new(|| {
         let ends_word = |c: char| c.is_whitespace() || "'\"`;|&()<>=,".contains(c);
         let words = command.split(ends_word).chain(command.split(['\'', '"']));
         let words = words.filter(|word| !word.is_empty());
         let ends = words.flat_map(|word| {
-            let ends = word.match_indices('/').map(|(at, _)| &word[at + 1..]);
-            ends.chain([word])
+            let ends = word.match_indices(is_separator);
+            ends.map(|(at, _)| &word[at + 1..]).chain([word])
         });
-        let ends: HashSet<&str> = ends.collect();
-        let targets = ends.iter().map(|end| tools::real(&workspace.join(end)));
-        targets.flatten().collect::<HashSet<PathBuf>>()
+        let ends: HashSet<&str> = ends.filter(|end| !names_host(end)).collect();
+        let targets = ends.iter().filter_map(|end| {
+            let path = tools::from_git_bash(end).filter(|_| cfg!(windows));
+            let path = workspace.join(path.unwrap_or_else(|| end.into()));
+            // `real` takes about 1 ms on Windows, and a long command has thousands of words.
+            let skips = cfg!(windows) && is_missing(&path);
+            (!skips).then(|| tools::real(&path)).flatten()
+        });
+        targets
+            .map(|real| tools::file_key(&real))
+            .collect::<HashSet<PathBuf>>()
     });
     (changed.iter())
         .filter(|changed| matches!(changed.state, ChangeState::Unseen { .. }))
         .filter(|Changed { path, .. }| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            command.contains(&*name) || unescaped.contains(&*name) || targets.contains(path)
+            let key = tools::file_key(path);
+            let name = key.file_name().unwrap_or_default().to_string_lossy();
+            folded.contains(&*name)
+                || unescaped.contains(&*name)
+                || names(command, path)
+                || targets.contains(&key)
         })
         .map(|Changed { path, .. }| NamedChange {
             path: path.clone(),
@@ -182,6 +216,19 @@ pub fn named(
             uncovered: 0,
         })
         .collect()
+}
+
+/// `command` as `tools::file_key` spells the names in it.
+fn folded(command: &str) -> Cow<'_, str> {
+    match cfg!(windows) {
+        true => command.to_lowercase().into(),
+        false => command.into(),
+    }
+}
+
+/// Whether a word is a Windows path that starts with a host, as `\\host\share` does.
+fn names_host(word: &str) -> bool {
+    cfg!(windows) && word.starts_with(is_separator) && word[1..].starts_with(is_separator)
 }
 
 /// What the reviewer learns of the changed files for 1 review.
@@ -304,10 +351,9 @@ impl ChangedFiles {
         let Verdict::Block { files, .. } = verdict else {
             return Vec::new();
         };
-        let cited: Vec<String> = files.iter().map(|path| json_string(path)).collect();
         (self.0.iter())
             .map(|file| &file.content)
-            .filter(|content| cited.contains(&content.name))
+            .filter(|content| files.iter().any(|path| content.is_at(path)))
             .cloned()
             .collect()
     }
@@ -471,11 +517,16 @@ fn aligned(before: &[u64], now: &[u64]) -> Vec<Option<usize>> {
 
 /// Whether `command` names the file at `path`, by its file name or a longer end of its path, so
 /// the reviewer gets it first and whole. A path with `..`, `~` or a root counts by its file name
-/// alone, since a symlink or another folder may lead there.
+/// alone, since a symlink or another folder may lead there. A Windows script counts without its
+/// extension too, as `cmd` and PowerShell run it.
 fn names(command: &str, path: &Path) -> bool {
+    let (command, path) = (folded(command), tools::file_key(path));
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
+    let stem = (name.rsplit_once('.'))
+        .filter(|(_, extension)| cfg!(windows) && ["bat", "cmd", "ps1"].contains(extension))
+        .map(|(stem, _)| stem);
     let in_word = |c: char| c.is_alphanumeric() || "_-./\\~+@%".contains(c);
     if !name.chars().all(in_word) {
         return command.contains(name);
@@ -486,7 +537,8 @@ fn names(command: &str, path: &Path) -> bool {
             .split(['/', '\\'])
             .filter(|part| !part.is_empty() && *part != ".")
             .rev();
-        if parts.next() != Some(name) {
+        let last = parts.next();
+        if last != Some(name) && (stem.is_none() || last != stem) {
             return false;
         }
         let exact = !word.starts_with(['/', '\\', '~']) && !word.contains("..");
@@ -683,6 +735,40 @@ mod tests {
         assert!(names("sh 'my run.sh'", Path::new("/w/my run.sh")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_allow_of_a_command_ends_for_every_windows_way_to_name_a_changed_file() {
+        use crate::tools::test_support::in_shell;
+        let scratch = Scratch::new();
+        let root = tools::real(&scratch.0).unwrap();
+        let files = ["Suite/t.sh", "Suite/run.ps1", "build.bat", "a long name.sh"];
+        let changed = unseen(&scratch, &files.map(|name| (name, None, "x")));
+        let private = Private::of(&scratch.context());
+        let drive = in_shell(path_text(&root).as_ref()).replacen("C:", "/c", 1);
+        for (command, name) in [
+            ("sh suite/T.SH", Some("Suite/t.sh")),
+            (r"sh '.\Suite\t.sh'", Some("Suite/t.sh")),
+            (&format!("sh {drive}/Suite/t.sh"), Some("Suite/t.sh")),
+            ("powershell -File Suite/Run.ps1", Some("Suite/run.ps1")),
+            (r"powershell '.\Suite\run'", Some("Suite/run.ps1")),
+            (r"cmd //c '.\BUILD'", Some("build.bat")),
+            ("sh ALONGN~1.SH", Some("a long name.sh")),
+            ("sh other.sh", None),
+            ("make rebuild", None),
+        ] {
+            // A drive can be set to make no short names.
+            if command.contains('~') && !scratch.path("ALONGN~1.SH").exists() {
+                continue;
+            }
+            let named = named(&changed, command, &root, &private);
+            let names: Vec<&str> = named
+                .iter()
+                .map(|change| change.name.trim_matches('"'))
+                .collect();
+            assert_eq!(names, Vec::from_iter(name), "{command}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_allow_of_a_command_ends_for_every_way_to_name_a_changed_file() {
@@ -744,6 +830,25 @@ mod tests {
         let cited = files.cited(&verdict);
         let names: Vec<&str> = cited.iter().map(|content| content.name.as_str()).collect();
         assert_eq!(names, [r#""src/b.sh""#]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_block_finds_a_file_by_every_windows_spelling_of_its_path() {
+        let scratch = Scratch::new();
+        let changed = unseen(&scratch, &[("src/B.sh", None, "b"), ("b.sh", None, "c")]);
+        let files = read(&scratch, &changed, "make");
+        let whole = path_text(&changed[0].path);
+        let git_bash = whole.replace('\\', "/").replacen("C:", "/c", 1);
+        for path in [r"src\B.sh", "SRC/b.SH", r".\src\b.sh", &whole, &git_bash] {
+            let block = Verdict::Block {
+                reason: "It is bad.".to_owned(),
+                files: vec![path.to_owned()],
+            };
+            let cited = files.cited(&block);
+            let names: Vec<&str> = cited.iter().map(|content| content.name.as_str()).collect();
+            assert_eq!(names, [r#""src/B.sh""#], "{path}");
+        }
     }
 
     #[cfg(unix)]

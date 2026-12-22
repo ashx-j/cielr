@@ -752,7 +752,7 @@ fn the_file_tools_never_open_private_data() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&planted, scratch.file("dangling.txt")).unwrap();
     let dangling = match cfg!(windows) {
-        true => "link/planted.json::$DATA",
+        true => "link/planted.json",
         false => "dangling.txt",
     };
     fs::write(scratch.file("ok.txt"), "fine\n").unwrap();

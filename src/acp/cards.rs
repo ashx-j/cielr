@@ -11,6 +11,7 @@ use super::agent::{
     ToolCallUpdate, ToolKind,
 };
 use super::common::{ContentBlock, ToolCallId};
+use crate::approvals::path_text;
 use crate::engine;
 use crate::tools::{Content, Input, ToolOutput, same_path};
 
@@ -143,7 +144,7 @@ fn target_note(call: &engine::ToolCall<'_>) -> String {
         {
             format!(" ({warning})")
         }
-        Some(warning) => format!(" (resolves to {}, {warning})", target.path.display()),
+        Some(warning) => format!(" (resolves to {}, {warning})", path_text(&target.path)),
     }
 }
 

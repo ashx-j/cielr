@@ -213,7 +213,7 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
 
 /// `C:\x` for Git Bash's `/c/x`, and the temp folder for its `/tmp`. Windows would read `/c/x` as
 /// `C:\c\x`, so a `write` would make that folder.
-fn from_git_bash(path: &str) -> Option<PathBuf> {
+pub fn from_git_bash(path: &str) -> Option<PathBuf> {
     let (first, rest) = match path.strip_prefix('/')?.split_once('/') {
         Some((first, rest)) => (first, rest),
         None => (&path[1..], ""),

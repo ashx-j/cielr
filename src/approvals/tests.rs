@@ -692,16 +692,14 @@ fn a_file_is_the_same_in_every_case_and_shows_without_the_verbatim_prefix() {
     let scratch = Scratch::new();
     let project = scratch.project();
     let file = |path: &str| with_call("write", write_to(path), &project, Subject::of);
-    for spelling in [
-        r"new\file.MD",
-        "new/file.md::$DATA",
-        "new/file.md:s",
-        "new/file.md. ",
-    ] {
+    for spelling in [r"new\file.MD", "new/file.md. "] {
         assert_eq!(file(spelling), file("New/File.md"), "{spelling}");
     }
+    for stream in ["new/file.md::$DATA", "new/file.md:s"] {
+        assert_eq!(Target::of(&project.join(stream), &project), None);
+    }
     let target = Target::of(&project.join(".env"), &project).unwrap();
-    assert!(!target.path.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(path_text(&target.path), path_text(&project) + r"\.env");
 }
 
 #[test]
