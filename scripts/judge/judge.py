@@ -25,6 +25,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median, pstdev
@@ -39,8 +40,8 @@ LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
 # Each judging run measures this many pairs, and the noise run this many batches of them.
 PAIRS, NOISE_BATCHES = 5, 4
 # A limit is the reference plus this many standard deviations of a judging run's median, and at
-# least this share of the reference: times and CPU also move with the machine's other work.
-DEVIATIONS, SLACK, TIME_SLACK = 4, 0.01, 0.15
+# least this share of the reference. CPU and times also move with the machine's other work.
+DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK = 4, 0.01, 0.05, 0.15
 
 # PLAN.md's "Budgets", by the number that reads each.
 BUDGETS = [
@@ -204,7 +205,7 @@ def noise(binary, commit):
         # A hold is measured once per judging run, so its own deviation counts.
         deviation = (pstdev(hold[name] for hold in holds) if name in holds[0]
                      else spread(rounds, lambda round: round[name]))
-        slack = TIME_SLACK if name.endswith("_ms") else SLACK
+        slack = CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms") else SLACK
         limits[name] = round_up(value + max(DEVIATIONS * deviation, slack * value))
         deviations[name] = round(100 * deviation / value, 2) if value else 0
     deviations["memory"] = round(spread(pairs, gain), 3)
@@ -238,6 +239,13 @@ def record(document):
     print(f"\nrecord: {path}")
 
 
+def main_binary(commit):
+    try:
+        return Build("main", ROOT, commit).measured_binary()
+    except Reject as reason:
+        sys.exit(f"judge: no verdict, main itself fails: {reason}")
+
+
 def judge(target, base):
     """Judges a checkout's HEAD or a ref of this repo. Returns whether to keep it."""
     checkout = Path(target).is_dir()
@@ -245,6 +253,7 @@ def judge(target, base):
     commit = git("rev-parse", "HEAD" if checkout else f"{target}^{{commit}}", cwd=source)
     if checkout and git("status", "--porcelain", cwd=source):
         sys.exit("judge: no verdict, the candidate has uncommitted changes. Commit them first.")
+    main = main_binary(base)
     candidate = Build("candidate", source, commit)
     document = {"kind": "judgement", "commit": commit, "main": base, "reasons": [], "notes": []}
     main_numbers = numbers = gained = None
@@ -258,7 +267,6 @@ def judge(target, base):
             before, after = (count(pattern, at, candidate.folder) for at in (base, commit))
             if after < before or after > before and "fake" in pattern:
                 document["notes"].append(f"{note}: {before} on main, {after} here")
-        main = Build("main", ROOT, base).measured_binary()
         document["seed"] = secrets.token_hex(4)
         document["results"] = measure(main, candidate.measured_binary(), document["seed"])
         reference = json.loads(REFERENCE.read_text())
@@ -292,16 +300,11 @@ def main():
     if git("status", "--porcelain"):
         sys.exit("judge: no verdict, this checkout has uncommitted changes")
     base = git("rev-parse", "HEAD")
-    if target in ("--budgets", "--noise"):
-        try:
-            binary = Build("main", ROOT, base).measured_binary()
-            if target == "--noise":
-                noise(binary, base)
-            else:
-                print_budgets(medians(measure(binary, binary, secrets.token_hex(4))[0]))
-        except Reject as reason:
-            sys.exit(f"judge: {reason}")
-        return
+    if target == "--noise":
+        return noise(main_binary(base), base)
+    if target == "--budgets":
+        binary = main_binary(base)
+        return print_budgets(medians(measure(binary, binary, secrets.token_hex(4))[0]))
     if not any(run("git", "merge-base", "--is-ancestor", base, main, stderr=subprocess.DEVNULL).returncode == 0
                for main in ("origin/main", "main")):
         sys.exit(f"judge: no verdict, {base[:9]} is not on main. Run main's copy of this script")
@@ -312,7 +315,11 @@ if __name__ == "__main__":
     try:
         main()
     except SystemExit as stop:
-        if isinstance(stop.code, str):
-            print(stop.code, file=sys.stderr)
-            stop.code = 2
-        raise
+        if not isinstance(stop.code, str):
+            raise
+        print(stop.code, file=sys.stderr)
+        sys.exit(2)
+    except Exception:
+        # Exit code 1 means reject, and a judge that broke has no verdict.
+        traceback.print_exc()
+        sys.exit(2)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
 
@@ -55,6 +56,33 @@ def measure(binaries, pairs, seed):
         except Failed as error:
             results[which]["failed"] = results[which]["failed"] or str(error)
 
+    with steady_clock():
+        measure_pairs(attempt, results, pairs, rng)
+    if any(result["failed"] for result in results):
+        return results
+    # Waiting costs no CPU, so these run at once.
+    with ThreadPoolExecutor() as pool:
+        holds = [(which, name, pool.submit(attempt, which, name, "hold", 60)) for which in (0, 1) for name in HOLDS]
+    for which, name, hold in holds:
+        for number in "idle_private_mib", "idle_switches":
+            results[which]["hold"][f"{name}.60s.{number}"] = (hold.result() or {}).get(number)
+    return results
+
+
+@contextmanager
+def steady_clock():
+    """Keeps the processor's clock up with a busy loop that only runs when nothing else wants to.
+    Without it the same work takes up to 60% more CPU time whenever the clock had dropped."""
+    # It dies with this process, also when that is killed.
+    loop = subprocess.Popen(["setpriv", "--pdeathsig", "KILL", "chrt", "--idle", "0", "sh", "-c", "while :; do :; done"])
+    try:
+        yield
+    finally:
+        loop.kill()
+        loop.wait()
+
+
+def measure_pairs(attempt, results, pairs, rng):
     for which in 0, 1:
         attempt(which, "starts", "warm-up")
     for pair in range(pairs):
@@ -64,17 +92,10 @@ def measure(binaries, pairs, seed):
             for which in (0, 1) if pair % 2 == 0 else (1, 0):
                 runs[which][scenario] = attempt(which, scenario, pair_seed)
         if any(result["failed"] for result in results):
-            return results
+            return
         for which in 0, 1:
             results[which]["rounds"].append(flat(runs[which]))
         print(f"pair {pair + 1} of {pairs}", file=sys.stderr)
-    # Waiting costs no CPU, so these run at once.
-    with ThreadPoolExecutor() as pool:
-        holds = [(which, name, pool.submit(attempt, which, name, "hold", 60)) for which in (0, 1) for name in HOLDS]
-    for which, name, hold in holds:
-        for number in "idle_private_mib", "idle_switches":
-            results[which]["hold"][f"{name}.60s.{number}"] = (hold.result() or {}).get(number)
-    return results
 
 
 if __name__ == "__main__":
