@@ -735,13 +735,18 @@ fn two_steers_in_one_turn_are_each_answered_once() {
 fn a_cancel_before_claude_code_took_the_prompt_up_ends_the_turn() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let replies = (0..12).map(|_| say("Yes."));
+        let replies = (0..4).map(|_| say("Yes."));
         let server = FakeServer::start(replies.collect()).await;
+        // An answer could come before the cancel.
+        server.answer_first(|seen| {
+            let body = String::from_utf8_lossy(&seen.last()?.body);
+            (body.rfind("Cancelled ") > body.rfind("Go on.")).then_some(Reply::Hang)
+        });
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.turn(1, &session, "Hello.").await;
         for (id, delay) in [(10, 0), (20, 2), (30, 10)] {
-            let text = format!("Prompt {id}.");
+            let text = format!("Cancelled {id}.");
             let prompt = prompt_request(id, &session, &text);
             if delay == 0 {
                 cielr.acp.send(&[prompt, cancel(&session)]).await;
@@ -872,6 +877,56 @@ fn a_resume_in_a_new_process_starts_claude_code_once_with_the_model_set_right_af
         assert_eq!(last["model"], model);
         assert_eq!(count(&last, "Remember 4711."), 1);
         cielr.end().await;
+    });
+}
+
+/// `value` as the provider's cache compares it: without the marks up to where it caches, one of
+/// which also turns a message's text into a block.
+fn as_cached(mut value: Value) -> Value {
+    match &mut value {
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| *item = as_cached(item.take())),
+        Value::Object(fields) => {
+            fields.remove("cache_control");
+            fields
+                .values_mut()
+                .for_each(|field| *field = as_cached(field.take()));
+            if let Some(content @ Value::String(_)) = fields.get_mut("content") {
+                *content = json!([{"type": "text", "text": content.take()}]);
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
+#[test]
+fn a_resume_sends_what_the_last_request_of_the_earlier_process_did_so_the_cache_holds() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let replies = vec![say("Yes."), bash("echo hi"), say("Hi."), say("4711.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.turn(2, &session, "Remember 4711.").await;
+        cielr.turn(3, &session, "Say hi.").await;
+        cielr.end().await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(4, &session).await;
+        cielr.turn(5, &session, "Which number?").await;
+        cielr.end().await;
+        let requests = requests(&server).into_iter().map(as_cached);
+        let [.., before, after] = &requests.collect::<Vec<_>>()[..] else {
+            panic!("no 2 requests");
+        };
+        for part in ["system", "tools"] {
+            assert_eq!(before[part], after[part]);
+        }
+        let messages = |request: &Value| request["messages"].as_array().unwrap().clone();
+        let sent = messages(before);
+        assert_eq!(messages(after)[..sent.len()], sent);
     });
 }
 
