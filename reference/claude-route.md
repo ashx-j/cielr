@@ -177,11 +177,10 @@ cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native rout
 - **When cielR lists them.** A prompt's turn lists the servers that have no list yet, before it starts or uses Claude Code. The log gets each new tool in a `tools_offered` record. A process started ahead of its prompt offers the tools of the log, and the prompt's turn adds the others with `list_changed`.
 - **A later list.** After a call of Ciel's `tool_search`, cielR lists again. New tools reach Claude Code before the call's result does, so the next model request names them.
 - **A thread keeps every tool it was offered,** also when its server lists it no longer or is down. Taking one away costs a message to the model, and Ciel answers calls of tools it does not list.
-- **Approvals** are those of the native routes: Ciel's tools run unasked in every mode, and a tool of any other server asks in `ask` and is refused in `plan`. In `auto` such a call goes to the user, because this route has no reviewer yet.
+- **Approvals** are those of the native routes: Ciel's tools run unasked in every mode, and a tool of any other server asks in `ask` and is refused in `plan`. In `auto` Claude Code's safety check decides about it, see "Mode `auto`", also when the tool has the name of one of cielR's.
 - **The user's own servers** follow "The user's MCP servers" in `reference/contract.md`. The model finds a tool in 2 steps: `find_tools` searches the servers, then Claude Code's tool search loads what it found. The result of `find_tools` gives the full names for that (`mcp__cielr__<server>__<tool>`). The found tools reach Claude Code before that result does.
 - **`find_tools` in the thread's prefix.** A thread that starts with such servers has it always loaded, and the prefix keeps its description, which names the servers. When the servers come or change later, the front of the requests stays as it is, so the prompt cache holds: a new `find_tools` is deferred, and a changed one keeps its old description. The first process started after a compaction has the present one, always loaded.
-- **Only cielR runs these tools.** 3 things stand in Claude Code's way, and each is enough: `--strict-mcp-config` and `--setting-sources ""` each keep it from loading the servers of `.claude.json` and `.mcp.json`, and `dontAsk` denies a call of any server but `cielr`.
-- **For mode `auto`:** `--allowedTools` takes a rule such as `mcp__cielr__ciel__*`, which lets all of Ciel's tools run and no other.
+- **Only cielR runs these tools.** `--strict-mcp-config` and `--setting-sources ""` each keep Claude Code from loading the servers of `.claude.json` and `.mcp.json`. Outside mode `auto`, `dontAsk` also denies a call of any server but `cielr`.
 
 ## Verified
 
