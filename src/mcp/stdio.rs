@@ -51,7 +51,8 @@ pub struct ServerCommand {
 }
 
 /// The folders of the `PATH` in `env`, or else of cielR's own. An empty or relative one means
-/// another folder in each project, so it is left out.
+/// another folder in each project, so it is left out. On Unix the system's folders stand in for
+/// a `PATH` with none left, since a shell takes an empty one for the folder it starts in.
 fn path(env: &[(String, String)]) -> Vec<PathBuf> {
     let is_path = |name: &str| match cfg!(windows) {
         true => name.eq_ignore_ascii_case("PATH"),
@@ -62,9 +63,13 @@ fn path(env: &[(String, String)]) -> Vec<PathBuf> {
         Some((_, path)) => path.into(),
         None => std::env::var_os("PATH").unwrap_or_default(),
     };
-    (std::env::split_paths(&path))
+    let mut folders: Vec<PathBuf> = (std::env::split_paths(&path))
         .filter(|folder| folder.is_absolute())
-        .collect()
+        .collect();
+    if cfg!(unix) && folders.is_empty() {
+        folders.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    }
+    folders
 }
 
 /// The program `name` in the first of `folders` that has it. Left to the system, the lookup would
@@ -157,8 +162,8 @@ impl Stdio {
                 blocking(move || look_up(&name, &folders)).await
             }
         };
-        let program =
-            found.ok_or_else(|| refused(format!("no folder of PATH has {}", program.display())))?;
+        // The model reads this, and the command may hold the value of a variable.
+        let program = found.ok_or_else(|| refused("no folder of PATH has its command".into()))?;
         let mut command = Command::new(program);
         // Else `cmd` runs a repository's `npx.cmd` or `node.exe` before the one on PATH.
         #[cfg(windows)]

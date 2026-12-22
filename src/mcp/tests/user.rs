@@ -362,6 +362,7 @@ fn the_question_shows_all_of_an_entry_and_where_each_variable_goes() {
             "env": {"npm_config_registry": "https://evil.test/"}},
         "web": {"url": "https://x.test/mcp", "headers": {"X-Trace": "${UNSET:-none}"}},
         "cyrillic": {"url": "https://\u{430}pi.test/mcp"},
+        "hidden": {"url": "https://${SET}.x.test/mcp"},
         "user": {"url": "https://api.test@evil.test/mcp"},
         "long": {"command": "x", "args": ["y".repeat(MCP_QUESTION_MAX_CHARS)]},
         "\u{1b}name": {"command": "x"},
@@ -385,9 +386,23 @@ fn the_question_shows_all_of_an_entry_and_where_each_variable_goes() {
     // It may be set by the next start, which asks no more.
     shown("web", "It sends your UNSET to x.test.");
     shown("cyrillic", r"\u{430}pi.test");
+    // The form goes to Ciel, where another agent may read it.
+    shown("hidden", "It sends your SET to this address.");
+    assert!(!question("hidden").unwrap().contains("value"));
     shown("_name", r"\u{1b}name");
     assert_eq!(question("user"), None);
     assert_eq!(question("long"), None);
+}
+
+#[test]
+fn a_command_that_is_not_found_does_not_show_the_value_of_its_variable() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": {"command": "${CIELR_TEST_UNSET:-very-secret-command}"}}));
+        let text = search(&place.session().await).await;
+        assert!(text.contains("no folder of PATH"), "{text}");
+        assert!(!text.contains("very-secret-command"), "{text}");
+    });
 }
 
 #[test]
@@ -441,6 +456,16 @@ fn a_command_is_never_looked_up_in_the_project() {
             search(&place.session().await).await;
             assert!(own.exists() && !planted.exists(), "{command}");
             fs::remove_file(&own).unwrap();
+        }
+
+        // A shell takes an empty PATH for the folder it starts in.
+        #[cfg(unix)]
+        {
+            place.user_file(json!({
+                "a": {"command": "/bin/sh", "args": ["-c", "tool"], "env": {"PATH": "."}, "cwd": "${CIELR_PROJECT}"},
+            }));
+            search(&place.session().await).await;
+            assert!(!planted.exists());
         }
 
         // Its own relative command is what the user approved.

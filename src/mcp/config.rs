@@ -289,6 +289,8 @@ fn entry(
                 let sent = pairs(&fields.headers, ": ");
                 let _ = write!(question, "\n\nIt sends the headers:\n{sent}");
             }
+            // The host only when the file has it as it is: a variable's value stays out of the form.
+            let written = Url::parse(url).ok();
             let url = variables.expand(url)?;
             let address = Url::parse(&url).map_err(|_| "its url is no address".to_owned())?;
             if project && (!address.username().is_empty() || address.password().is_some()) {
@@ -296,7 +298,9 @@ fn entry(
                     "its address has a name before the host, which looks like one".to_owned(),
                 );
             }
-            (gives, to) = ("sends", address.host_str().unwrap_or_default().to_owned());
+            let host = (written.as_ref().and_then(Url::host_str))
+                .filter(|host| address.host_str() == Some(host));
+            (gives, to) = ("sends", host.unwrap_or("this address").to_owned());
             Target::Http {
                 url,
                 headers: expand(&mut variables, &fields.headers)?,
