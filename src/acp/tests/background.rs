@@ -782,3 +782,37 @@ fn a_stop_of_a_command_that_ended_but_still_shows_as_running_ends_it_and_no_wake
         assert_eq!(notices(&server, 2), 1);
     });
 }
+
+#[test]
+fn a_kill_after_the_notice_of_a_command_the_user_stopped_tells_it_again_as_maybe_repeated() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([background("sleep 300")])),
+            text_reply("It runs."),
+            Reply::Hang,
+            text_reply("I see."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &[], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.send(&[stop_request(4, &session, &task)]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.send(&[prompt_request(5, &session, "Go on.")]).await;
+        wait_for_requests(&server, 3).await;
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(6, &session).await;
+        acp.prompt(7, &session, "Go on.").await;
+        acp.end().await;
+        let body = &model_bodies(&server)[3];
+        assert!(body.contains("was stopped by the user"), "{body}");
+        assert!(
+            body.contains("You may have been told this before."),
+            "{body}"
+        );
+        assert_eq!(notices(&server, 3), 1);
+    });
+}
