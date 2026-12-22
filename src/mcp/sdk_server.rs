@@ -302,10 +302,11 @@ pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
     raw(&list)
 }
 
-/// The entry of an MCP tool in a `tools/list` result, unless Claude cannot take its name.
+/// The entry of an MCP tool in a `tools/list` result. None for one Claude cannot take, which the
+/// toolbox offers only when the thread's log has it.
 fn mcp_entry(namespace: &str, tool: &client::Tool, always_load: bool) -> Option<Box<RawValue>> {
     let full = full_name(namespace, &tool.name);
-    if full.len() > MCP_TOOL_NAME_MAX_BYTES {
+    if !can_name(namespace, &tool.name) {
         warn(&format!(
             "leaving out tool {} of MCP server {namespace}: its name is too long for Claude",
             tool.name
@@ -333,6 +334,11 @@ fn is_search(entry: &RawValue) -> bool {
     }
     serde_json::from_str::<Named>(entry.get())
         .is_ok_and(|entry| mcp_tool(&entry.name) == Some((SEARCH, FIND_TOOLS)))
+}
+
+/// Whether Claude takes the name `full_name` gives.
+pub fn can_name(namespace: &str, name: &str) -> bool {
+    full_name(namespace, name).len() <= MCP_TOOL_NAME_MAX_BYTES
 }
 
 /// What the model calls an MCP tool.

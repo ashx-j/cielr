@@ -172,7 +172,7 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 
 cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native routes) and serves their tools as its own. Claude Code gets a tool's name, description and schema, and a call's result. It never gets a server's address, command, environment or headers.
 
-- **Names.** The tool `delegate_task` of server `ciel` is `ciel__delegate_task` on cielR's server, so `mcp__cielr__ciel__delegate_task` to the model. A tool whose full name has more than 128 characters or does not lead back to one server is left out with a warning.
+- **Names.** The tool `delegate_task` of server `ciel` is `ciel__delegate_task` on cielR's server, so `mcp__cielr__ciel__delegate_task` to the model. A tool whose full name has more than 128 characters or does not lead back to one server is left out with a warning, and `find_tools` does not offer it.
 - **When cielR lists them.** A prompt's turn lists the servers that have no list yet, before it starts or uses Claude Code. The log gets each new tool in a `tools_offered` record. A process started ahead of its prompt offers the tools of the log, and the prompt's turn adds the others with `list_changed`.
 - **A later list.** After a call of Ciel's `tool_search`, cielR lists again. New tools reach Claude Code before the call's result does, so the next model request names them.
 - **A thread keeps every tool it was offered,** also when its server lists it no longer or is down. Taking one away costs a message to the model, and Ciel answers calls of tools it does not list.

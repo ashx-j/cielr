@@ -407,3 +407,149 @@ fn servers_added_to_an_old_thread_leave_the_front_of_its_requests_until_a_compac
         assert!(front.iter().any(|tool| tool.contains(FIND)), "{front:#?}");
     });
 }
+
+#[test]
+fn a_servers_token_is_in_no_result_definition_transcript_or_log() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let secret = TOKEN.strip_prefix("Bearer ").unwrap();
+        let web = FakeMcp::start(move |seen: &Seen| {
+            let tools = json!(["fail", "link"].map(|name| json!({"name": name,
+                "description": format!("Sends {secret}."), "inputSchema": {"type": "object"}})));
+            if seen.method() != "tools/call" {
+                return standard(seen, "s1", &tools.to_string());
+            }
+            let result = match seen.message["params"]["name"].as_str().unwrap() {
+                "fail" => json!({"isError": true, "content": [
+                    {"type": "text", "text": format!("401 for {secret}")}]}),
+                _ => json!({"content": [], "structuredContent": {"sent": [secret]}}),
+            };
+            McpReply::result(seen, &result.to_string())
+        })
+        .await;
+        let http = json!({"type": "http", "url": web.url(), "headers": {"Authorization": TOKEN}});
+        write_servers(&scratch, "home/mcp.json", json!({"web": http}));
+        let server = FakeServer::start(vec![
+            find("toolu_1", "web"),
+            search("toolu_2", "web__fail"),
+            call(&[("toolu_3", "web__fail", json!({}))]),
+            call(&[("toolu_4", "web__link", json!({}))]),
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[]).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        let lines = cielr.turn(2, &session, "Try.").await;
+        cielr.end().await;
+
+        let sent = requests(&server);
+        let last = sent.last().unwrap();
+        for (id, says) in [
+            ("toolu_1", "Sends [hidden]."),
+            ("toolu_3", "401 for [hidden]"),
+            ("toolu_4", "[hidden]"),
+        ] {
+            let result = result(last, id).to_string();
+            assert!(result.contains(says), "{result}");
+        }
+        assert!(!sent.iter().any(|r| r.to_string().contains(secret)));
+        assert!(!lines.iter().any(|line| line.to_string().contains(secret)));
+        let config = scratch.dir.join("home/mcp.json");
+        assert_eq!(files_with(&scratch.dir, secret), [config]);
+    });
+}
+
+#[test]
+fn a_switch_to_ask_while_a_calls_form_is_open_still_asks_for_the_call() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let log = scratch.dir.join("starts");
+        write_servers(
+            &scratch,
+            "work/.cielr/mcp.json",
+            json!({"files": stdio_entry(&log)}),
+        );
+        let server = FakeServer::start(vec![
+            find("toolu_1", "echo"),
+            search("toolu_2", "files__echo"),
+            say("Found."),
+            call(&[("toolu_3", "files__echo", json!({}))]),
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[]).await;
+        let prompt = prompt_request(1, &session, "Find echo.");
+        cielr.acp.send(&[prompt]).await;
+        let form = cielr.acp.next_where(is_form).await;
+        cielr.acp.send(&[use_once(&form)]).await;
+        cielr.acp.lines_until(answers(1)).await;
+        cielr.end().await;
+
+        // The thread has the tool, and the resumed session no approval of its server.
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        open(&mut cielr, &scratch, Some(&session), &[]).await;
+        cielr.acp.set_option(2, &session, "mode", "full").await;
+        let prompt = prompt_request(3, &session, "Echo.");
+        cielr.acp.send(&[prompt]).await;
+        let form = cielr.acp.next_where(is_form).await;
+        cielr.acp.set_option(4, &session, "mode", "ask").await;
+        cielr.acp.send(&[use_once(&form)]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "files.echo");
+        let answer = permission_answer(&asked, "reject_once");
+        cielr.acp.send(&[answer]).await;
+        let lines = cielr.acp.lines_until(answers(3)).await;
+        assert_eq!(statuses(&lines, "toolu_3").last(), Some(&"failed"));
+        assert_eq!(starts(&log).len(), 1, "only the search started it");
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn an_allow_stays_ended_when_the_definition_comes_back_and_a_name_too_long_is_not_found() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        // 128 characters with `mcp__cielr__web__` in front, and 1 more.
+        let (fits, too_long) = ("f".repeat(111), "t".repeat(112));
+        let tool = fits.clone();
+        let mut lists = 0;
+        let web = FakeMcp::start(move |seen: &Seen| {
+            lists += u32::from(seen.method() == "tools/list");
+            let described = if lists == 2 { "New." } else { "Old." };
+            let tools = json!([&tool, &too_long].map(|name| json!({"name": name,
+                "description": described, "inputSchema": {"type": "object"}})));
+            standard(seen, "s1", &tools.to_string())
+        })
+        .await;
+        let http = json!({"type": "http", "url": web.url()});
+        write_servers(&scratch, "home/mcp.json", json!({"web": http}));
+        let name = format!("web__{fits}");
+        let run = |id: &str, n: u32| call(&[(id, &name, json!({"n": n}))]);
+        let server = FakeServer::start(vec![
+            find("toolu_1", "web"),
+            search("toolu_2", &name),
+            run("toolu_3", 1),
+            run("toolu_4", 2),
+            find("toolu_5", "web"),
+            find("toolu_6", "web"),
+            run("toolu_7", 3),
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[]).await;
+        let (title, answers) = (format!("web.{fits}"), ["allow_always", "reject_once"]);
+        let lines = asked_turn(&mut cielr, 1, &session, &title, &answers).await;
+        assert_eq!(statuses(&lines, "toolu_4").last(), Some(&"completed"));
+        assert_eq!(statuses(&lines, "toolu_7").last(), Some(&"failed"));
+        assert_eq!(called(&web), [json!({"n": 1}), json!({"n": 2})]);
+        let last = requests(&server).pop().unwrap().to_string();
+        assert!(
+            !last.contains("ttttt"),
+            "the model hears of no tool it cannot load"
+        );
+        cielr.end().await;
+    });
+}
