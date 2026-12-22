@@ -232,6 +232,18 @@ pub const MCP_ERROR_MAX_CHARS: usize = 4_000;
 /// out, since it would fail every request that offers it.
 pub const MCP_TOOL_NAME_MAX_BYTES: usize = 128;
 
+/// The longest hint about a schema keyword the Responses API does not take, such as `pattern`,
+/// that goes into a property's description. A longer one is dropped with its keyword.
+pub const SCHEMA_HINT_MAX_BYTES: usize = 200;
+
+/// An MCP tool's input schema, as the server sent it and as it goes to the model. Past it the
+/// tool is left out, since a schema stays in every later request of its thread.
+pub const SCHEMA_MAX_BYTES: usize = 256 * 1024;
+
+/// The `$ref`s and union branches one schema rewrite follows. Past it the tool is left out,
+/// since a small schema can lead to itself along millions of paths.
+pub const SCHEMA_MAX_STEPS: usize = 1_000;
+
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.
 pub const MCP_LIST_MAX_PAGES: usize = 100;

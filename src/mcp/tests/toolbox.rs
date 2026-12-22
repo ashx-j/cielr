@@ -213,7 +213,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         let server = FakeMcp::start(move |seen| match seen.message["params"]["name"].as_str() {
             Some("images") => Reply::result(
                 seen,
-                r#"{"content":[{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
+                r#"{"content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
             ),
             Some("long") => Reply::result(
                 seen,
@@ -235,7 +235,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         };
         assert_eq!(*mime_type, "image/png");
         assert_eq!(text.lines().next(), Some(r#"{"n":1}"#));
-        assert_eq!(text.matches("An image was left out").count(), 2);
+        assert_eq!(text.matches("An image was left out").count(), 3);
 
         let output = call(&toolbox, "long", "{}", &dir.0).await;
         let text = output_text(&output);
@@ -345,5 +345,76 @@ fn a_close_ends_every_session_and_does_not_wait_for_a_server_that_hangs() {
         for server in [&hanging, &working] {
             assert_eq!(server.methods().last().map(String::as_str), Some("DELETE"));
         }
+    });
+}
+
+#[test]
+fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
+    run(LIMIT, async {
+        let ciel = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
+        let other = FakeMcp::start(|seen| standard(seen, "s2", TOOLS)).await;
+        let toolbox = toolbox(&[], TIMING);
+        let named = |name: &str, server: &FakeMcp| HttpServer {
+            name: name.to_owned(),
+            ..http_server(server)
+        };
+        toolbox.set_servers(vec![
+            named("my server", &other),
+            named("cielr", &other),
+            named("ciel", &ciel),
+        ]);
+        toolbox.offer(toolbox.connect().await);
+
+        let owner = |namespace| {
+            toolbox
+                .find(namespace, "tool_search")
+                .map(|found| found.owner)
+        };
+        assert_eq!(owner("my_server"), Some(Owner::UserMcp));
+        assert_eq!(owner(CIEL), Some(Owner::Ciel));
+        assert_eq!(owner("cielr"), None);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert!(ciel.methods().contains(&"tools/call".to_owned()));
+        assert!(!other.methods().contains(&"tools/call".to_owned()));
+    });
+}
+
+#[test]
+fn an_activation_after_a_tool_search_still_brings_the_found_tools_in_the_same_turn() {
+    run(LIMIT, async {
+        let server = searchable().await;
+        let toolbox = toolbox(&[&server], TIMING);
+        toolbox.offer(toolbox.connect().await);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        toolbox.set_servers(vec![http_server(&server)]);
+        assert_eq!(offered(&toolbox.find_new().await), ["preview_open"]);
+    });
+}
+
+#[test]
+fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
+    run(LIMIT, async {
+        let (mut schema, mut other) = ("{}", r#"{"type":"string"}"#);
+        let server = FakeMcp::start(move |seen| {
+            if seen.method() == "tools/call" {
+                std::mem::swap(&mut schema, &mut other);
+            }
+            let tools = format!(
+                r#"[{{"name":"tool_search","inputSchema":{schema}}},{{"name":"late","inputSchema":{other}}}]"#
+            );
+            standard(seen, "s1", &tools)
+        })
+        .await;
+        let toolbox = toolbox(&[&server], TIMING);
+        let first = toolbox.connect().await;
+        assert_eq!(offered(&first), ["tool_search"]);
+        toolbox.offer(first);
+        call(&toolbox, "tool_search", "{}", Path::new("")).await;
+        assert_eq!(offered(&toolbox.find_new().await), ["late"]);
+        assert_eq!(lists(&server), 2);
+        toolbox.with_offers(|offers| {
+            let tool = offers.get(CIEL, "tool_search").expect("it is offered");
+            assert_eq!(tool.input_schema.get(), "{}");
+        });
     });
 }

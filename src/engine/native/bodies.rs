@@ -13,7 +13,6 @@ use serde_json::value::RawValue;
 use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
-use crate::mcp;
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
@@ -450,7 +449,7 @@ pub(super) fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
 }
 
 /// The tools of `offers` that `picks` picks by namespace and name, with the schemas the API
-/// takes. A tool without one is left out with a warning.
+/// takes. The toolbox offers no tool without one.
 pub(super) fn stored_offers(
     offers: &Offers,
     picks: impl Fn(&str, &str) -> bool,
@@ -465,13 +464,7 @@ pub(super) fn stored_offers(
             tools: (namespace.tools.iter())
                 .filter(|tool| picks(&namespace.name, &tool.name))
                 .filter_map(|tool| {
-                    let Some(parameters) = schema::parameters(&tool.input_schema) else {
-                        mcp::warn(&format!(
-                            "leaving out MCP tool {}: its input schema is not an object",
-                            tool.name
-                        ));
-                        return None;
-                    };
+                    let parameters = schema::parameters(&tool.input_schema)?;
                     Some(StoredFunction {
                         name: Cow::Borrowed(&tool.name),
                         description: Cow::Borrowed(tool.description.as_deref().unwrap_or_default()),
