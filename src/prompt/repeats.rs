@@ -82,7 +82,13 @@ pub fn leading_blocks(text: &str) -> Vec<Block<'_>> {
 
 /// The hash a `HeldBlock` keeps: SHA-256 of the whole block, tags included, in lowercase hex.
 pub fn hash(block: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, block.as_bytes());
+    hex(ring::digest::digest(
+        &ring::digest::SHA256,
+        block.as_bytes(),
+    ))
+}
+
+pub fn hex(digest: ring::digest::Digest) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
