@@ -109,7 +109,7 @@ impl Mode {
 }
 
 /// The result of a call that mode `plan` refuses.
-const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
+pub const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
 
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {

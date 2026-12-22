@@ -76,7 +76,7 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
+use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Rejections, ReviewModel, Target, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
@@ -1737,6 +1737,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // A cancel leaves the servers unapproved, and the call below aborts.
         self.uninterrupted(self.thread.mcp.approve(&request, ask))
             .await;
+        // The user may have switched while the form was open.
+        let plan = self.thread.state.borrow().want.mode == Mode::Plan;
+        if plan && request.namespace != toolbox::CIEL {
+            return error_output(PLAN_REFUSAL.to_owned());
+        }
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 

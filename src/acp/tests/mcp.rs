@@ -12,6 +12,13 @@ fn echo() -> Value {
     json!({"namespace": "files", "name": "echo", "arguments": {}})
 }
 
+/// The user's "Use it in this session".
+fn use_once(form: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": form["id"], "result": {
+        "action": "accept", "content": {"q1": "once"},
+        "_meta": {"cielr": {"answer": {"from": "user"}}}}})
+}
+
 fn status_of_last_call(lines: &[Value]) -> &Value {
     let last = lines.iter().rfind(|line| kind(line) == "tool_call_update");
     &last.unwrap()["params"]["update"]["status"]
@@ -108,17 +115,37 @@ fn a_projects_server_waits_for_the_users_answer_also_in_full_access() {
         let question = &form["params"]["requestedSchema"]["properties"]["q1"]["description"];
         let question = question.as_str().unwrap();
         assert!(question.contains("mcp::testkit::stdio_child --exact"));
-        assert!(!question.contains("token-very-secret"), "{question}");
+        assert!(question.contains("CIELR_TEST_MCP_SECRET=token-very-secret"));
         assert!(starts(&log).is_empty(), "it waits for the answer");
-        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": {
-            "action": "accept", "content": {"q1": "once"},
-            "_meta": {"cielr": {"answer": {"from": "user"}}}}})])
-            .await;
+        acp.send(&[use_once(&form)]).await;
         let lines = acp.lines_until(|line| line["id"] == 1073741827).await;
         assert!(!lines.iter().any(asks_permission), "{lines:?}");
         assert_eq!(status_of_last_call(&lines), "completed");
         assert_eq!(starts(&log).len(), 2);
         acp.end().await;
         assert!(starts(&log).into_iter().all(dead));
+    });
+}
+
+#[test]
+fn a_switch_to_plan_while_the_form_is_open_starts_nothing() {
+    let scratch = Scratch::new();
+    let log = scratch.dir.join("starts");
+    let servers = json!({"mcpServers": {"files": stdio_entry(&log)}});
+    scratch.write("work/.cielr/mcp.json", &servers.to_string());
+    run(LIMIT, async {
+        let replies = vec![calls_reply(0, json!([find()])), text_reply("Done.")];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Echo.")])
+            .await;
+        let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+        acp.set_option(1073741827, &session, "mode", "plan").await;
+        acp.send(&[use_once(&form)]).await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
+        assert_eq!(status_of_last_call(&lines), "failed");
+        assert!(starts(&log).is_empty());
+        acp.end().await;
     });
 }

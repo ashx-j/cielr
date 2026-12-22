@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
@@ -59,6 +60,8 @@ pub struct UserServer {
     key: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
+    /// Held while the user is asked, since calls that run at once would each ask.
+    asking: Mutex<()>,
 }
 
 /// The servers of `folders`' 2 files. Starts and sends nothing.
@@ -99,6 +102,7 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
                 None => Allowed::Yes,
             }),
             question,
+            asking: Mutex::default(),
         })
     });
     servers.collect()
@@ -126,6 +130,7 @@ impl UserServer {
         let Some(question) = &self.question else {
             return true;
         };
+        let _asking = self.asking.lock().await;
         if self.allowed.get() != Allowed::Unasked {
             return true;
         }
@@ -250,7 +255,9 @@ impl UserServer {
             }
             usable
         });
-        if !starts {
+        // An empty list would never be asked for again: a server no tool of which is known never
+        // starts, also once the user signed in to it.
+        if !starts || tools.is_empty() {
             return Ok(tools);
         }
         let (home, key) = (self.folders.home.clone(), self.key.clone());

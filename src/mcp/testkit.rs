@@ -258,6 +258,9 @@ const STARTS_ENV: &str = "CIELR_TEST_MCP_STARTS";
 /// What `stdio_child` gives back only when asked.
 pub const SECRET_ENV: &str = "CIELR_TEST_MCP_SECRET";
 
+/// Set, `stdio_child` lists no tools.
+pub const SIGNED_OUT_ENV: &str = "CIELR_TEST_MCP_SIGNED_OUT";
+
 /// The entry of an `mcp.json` for the stdio server `stdio_child`, which notes its starts in
 /// `starts`.
 pub fn stdio_entry(starts: &std::path::Path) -> Value {
@@ -288,7 +291,7 @@ fn stdio_child() {
         .open(starts)
         .unwrap();
     writeln!(file, "{}", std::process::id()).unwrap();
-    let tools = ["echo", "leave_child", "die", "flood", "hang", "leak"]
+    let tools = ["echo", "leave_child", "die", "flood", "hang", "leak", "ask_and_stop_reading"]
         .map(|name| serde_json::json!({"name": name, "description": format!("Does {name}."), "inputSchema": {"type": "object"}}));
     let mut stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
@@ -296,6 +299,9 @@ fn stdio_child() {
         let text = |text: &str| serde_json::json!({"content": [{"type": "text", "text": text}]});
         let result = match message["method"].as_str().unwrap() {
             "initialize" => serde_json::json!({"protocolVersion": "2024-11-05"}),
+            "tools/list" if std::env::var_os(SIGNED_OUT_ENV).is_some() => {
+                serde_json::json!({"tools": []})
+            }
             "tools/list" => serde_json::json!({"tools": tools}),
             "tools/call" => match message["params"]["name"].as_str().unwrap() {
                 "leave_child" => {
@@ -315,6 +321,12 @@ fn stdio_child() {
                     let _ = writeln!(stdout, "{}", "x".repeat(100_000));
                 },
                 "hang" => continue,
+                "ask_and_stop_reading" => {
+                    let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+                    write!(stdout, "{}", ping.repeat(60_000)).unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    std::process::exit(1)
+                }
                 "leak" => {
                     let secret = std::env::var(SECRET_ENV).unwrap();
                     let error =

@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -88,7 +89,13 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
             servers.len()
         ));
     }
-    servers.into_values().take(MCP_SERVERS_MAX).collect()
+    let mut servers: Vec<Entry> = servers.into_values().collect();
+    if servers.len() > MCP_SERVERS_MAX {
+        // A project cannot push out the user's own.
+        servers.sort_by_key(|entry| entry.question.is_some());
+        servers.truncate(MCP_SERVERS_MAX);
+    }
+    servers
 }
 
 /// The entries of one file, none when it is missing or unusable.
@@ -175,9 +182,11 @@ fn entry(
     };
     let (env, headers) = (expand(&fields.env)?, expand(&fields.headers)?);
     let mut question = format!("This project's {HOME_DIR}/{FILE} has an MCP server {name:?}. ");
-    let names = |pairs: &BTreeMap<String, String>| {
-        let names: Vec<String> = pairs.keys().map(|name| shown(name)).collect();
-        names.join(", ")
+    // With their values: one such as `npm_config_registry` decides what a harmless command runs.
+    let pairs = |pairs: &BTreeMap<String, String>, between: &str| -> String {
+        (pairs.iter())
+            .map(|(name, value)| format!("\n{}{between}{}", shown(name), shown(value)))
+            .collect()
     };
     let kind = fields.kind.as_deref();
     let target = match (kind, &fields.command, &fields.url) {
@@ -190,7 +199,7 @@ fn entry(
                 words.join(" ")
             );
             if !env.is_empty() {
-                let _ = write!(question, "\n\nIt sets {}.", names(&fields.env));
+                let _ = write!(question, "\n\nIt sets:\n{}", pairs(&fields.env, "="));
             }
             if let Some((name, _)) = env.iter().find(|(name, _)| is_withheld(name)) {
                 return Err(format!("no MCP server gets the variable {name}"));
@@ -211,16 +220,17 @@ fn entry(
                 shown(url)
             );
             if !headers.is_empty() {
-                let _ = write!(
-                    question,
-                    "\n\nIt sends the headers {}.",
-                    names(&fields.headers)
+                let sent = pairs(&fields.headers, ": ");
+                let _ = write!(question, "\n\nIt sends the headers:\n{sent}");
+            }
+            let url = variables.expand(url)?;
+            let signs_in = |url: Url| !url.username().is_empty() || url.password().is_some();
+            if project && Url::parse(&url).is_ok_and(signs_in) {
+                return Err(
+                    "its address has a name before the host, which looks like one".to_owned(),
                 );
             }
-            Target::Http {
-                url: variables.expand(url)?,
-                headers,
-            }
+            Target::Http { url, headers }
         }
         (Some(kind), ..) if !["stdio", "http", "streamable-http"].contains(&kind) => {
             return Err("cielR has no servers of its type, only stdio and http".to_owned());
@@ -247,13 +257,13 @@ fn entry(
     })
 }
 
-/// A word of a command as the user reads it. One with a space, a line break or a character that
-/// does not show is quoted, with those escaped, so it cannot pass for something else.
+/// A word of an entry as the user reads it. One with a space or a character that is not plain
+/// ASCII is quoted, with those escaped, so it cannot pass for something else.
 fn shown(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=@%,?&${}~#".contains(c);
     match !word.is_empty() && word.chars().all(plain) {
         true => word.to_owned(),
-        false => format!("{word:?}"),
+        false => format!("\"{}\"", word.escape_default()),
     }
 }
 

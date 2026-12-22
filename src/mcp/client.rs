@@ -63,7 +63,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
@@ -71,9 +71,9 @@ use super::secrets::Secrets;
 use super::stdio::{ServerCommand, Stdio};
 use crate::identity;
 use crate::limits::{
-    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_CALL_TIMEOUT, MCP_ERROR_MAX_CHARS,
-    MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT, MCP_REQUEST_TIMEOUT,
-    MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
+    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_ANSWERS_AT_ONCE, MCP_CALL_TIMEOUT,
+    MCP_ERROR_MAX_CHARS, MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT,
+    MCP_REQUEST_TIMEOUT, MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
 };
 use crate::model::responses::http_builder;
 use crate::model::sse::SseDecoder;
@@ -302,6 +302,7 @@ impl Client {
             session_id: RefCell::new(None),
             protocol_version: Cell::new(None),
             secrets: secrets.clone(),
+            answers: Arc::new(Semaphore::new(MCP_ANSWERS_AT_ONCE)),
         });
         Ok(Self::new(name, transport, secrets, timing))
     }
@@ -759,6 +760,8 @@ struct Http {
     session_id: RefCell<Option<HeaderValue>>,
     protocol_version: Cell<Option<&'static str>>,
     secrets: Rc<Secrets>,
+    /// Permits to answer the server's own requests.
+    answers: Arc<Semaphore>,
 }
 
 impl Drop for Http {
@@ -834,9 +837,13 @@ impl Http {
     }
 
     /// Posts `message` without waiting for its answer, for messages whose answer changes
-    /// nothing: `notifications/cancelled` and answers to the server's requests. Does nothing
-    /// outside a Tokio runtime, as when the runtime shuts down.
-    fn post_in_background(&self, message: &serde_json::Value) {
+    /// nothing: `notifications/cancelled` and answers to the server's requests, which hold a
+    /// `permit`. Does nothing outside a Tokio runtime, as when the runtime shuts down.
+    fn post_in_background(
+        &self,
+        message: &serde_json::Value,
+        permit: Option<OwnedSemaphorePermit>,
+    ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -847,6 +854,7 @@ impl Http {
             .body(body);
         runtime.spawn(async move {
             let _ = request.send().await;
+            drop(permit);
         });
     }
 
@@ -945,7 +953,9 @@ impl Http {
                         return answer.map_err(|error| error.failure(&self.secrets));
                     }
                     Incoming::Request { id, method } => {
-                        self.post_in_background(&answer_to_server(id, &method));
+                        if let Ok(permit) = self.answers.clone().try_acquire_owned() {
+                            self.post_in_background(&answer_to_server(id, &method), Some(permit));
+                        }
                     }
                     Incoming::Answer(..) | Incoming::Other => {}
                 }
@@ -992,7 +1002,7 @@ impl Drop for Cancel<'_> {
             sent.set(true);
         }
         if self.armed && asked {
-            self.http.post_in_background(&cancelled(self.id));
+            self.http.post_in_background(&cancelled(self.id), None);
         }
     }
 }

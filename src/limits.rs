@@ -227,6 +227,10 @@ pub const MCP_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// with everything it started. It is part of `MCP_CLOSE_TIMEOUT`.
 pub const MCP_STOP_WAIT: Duration = Duration::from_millis(100);
 
+/// Answers to an MCP server's own requests cielR posts at once. Further ones are left out, so a
+/// server that pings without end opens no more connections.
+pub const MCP_ANSWERS_AT_ONCE: usize = 8;
+
 /// Lists tried after one `tool_search`, one after each round of calls, until one works. After
 /// that the next turn tries.
 pub const MCP_LIST_TRIES: u32 = 3;

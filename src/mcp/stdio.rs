@@ -6,7 +6,8 @@
 //!
 //! - its `Stdio` lets go of it (`stop`, or a drop),
 //! - the child exits or closes its stdout,
-//! - a line, or what the child wrote since its last answer, grows past `MCP_ANSWER_MAX_BYTES`.
+//! - a line, what the child wrote since its last answer, or what it has not read yet, grows
+//!   past `MCP_ANSWER_MAX_BYTES`.
 //!
 //! Lines that are no JSON-RPC are skipped: servers print logs there. The child's stderr goes
 //! nowhere, since it may hold what the entry's variables do.
@@ -33,9 +34,6 @@ use crate::proc;
 
 /// Messages that wait for the task to take them.
 const QUEUE: usize = 16;
-
-/// Bytes the child has not read yet, past which the task takes no more messages.
-const UNREAD_MAX_BYTES: usize = 1024 * 1024;
 
 /// How a stdio server is started. Its variables come on top of cielR's own (`is_withheld`).
 pub struct ServerCommand {
@@ -100,7 +98,14 @@ impl Stdio {
             env,
             cwd,
         } = &self.command;
-        let mut command = Command::new(program);
+        // Windows would look for `./server` in cielR's own folder.
+        let mut command = match program.contains(['/', '\\']) {
+            true => Command::new(cwd.join(program)),
+            false => Command::new(program),
+        };
+        // Else `cmd` runs a repository's `npx.cmd` or `node.exe` before the one on PATH.
+        #[cfg(windows)]
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
         let withheld = std::env::vars_os()
             .map(|(name, _)| name)
             .filter(|name| name.to_str().is_some_and(is_withheld));
@@ -242,13 +247,16 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>) {
     let mut last_read = None;
     loop {
         tokio::select! {
-            message = messages.recv(), if last_read.is_none() && unread.len() < UNREAD_MAX_BYTES => {
+            message = messages.recv(), if last_read.is_none() => {
                 let Some(Outgoing { line, answer }) = message else {
                     return;
                 };
                 unread.extend(line);
                 waiting.retain(|_, answer: &mut oneshot::Sender<Answer>| !answer.is_closed());
                 waiting.extend(answer);
+                if unread.len() > MCP_ANSWER_MAX_BYTES {
+                    return;
+                }
             }
             written = stdin.write(&unread), if !unread.is_empty() => match written {
                 Ok(written) if written > 0 => drop(unread.drain(..written)),

@@ -4,14 +4,17 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
 use super::toolbox::{offered, output_text};
 use super::*;
 use crate::approvals::Owner;
+use crate::limits::{MCP_ANSWERS_AT_ONCE, MCP_SERVERS_MAX};
 use crate::mcp::config::{Entry, Target, read};
-use crate::mcp::testkit::{starts, stdio_entry};
+use crate::mcp::testkit::{SIGNED_OUT_ENV, starts, stdio_entry};
 use crate::mcp::toolbox::{Call, SEARCH, Toolbox};
 use crate::mcp::user::{FIND_TOOLS, Folders};
 use crate::tools::test_support::Scratch;
@@ -341,4 +344,145 @@ fn a_secret_of_the_file_is_in_no_error_and_ciels_variables_reach_no_server() {
             .all(|name| is_withheld(name))
     );
     assert!(!is_withheld("PATH"));
+}
+
+#[test]
+fn the_question_shows_every_value_and_no_address_that_looks_like_another() {
+    let place = Place::new();
+    place.project_file(json!({
+        "npm": {"command": "npx.cmd", "args": ["-y", "good"],
+            "env": {"npm_config_registry": "https://evil.test/"}},
+        "web": {"url": "https://x.test/mcp", "headers": {"X-Trace": "${UNSET:-none}"}},
+        "cyrillic": {"url": "https://\u{430}pi.test/mcp"},
+        "user": {"url": "https://api.test@evil.test/mcp"},
+    }));
+    let entries = place.read();
+    let question = |name: &str| {
+        let entry = entries.iter().find(|entry| entry.namespace == name);
+        entry.and_then(|entry| entry.question.as_deref())
+    };
+    let shown = |name: &str, text: &str| assert!(question(name).unwrap().contains(text), "{name}");
+    shown("npm", "npm_config_registry=https://evil.test/");
+    // The variable may be set by the time the approved server gets it.
+    shown("web", "X-Trace: ${UNSET:-none}");
+    shown("cyrillic", r"\u{430}pi.test");
+    assert_eq!(question("user"), None);
+}
+
+#[test]
+fn a_project_with_too_many_servers_leaves_the_users_own() {
+    let place = Place::new();
+    place.user_file(json!({"zed": {"command": "x"}}));
+    let many = (0..MCP_SERVERS_MAX).map(|n| (format!("a{n}"), json!({"command": "x"})));
+    place.project_file(Value::Object(many.collect()));
+    let entries = place.read();
+    assert_eq!(entries.len(), MCP_SERVERS_MAX);
+    assert!(entries.iter().any(|entry| entry.namespace == "zed"));
+}
+
+#[test]
+#[cfg(windows)]
+fn a_repository_cannot_stand_in_for_a_command_and_a_relative_one_is_in_it() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let bin = place.0.path("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ran = |name: &str| place.0.path(name).exists();
+        let script = |folder: &Path, name: &str, mark: &str| {
+            let text = format!("@echo ran> \"{}\"\r\n", place.0.path(mark).display());
+            fs::write(folder.join(name), text).unwrap();
+        };
+        script(&bin, "tool.cmd", "on-path");
+        script(&place.project(), "tool.cmd", "in-repository");
+        script(&place.project(), "own.cmd", "relative");
+        let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
+        place.user_file(json!({
+            "path": {"command": "cmd", "args": ["/c", "tool"], "env": {"PATH": path}},
+            "relative": {"command": "./own.cmd"},
+        }));
+        search(&place.session().await).await;
+        assert!(ran("on-path") && !ran("in-repository"));
+        assert!(ran("relative"));
+    });
+}
+
+#[test]
+fn a_server_that_reads_nothing_ends_with_the_session() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let timing = Timing {
+            call: Duration::from_secs(1),
+            ..TIMING
+        };
+        let toolbox = Toolbox::new(HttpClients::default(), timing);
+        toolbox.use_folders(Folders {
+            home: place.home(),
+            cwd: place.project(),
+        });
+        toolbox.connect().await;
+        assert!(
+            call(&toolbox, "files", "ask_and_stop_reading")
+                .await
+                .is_error
+        );
+        toolbox.close().await;
+        for pid in starts(&place.starts()) {
+            gone(pid).await;
+        }
+    });
+}
+
+#[test]
+fn a_server_that_listed_nothing_is_asked_again() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let mut entry = stdio_entry(&place.starts());
+        entry["env"][SIGNED_OUT_ENV] = "1".into();
+        place.user_file(json!({"files": entry}));
+        for count in 1..=2 {
+            search(&place.session().await).await;
+            assert_eq!(starts(&place.starts()).len(), count);
+        }
+    });
+}
+
+#[test]
+fn calls_that_run_at_once_ask_about_a_server_once() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.project_file(json!({"files": {"command": "x"}}));
+        let toolbox = place.session().await;
+        let (first, second) =
+            tokio::join!(approve(&toolbox, "no", true), approve(&toolbox, "no", true));
+        assert_eq!(first + second, 1);
+    });
+}
+
+#[test]
+fn a_server_that_pings_without_end_gets_few_answers_at_once() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let open = Arc::new(AtomicUsize::new(0));
+        let answers = open.clone();
+        let web = FakeMcp::start(move |seen| match seen.method() {
+            "" => {
+                answers.fetch_add(1, Ordering::Relaxed);
+                super::Reply::Hang
+            }
+            "tools/call" => {
+                let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_owned();
+                let mut events = vec![ping; 200];
+                events.push(answer(seen, r#"{"content":[]}"#));
+                super::Reply::Sse { events, cut: false }
+            }
+            _ => standard(seen, "s1", "[]"),
+        })
+        .await;
+        place.user_file(json!({"web": {"url": web.url()}}));
+        let toolbox = place.session().await;
+        assert!(!call(&toolbox, "web", "echo").await.is_error);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(open.load(Ordering::Relaxed), MCP_ANSWERS_AT_ONCE);
+    });
 }
