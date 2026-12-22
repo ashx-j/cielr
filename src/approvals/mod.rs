@@ -47,6 +47,7 @@ use crate::model::responses::{
     self, Client, Content, InputItem, ItemView, Prefix, Request, Role, Status,
 };
 use crate::model::{Credentials, ModelError};
+use crate::prompt::instructions::without_verbatim_prefix;
 use crate::session::record::{
     Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
@@ -107,6 +108,10 @@ const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan i
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
         match (call.target, call.input) {
+            // Windows ignores case, and a file that does not exist yet has no spelling of its own.
+            (Some(target), _) if cfg!(windows) => {
+                Subject::File(target.path.to_string_lossy().to_lowercase().into())
+            }
             (Some(target), _) => Subject::File(target.path.clone()),
             (None, Input::Bash(args)) => Subject::Command(args.command.clone()),
             (None, input) => {
@@ -286,6 +291,10 @@ impl Target {
                 }
             }
             Err(_) => Place::Outside,
+        };
+        let path = match cfg!(windows) {
+            true => without_verbatim_prefix(path),
+            false => path,
         };
         Some(Target { path, place })
     }

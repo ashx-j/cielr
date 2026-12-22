@@ -13,7 +13,7 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::{
     CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, walk, with_notices,
+    text_output, walk, with_notices, with_slashes,
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
@@ -50,14 +50,14 @@ fn find(
     let limit = count(args.limit.as_ref())
         .unwrap_or(FIND_DEFAULT_RESULTS)
         .max(1);
-    let pattern = args.pattern.as_str();
+    let pattern = with_slashes(&args.pattern);
     let whole_path = pattern.contains('/');
     let pattern = if whole_path
         && !(pattern.starts_with('/') || pattern.starts_with("**/") || pattern == "**")
     {
         format!("**/{pattern}")
     } else {
-        pattern.to_owned()
+        pattern.into_owned()
     };
     let glob = GlobBuilder::new(&pattern)
         .literal_separator(true)

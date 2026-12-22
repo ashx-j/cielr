@@ -109,9 +109,9 @@ pub(super) fn real(path: &Path) -> PathBuf {
     }
 }
 
-/// Windows writes a resolved path as `\\?\C:\x` or `\\?\UNC\host\share\x`. The prompt shows
-/// `C:\x` and `\\host\share\x`, as the user writes them. Any other path comes back unchanged.
-pub(super) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+/// Windows writes a resolved path as `\\?\C:\x` or `\\?\UNC\host\share\x`. The prompt and the
+/// permission titles show `C:\x` and `\\host\share\x`, as the user writes them. Any other path comes back unchanged.
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };

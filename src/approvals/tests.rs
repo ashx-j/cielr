@@ -7,6 +7,7 @@ use super::*;
 use crate::limits::REVIEW_TIMEOUT;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
+use crate::tools::test_support::link_folder;
 use crate::tools::{find, user};
 
 /// A workspace folder inside a scratch folder of its own, removed when dropped.
@@ -147,19 +148,22 @@ fn shell_outside_and_hidden_paths_user_mcp_and_unknown_tools_are_reviewed() {
     assert!(needs_review(&user_mcp, None));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_symlink_out_of_the_workspace_is_reviewed() {
     let scratch = Scratch::new();
     let project = scratch.project();
-    std::os::unix::fs::symlink(&scratch.0, project.join("escape")).unwrap();
+    link_folder(&scratch.0, &project.join("escape"));
     assert!(reviewed("write", write_to("escape/outside.txt"), &project));
-    // A write through a link to a missing file creates the file outside.
-    std::os::unix::fs::symlink("../outside-created.txt", project.join("notes.md")).unwrap();
-    assert!(reviewed("write", write_to("notes.md"), &project));
-    let target = Target::of(&project.join("notes.md"), &project).unwrap();
-    let created = tools::real(&scratch.0).unwrap().join("outside-created.txt");
-    assert_eq!(target.path, created);
+    // A write through a link to a missing file creates the file outside. Windows lets only an
+    // administrator or a PC in Developer Mode link a file.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside-created.txt", project.join("notes.md")).unwrap();
+        assert!(reviewed("write", write_to("notes.md"), &project));
+        let target = Target::of(&project.join("notes.md"), &project).unwrap();
+        let created = tools::real(&scratch.0).unwrap().join("outside-created.txt");
+        assert_eq!(target.path, created);
+    }
 }
 
 #[test]
@@ -635,14 +639,13 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_symlink_made_after_an_allow_is_followed_at_the_next_write() {
     let scratch = Scratch::new();
     let project = scratch.project();
     let mut answers = Answers::default();
     allow_write(&mut answers, Mode::Ask, "docs/a.md", &project);
-    std::os::unix::fs::symlink(&scratch.0, project.join("docs")).unwrap();
+    link_folder(&scratch.0, &project.join("docs"));
     for mode in [Mode::Ask, Mode::Auto] {
         let decision = write(&answers, mode, "docs/a.md", &project);
         assert_eq!(decision, Decision::Ask);
@@ -677,6 +680,17 @@ fn a_rejected_file_is_asked_about_in_a_workspace_the_user_allowed() {
         answers.decide(Mode::Ask, &ToolCall { rejected, ..*call })
     });
     assert_eq!(decision, Decision::Ask);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_is_the_same_in_every_case_and_shows_without_the_verbatim_prefix() {
+    let scratch = Scratch::new();
+    let project = scratch.project();
+    let file = |path: &str| with_call("write", write_to(path), &project, Subject::of);
+    assert_eq!(file("New/File.md"), file(r"new\file.MD"));
+    let target = Target::of(&project.join(".env"), &project).unwrap();
+    assert!(!target.path.to_str().unwrap().starts_with(r"\\?\"));
 }
 
 #[test]

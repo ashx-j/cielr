@@ -85,6 +85,11 @@ pub const LS_DEFAULT_ENTRIES: usize = 500;
 /// Default `timeout` of the `bash` tool, counted from the start of the command.
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Characters of a `bash` command on Windows, quoted for the command line. Windows takes 32,767
+/// for the whole line, and Git's `bash.exe` starts the real one with a longer path in it.
+#[cfg(windows)]
+pub const WINDOWS_COMMAND_MAX_CHARS: usize = 32_000;
+
 /// Largest `timeout` of the `bash` tool, lunR's (the largest Node.js timer). A larger value
 /// fails the call.
 pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
@@ -158,8 +163,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` or of a status cache retries its rename while Windows
-/// refuses it because another process has the file open.
+/// How long a write of `auth.json`, a status cache or a new session log retries its rename while
+/// Windows refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is

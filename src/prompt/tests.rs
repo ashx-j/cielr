@@ -18,6 +18,7 @@ use crate::limits::{
     INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, LOADED_FILE_MAX_BYTES,
     REPEAT_BLOCK_MIN_BYTES, SKILLS_LIST_MAX_BYTES, SKILLS_MAX,
 };
+use crate::tools::test_support::link_folder;
 
 /// A temp folder of its own, removed when dropped.
 struct TempDir(PathBuf);
@@ -40,7 +41,8 @@ impl TempDir {
         let path = self.0.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
-        path
+        // With the system's separators throughout, as cielR prints it.
+        path.components().collect()
     }
 
     fn dir(&self, path: &str) -> PathBuf {
@@ -185,7 +187,6 @@ fn only_a_missing_file_lets_the_next_one_in() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_symlinked_cwd_is_walked_through_its_real_folders() {
     let tmp = TempDir::new();
@@ -194,7 +195,7 @@ fn a_symlinked_cwd_is_walked_through_its_real_folders() {
     tmp.write("repo/AGENTS.md", "root");
     tmp.write("repo/sub/AGENTS.md", "sub");
     let link = tmp.0.join("link");
-    std::os::unix::fs::symlink(tmp.0.join("repo/sub"), &link).unwrap();
+    link_folder(&tmp.0.join("repo").join("sub"), &link);
 
     assert_eq!(
         texts(&SystemPrompt::read(&link, &tmp.homes())),
@@ -618,7 +619,8 @@ fn the_system_prompt_lists_the_skills_and_keeps_its_bytes() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("- beta: first ("));
     assert!(lines[1].starts_with("- zeta: last ("));
-    assert!(lines[1].ends_with("zeta/SKILL.md)"));
+    let end = Path::new("zeta").join("SKILL.md");
+    assert!(lines[1].ends_with(&format!("{})", end.display())));
     assert!(text.find("<project_instructions").unwrap() < text.find("<skills>").unwrap());
 
     let empty = TempDir::new();
