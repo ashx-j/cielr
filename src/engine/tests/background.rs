@@ -76,3 +76,34 @@ fn a_hold_for_a_command_the_user_then_stops_does_not_hold_the_next_one() {
         assert_eq!(server.seen().len(), 3);
     });
 }
+
+#[test]
+fn a_command_the_user_stops_as_its_turn_starts_gets_no_request() {
+    for stops_turn_too in [false, true] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let start = json!({"command": "sleep 0.5", "background": true});
+            let server = FakeServer::start(vec![
+                answer(&[call("call_1", "bash", start)]),
+                text_answer("It ", "runs."),
+                text_answer("It ", "ended."),
+            ])
+            .await;
+            let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+            turn(&thread, "Start it.").await.0.unwrap();
+            let task = thread.context.commands.running().remove(0).0;
+            thread.wake_due().await;
+            if stops_turn_too {
+                thread.interrupt();
+            }
+            assert!(thread.stop_command(&task).await.unwrap().is_some());
+            let ended = thread.wake(&Listen::new(|_| {})).await;
+            assert_eq!(ended.result.unwrap(), Stop::EndTurn);
+            assert_eq!(server.seen().len(), 2);
+
+            turn(&thread, "And now?").await.0.unwrap();
+            let told = String::from_utf8(body(&server, 2)).unwrap();
+            assert_eq!(told.matches("Background command ").count(), 1, "{told}");
+        });
+    }
+}

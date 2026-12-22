@@ -1110,10 +1110,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         thread.lock_log().await?;
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
-        if prompt.is_none() && (nothing || wake.is_none()) && self.close_if_no_steering() {
+        // The user stopped the command this wake was for after the wake was due.
+        let called_off = wake.is_some() && thread.context.commands.waking().is_none();
+        let silent = nothing || wake.is_none() || called_off;
+        if prompt.is_none() && silent && self.close_if_no_steering() {
             thread.context.commands.quiet();
             if !nothing {
-                if thread.wakes.used_up() {
+                if !called_off && thread.wakes.used_up() {
                     self.emit(Event::Text(&background::paused()));
                 }
                 // So the log has the end of a turn the user saw.
