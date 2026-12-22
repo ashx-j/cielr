@@ -1151,9 +1151,9 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     // No route answers with a redirect. A followed one would take another host's words as the
     // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
-    // Reading the system's certificates takes a new buffer of these sizes for each of over 100
-    // files. While 1 block of a size is in use, musl keeps the memory of the others for the next.
-    let _in_use = std::hint::black_box([8 * 1024, 2 * 1024].map(Vec::<u8>::with_capacity));
+    // Each of the system's over 100 certificate files is read through a new buffer of this size.
+    // With 1 block of the size in use, musl keeps the memory of the others for the next file.
+    let _in_use = std::hint::black_box(Vec::<u8>::with_capacity(8 * 1024));
     http_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
