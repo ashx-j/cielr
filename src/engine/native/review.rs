@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
+use super::{Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
@@ -16,7 +16,6 @@ use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
-use crate::session::history::History;
 use crate::session::record::{self, Asked, Record, Subject};
 use crate::tools::{self, Input};
 
@@ -46,8 +45,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let (state, log) = (thread.state.borrow(), lock(&thread.log));
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
                 let rejected = self.rejected.borrow();
-                let mut seen =
-                    ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
+                let mut seen = ReviewContext::read(&log, &turn.queue, &rejected, &call.call_id);
                 seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
@@ -116,29 +114,31 @@ struct ReviewContext {
 }
 
 impl ReviewContext {
-    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
+    /// Reads the log and the steering messages in `queue` for a review of call `call_id`.
     /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
     /// a prompt only its `Asked`.
     fn read(
-        history: &History,
+        log: &Log,
         queue: &VecDeque<Prompt>,
         rejected: &[String],
         call_id: &str,
     ) -> ReviewContext {
-        let instructions = history
-            .prefix()
+        let instructions = (log.history.prefix())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = history.entries();
+        let entries = log.history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some(asked),
+            Record::Asked(asked) => Some((asked.order, asked)),
             _ => None,
         });
-        let queued = queue.iter().filter_map(|prompt| prompt.asked.as_ref());
-        let mut asked: Vec<&Asked> = logged.chain(queued).collect();
-        asked.sort_by_key(|asked| asked.sent_at);
+        let queued = (queue.iter())
+            .filter_map(|prompt| prompt.asked.as_ref())
+            .map(|asked| (log.order_base + asked.order, asked));
+        let mut asked: Vec<(u64, &Asked)> = logged.chain(queued).collect();
+        asked.sort_by_key(|(order, _)| *order);
         let mut last = LastAsked::default();
         let mut asked: Vec<Asked> = (asked.into_iter().rev())
+            .map(|(_, asked)| asked)
             .filter(|asked| last.takes(asked))
             .cloned()
             .collect();

@@ -13,7 +13,7 @@ use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
 use super::stdio::Out;
-use crate::session::record::sent_now;
+use crate::session::record::arrived;
 
 pub struct Peer {
     out: Out,
@@ -27,8 +27,8 @@ pub struct Peer {
 
 /// The result of one of cielR's requests.
 pub struct Received {
-    /// When its line was read, as `Asked::sent_at`.
-    pub sent_at: u64,
+    /// When its line was read, as `Asked::order`.
+    pub order: u64,
     pub result: Box<RawValue>,
 }
 
@@ -94,7 +94,7 @@ impl Peer {
         };
         if let Some(waiter) = self.waiting.borrow_mut().remove(id) {
             let _ = waiter.send(result.map(|result| Received {
-                sent_at: sent_now(),
+                order: arrived(),
                 result: result.to_owned(),
             }));
         }

@@ -9,7 +9,6 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
@@ -71,6 +70,8 @@ pub enum Record {
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
+    /// A request that did not fit, or a summary request.
+    Recovery(Recovery),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -89,7 +90,8 @@ pub enum Record {
 /// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
 ///   for the session there, in order, since a rejected call asks the user again,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
-///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history,
+///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
+///   Its `Recovery` records go, since they are about the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -137,10 +139,6 @@ pub struct TurnEnd {
     /// with records its last model request did not hold, such as tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_seq: Option<u64>,
-    /// The context size at which the thread's last summary failed, on native routes, so a
-    /// resume waits as long before it pays for another one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_failed: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
@@ -183,10 +181,11 @@ pub struct BackgroundExit {
 /// the model reads it, with text the user did not type, so the reviewer never reads that.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
-    /// When the client sent it (`sent_now`). The records of a thread are not always in this
-    /// order: a prompt sent while a form is open is kept after the form's answer.
-    #[serde(default)]
-    pub sent_at: u64,
+    /// Its place among what the client sent, from `arrived` until the log gives it a place after
+    /// every record it held when the process took its lock. The records of a thread are not
+    /// always in this order: a prompt sent while a form is open is kept after the form's answer.
+    #[serde(default, alias = "sent_at")]
+    pub order: u64,
     /// The user's own words, a command such as `/fix the parser` as they typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
@@ -202,24 +201,10 @@ pub struct Asked {
     pub answers: Vec<Answered>,
 }
 
-/// The last time `sent_now` gave, or read from a log.
-static LAST_SENT: AtomicU64 = AtomicU64::new(0);
-
-/// The time in milliseconds since 1970, or just after the last one given or read when the clock
-/// is not past that. So 2 messages of one read keep their order, and a clock set back does not
-/// put a new message before the thread's old ones.
-pub fn sent_now() -> u64 {
-    let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_millis() as u64);
-    let next = |last: u64| now.max(last.saturating_add(1));
-    let last = LAST_SENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-        Some(next(last))
-    });
-    next(last.unwrap_or_else(|last| last))
-}
-
-/// Makes every later `sent_now` come after `sent_at`.
-pub fn later_than(sent_at: u64) {
-    LAST_SENT.fetch_max(sent_at, Ordering::Relaxed);
+/// The number of the next message the client sent to this process, counted from 1.
+pub fn arrived() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// A question the model asked and how it was answered. The model wrote `question` and
@@ -293,6 +278,23 @@ pub enum ReviewDecision {
     Block,
 }
 
+/// What a native route's thread learned while it made room for a request. A compaction that
+/// succeeds drops these records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// The provider refused a request to `model` because it does not fit the window. `context` is
+    /// its size as cielR counts it.
+    Overflow { model: String, context: u64 },
+    /// A summary request, written before it goes out, so a crash cannot make the thread pay for
+    /// it twice. `request` is a hash of all that sets its answer, and `context` the size of the
+    /// thread.
+    Summary { request: String, context: u64 },
+    /// The provider turned that summary request away before it wrote anything, which costs
+    /// nothing, so a later turn may send it again.
+    Unpaid { request: String },
+}
+
 /// A record with its sequence number, as loading reads it and `History` keeps it.
 #[derive(Debug)]
 pub struct Entry {
@@ -350,7 +352,8 @@ impl Record {
             | Record::BackgroundExit(_)
             | Record::Asked(_)
             | Record::Rejection(_)
-            | Record::Review(_) => {}
+            | Record::Review(_)
+            | Record::Recovery(_) => {}
         }
     }
 }

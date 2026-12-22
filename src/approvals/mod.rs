@@ -48,7 +48,7 @@ use crate::model::responses::{
 };
 use crate::model::{Credentials, ModelError};
 use crate::session::record::{
-    Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, sent_now,
+    Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
 use crate::tools::user::{Choice, Question, Reply, takes_typed};
 use crate::tools::{self, Input, Tool, ToolId};
@@ -358,7 +358,7 @@ pub fn asked(typed: &str, added: &str) -> Option<Asked> {
     };
     let (typed, added) = (kept(typed), kept(added));
     (typed.is_some() || added.is_some()).then(|| Asked {
-        sent_at: sent_now(),
+        order: arrived(),
         typed,
         added,
         ..Asked::default()
@@ -392,7 +392,7 @@ pub fn answered(questions: &[Question], reply: &Reply) -> Option<Asked> {
         })
         .collect();
     (!answers.is_empty()).then(|| Asked {
-        sent_at: reply.sent_at,
+        order: reply.order,
         by_user: reply.by_user,
         answers,
         ..Asked::default()

@@ -253,17 +253,6 @@ impl Prompt {
         self.held = restored;
     }
 
-    /// Tokens the prompt adds to a request, estimated as `compaction::estimate` does.
-    fn estimate(&self) -> u64 {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => text.len() as u64 / 4,
-                Part::Image { .. } => compaction::IMAGE_TOKENS,
-            })
-            .sum()
-    }
-
     /// Bytes the prompt holds, for the steering queue's limit.
     fn size(&self) -> usize {
         self.parts

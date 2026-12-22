@@ -306,7 +306,7 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
 fn answer_lines(questions: Value, values: &[&str], by_user: bool) -> String {
     let questions: Vec<Question> = serde_json::from_value(questions).unwrap();
     let reply = user::Reply {
-        sent_at: 1,
+        order: 1,
         by_user,
         answers: values.iter().map(|text| vec![(*text).to_owned()]).collect(),
     };

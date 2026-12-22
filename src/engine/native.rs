@@ -28,11 +28,11 @@
 //! that failed to write its results, leaves such calls behind.
 //!
 //! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
-//! `engine::compaction` for its decisions): a turn compacts before its first request, and
-//! before each later one, when the context passes the model's window less the reserve or the
-//! ceiling, and once when the provider reports an overflow, which it then retries. `/compact`
-//! runs a turn that only compacts. The summary request goes out first, and only a written
-//! `compaction` record replaces the history, so a failure leaves the old one.
+//! `engine::compaction` for its decisions): `Turn::make_room` decides before each request, and
+//! again when the provider refuses it as too large. It compacts at most once for each, and only
+//! the provider's refusal can end the turn. What earlier tries did is in `recovery` records.
+//! `/compact` runs a turn that only compacts. The summary request goes out first, and only a
+//! written `compaction` record replaces the history, so a failure leaves the old one.
 //!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
@@ -61,7 +61,7 @@ use self::bodies::{
     ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
     message_body, output_record, prefix_body, result_record,
 };
-use self::compact::Compacted;
+use self::compact::{Fit, Room};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
@@ -165,17 +165,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        for entry in history.entries() {
-            if let Record::Asked(asked) = &entry.record {
-                record::later_than(asked.sent_at);
-            }
-        }
-        let LastUsed {
-            used,
-            used_seq,
-            summary_failed,
-            ..
-        } = LastUsed::read(&history, &want);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -188,6 +178,7 @@ impl<C: Credentials> Native<C> {
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
+                order_base: 0,
             })),
             log_order: Arc::default(),
             state: RefCell::new(State {
@@ -197,7 +188,6 @@ impl<C: Credentials> Native<C> {
                 rejections,
                 used,
                 used_seq,
-                summary_failed,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -346,17 +336,38 @@ pub struct NativeThread<C> {
 struct Log {
     history: History,
     writer: Option<LogWriter>,
+    /// The highest `Asked::order` the log held when this process took its lock. What the client
+    /// sent comes after it in the order it arrived.
+    order_base: u64,
 }
 
 impl Log {
+    /// Takes the session lock, unless this process holds it.
+    fn lock(&mut self) -> Result<(), session::Error> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        self.writer = Some(self.history.lock()?);
+        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some(asked.order),
+            _ => None,
+        });
+        self.order_base = orders.max().unwrap_or(0);
+        Ok(())
+    }
+
     fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }
 
-    /// Appends `records` in order, then syncs when `sync` is set.
+    /// Appends `records` in order, then syncs when `sync` is set. Gives each `Asked` its place
+    /// in the thread.
     fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
         let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in records {
+        for mut record in records {
+            if let Record::Asked(asked) = &mut record {
+                asked.order += self.order_base;
+            }
             writer.append(&mut self.history, record)?;
         }
         if sync {
@@ -380,8 +391,6 @@ struct State {
     /// The sequence number of the last record `used` counts. Compaction estimates the records
     /// after it.
     used_seq: u64,
-    /// The context size at which the last summary failed, until a compaction succeeds.
-    summary_failed: Option<u64>,
     turn: Option<Running>,
 }
 
@@ -488,7 +497,6 @@ struct LastUsed {
     used: u64,
     /// The last record `used` counts.
     used_seq: u64,
-    summary_failed: Option<u64>,
 }
 
 impl LastUsed {
@@ -502,7 +510,6 @@ impl LastUsed {
                 at: entry.seq,
                 used,
                 used_seq: end.used_seq.unwrap_or(entry.seq),
-                summary_failed: end.summary_failed,
             })
         });
         reported.unwrap_or_else(|| {
@@ -520,7 +527,6 @@ impl LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
                 used_seq: last_seq(history),
-                summary_failed: None,
             }
         })
     }
@@ -611,9 +617,7 @@ impl<C: Credentials> NativeThread<C> {
         let want = self.settings();
         let (logged, latest, rejections, last) = self
             .with_log(move |log| {
-                if log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
-                }
+                log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
@@ -629,7 +633,6 @@ impl<C: Credentials> NativeThread<C> {
         state.rejections = rejections;
         if last.at > state.used_seq {
             (state.used, state.used_seq) = (last.used, last.used_seq);
-            state.summary_failed = last.summary_failed;
         }
         Ok(())
     }
@@ -795,7 +798,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 let mut logged = Logged::read(&log.history);
                 let mut changes = records(&mut logged);
                 if !changes.is_empty() && log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
+                    log.lock()?;
                     logged = Logged::read(&log.history);
                     changes = records(&mut logged);
                 }
@@ -937,19 +940,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run(&self, prompt: Prompt) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
-        self.answer_open_calls().await?;
+        self.repair_history().await?;
         let mut front = self.front().await?;
         let first = !lock(&thread.log)
             .history
             .entries()
             .iter()
             .any(|entry| matches!(entry.record, Record::User(_)));
-        // Before the prompt is staged, so its repeat check sees the compacted thread.
-        match self.compact_if_due(prompt.estimate()).await? {
-            Compacted::Done(compacted) => front = compacted,
-            Compacted::Cancelled => return Ok(Stop::Cancelled),
-            Compacted::Nothing | Compacted::Failed(_) => {}
-        }
         self.stage(prompt).await?;
         if first {
             let cwd = thread.context.cwd.clone();
@@ -961,46 +958,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 dropped: Vec::new(),
             });
         }
-        let mut retried = false;
-        // Set by a compaction before a request, also a failed one, so a request compacts at most
-        // once before it goes out.
-        let mut compacted = false;
+        let mut fit = Fit::Unchecked;
+        let mut refusal = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            if !compacted {
-                // Each `continue` takes the steering messages that came while the summary was
-                // made.
-                match self.compact_if_due(0).await? {
-                    Compacted::Done(new) => {
-                        front = new;
-                        compacted = true;
-                        continue;
-                    }
-                    Compacted::Failed(_) => {
-                        compacted = true;
-                        continue;
-                    }
-                    Compacted::Cancelled => return Ok(Stop::Cancelled),
-                    Compacted::Nothing => {}
+            match self.make_room(&mut fit, refusal.take()).await? {
+                Room::Send => {}
+                Room::Again(new) => {
+                    front = new.unwrap_or(front);
+                    continue;
                 }
+                Room::Cancelled => return Ok(Stop::Cancelled),
             }
             let finished = match self.request(&front.bytes).await {
                 Err(failure)
-                    if failure.class == ErrorClass::ContextOverflow
-                        && !retried
-                        && !self.answered.get() =>
+                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
                 {
-                    retried = true;
-                    match self.compact("overflow", None).await? {
-                        Compacted::Done(compacted) => front = compacted,
-                        Compacted::Cancelled => return Ok(Stop::Cancelled),
-                        Compacted::Nothing => return Err(failure),
-                        Compacted::Failed(failure) => return Err(failure),
-                    }
+                    refusal = Some(failure);
                     continue;
                 }
                 result => result?,
@@ -1008,7 +986,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
-            (retried, compacted) = (false, false);
+            fit = Fit::Unchecked;
             let Finished {
                 items,
                 usage,
@@ -1073,7 +1051,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: Some(state.used_seq),
-                summary_failed: state.summary_failed,
                 claude: None,
             })
         };
@@ -1262,11 +1239,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         !turn.open
     }
 
-    /// Gives each call the history holds without a result the result "interrupted", in memory
-    /// and in the log, so no request sends a call without its output.
-    async fn answer_open_calls(&self) -> Result<(), Failure> {
+    /// Repairs the answer a dropped or failed turn left half written: gives each call without a
+    /// result the result "interrupted", in memory and in the log, and drops the reasoning items
+    /// nothing follows, so the provider takes the next request.
+    async fn repair_history(&self) -> Result<(), Failure> {
         let results = {
-            let log = lock(&self.thread.log);
+            let mut log = lock(&self.thread.log);
+            log.history.drop_cut_reasoning();
             let mut open: Vec<&record::ToolCall> = Vec::new();
             for entry in log.history.entries() {
                 match &entry.record {
@@ -1413,6 +1392,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Kind::Reasoning => Record::Thinking(item),
                 Kind::Other => Record::Assistant(item),
             });
+        }
+        // An answer that broke off after its reasoning. The next request must not hold it.
+        while matches!(records.last(), Some(Record::Thinking(_))) {
+            records.pop();
         }
         let sync = calls
             .iter()

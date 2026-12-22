@@ -31,6 +31,7 @@ use crate::tools::Content;
 use crate::tools::user::{self, Question};
 
 mod compaction;
+mod recovery;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -365,6 +366,7 @@ fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
             Record::TurnEnd(_) => "turn_end",
             Record::Asked(_) => "asked",
             Record::Review(_) => "review",
+            Record::Compaction(_) => "compaction",
             _ => "other",
         })
         .collect()
@@ -1508,11 +1510,98 @@ impl Sink for Answering<'_> {
             self.thread.interrupt();
         }
         Some(user::Reply {
-            sent_at: 1,
+            order: 1,
             by_user: true,
             answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
         })
     }
+}
+
+#[test]
+fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_answer("o", "k"),
+            text_answer("o", "k"),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let asking = |id, text: &str| Prompt {
+            asked: approvals::asked(text, ""),
+            ..prompt(id, text)
+        };
+        let created = new_thread(&engine, &scratch, None).await;
+        let id = created.id().to_owned();
+        let sink = Listen::new(|_| {});
+        let ended = created.turn(asking(1, "first"), &sink).await;
+        ended.result.unwrap();
+        created.close().await.unwrap();
+
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        let (steering, waiting) = (asking(3, "mine 1"), asking(2, "mine 2"));
+        let theirs = json!({"order": 1_000_000, "typed": "theirs"});
+        compaction::append_records(&scratch, &id, &[("asked", theirs)]);
+        let steering = Cell::new(Some(steering));
+        let sink = Listen::new(|event| {
+            if let Event::Text("o") = event
+                && let Some(prompt) = steering.take()
+            {
+                thread.steer(prompt).map_err(|_| "no turn").unwrap();
+            }
+        });
+        // The steering message arrived first and is logged last.
+        thread.turn(waiting, &sink).await.result.unwrap();
+        let history = History::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
+        let mut asked: Vec<_> = (history.entries().iter())
+            .filter_map(|entry| match &entry.record {
+                Record::Asked(asked) => Some((asked.order, asked.typed.as_deref().unwrap())),
+                _ => None,
+            })
+            .collect();
+        asked.sort();
+        let texts: Vec<_> = asked.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, ["first", "theirs", "mine 1", "mine 2"]);
+    });
+}
+
+#[test]
+fn reasoning_whose_answer_broke_off_never_reaches_a_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+            "encrypted_content": "x"});
+        let server = FakeServer::start(vec![
+            text_answer("o", "k"),
+            cut_off(
+                &[message("Half"), reasoning.to_string()],
+                "max_output_tokens",
+            ),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        turn(&thread, "first").await.0.unwrap();
+        thread.close().await.unwrap();
+        // A crash after the first line of an answer.
+        compaction::append_records(&scratch, thread.id(), &[("thinking", reasoning)]);
+
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        for text in ["second", "third"] {
+            turn(&thread, text).await.0.unwrap();
+        }
+        for index in [1, 2] {
+            let items = input(&server, index);
+            assert!(items.iter().all(|item| item["type"] != "reasoning"));
+        }
+        assert!(
+            String::from_utf8(body(&server, 2))
+                .unwrap()
+                .contains("Half")
+        );
+    });
 }
 
 #[test]

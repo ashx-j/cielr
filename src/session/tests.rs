@@ -92,7 +92,6 @@ fn turn_end(id: &str) -> Record {
         turn_id: id.to_owned(),
         used: None,
         used_seq: None,
-        summary_failed: None,
         claude: None,
     })
 }
@@ -274,7 +273,9 @@ fn provider_items_keep_their_bytes() {
         let home = TempHome::new();
         let item = r#"{"type":"reasoning", "encrypted_content":"xéy" ,"summary":[ ]}"#;
         let record = Record::Thinking(RawValue::from_string(item.to_owned()).unwrap());
-        drop(session(&home, "s1", vec![record]));
+        // Loading drops a reasoning item that no answer follows.
+        let answer = Record::Assistant(raw(json!({"type": "message"})));
+        drop(session(&home, "s1", vec![record, answer]));
 
         let history = History::load(&home, "s1", interrupted).unwrap();
         let Record::Thinking(loaded) = &history.entries()[0].record else {
@@ -661,7 +662,6 @@ fn a_claude_fork_copies_only_turn_ends() {
             turn_id: "t1".to_owned(),
             used: None,
             used_seq: None,
-            summary_failed: None,
             claude: Some(ClaudeTurn {
                 last_assistant_uuid: "a1".to_owned(),
                 claude_session_id: "cc1".to_owned(),
@@ -696,7 +696,6 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         turn_id: turn.to_owned(),
         used: None,
         used_seq: None,
-        summary_failed: None,
         claude: Some(ClaudeTurn {
             last_assistant_uuid: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),

@@ -49,8 +49,8 @@ pub fn takes_typed(questions: &[Question]) -> bool {
 /// The client's answer to an `ask_user` form.
 #[derive(Debug)]
 pub struct Reply {
-    /// When it came, as `Asked::sent_at`.
-    pub sent_at: u64,
+    /// When it came, as `Asked::order`.
+    pub order: u64,
     /// The client said that the user gave the answers.
     pub by_user: bool,
     /// One per question, or several where it takes several, and none for one left blank.
