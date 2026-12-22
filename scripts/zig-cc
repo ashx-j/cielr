@@ -14,6 +14,7 @@ else
 fi
 
 target=""
+self_contained=""
 args=()
 skip_next=0
 for arg in "$@"; do
@@ -23,6 +24,12 @@ for arg in "$@"; do
     # rustc moves a long link command into a response file, which this wrapper cannot read.
     @*) echo "zig-cc: response file $arg is not supported" >&2; exit 1 ;;
     -target) skip_next=1 ;;
+    # A musl link brings the start files rustc ships. Take its libc and unwinder from the same
+    # folder, and pass -nostdlib below, or zig adds its own start files and libc.
+    */self-contained/*crt1.o) self_contained="${arg%/*}"; args+=("$arg") ;;
+    -lc | -lunwind)
+      [[ -z "$self_contained" ]] || arg="$self_contained/lib${arg#-l}.a"
+      args+=("$arg") ;;
     # zig ships LLVM's libunwind in place of libgcc's unwinder, and links the rest on its own.
     -lgcc_s | -lgcc_eh) args+=(-lunwind) ;;
     -lgcc | -l:libpthread.a | -lwindows | -lmsvcrt | -lmingwex | -lmingw32) ;;
@@ -39,4 +46,4 @@ case "$target" in
   *) echo "zig-cc: unsupported target $target" >&2; exit 1 ;;
 esac
 
-exec "$zig" cc ${zig_target:+-target "$zig_target"} "${args[@]}"
+exec "$zig" cc ${zig_target:+-target "$zig_target"} ${self_contained:+-nostdlib} "${args[@]}"
