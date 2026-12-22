@@ -447,7 +447,7 @@ fn a_run_prints_its_events_and_a_resume_continues_its_session() {
         assert!(ran.stdout.contains("\ntext Wrote it.\n  Done.\n"));
         assert!(
             ran.stdout
-                .contains("\ncall call_1 write {\"content\":\"one\\n\",\"path\":\"a.txt\"}\n")
+                .contains("\ncall call_1 write {\"path\":\"a.txt\",\"content\":\"one\\n\"}\n")
         );
         assert!(ran.stdout.contains("\ndone call_1 ok "));
         assert!(ran.stdout.ends_with("end end_turn\n"));

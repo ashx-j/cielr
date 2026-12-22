@@ -1,0 +1,84 @@
+{
+  "files": {
+    "work/CHANGELOG.md": "# Changelog\n\n## Unreleased\n"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "edit",
+          "arguments": {
+            "path": "CHANGELOG.md",
+            "edits": [
+              {
+                "oldText": "## Unreleased\n",
+                "newText": "## Unreleased\n\n- Add --verbose.\n"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": [
+        9640,
+        0,
+        50,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "git status --short"
+          }
+        }
+      ],
+      "usage": [
+        9700,
+        9680,
+        60,
+        0
+      ]
+    },
+    {
+      "text": [
+        "{\"decision\":\"allow\"}"
+      ],
+      "usage": [
+        1200,
+        0,
+        8,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Added the entry. git status shows CHANGELOG.md as modified."
+      ],
+      "usage": [
+        9770,
+        9770,
+        60,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 2,
+      "has": [
+        "Add a CHANGELOG entry and show me git status.",
+        "- edit {\\\"path\\\":\\\"CHANGELOG.md\\\"",
+        "Pending action:\\nbash {\\n  \\\"command\\\": \\\"git status --short\\\"\\n}"
+      ],
+      "lacks": [
+        "function_call_output",
+        "\"tools\""
+      ]
+    }
+  ],
+  "after": {
+    "work/CHANGELOG.md": "# Changelog\n\n## Unreleased\n\n- Add --verbose.\n"
+  }
+}

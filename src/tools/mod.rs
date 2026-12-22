@@ -6,7 +6,8 @@
 //!    schema the model sees. [`find`] looks a call's tool up by name.
 //! 2. [`Scheduler::run_in_order`] runs one model answer's calls: consecutive read-only calls at
 //!    once, every other call alone, results in the model's order.
-//! 3. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
+//! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
+//!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
 //!    [`CancelSignal::cancel`], which kills a running command's process group.
 //! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
 //!    plus the ACP `diff` and `rawOutput` for the tool card.
@@ -21,6 +22,7 @@ mod bash;
 mod edit;
 mod find;
 mod grep;
+mod input;
 mod ls;
 mod private;
 mod read;
@@ -32,14 +34,16 @@ mod write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::de::DeserializeOwned;
+use serde_json::Number;
 use tokio::sync::watch;
 
 pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
 
-pub use private::Private;
+pub use input::Input;
+
+pub use private::{Private, UNREACHABLE, real};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,65 +108,50 @@ impl CancelSignal {
     }
 }
 
-/// Runs one call of `tool` with the model's `arguments` (a JSON object as text).
+/// Runs one call with `input`.
 ///
-/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails, including
-/// one with arguments that do not parse, returns a [`ToolOutput`] with `is_error` set and the
-/// reason as text. On `cancel` a read-only call stops at once, `bash` kills its process group,
-/// and `write` and `edit` finish the change they started. The tools that talk to the user run
-/// through [`user::run`] instead.
+/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
+/// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
+/// at once, `bash` kills its process group, and `write` and `edit` finish the change they
+/// started. The tools that talk to the user run through [`user::run`] instead.
 pub async fn run(
-    tool: &Tool,
+    input: Input,
     call_id: &str,
-    arguments: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
-    let result = async {
-        match tool.id {
-            ToolId::Bash => bash::run(parse(tool, arguments)?, call_id, ctx, cancel).await,
-            ToolId::Write => write::run(parse(tool, arguments)?, ctx).await,
-            ToolId::Edit => edit::run(parse(tool, arguments)?, ctx).await,
-            ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => {
-                Err(format!("{} runs through `user::run`", tool.name))
-            }
-            ToolId::Read | ToolId::Grep | ToolId::Find | ToolId::Ls => {
-                let search = async {
-                    match tool.id {
-                        ToolId::Read => read::run(parse(tool, arguments)?, ctx, cancel).await,
-                        ToolId::Grep => grep::run(parse(tool, arguments)?, ctx, cancel).await,
-                        ToolId::Find => find::run(parse(tool, arguments)?, ctx, cancel).await,
-                        _ => ls::run(parse(tool, arguments)?, ctx, cancel).await,
-                    }
-                };
-                tokio::select! {
-                    result = search => result,
-                    () = cancel.cancelled() => Err("Operation aborted".into()),
-                }
+    let read_only = matches!(
+        input,
+        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)
+    );
+    let work = async {
+        match input {
+            Input::Read(args) => read::run(args, ctx, cancel).await,
+            Input::Grep(args) => grep::run(args, ctx, cancel).await,
+            Input::Find(args) => find::run(args, ctx, cancel).await,
+            Input::Ls(args) => ls::run(args, ctx, cancel).await,
+            Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
+            Input::Write(args) => write::run(args, ctx).await,
+            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Invalid { error, .. } => Err(error),
+            Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
+                Err("This tool does not run here".into())
             }
         }
     };
-    result.await.unwrap_or_else(failure)
+    let result = tokio::select! {
+        result = work => result,
+        () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
+    };
+    result.unwrap_or_else(failure)
 }
 
-/// The absolute path a call works on, for the ACP tool call's `locations`: the file for `read`,
-/// `write` and `edit`, the folder searched for `grep`, `find` and `ls`, none for the others.
-pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
-    #[derive(serde::Deserialize)]
-    struct PathArg {
-        path: Option<String>,
-    }
-    let path = serde_json::from_str::<PathArg>(arguments).ok()?.path;
-    match tool.id {
-        ToolId::Bash | ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => None,
-        ToolId::Read | ToolId::Write | ToolId::Edit => Some(resolve(cwd, &path?)),
-        ToolId::Grep | ToolId::Find | ToolId::Ls => {
-            Some(resolve(cwd, path.as_deref().unwrap_or(".")))
-        }
-    }
+/// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
+pub fn is_object(text: &str) -> bool {
+    text.trim_start().starts_with('{')
 }
 
 /// A failed result with `message` as its only content.
@@ -180,10 +169,6 @@ fn text_output(text: String) -> ToolOutput {
         content: vec![Content::Text(text)],
         ..ToolOutput::default()
     }
-}
-
-fn parse<T: DeserializeOwned>(tool: &Tool, arguments: &str) -> Result<T, String> {
-    serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments for {}: {e}", tool.name))
 }
 
 /// Resolves a path from the model against `cwd`, as lunR does: a leading `@` is dropped, `~`
@@ -261,8 +246,8 @@ async fn blocking<T: Send + 'static>(
 
 /// A number argument the model may send as an integer or a float. Negative and fractional
 /// values are clamped to the whole number below, at least 0.
-fn count(value: Option<f64>) -> Option<usize> {
-    value.map(|v| {
+fn count(value: Option<&Number>) -> Option<usize> {
+    value.and_then(Number::as_f64).map(|v| {
         if v.is_finite() && v > 0.0 {
             v as usize
         } else {
@@ -324,11 +309,9 @@ pub(crate) mod test_support {
 
     /// Runs the tool named `name` in `ctx` with `arguments`.
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let tool = super::find(name).unwrap();
         super::run(
-            tool,
+            super::Input::parse(super::find(name), &arguments.to_string()),
             "call_1",
-            &arguments.to_string(),
             ctx,
             &CancelSignal::default(),
         )

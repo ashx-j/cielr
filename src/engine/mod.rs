@@ -10,8 +10,8 @@
 //!    write error), as the contract wants of an activation.
 //! 2. `Thread::turn` runs one turn to its end and reports it to its `Sink`: `Event::TurnStarted`
 //!    first, then text, thinking, tool calls and one `Event::Usage` per model request. Before a
-//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`. It
-//!    returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
+//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`, which
+//!    may call the turn's review step in mode `auto`. It returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
 //!    `Listen` is the sink of a caller that only listens and allows every call.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
@@ -37,14 +37,14 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::Latest;
 use crate::session;
-use crate::session::record::HeldBlock;
+use crate::session::record::{Asked, HeldBlock};
 use crate::tools::user::{Question, Todo};
-use crate::tools::{Tool, ToolOutput};
+use crate::tools::{Input, Tool, ToolOutput};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -182,6 +182,9 @@ pub struct Prompt {
     /// The instruction blocks its text holds after the repeat check (`repeats::drop_repeats`).
     /// They are logged with the message once it is kept, and join `Thread::latest`.
     pub held: Vec<HeldBlock>,
+    /// What the user asked for in it (`approvals::asked`), logged with the message once it is
+    /// kept. The Auto reviewer reads nothing else of a prompt.
+    pub asked: Option<Asked>,
 }
 
 #[derive(Debug)]
@@ -239,8 +242,17 @@ pub trait Sink {
 
     /// Whether `call` may run. The turn asks before every call of a tool that is not read-only,
     /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
-    /// wait as `Permission::Cancel`.
-    async fn permission(&self, call: &ToolCall<'_>) -> Permission;
+    /// wait as `Permission::Cancel`. `review` asks the Auto reviewer with that model, and
+    /// allows a call that needs no review.
+    async fn permission(
+        &self,
+        call: &ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission;
+
+    /// Completes once every message of the user's that arrived is in the turn's steering queue,
+    /// for the Auto review, which must not miss one that is still on its way.
+    async fn delivered(&self) {}
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
     /// per question, `None` for a question left blank. `None` when the user declined or
@@ -250,12 +262,19 @@ pub trait Sink {
     }
 }
 
-/// The answer to `Sink::permission`.
+/// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
+    /// The mode, an earlier `AllowAlways` or the reviewer lets the call run.
     Allow,
-    /// The call fails without running, with this text as its result.
+    /// The user allowed this one call.
+    AllowOnce,
+    /// The user allowed the call for the session, which ends an earlier rejection of it.
+    AllowAlways,
+    /// The user rejected the call. The thread remembers it.
     Reject(String),
+    /// The mode does not allow the call, or the user never got to answer.
+    Refuse(String),
     /// The user cancelled the turn: it is interrupted, as by `Thread::interrupt`.
     Cancel,
 }
@@ -275,7 +294,11 @@ impl<F: FnMut(Event<'_>)> Sink for Listen<F> {
         (self.0.borrow_mut())(event);
     }
 
-    async fn permission(&self, _call: &ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        _call: &ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         Permission::Allow
     }
 }
@@ -327,11 +350,16 @@ pub struct ToolCall<'a> {
     pub call_id: &'a str,
     pub namespace: Option<&'a str>,
     pub name: &'a str,
-    /// The model's arguments, a JSON object as text.
-    pub arguments: &'a str,
+    /// The model's arguments as `tool` reads them.
+    pub input: &'a Input,
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
+    /// Where a `write` or `edit` lands. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub target: Option<&'a Target>,
+    /// The user rejected the same call before in the session, so only they may let it run.
+    /// `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub rejected: bool,
 }
 
 /// How a turn ended, the contract's stop reasons.
