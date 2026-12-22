@@ -1638,7 +1638,8 @@ mod tests {
 
     #[test]
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
-        let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
         std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
