@@ -31,7 +31,7 @@ use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
 use crate::approvals::Mode;
-use crate::auth::chatgpt::{ChatGpt, HeaderCredentials};
+use crate::auth::route::{RouteCredentials, SignIn};
 use crate::engine::native::{Native, NativeThread};
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
@@ -42,12 +42,12 @@ use crate::prompt::instructions::Homes;
 use crate::session::prune;
 use crate::status::Route;
 
-type ThreadOf = NativeThread<HeaderCredentials>;
+type ThreadOf = NativeThread<RouteCredentials>;
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent {
-    engine: Native<HeaderCredentials>,
-    chatgpt: ChatGpt,
+    engine: Native<RouteCredentials>,
+    sign_in: SignIn,
     peer: Rc<Peer>,
     home: PathBuf,
     homes: Homes,
@@ -61,15 +61,15 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(
-        engine: Native<HeaderCredentials>,
-        chatgpt: ChatGpt,
+        engine: Native<RouteCredentials>,
+        sign_in: SignIn,
         home: PathBuf,
         homes: Homes,
         route: Route,
     ) -> Agent {
         Agent {
             engine,
-            chatgpt,
+            sign_in,
             peer: Rc::new(Peer::new(Out::start())),
             home,
             homes,
@@ -102,7 +102,7 @@ impl Agent {
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
-        self.chatgpt.finish_refreshes().await;
+        self.sign_in.finish_refreshes().await;
         self.peer.finish(ACP_EXIT_WAIT);
     }
 
@@ -246,11 +246,11 @@ impl Agent {
             mode: Mode::default(),
         };
         // A thread made while the route is signed out fails its prompts with class `auth`.
-        let registration = self.chatgpt.current_registration().await.ok();
+        let registration = self.sign_in.registration().await.ok().flatten();
         let thread = NewThread {
             id: new_id(),
             cwd: cwd.to_string_lossy().into_owned(),
-            registration: registration.map(|id| id.to_string()),
+            registration,
             settings,
         };
         match self.engine.create(thread).await {
@@ -271,11 +271,11 @@ impl Agent {
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let replaced = self.unprompted.borrow().clone();
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
-        let registration = self.chatgpt.current_registration().await.ok();
+        let registration = self.sign_in.registration().await.ok().flatten();
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration: registration.map(|id| id.to_string()),
+            registration,
             settings: fallback_settings(&models),
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());

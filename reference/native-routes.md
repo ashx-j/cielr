@@ -65,7 +65,7 @@ Each machine signs in for itself and owns its own refresh. Never copy a signed-i
 - **Web search.** OpenAI's preview page says web search is supported on this route, subject to the model and the account's policy. Phase 1's live check sends the `web_search` tool. If the route accepts it, cielR offers it, and stores its `web_search_call` items like any other finished item.
 - OpenAI's built-in `tool_search` tool is rejected on this route. Ciel's tool of the same name is an ordinary function that cielR runs, so it is allowed. Leave out lunR's `tool_search_call` and `tool_search_output` items (`openai-responses-shared.ts:266-290`).
 - The pages do not mention `include`, `reasoning`, `text` or `prompt_cache_key`. Phase 1's first live check sends them. On `subscription_sharing_unsupported_capability`, read `error.param` and decide for that one field. Never drop `include: ["reasoning.encrypted_content"]` silently: without it a resumed thread loses what the model reasoned, so stop and tell Ash.
-- Models: cielR reads the list on `--refresh` and when `cielr login` changes the saved accounts, never while answering an activation. `GET https://api.openai.com/v1/models` with the same token returns `models[]`. Keep the rows whose `visibility` is `list`, in the server's order. Show `display_name` and send `slug`. Fields the row lacks (context window, image input, effort levels) come from a small table in cielR, and a model missing from the table has them left out of the status document. A row's own `context_window`, `input_modalities`, `supported_reasoning_levels` and `default_reasoning_level`, the Codex catalog's names, win over the table. The levels `ultra` and `persistent` are left out wherever they come from: they are Codex's own names, which it sends as `max`, and the API refuses them. A default of `ultra` becomes `max`. The first listed row is the default. `model/catalog.rs` holds the reader and the table. The OpenAI key route's `/v1/models` has a different shape and needs its own parser.
+- Models: cielR reads the list on `--refresh` and when `cielr login` changes the saved accounts, never while answering an activation. `GET https://api.openai.com/v1/models` with the same token returns `models[]`. Keep the rows whose `visibility` is `list`, in the server's order. Show `display_name` and send `slug`. Fields the row lacks (context window, image input, effort levels) come from a small table in cielR, and a model missing from the table has them left out of the status document. A row's own `context_window`, `input_modalities`, `supported_reasoning_levels` and `default_reasoning_level`, the Codex catalog's names, win over the table. The levels `ultra` and `persistent` are left out wherever they come from: they are Codex's own names, which it sends as `max`, and the API refuses them. A default of `ultra` becomes `max`. The first listed row is the default. `model/catalog.rs` holds the reader and the table.
 - Errors:
   - `subscription_sharing_usage_limit_exceeded` is class `usage_limit`. It can come as a 429 before the stream, or inside the stream in a `response.failed` event. OpenAI says not to work out a reset time from it, so cielR sends none, and its message points to <https://chatgpt.com/settings/usage>.
   - 403 `subscription_sharing_user_not_eligible` is the eligibility failure that sends the question to Ash.
@@ -93,7 +93,7 @@ The documented route, lunR's route and the OpenAI key route share one encoder an
 - **SSE framing.** Handle CRLF, a UTF-8 character split across chunks, several `data:` lines per event, comment lines, and a cap on buffered bytes. lunR's parser (`openai-codex-responses.ts:709-766`) covers less.
 - **Events** (shared file, lines 451-595): `response.created`, `response.output_item.added`, `response.output_item.done`, `response.reasoning_summary_text.delta`, `response.reasoning_summary_part.done`, `response.reasoning_text.delta`, `response.output_text.delta`, `response.refusal.delta`, `response.function_call_arguments.delta`, `response.function_call_arguments.done`, `response.completed`, `response.incomplete`, `response.failed`, `error`. Treat `response.done` as `response.completed` and keep its status and incomplete reason. A stream that ends without a terminal event is an error.
 - **Usage.** Keep uncached input, cached input, output and reasoning tokens apart. `uncached = input_tokens - cached_tokens`.
-- **Retries.** Retry only before the first output event of a request, at most 3 times, with `1 s * 2^attempt` plus jitter, honoring `retry-after-ms` and `retry-after` up to 60 s, and stop at once on an interrupt. Retry 500, 502, 503, 504, a plain 429, and a connection that was refused, reset, timed out or failed its TLS handshake.
+- **Retries.** Retry only before the first output event of a request, at most 3 times, with `1 s * 2^attempt` plus jitter, honoring `retry-after-ms` and `retry-after` up to 60 s, and stop at once on an interrupt. Retry 500, 502, 503, 504, a plain 429, and a connection that was refused, reset, timed out or failed its TLS handshake. An error answer with `x-should-retry: false` is final. A redirect is not followed and fails the request.
 - **Deadlines.** 10 s to connect, 120 s to the first event, and 300 s without any event after that. Each fails the request as a connection error.
 - **Usage limits are never retried.** A failure is a usage limit when its `error.code` or `error.type` is `usage_limit_reached`, `usage_not_included`, `insufficient_quota` or `subscription_sharing_usage_limit_exceeded`, or when the body carries `resets_at`. Check this for an HTTP 429 and for a `response.failed` event. lunR's `isTerminalRateLimitError` (`openai-codex-responses.ts:112-119`) misses these codes, so a straight port would retry them. Fail with class `usage_limit` and the reset time.
 - **A 401** on a subscription route triggers 1 token refresh and 1 retry. Under the lock, read the file again first: if the token there differs from the one that failed, another process already refreshed, so use it. A second 401 is class `auth`. A 401 on a key route is class `auth` at once.
@@ -128,24 +128,63 @@ Identity on this route: send `originator: cielr` and `User-Agent: cielr/<version
 - A refresh runs on a task of its own, so a cancelled prompt does not stop it. Before a cielR process exits, it waits up to 60 s (`REFRESH_WAIT_AT_EXIT`) for its running refreshes to finish (`ChatGpt::finish_refreshes`).
 - cielR keeps its own sign-in. It never reads or writes `~/.codex/auth.json`.
 - Never log a token, an authorization code or a raw OAuth error body.
-- A key comes from `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or from `cielr login anthropic` and `cielr login openai`.
+- A key comes from `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or from `cielr login anthropic` and `cielr login openai`. The variable goes first. `cielr login` reads the key from stdin or a prompt that does not show it, and asks the provider for the model list with it before it saves it. A provider's message about a wrong key repeats parts of it, so cielR replaces every word with an `sk-` key in a provider's words.
 
 ## OpenAI API key route
 
-The shared encoder and decoder against `POST https://api.openai.com/v1/responses` with the key. This route accepts fields the documented plan route rejects, so the encoder takes a per-route list of allowed fields. Models from `GET /v1/models`.
+The shared encoder and decoder against `POST https://api.openai.com/v1/responses` with the key. Checked against OpenAI's documentation on 2026-12-22. No live check has run.
+
+- **Fields.** The key accepts fields the documented plan route rejects, and cielR sends 1 of them, `prompt_cache_options`. A thread's requests are the plan route's, byte for byte.
+- **Caching.** From GPT-5.6 on OpenAI charges 1.25 times the input price for tokens it writes to its prompt cache. A compaction's summary request and an Auto review have no later request that starts with the same bytes, so on a key they send `prompt_cache_options: {"mode": "explicit"}` with no breakpoint, which writes nothing (<https://developers.openai.com/api/docs/guides/prompt-caching>).
+- **Models.** `GET /v1/models` returns `data[]` with every model of OpenAI and no more than an id for each. cielR offers `gpt-<version>-<tier>` from GPT-6 on, with tier `astra`, `sol`, `terra` or `luna`. An older model does not take `configuration_update`, and any other name is a snapshot, a special-purpose model or no chat model. The newest version comes first, and the newest `sol` is the default. Effort levels `low` to `max`, images and the window come from OpenAI's model pages for GPT-6. A later major version has them left out.
+- **Window.** The GPT-6 models take 1,050,000 tokens, but a request with more than 272,000 input tokens costs twice the input price and 1.5 times the output price for all of it. cielR reports 272,000, so a thread compacts before that. On this route it also takes 272,000 for a model whose window it does not know, and in `cielr run`.
+- **Errors.** A 401 is class `auth` at once. `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` and `organization_usage_limit_exceeded` are class `usage_limit` and are never retried. `slow_down` and `server_is_overloaded` are retried.
+- **Paid retries.** After the provider had the whole request, a connection that breaks off or goes silent, or a failure inside the stream, may still have cost tokens, also before any output. On a key cielR sends such a request again once (`MODEL_PAID_RESENDS`), not 3 times. An HTTP error answer has the usual retries.
 
 ## Anthropic API key route
 
-`POST https://api.anthropic.com/v1/messages` with `x-api-key` and `anthropic-version: 2023-06-01`, streamed. lunR's version is `packages/ai/src/api/anthropic-messages.ts` (1343 lines, most of it for other providers). cielR needs:
+Checked against Anthropic's documentation on 2026-12-22. The code is `src/model/anthropic.rs`, and the client with its retries is the one of the Responses routes.
 
-- `max_tokens` on every request.
-- Text, thinking, redacted-thinking and tool-use blocks. Thinking blocks and their signatures are stored and replayed unchanged.
-- Adaptive thinking with an effort level.
-- `cache_control` on the system prompt and on the last block of the newest message.
-- Stop reasons mapped to the contract's 4.
-- Retries as above, with 429 and 529 retryable and an `overloaded_error` event inside a stream treated like a 529.
-- All tool results of one round go in one user message, in the order of the calls.
-- Ciel's tools and the user's MCP tools go in the request in full, marked `defer_loading`, next to the API's tool search tool, so the model loads a schema when it needs one and the tool list at the front never changes. That is why Ciel's flavor lists all its tools on this route. Check <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool> for the exact fields before building it.
+**Live requests.** Written by hand in the shape cielR sends, on 2026-12-22, on Haiku 5.5, the first 2 also on Opus 5.6 and Sonnet 5.6:
+
+- A `tool_search_tool_result` without its search gets a 400: "unexpected `tool_use_id` found in `tool_search_tool_result` blocks". A compaction can cut between the two, so cielR leaves such a result out.
+- After a level change the next request read the whole cached conversation, about 13,360 tokens. That was so for a level in a `system` message and for a changed level at the top.
+- The search finds a deferred tool defined inside `messages`, and the model calls it.
+- A search that waits next to a call of cielR's is taken with the call's result alone (200) and refused with a text after it (400).
+- A call cut off by the length, sent with the input `{}`, and a result without content are taken.
+- 25 tools added at once inside `messages`, not deferred, left the cache readable: the next request read all 13,003 tokens of the one before.
+
+`POST https://api.anthropic.com/v1/messages`, streamed, with `x-api-key`, `anthropic-version: 2026-10-21` and 3 `anthropic-beta` values: `mid-conversation-output-config-2026-07-01` for a thinking level inside `messages`, `inline-tools-2026-09-15` for a tool defined inside `messages`, and `thinking-binding-controls-2026-08-01` for the setting on thinking blocks below.
+
+**What the log holds.** Messages, tool results, level changes and found tools have the shape of the Responses API on every route. The model's content blocks are stored as they came. `responses::view` reads the items of both APIs, and the 2 sets of `type` names do not overlap. So the engine, compaction and forks do not ask which route they are on.
+
+**How items become messages.** A run of content blocks is one `assistant` message. What follows it, up to the next run, is one `user` message, then one `system` message:
+
+- The `user` message has the results of the run's calls first, in the order of the calls, also a result that an interrupt left at the end of the log. Then come the texts and images. The API refuses an empty text, so cielR leaves it out. The environment item is text of the first user message.
+- The `system` message has a `tool_addition` for each tool found since, and the last thinking level as `output_config`. After a user message with new input it counts from the answer to that message on. After tool results alone it waits for the next such message.
+- A search of the API's own that waits for the results of cielR's calls goes back only when nothing but those results follows. The API refuses anything else there, so with a steering message the search is left out.
+
+An answer closes everything before it, so a later item changes no earlier byte. The prompt cache needs that, and so does the check on thinking blocks.
+
+**Caching.** The system prompt has a `cache_control` of its own, which covers the tools too. One at the top level makes the API mark the last block of each request, so no mark moves inside the messages. Both last 5 minutes and cost 1.25 times the input price to write. A summary and a review send neither.
+
+**Thinking** is adaptive with summarized text. The first level is in the front, a later one in a `system` message. After a model change the present level is in the front, so each later change rewrites it. Anthropic's documentation says that can miss the cache, but the live requests above read all of it. Thinking blocks go back unchanged. The API ties each to what came before it, so after a compaction or a changed system prompt the kept ones no longer match. `prefix_mismatch_behavior: "drop_block"` makes the API drop those and not refuse the request.
+
+**Tools** have one name each here. cielR's own keep theirs, and an MCP tool is `mcp__<namespace>__<name>`. A tool is left out with a warning when that name has more than 128 characters or does not lead back to one namespace, as with a server called `my__server`. MCP tools are marked `defer_loading`, next to the tool search tool `tool_search_tool_bm25_20251119`. The API keeps their definitions out of the context and of the cached front until a search finds them. That is why Ciel's flavor lists all its tools on this route. A tool found later is deferred too, when the front has the search tool.
+
+**Strict tools.** cielR's own tools are `strict: true` on this route, with `additionalProperties: false` on each object of their schemas. Without it Haiku 5.5 broke the `edits` list of 2 in 12 `edit` calls, and with it none of 12 (measured 2026-12-22). MCP tools are not strict, since a server's schema may not fit.
+
+- Models up to 5.5 take at most 20 strict tools with 24 optional parameters and 16 unions in total. cielR has 10, 13 and none. Later models take 256 strict tools.
+- Those models compile the schemas into a grammar. That makes the first request with them slower. The grammar is kept for 24 hours after its last use, and may be compiled again when the request's set of tools changes.
+- Models after 5.5 can fail to write a call that fits. The answer then ends with `schema_enforcement_failed` and is paid. cielR leaves it out of the log, runs none of its calls, and asks once more (`MODEL_PAID_RESENDS`). After that the turn fails.
+
+**Stop reasons.** `end_turn`, `tool_use` and any unknown one complete the answer. `max_tokens` and `model_context_window_exceeded` cut it off. `refusal` ends the turn as a refusal. The refused input and the partial answer stay out of the log, because the API refuses later requests that hold them. Results of tools that ran stay in. After `pause_turn` the turn sends the blocks back and goes on, at most 5 times in a row (`ANTHROPIC_PAUSES_MAX`), then it fails. `max_tokens` is 64,000 on every request (`ANTHROPIC_MAX_TOKENS`).
+
+**Errors.** Error answers and `error` events have the same shape. `billing_error` and a 429 whose `error.details.error_code` is `enforced_spend_limit_reached` are a usage limit. So is a plain 400 whose message starts with "You have reached your specified", for a limit the user set. `overloaded_error`, `api_error` and `timeout_error` are retried, an `error` event inside the stream once ("Paid retries" above). A context overflow has no code: it is an `invalid_request_error` whose message starts with "prompt is too long", or a `request_too_large`. The request id is in the header `request-id`.
+
+**Models** come from `GET /v1/models?limit=1000`, which says each model's window, effort levels and image input. cielR lists the `active` ones from version 5.1 on. Of the older ones only Opus 5 takes a level inside `messages`. The newest one whose `line` is `opus` is the default. The version comes from the id, because the list has no field for it. The list does not say the default level: it is `medium` on Opus 5.5 and 5.6, Sonnet 5.6 and Haiku 5.5, and `high` on every other model. Every listed model has a window of 1,000,000 tokens, which cielR also takes in `cielr run`, so a thread compacts at the soft ceiling of 300,000.
+
+**Known limits.** Images over 8,000 pixels on a side are refused, and over about 3,000 pixels once a request has more than 20 images. cielR does not resize images. `/compact` frees a thread that is stuck on one from a tool result. Haiku 5.5 costs 5 times more above 100,000 tokens of input, which cielR's compaction does not consider.
 
 ## The loop
 

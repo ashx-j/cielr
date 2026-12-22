@@ -2,7 +2,8 @@
 //!
 //! `cielr login chatgpt` signs the current account in again, or the first one.
 //! `--add` signs in another account, `--list` shows the saved ones, `--use <n>` makes one
-//! current for new threads, and `--sign-out` revokes and clears the current one.
+//! current for new threads, and `--sign-out`, or `cielr logout chatgpt`, revokes and clears the
+//! current one. The key routes are in `key_login`.
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,9 +16,12 @@ use std::time::{Duration, Instant};
 use super::chatgpt::{
     CALLBACK_PORT, Callback, CallbackError, ChatGpt, Endpoints, SignIn, has_plan_use,
 };
+use super::key::KeyRoute;
+use super::key_login;
 use super::store::Store;
 use crate::identity::{self, NAME};
 use crate::limits;
+use crate::model::Api;
 use crate::model::responses::http_client;
 use crate::status;
 
@@ -33,23 +37,65 @@ enum Action {
 /// Runs `cielr login` with the arguments after `login`.
 pub fn main(args: &[&str]) -> ExitCode {
     let usage = || {
-        eprintln!("usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]");
+        eprintln!(
+            "usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]\n       {NAME} login <openai|anthropic>"
+        );
         ExitCode::from(2)
     };
-    let action = match args.split_first() {
-        Some((&"chatgpt", flags)) => match parse(flags) {
-            Some(action) => action,
+    let sources = status::Sources::default();
+    let ran = match args {
+        ["chatgpt", flags @ ..] => match parse(flags) {
+            Some(action) => in_home(|home| run(action, home, &sources)),
             None => return usage(),
         },
-        Some((route, _)) if ["claude", "openai", "anthropic"].contains(route) => {
-            eprintln!("{NAME} login {route}: not implemented yet");
+        [route, rest @ ..] if let Some(route) = KeyRoute::parse(route) => {
+            // An argument here may be the key, so it is never repeated.
+            if !rest.is_empty() {
+                eprintln!(
+                    "{NAME} login {}: takes no argument. It asks for the key, or reads it from stdin.",
+                    route.id()
+                );
+                return ExitCode::from(2);
+            }
+            in_home(|home| {
+                key_login::login(route, home, &sources)?;
+                refresh_status(route.api(), home, &sources);
+                Ok(())
+            })
+        }
+        ["claude", ..] => {
+            eprintln!("{NAME} login claude: not implemented yet");
             return ExitCode::FAILURE;
         }
         _ => return usage(),
     };
-    let ran = identity::home()
-        .map_err(|e| e.to_string())
-        .and_then(|home| run(action, &home, &status::Sources::default()));
+    exit_code(ran)
+}
+
+/// Runs `cielr logout` with the arguments after `logout`.
+pub fn logout(args: &[&str]) -> ExitCode {
+    let sources = status::Sources::default();
+    let ran = match args {
+        ["chatgpt"] => in_home(|home| run(Action::SignOut, home, &sources)),
+        [route] if let Some(route) = KeyRoute::parse(route) => in_home(|home| {
+            key_login::logout(route, home)?;
+            refresh_status(route.api(), home, &sources);
+            Ok(())
+        }),
+        _ => {
+            eprintln!("usage: {NAME} logout <chatgpt|openai|anthropic>");
+            return ExitCode::from(2);
+        }
+    };
+    exit_code(ran)
+}
+
+fn in_home(work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let home = identity::home().map_err(|e| e.to_string())?;
+    work(&home)
+}
+
+fn exit_code(ran: Result<(), String>) -> ExitCode {
     match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -77,13 +123,20 @@ fn run(action: Action, home: &Path, sources: &status::Sources) -> Result<(), Str
     let changes_accounts = action != Action::List;
     act(action, home, sources.oauth.clone())?;
     if changes_accounts {
-        let route = status::Route::ChatGpt;
-        let claude = status::ClaudeEnv::from_process();
-        if let Err(message) = status::refresh(home, route, &claude, sources) {
-            eprintln!("{NAME} could not update its ChatGPT status: {message}");
-        }
+        refresh_status(Api::ChatGpt, home, sources);
     }
     Ok(())
+}
+
+fn refresh_status(api: Api, home: &Path, sources: &status::Sources) {
+    let route = api.route();
+    let claude = status::ClaudeEnv::from_process();
+    if let Err(message) = status::refresh(home, route, &claude, sources) {
+        eprintln!(
+            "{NAME} could not update the status of route {}: {message}",
+            route.id()
+        );
+    }
 }
 
 /// Does `action` on the sign-ins in cielR's home `home`, with OpenAI's sign-in server at

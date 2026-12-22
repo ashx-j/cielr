@@ -28,6 +28,8 @@ pub(crate) fn offline_sources() -> Sources {
     let closed = "http://127.0.0.1:0/".to_owned();
     Sources {
         chatgpt_models: closed.clone(),
+        openai_models: closed.clone(),
+        anthropic_models: closed.clone(),
         oauth: Endpoints {
             authorize: closed.clone(),
             token: closed.clone(),
@@ -70,7 +72,7 @@ pub(crate) fn sign_in(home: &Path, scopes: &[&str]) {
             current: Some(1),
             registrations: vec![registration],
         }),
-        other: Map::new(),
+        ..AuthFile::default()
     };
     Store::new(home).lock().unwrap().write(&file).unwrap();
 }
@@ -121,8 +123,8 @@ fn no_cache_is_uninitialized_within_50_ms_and_starts_nothing() {
         assert!(took < Duration::from_millis(50), "{route:?} took {took:?}");
         let doc: Value = serde_json::from_str(&text).unwrap();
         let (state, detail) = match route {
-            Route::ChatGpt => ("uninitialized", "--refresh"),
-            _ => ("unavailable", "not built yet"),
+            Route::Claude => ("unavailable", "not built yet"),
+            _ => ("uninitialized", "--refresh"),
         };
         assert_eq!(doc["state"], state, "{route:?}");
         assert!(doc["detail"].as_str().unwrap().contains(detail), "{doc}");
@@ -443,10 +445,9 @@ fn two_refreshes_at_once_make_one_request() {
 fn a_refresh_of_a_route_with_no_builder_fails_and_writes_nothing() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
-    for route in [Route::Claude, Route::Anthropic, Route::OpenAi] {
-        let error = refresh(&home, route, &ClaudeEnv::default(), &offline_sources()).unwrap_err();
-        assert!(error.contains("not built yet"), "{route:?}: {error}");
-    }
+    let claude = ClaudeEnv::default();
+    let error = refresh(&home, Route::Claude, &claude, &offline_sources()).unwrap_err();
+    assert!(error.contains("not built yet"), "{error}");
     assert!(!home.exists(), "the refresh wrote to the cielR home");
 }
 

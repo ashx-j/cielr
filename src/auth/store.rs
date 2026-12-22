@@ -19,16 +19,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::limits;
-use crate::session::{private_dir, private_file, sync_dir};
+use crate::session::{ignore_missing, private_dir, private_file, sync_dir};
 
 /// `auth.json` as cielR reads and writes it.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 pub struct AuthFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt: Option<ChatGptRoute>,
-    /// Routes this version does not handle (the key routes of phase 5), kept as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<KeyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic: Option<KeyEntry>,
+    /// Routes this version does not handle, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// A key route.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct KeyEntry {
+    pub key: Secret,
 }
 
 /// The ChatGPT route: this machine's host id and every account signed in on it.
@@ -142,6 +152,10 @@ impl Store {
         self.dir.join("auth.json")
     }
 
+    fn temp(&self) -> PathBuf {
+        self.dir.join("auth.json.tmp")
+    }
+
     /// Reads `auth.json` without the lock. A missing file is an empty store.
     pub fn read(&self) -> io::Result<AuthFile> {
         let path = self.path();
@@ -182,6 +196,8 @@ impl Store {
             .truncate(false)
             .open(self.dir.join("auth.lock"))?;
         file.lock()?;
+        // Only the lock's holder writes it, so one that is here is from a crash and may hold a secret.
+        ignore_missing(fs::remove_file(self.temp()))?;
         Ok(Locked {
             store: self.clone(),
             _lock: file,
@@ -202,16 +218,12 @@ impl Locked {
     }
 
     /// Replaces `auth.json`: a new temp file with mode 0600, flushed to disk, then renamed
-    /// into place. The fixed temp name is safe because only the lock holder writes. A temp
-    /// file a crash left behind is removed first, so its mode never reaches `auth.json`.
+    /// into place. The fixed temp name is safe because only the lock holder writes, and `lock`
+    /// removed one a crash left behind, so its mode never reaches `auth.json`.
     pub fn write(&self, file: &AuthFile) -> io::Result<()> {
         let path = self.store.path();
-        let temp = self.store.dir.join("auth.json.tmp");
+        let temp = self.store.temp();
         let json = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        match fs::remove_file(&temp) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
         let mut out = private_file().write(true).create_new(true).open(&temp)?;
         out.write_all(&json)?;
         out.sync_all()?;

@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::task::Poll;
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -63,6 +64,58 @@ impl Reply {
     /// A whole event stream: each JSON text is one event's data.
     pub fn sse(events: &[&str]) -> Self {
         Self::Sse(vec![Part::Bytes(sse_body(events))])
+    }
+
+    /// A whole answer of Anthropic's Messages API with these content blocks, the texts streamed
+    /// in deltas. A call's `input` may be given as JSON text. It read 10 tokens, wrote 50 to the
+    /// cache and found 40 there.
+    pub fn blocks(blocks: &[Value], stop_reason: &str) -> Self {
+        let mut events = vec![json!({"type": "message_start", "message": {"id": "msg_1",
+            "type": "message", "role": "assistant", "content": [], "stop_reason": null,
+            "usage": {"input_tokens": 10, "cache_creation_input_tokens": 50,
+                "cache_read_input_tokens": 40, "output_tokens": 1}}})];
+        for (index, block) in blocks.iter().enumerate() {
+            let mut start = block.clone();
+            let mut deltas = Vec::new();
+            let mut cut = |field: &str, empty: Value, delta: &str| {
+                if let Some(whole) = start.get_mut(field) {
+                    let text = whole.as_str().map_or(whole.to_string(), str::to_owned);
+                    *whole = empty;
+                    let mut half = text.len() / 2;
+                    while !text.is_char_boundary(half) {
+                        half += 1;
+                    }
+                    let (one, two) = text.split_at(half);
+                    deltas.extend([one, two].map(|text| json!({"type": delta, (field): text})));
+                }
+            };
+            match block["type"].as_str().unwrap() {
+                "text" => cut("text", json!(""), "text_delta"),
+                "thinking" => {
+                    cut("thinking", json!(""), "thinking_delta");
+                    cut("signature", json!(""), "signature_delta");
+                }
+                "tool_use" | "server_tool_use" => cut("input", json!({}), "input_json_delta"),
+                _ => {}
+            }
+            events.push(json!({"type": "content_block_start", "index": index,
+                "content_block": start}));
+            for mut delta in deltas {
+                if let Some(input) = delta.as_object_mut().unwrap().remove("input") {
+                    delta["partial_json"] = input;
+                }
+                events.push(json!({"type": "content_block_delta", "index": index,
+                    "delta": delta}));
+            }
+            events.push(json!({"type": "content_block_stop", "index": index}));
+        }
+        events.push(
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 3}}}),
+        );
+        events.push(json!({"type": "message_stop"}));
+        let events: Vec<String> = events.iter().map(Value::to_string).collect();
+        Self::sse(&events.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     pub fn status(code: u16, headers: &[(&str, &str)], body: &str) -> Self {
@@ -380,8 +433,8 @@ impl Credentials for FakeCredentials {
         Ok(token)
     }
 
-    fn login_command(&self) -> &str {
-        "cielr login chatgpt"
+    fn remedy(&self) -> &str {
+        "run `cielr login chatgpt`"
     }
 }
 
