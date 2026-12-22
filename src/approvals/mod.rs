@@ -57,6 +57,8 @@ use crate::session::record::{
 use crate::tools::user::{Choice, Question, Reply, takes_typed};
 use crate::tools::{self, Input, Tool, ToolId};
 
+#[cfg(test)]
+mod cases;
 pub mod files;
 #[cfg(test)]
 mod tests;
@@ -896,6 +898,8 @@ pub async fn review<C: Credentials>(
             _ => None,
         })
         .collect();
+    #[cfg(test)]
+    cases::saw(&text, &finished);
     // A cut-off answer may have been about to say more than the object it holds.
     (finished.status == Status::Completed)
         .then(|| parse_verdict(&text))
