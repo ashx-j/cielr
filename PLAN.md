@@ -139,6 +139,8 @@ src/
   tools/             read, grep, find, ls, write, edit, bash, background, ask_user, todo, plan, truncate, registry
   mcp/
     client.rs        cielr as client of Ciel's MCP server and the user's, over HTTP and stdio
+    toolbox.rs       a thread's MCP tools for every engine: servers, tools offered, calls
+    output.rs        an MCP result as a `ToolOutput`
     sdk_server.rs    cielr's tools served to Claude Code over its control channel
   proc.rs            starting, containing and stopping child processes, for every caller
   prompt/            base prompt, instruction files, skills, user commands

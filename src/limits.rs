@@ -208,6 +208,18 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Past it the call's outcome is unknown.
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 
+/// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
+/// the turn runs without that server's new tools, and the next turn tries again.
+pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Characters of an MCP server's JSON-RPC error that are kept. The model reads it: Ciel answers
+/// bad arguments with one that names the arguments the tool takes. A longer one is cut.
+pub const MCP_ERROR_MAX_CHARS: usize = 4_000;
+
+/// The longest name of an MCP tool, the Responses API's limit. A tool with a longer one is left
+/// out, since it would fail every request that offers it.
+pub const MCP_TOOL_NAME_MAX_BYTES: usize = 128;
+
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.
 pub const MCP_LIST_MAX_PAGES: usize = 100;

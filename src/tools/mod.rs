@@ -25,6 +25,7 @@ mod ls;
 mod private;
 mod read;
 mod registry;
+mod saved;
 mod truncate;
 pub mod user;
 mod write;
@@ -38,6 +39,8 @@ use tokio::sync::watch;
 pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
+
+pub use saved::cut_result;
 
 pub use private::Private;
 
@@ -166,7 +169,7 @@ pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// A failed result with `message` as its only content.
-fn failure(message: String) -> ToolOutput {
+pub fn failure(message: String) -> ToolOutput {
     ToolOutput {
         content: vec![Content::Text(message)],
         is_error: true,

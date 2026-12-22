@@ -1,5 +1,7 @@
 //! The MCP client against the fake server of `testkit.rs`.
 
+mod toolbox;
+
 use std::time::Duration;
 
 use serde_json::value::RawValue;
@@ -21,6 +23,7 @@ const TOOLS: &str =
 const TIMING: Timing = Timing {
     request: Duration::from_secs(5),
     call: Duration::from_secs(5),
+    list: Duration::from_secs(5),
 };
 
 fn client(server: &FakeMcp, headers: &[(&str, &str)], timing: Timing) -> Client {
@@ -86,7 +89,7 @@ fn the_first_call_initializes_and_later_requests_carry_the_session() {
         assert!(server.seen().is_empty(), "nothing is sent before a call");
 
         let list = client.list_tools().await.expect("the list works");
-        assert_eq!(names(&list.tools), ["tool_search"]);
+        assert_eq!(names(&list), ["tool_search"]);
         let seen = server.seen();
         assert_eq!(
             server.methods(),
@@ -126,9 +129,9 @@ fn a_list_follows_every_page_and_keeps_schemas_byte_for_byte() {
         .await;
         let list = client(&server, &[], TIMING).list_tools().await.unwrap();
 
-        assert_eq!(names(&list.tools), ["a", "b"]);
+        assert_eq!(names(&list), ["a", "b"]);
         assert_eq!(
-            list.tools[1].input_schema.get(),
+            list[1].input_schema.get(),
             r#"{ "type" : "object","properties":{"z":{},"a":{}} }"#
         );
         let lists: Vec<Seen> = server
@@ -138,42 +141,6 @@ fn a_list_follows_every_page_and_keeps_schemas_byte_for_byte() {
             .collect();
         assert_eq!(lists.len(), 2);
         assert!(lists[0].message["params"].get("cursor").is_none());
-    });
-}
-
-#[test]
-fn a_list_says_whether_it_changed_since_the_last_one() {
-    run(LIMIT, async {
-        let mut lists = 0;
-        let server = FakeMcp::start(move |seen| {
-            if seen.method() != "tools/list" {
-                return standard(seen, "s1", "[]");
-            }
-            lists += 1;
-            let tools = match lists {
-                1 | 2 => TOOLS,
-                3 => {
-                    r#"[{"name":"tool_search","description":"Finds tools.","inputSchema":{"type":"string"}}]"#
-                }
-                4 => {
-                    r#"[{"name":"tool_search","description":"Finds more.","inputSchema":{"type":"string"}}]"#
-                }
-                _ => {
-                    r#"[{"name":"tool_search","description":"Finds more.","inputSchema":{"type":"string"}},{"name":"preview","inputSchema":{"type":"object"}}]"#
-                }
-            };
-            Reply::result(seen, &format!(r#"{{"tools":{tools}}}"#))
-        })
-        .await;
-        let client = client(&server, &[], TIMING);
-
-        assert!(client.list_tools().await.unwrap().changed);
-        assert!(!client.list_tools().await.unwrap().changed);
-        assert!(client.list_tools().await.unwrap().changed, "a schema");
-        assert!(client.list_tools().await.unwrap().changed, "a description");
-        let fifth = client.list_tools().await.unwrap();
-        assert!(fifth.changed, "a new tool");
-        assert_eq!(names(&fifth.tools), ["tool_search", "preview"]);
     });
 }
 
@@ -441,6 +408,7 @@ fn a_call_past_its_time_limit_is_outcome_unknown() {
         let timing = Timing {
             request: Duration::from_millis(300),
             call: Duration::from_millis(900),
+            ..TIMING
         };
         let client = client(&server, &[], timing);
         client.list_tools().await.unwrap();
@@ -631,6 +599,6 @@ fn a_failed_initialize_is_an_error_and_the_next_call_tries_again() {
         assert_eq!(server.methods(), ["initialize"]);
 
         let list = client.list_tools().await.expect("the second try works");
-        assert_eq!(names(&list.tools), ["tool_search"]);
+        assert_eq!(names(&list), ["tool_search"]);
     });
 }

@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::Instant;
 
+use super::saved::output_path;
 use super::truncate::{self, format_size};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
 use crate::limits::{
@@ -80,7 +81,7 @@ pub async fn run(
             ctx.cwd.display()
         ));
     }
-    let output_path = ctx.output_dir.join(format!("{}.log", file_stem(call_id)));
+    let output_path = output_path(&ctx.output_dir, call_id);
     let mut sink = Sink::open(&ctx.output_dir, &output_path).await?;
 
     let mut command = Command::new(shell());
@@ -157,22 +158,6 @@ pub fn shell() -> &'static str {
             .find(|path| Path::new(path).exists())
             .unwrap_or(if cfg!(windows) { "bash" } else { "sh" })
     })
-}
-
-/// A call id as a file name: only ASCII letters, digits, `-` and `_`.
-fn file_stem(call_id: &str) -> String {
-    let stem: String = call_id
-        .chars()
-        .take(100)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if stem.is_empty() { "call".into() } else { stem }
 }
 
 /// Where a command's output goes: the output file, and the tail kept for the result.

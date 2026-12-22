@@ -1,11 +1,10 @@
 //! cielR as an MCP client of Ciel's server, over Streamable HTTP. Phase 5 adds the user's
 //! servers and stdio, as a second variant of `Transport`; the API below stays as it is.
 //!
-//! The engine makes one `Client` per HTTP server of an activation and uses 2 calls:
+//! `toolbox` makes one `Client` per HTTP server of an activation and uses 2 calls:
 //!
-//! - `list_tools` lists every page and says whether the list differs from the one before, so
-//!   the engine can look for new tools after each `tool_search` call. Each tool keeps the
-//!   server's schema bytes, for the model request and the session log's "tools offered".
+//! - `list_tools` lists every page. Each tool keeps the server's schema bytes, for the model
+//!   request and the session log's "tools offered".
 //! - `call_tool` runs one tool.
 //!
 //! A `Client` connects at its first call, never when it is made, so a thread lists nothing
@@ -37,7 +36,6 @@
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,8 +55,9 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::identity;
 use crate::limits::{
-    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_CALL_TIMEOUT, MCP_LIST_MAX_PAGES,
-    MCP_REQUEST_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
+    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_CALL_TIMEOUT, MCP_ERROR_MAX_CHARS,
+    MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT, MCP_REQUEST_TIMEOUT, PROVIDER_WORDS_MAX_CHARS,
+    SSE_EVENT_MAX_BYTES,
 };
 use crate::model::sse::SseDecoder;
 
@@ -87,15 +86,22 @@ pub struct Tool {
     pub description: Option<String>,
     /// The server's JSON schema of the arguments, byte for byte.
     pub input_schema: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "Annotations::is_empty")]
+    pub annotations: Annotations,
 }
 
-/// Every tool of one `list_tools`, in the server's order.
-#[derive(Debug)]
-pub struct ToolList {
-    pub tools: Vec<Tool>,
-    /// The names, descriptions or schemas differ from the previous list of this client. True
-    /// for its first list.
-    pub changed: bool,
+/// What a server says about a tool's behavior, as far as cielR uses it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Annotations {
+    /// The tool changes nothing.
+    pub read_only_hint: bool,
+}
+
+impl Annotations {
+    fn is_empty(&self) -> bool {
+        *self == Annotations::default()
+    }
 }
 
 /// The answer to a `tools/call`.
@@ -175,6 +181,8 @@ pub struct Timing {
     /// `initialize`, its notification, and each page of `tools/list`.
     pub request: Duration,
     pub call: Duration,
+    /// All of `Toolbox`'s listing of one server: the handshake and every page.
+    pub list: Duration,
 }
 
 impl Default for Timing {
@@ -183,6 +191,7 @@ impl Default for Timing {
         Self {
             request: MCP_REQUEST_TIMEOUT,
             call: MCP_CALL_TIMEOUT,
+            list: MCP_LIST_TIMEOUT,
         }
     }
 }
@@ -198,8 +207,6 @@ pub struct Client {
     session: Mutex<Option<u64>>,
     sessions: Cell<u64>,
     next_id: Cell<u64>,
-    /// A hash of the last list, for `ToolList::changed`.
-    last_list: Cell<Option<u64>>,
 }
 
 impl Client {
@@ -239,13 +246,17 @@ impl Client {
             session: Mutex::new(None),
             sessions: Cell::new(0),
             next_id: Cell::new(1),
-            last_list: Cell::new(None),
         })
     }
 
-    /// Every tool the server lists now, following `nextCursor` for up to `MCP_LIST_MAX_PAGES`
-    /// pages.
-    pub async fn list_tools(&self) -> Result<ToolList, Error> {
+    /// The server's name in the activation.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Every tool the server lists now, in its order, following `nextCursor` for up to
+    /// `MCP_LIST_MAX_PAGES` pages.
+    pub async fn list_tools(&self) -> Result<Vec<Tool>, Error> {
         #[derive(Serialize)]
         struct Params<'a> {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,7 +270,7 @@ impl Client {
             next_cursor: Option<String>,
         }
 
-        let (mut tools, mut hasher, mut cursor) = (Vec::new(), DefaultHasher::new(), None);
+        let (mut tools, mut cursor) = (Vec::new(), None);
         for _ in 0..MCP_LIST_MAX_PAGES {
             let params = Params {
                 cursor: cursor.as_deref(),
@@ -267,15 +278,10 @@ impl Client {
             let page: Page = self
                 .request(Kind::List, "tools/list", &params, self.timing.request)
                 .await?;
-            for tool in &page.tools {
-                (&tool.name, &tool.description, tool.input_schema.get()).hash(&mut hasher);
-            }
             tools.extend(page.tools);
             cursor = page.next_cursor;
             if cursor.is_none() {
-                let hash = Some(hasher.finish());
-                let changed = self.last_list.replace(hash) != hash;
-                return Ok(ToolList { tools, changed });
+                return Ok(tools);
             }
         }
         Err(Error::Failed(format!(
@@ -397,7 +403,7 @@ impl Client {
         else {
             return Err(Failure::Refused(format!(
                 "chose protocol version {:?}, and cielR knows only {}",
-                words(&answer.protocol_version),
+                words(&answer.protocol_version, PROVIDER_WORDS_MAX_CHARS),
                 PROTOCOL_VERSIONS.join(" and ")
             )));
         };
@@ -858,7 +864,7 @@ fn incoming(message: &str, id: u64) -> Incoming {
         (_, Some(error)) => Incoming::Answer(Err(Failure::Refused(format!(
             "answered with error {}: {}",
             error.code,
-            words(&error.message)
+            words(&error.message, MCP_ERROR_MAX_CHARS)
         )))),
         (Some(result), None) => Incoming::Answer(Ok(result)),
         (None, None) => Incoming::Other,
@@ -879,13 +885,13 @@ async fn error_words(mut response: reqwest::Response, deadline: Instant) -> Stri
     let text = String::from_utf8_lossy(&body);
     match text.trim() {
         "" => String::new(),
-        text => format!(": {}", words(text)),
+        text => format!(": {}", words(text, PROVIDER_WORDS_MAX_CHARS)),
     }
 }
 
-/// A server's words, cut to `PROVIDER_WORDS_MAX_CHARS`.
-fn words(text: &str) -> String {
-    match text.char_indices().nth(PROVIDER_WORDS_MAX_CHARS) {
+/// A server's words, cut to `max` characters.
+fn words(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
     }
