@@ -1,17 +1,18 @@
 //! Random turns that break off, against the rule all of the recovery serves: the next model
-//! request holds every kept message, every answer and every finished tool result exactly once.
+//! request holds every kept message, every answer and every finished tool result exactly once,
+//! in order.
 //!
 //! Each step runs a turn with some rounds of calls that ends as `End` says, then a plain turn
 //! whose request is checked. `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads than the
 //! suite's, and a failure prints its seed and steps.
 
 use std::mem;
-use std::ops::Range;
 
 use super::*;
 
 const SEEDS_ENV: &str = "CIELR_RECOVERY_SEEDS";
-const SEEDS: Range<u64> = 0..2;
+/// The recovered text of seed 100 holds several rounds.
+const SEEDS: [u64; 3] = [0, 1, 100];
 const STEPS: usize = 9;
 
 /// Claude Code writes its transcript up to 100 ms late, and this machine may be busy.
@@ -73,6 +74,8 @@ struct Thread {
     next: u64,
     /// The texts of the thread, in order.
     texts: Vec<(String, Times)>,
+    /// Those that stand in this order when a request holds them.
+    order: Vec<String>,
 }
 
 /// One call of a turn: its texts are `command`, and `output` in the result.
@@ -100,6 +103,7 @@ impl Thread {
             random: Random(seed),
             next: 1000,
             texts: Vec::new(),
+            order: Vec::new(),
         }
     }
 
@@ -306,6 +310,12 @@ impl Thread {
                     && delay > WRITTEN
                     && (at != At::Call || call.round + 1 < count))
         };
+        self.order.push(prompts[0].1.clone());
+        for round in 0..count {
+            let first = calls.iter().find(|call| call.round == round).unwrap();
+            self.order.push(first.command.clone());
+        }
+        self.order.push(answer.clone());
         for (id, text) in prompts {
             let answer = lines.iter().find(|line| answers(id)(line));
             let times = answer.map_or(Times::Unsure, |line| Times::Exactly(kept(line).into()));
@@ -346,6 +356,7 @@ impl Thread {
         let lines = self.cielr.turn(id, &session, &prompt).await;
         assert_eq!(stop_reason(&lines), "end_turn");
         let request = requests(&self.server).pop().unwrap();
+        self.order.extend([prompt.clone(), answer.clone()]);
         self.texts.push((prompt, Times::Exactly(1)));
         let mut wrong = Vec::new();
         for (text, times) in &mut self.texts {
@@ -358,6 +369,14 @@ impl Thread {
                 _ => *times = Times::Exactly(found),
             }
         }
+        let all = request["messages"].to_string();
+        let place = |text: &String| all.find(text.as_str()).map(|at| (at, text.clone()));
+        let places: Vec<(usize, String)> = self.order.iter().filter_map(place).collect();
+        for pair in places.windows(2) {
+            if pair[0].0 > pair[1].0 {
+                wrong.push(format!("{} comes after {}", pair[0].1, pair[1].1));
+            }
+        }
         if count(&request, "internal error") > 0 {
             wrong.push("a call without its result".to_owned());
         }
@@ -368,12 +387,12 @@ impl Thread {
 
 #[test]
 fn the_history_survives_random_crashes_and_cancels() {
-    let seeds = match std::env::var(SEEDS_ENV) {
+    let seeds: Vec<u64> = match std::env::var(SEEDS_ENV) {
         Ok(range) => {
             let (from, to) = range.split_once("..").expect("<from>..<to>");
-            from.parse().unwrap()..to.parse().unwrap()
+            (from.parse().unwrap()..to.parse().unwrap()).collect()
         }
-        Err(_) => SEEDS,
+        Err(_) => SEEDS.into(),
     };
     for seed in seeds {
         with_claude(1, async |binary| {

@@ -31,6 +31,7 @@ use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
 
 use super::process::{self, Output, Process, SessionFlags};
+use super::record::Recovered;
 use super::wire::{
     self, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage, RateLimit,
     ResultLine, StreamEvent, UserLine,
@@ -241,7 +242,7 @@ impl<S: Sink> Turn<'_, S> {
             (process.behind).then(|| record::recovered(&log.history, since))
         };
         let recovered = recovered.flatten();
-        self.send(prompt, recovered.as_deref(), &mut live, lease.process());
+        self.send(prompt, recovered, &mut live, lease.process());
         let mut alive = true;
         loop {
             let settled = !alive || live.frames.iter().all(|frame| frame.done);
@@ -439,10 +440,21 @@ impl<S: Sink> Turn<'_, S> {
     }
 
     /// Sends a prompt as a user frame, with `before` in front of it.
-    fn send(&self, mut prompt: Prompt, before: Option<&str>, live: &mut Live, process: &Process) {
+    fn send(
+        &self,
+        mut prompt: Prompt,
+        before: Option<Recovered>,
+        live: &mut Live,
+        process: &Process,
+    ) {
         let bytes = prompt.size();
+        let mut records = Vec::new();
+        if before.as_ref().is_some_and(|before| before.shortened) {
+            self.thread.state.borrow_mut().latest.clear();
+            records.push(record::shortened());
+        }
         prompt.restore(&self.thread.state.borrow().latest);
-        let mut records = vec![record::user(&prompt.parts)];
+        records.push(record::user(&prompt.parts));
         if !prompt.held.is_empty() {
             records.push(Record::Held(Held {
                 blocks: prompt.held,
@@ -450,7 +462,8 @@ impl<S: Sink> Turn<'_, S> {
         }
         records.extend(prompt.asked.map(Record::Asked));
         let uuid = new_id();
-        process.send(wire::user_frame(&uuid, before, &prompt.parts));
+        let before = before.map(|before| before.text);
+        process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
         live.frames.push(Frame {
             uuid,
             prompt: prompt.id,

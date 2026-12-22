@@ -11,13 +11,15 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::approvals::Mode;
 use crate::engine::compaction::cut_middle;
+use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{
     CLAUDE_CODE_RESUME_POINTS, CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS,
 };
+use crate::prompt::repeats::Latest;
 use crate::session::history::History;
-use crate::session::record::{INTERRUPTED, Record, ToolCall, ToolResult};
+use crate::session::record::{Entry, INTERRUPTED, Record, ToolCall, ToolResult};
 
 /// The `prefix` record: what every start of Claude Code gives it.
 #[derive(Serialize, Deserialize, Clone)]
@@ -55,6 +57,10 @@ struct Config {
     /// The user knows that requests are billed as extra usage in this window of a plan limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_usage: Option<String>,
+    /// The session got the thread back in a shortened text, so it may lack any instruction block
+    /// held before this record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shortened: bool,
 }
 
 /// The settings and the Claude Code session a thread's log holds.
@@ -204,11 +210,12 @@ struct Outcome<'a> {
     outcome: Cow<'a, str>,
 }
 
-/// A prompt as its `user` record. An image becomes a note: Claude Code has it.
+/// A prompt as its `user` record. An image becomes a note, which the model reads only when Claude
+/// Code lost the image (`recovered`).
 pub fn user(parts: &[Part]) -> Record {
     let texts = parts.iter().map(|part| match part {
         Part::Text(text) => text.as_str(),
-        Part::Image { .. } => "[an image]",
+        Part::Image { .. } => "[an image that was lost, ask for it again if you need it]",
     });
     let text = texts.collect::<Vec<_>>().join("\n").into();
     Record::User(raw(&Message { text }))
@@ -252,7 +259,7 @@ pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
 /// The logged messages and calls as text for a Claude Code session that lacks them: all of
 /// them, or with `since` those after the entry of that sequence number. The oldest are left out
 /// past `CLAUDE_RECOVERED_MAX_BYTES`. `None` when there are none.
-pub fn recovered(history: &History, since: Option<u64>) -> Option<String> {
+pub fn recovered(history: &History, since: Option<u64>) -> Option<Recovered> {
     let entries = history.entries();
     let entries = &entries[entries.partition_point(|entry| Some(entry.seq) <= since)..];
     let outcome = |call: &ToolCall| {
@@ -265,7 +272,7 @@ pub fn recovered(history: &History, since: Option<u64>) -> Option<String> {
     };
     let mut lines = Vec::new();
     let mut left = CLAUDE_RECOVERED_MAX_BYTES;
-    let mut cut = false;
+    let (mut cut, mut shortened) = (false, false);
     for entry in entries.iter().rev() {
         let message = |body: &RawValue| {
             serde_json::from_str::<Message>(body.get())
@@ -282,7 +289,9 @@ pub fn recovered(history: &History, since: Option<u64>) -> Option<String> {
             }
             _ => continue,
         };
-        let line = cut_middle(&line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS).into_owned();
+        let line = cut_middle(&line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS);
+        shortened |= matches!(line, Cow::Owned(_));
+        let line = line.into_owned();
         if line.len() > left {
             cut = true;
             break;
@@ -306,10 +315,41 @@ pub fn recovered(history: &History, since: Option<u64>) -> Option<String> {
             "The end of this thread was lost. These are the messages and tool calls after the history above"
         }
     };
-    Some(format!(
+    let text = format!(
         "<recovered_thread>\n{lost}, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{}\n</recovered_thread>",
         lines.join("\n\n")
-    ))
+    );
+    Some(Recovered {
+        text,
+        shortened: cut || shortened,
+    })
+}
+
+/// The end of the log as text for the model.
+pub struct Recovered {
+    pub text: String,
+    /// Messages were cut or left out, and instruction blocks may have been in them.
+    pub shortened: bool,
+}
+
+/// The `config` record that the prompt after it brings a shortened `Recovered`.
+pub fn shortened() -> Record {
+    Record::Config(raw(&Config {
+        shortened: true,
+        ..Config::default()
+    }))
+}
+
+/// The latest instruction block of each name that the Claude Code session holds.
+pub fn held(history: &History) -> Latest {
+    let entries = history.entries();
+    let is_mark = |entry: &Entry| match &entry.record {
+        Record::Config(body) => {
+            serde_json::from_str::<Config>(body.get()).is_ok_and(|config| config.shortened)
+        }
+        _ => false,
+    };
+    blocks_in(&entries[entries.iter().rposition(is_mark).unwrap_or(0)..])
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

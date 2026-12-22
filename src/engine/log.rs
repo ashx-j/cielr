@@ -8,7 +8,7 @@ use super::Failure;
 use crate::prompt::repeats::Latest;
 use crate::session;
 use crate::session::history::{History, LogWriter};
-use crate::session::record::Record;
+use crate::session::record::{Entry, Record};
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
 pub(super) struct Log {
@@ -89,8 +89,12 @@ impl LastUsed {
 
 /// The latest block of each name the `Held` records of `history` name.
 pub(super) fn held_blocks(history: &History) -> Latest {
+    blocks_in(history.entries())
+}
+
+pub(super) fn blocks_in(entries: &[Entry]) -> Latest {
     let mut latest = Latest::new();
-    for entry in history.entries() {
+    for entry in entries {
         if let Record::Held(held) = &entry.record {
             for block in &held.blocks {
                 latest.insert(block.name.clone(), block.hash.clone());

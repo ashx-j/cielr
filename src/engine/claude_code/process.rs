@@ -229,7 +229,8 @@ pub struct Process {
     pub behind: bool,
     /// `idle` found a turn of its own.
     busy: bool,
-    /// `stop` saw it exit by itself, so its transcript is complete.
+    /// `stop` saw it exit by itself, so its transcript is complete. Its exit code is 1 after a turn
+    /// that was cancelled or refused.
     exited: bool,
     next_request: u32,
 }
@@ -304,12 +305,8 @@ impl Process {
         let mut account = None;
         loop {
             match self.next().await {
-                Output::Line(Line::ControlAnswer { error, answer }) if account.is_some() => {
-                    let settings = match error {
-                        None => answer.effective,
-                        Some(_) => EffectiveSettings::default(),
-                    };
-                    return (redirected(&settings).map_or(Ok(()), Err))
+                Output::Line(Line::ControlAnswer { answer, .. }) if account.is_some() => {
+                    return (redirected(answer.effective.as_ref()).map_or(Ok(()), Err))
                         .and_then(|()| check(&account.unwrap_or_default()))
                         .map_err(StartError::Failed);
                 }
@@ -410,7 +407,7 @@ impl Process {
             self.child.wait().await
         };
         let exit = timeout(CLAUDE_CODE_EXIT_WAIT, exit).await;
-        self.exited = matches!(&exit, Ok(Ok(status)) if status.success());
+        self.exited = matches!(&exit, Ok(Ok(status)) if status.code().is_some());
         if exit.is_err() {
             self.child.kill_group();
             let _ = self.child.wait().await;
@@ -450,8 +447,13 @@ fn is_work(line: &Line) -> bool {
 }
 
 /// The failure of a Claude Code whose settings still decide where a request goes or who pays for
-/// it. Those of the machine's administrator win over the ones cielR gives.
-fn redirected(settings: &EffectiveSettings) -> Option<Failure> {
+/// it. Those of the machine's administrator win over the ones cielR gives. `None` for `settings`
+/// when Claude Code did not say them.
+fn redirected(settings: Option<&EffectiveSettings>) -> Option<Failure> {
+    let Some(settings) = settings else {
+        let message = "Claude Code did not say which settings it runs with, so it may not run.";
+        return Some(unavailable(message.to_owned()));
+    };
     let given = |name: &&str| match settings.env.get(*name) {
         None | Some(serde_json::Value::Null) => false,
         #[cfg(test)]
@@ -462,7 +464,13 @@ fn redirected(settings: &EffectiveSettings) -> Option<Failure> {
         }
         Some(value) => value != "",
     };
-    let names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let mut names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let profiles = settings.env.get(PROFILES_ENV.0);
+    names.extend(
+        profiles
+            .filter(|folder| **folder != PROFILES_ENV.1)
+            .map(|_| PROFILES_ENV.0),
+    );
     (!names.is_empty()).then(|| {
         unavailable(format!(
             "The Claude Code settings an administrator put on this machine set {}, which would move this subscription's requests elsewhere.",

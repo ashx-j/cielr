@@ -40,7 +40,7 @@ use tokio::time::sleep;
 use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
-use super::log::{LastUsed, Log, blocking, held_blocks, lock, log_failure, ordered};
+use super::log::{LastUsed, Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
     new_id,
@@ -136,7 +136,7 @@ impl ClaudeCode {
         let state = State {
             want,
             logged: Logged::read(&history),
-            latest: held_blocks(&history),
+            latest: record::held(&history),
             used: LastUsed::read(&history).used,
             prefix: None,
             in_step: false,
@@ -312,7 +312,7 @@ impl Inner {
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
-                    held_blocks(history),
+                    record::held(history),
                     LastUsed::read(history).used,
                     last(history) != before,
                 ))

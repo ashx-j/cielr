@@ -787,36 +787,6 @@ fn claude_code_killed_while_a_new_thread_starts_fails_the_prompt_and_the_next_on
 }
 
 #[test]
-fn claude_code_killed_during_a_later_turn_keeps_the_history_for_the_next_prompt() {
-    with_claude(1, async |binary| {
-        let scratch = Scratch::new();
-        let replies = vec![say("Yes."), bash("sleep 60"), say("4711.")];
-        let server = FakeServer::start(replies).await;
-        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
-        let session = cielr.acp.new_session(&scratch).await;
-        cielr.acp.set_option(1, &session, "mode", "full").await;
-        cielr.turn(2, &session, "Remember 4711.").await;
-        let prompt = prompt_request(3, &session, "Sleep first.");
-        cielr.acp.send(&[prompt]).await;
-        let running = has_status("toolu_1", "in_progress");
-        let mut lines = cielr.acp.lines_until(running).await;
-        kill(cielr.process());
-        lines.extend(cielr.acp.lines_until(answers(3)).await);
-        let answer = lines.last().unwrap();
-        assert_eq!(answer["error"]["data"]["class"], "claude_unavailable");
-        assert!(kept(answer));
-        assert_eq!(statuses(&lines, "toolu_1").last(), Some(&"failed"));
-        turn_id(&lines);
-        let lines = cielr.turn(4, &session, "Which number?").await;
-        assert_eq!(text(&lines), "4711.");
-        let last = requests(&server).pop().unwrap();
-        assert_eq!(count(&last, "Remember 4711."), 1);
-        assert_eq!(count(&last, "Sleep first."), 1);
-        cielr.end().await;
-    });
-}
-
-#[test]
 fn a_thread_whose_transcript_is_gone_goes_on_with_its_logged_messages() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
