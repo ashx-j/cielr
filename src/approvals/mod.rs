@@ -703,10 +703,10 @@ pub fn json_string(text: &str) -> String {
     escape_invisible(serde_json::to_string(text).expect("a string always serializes"))
 }
 
-/// `json` with escapes for characters that end a line, change the text direction or show nothing,
+/// `text` with JSON escapes for characters that end a line, change the text direction or show nothing,
 /// so a person and the reviewer see that they are there. These are the C1 controls, the line
 /// separators and Unicode's `Default_Ignorable_Code_Point`.
-fn escape_invisible(json: String) -> String {
+fn escape_invisible(text: String) -> String {
     let hides = |c: char| {
         matches!(c,
             '\u{80}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
@@ -715,11 +715,11 @@ fn escape_invisible(json: String) -> String {
             | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
             | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
     };
-    if !json.contains(hides) {
-        return json;
+    if !text.contains(hides) {
+        return text;
     }
-    let mut escaped = String::with_capacity(json.len());
-    for c in json.chars() {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
         if hides(c) {
             for unit in c.encode_utf16(&mut [0; 2]) {
                 escaped.push_str(&format!("\\u{unit:04x}"));
@@ -784,9 +784,11 @@ impl Verdict {
         }
     }
 
-    /// A block whose reason is cut to `REVIEW_REASON_MAX_CHARS`.
-    pub fn block(reason: impl Into<String>) -> Self {
-        let mut reason = reason.into();
+    /// A block whose reason is 1 line of `REVIEW_REASON_MAX_CHARS` at most, without characters
+    /// that hide or turn text.
+    pub fn block(reason: impl AsRef<str>) -> Self {
+        let shown = |c: char| if c.is_control() { ' ' } else { c };
+        let mut reason = escape_invisible(reason.as_ref().chars().map(shown).collect());
         if let Some((at, _)) = reason.char_indices().nth(REVIEW_REASON_MAX_CHARS) {
             reason.truncate(at);
         }

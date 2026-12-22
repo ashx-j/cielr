@@ -537,6 +537,10 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
+        assert_eq!(
+            Verdict::block("Data\nLoss\u{1b}[2K\u{202e} \"x\""),
+            Verdict::block(r#"Data Loss [2K\u202e "x""#)
+        );
         let allow = serde_json::to_value(
             Verdict::Allow { safe: Vec::new() }.record("call_2", Duration::ZERO),
         )
