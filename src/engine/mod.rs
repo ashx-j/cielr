@@ -450,7 +450,7 @@ pub enum Stop {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {
     pub class: ErrorClass,
-    /// One sentence.
+    /// One sentence, or a few when the user can do something about it.
     pub message: String,
     pub retryable: bool,
     /// ISO 8601, for `usage_limit` when the provider gave one.

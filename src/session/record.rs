@@ -296,13 +296,21 @@ pub enum Recovery {
     /// The provider refused a request to `model` because it does not fit the window. `context` is
     /// its size as cielR counts it.
     Overflow { model: String, context: u64 },
-    /// A summary request, written before it goes out, so a crash cannot make the thread pay for
-    /// it twice. `request` is a hash of all that sets its answer, and `context` the size of the
+    /// A summary request, written before it goes out, so a thread that crashed asks another way
+    /// next, as long as there is one. `request` is a hash of all that sets its answer, and `context` the size of the
     /// thread.
     Summary { request: String, context: u64 },
     /// The provider turned that summary request away before it wrote anything, which costs
     /// nothing, so a later turn may send it again.
     Unpaid { request: String },
+    /// The provider read that summary request and gave no summary, such as a refusal. It would
+    /// say the same again, so the request never goes out twice.
+    Refused { request: String },
+    /// The summary that request brought for a part of the history, for the next try when a later
+    /// part fails.
+    Part { request: String, summary: String },
+    /// Every way to ask was used up, some by a broken connection or a stop. Those count as new.
+    StartOver,
 }
 
 /// A record with its sequence number, as loading reads it and `History` keeps it.

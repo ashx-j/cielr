@@ -5,7 +5,7 @@
 //! writes the compaction.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -140,8 +140,12 @@ pub struct Size<'a> {
 pub struct Attempts<'a> {
     /// The model and size of a request the provider refused, until it answers another one.
     refused: Option<(&'a str, u64)>,
-    /// The summary requests that must not go out again.
+    /// The summary requests that went out since the last `Recovery::StartOver`, and the ones
+    /// that never bring a summary.
     requested: HashSet<&'a str>,
+    never: HashSet<&'a str>,
+    /// The summary each request for a part of the history brought.
+    parts: HashMap<&'a str, &'a str>,
     /// Those the provider turned away unpaid in a turn that has not ended.
     unpaid: Vec<&'a str>,
     /// The sequence number of the last summary request, and the size of the thread then.
@@ -161,6 +165,13 @@ impl<'a> Attempts<'a> {
                     attempts.last = Some((entry.seq, *context));
                 }
                 Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::Recovery(Recovery::Refused { request }) => {
+                    attempts.never.insert(request);
+                }
+                Record::Recovery(Recovery::Part { request, summary }) => {
+                    attempts.parts.insert(request, summary);
+                }
+                Record::Recovery(Recovery::StartOver) => attempts.requested.clear(),
                 Record::TurnEnd(_) => {
                     for request in attempts.unpaid.drain(..) {
                         attempts.requested.remove(request);
@@ -177,7 +188,18 @@ impl<'a> Attempts<'a> {
 
     /// Whether the thread already sent this summary request, so it must ask another way.
     pub fn requested(&self, request: &str) -> bool {
-        self.requested.contains(request)
+        self.requested.contains(request) || self.never.contains(request)
+    }
+
+    /// The summary this request for a part of the history already brought.
+    pub fn part(&self, request: &str) -> Option<&'a str> {
+        self.parts.get(request).copied()
+    }
+
+    /// Whether a request that brought no summary may bring one when it goes out again.
+    pub fn can_start_over(&self) -> bool {
+        (self.requested.iter())
+            .any(|request| !self.never.contains(request) && !self.parts.contains_key(request))
     }
 
     /// Whether to compact before a request of `size`: the provider refused one that was no
