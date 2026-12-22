@@ -4,13 +4,13 @@ How agents improve cielR in a loop, and what the judge leaves to a reviewer. The
 
 ## Before the first attempt
 
-1. Pull main and run `scripts/judge.sh --noise 20 --write` when the machine has a free night. It measures main against itself 20 times, about 10 minutes each plus waiting for other builds, and saves after each one. Commit `scripts/judge/reference.json`.
+1. Pull main and run `scripts/judge.sh --noise 20 --write` when the machine has a free night. It measures main against itself 20 times, about 12 minutes each plus waiting for other builds, and saves after each one. Commit `scripts/judge/reference.json`.
 2. Read the replay it prints: how often main against itself is a KEEP, and how often a planted gain of 2 or 3% is. 20 measurements make only 10 independent verdicts, so a rare false KEEP stays unseen. `--replay <record>...` prints it again, also over several records of the same commit.
 
 ## One attempt
 
 1. Start a branch from `origin/main` and make one small change. Commit it.
-2. In an up-to-date checkout of main, run `scripts/judge.sh <checkout or ref>`. It calls `agent-build` itself.
+2. In an up-to-date checkout of main, run `scripts/judge.sh <checkout or ref>`. It calls `agent-build` itself. Without waiting for other builds, a rejected attempt takes about 13 minutes and a kept one about 45.
 3. Follow the verdict:
    - **REJECT** says why. Try something else. The same source or the same binary is not judged twice.
    - **KEEP** goes to a reviewer, who reads "Look for this by hand" below, then merges it with nothing else.
