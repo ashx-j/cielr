@@ -1,0 +1,48 @@
+//! What a thread does once background commands started as many turns in a row as they may.
+
+use super::*;
+use crate::limits::BACKGROUND_WAKES_IN_A_ROW;
+
+#[test]
+fn past_the_last_turn_in_a_row_the_user_reads_why_and_no_request_goes_out() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let start = json!({"command": "sleep 0.5; exit 7", "background": true});
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", start.clone())]),
+            text_answer("It ", "runs."),
+            text_answer("It ", "failed."),
+            answer(&[call("call_2", "bash", start)]),
+            text_answer("It ", "runs again."),
+        ])
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        turn(&thread, "Start it.").await.0.unwrap();
+        thread.wakes.set_row(BACKGROUND_WAKES_IN_A_ROW);
+
+        thread.wake_due().await;
+        let seen = RefCell::new(Vec::new());
+        let exits = Cell::new(0);
+        let sink = Listen::new(|event| {
+            exits.set(exits.get() + usize::from(matches!(event, Event::BackgroundExited(_))));
+            record(&seen, &event);
+        });
+        assert_eq!(thread.wake(&sink).await.result.unwrap(), Stop::EndTurn);
+        let seen = seen.into_inner();
+        assert_eq!(exits.get(), 1);
+        assert!(
+            matches!(&seen[..], [Seen::Started, Seen::Text(text)] if text.contains("50 times")),
+            "{seen:?}"
+        );
+        assert!(!thread.wakes());
+        assert_eq!(server.seen().len(), 2);
+
+        turn(&thread, "Go on.").await.0.unwrap();
+        let told = String::from_utf8(body(&server, 2)).unwrap();
+        assert!(told.contains("exited with code 7"), "{told}");
+        // The message lets commands start turns again.
+        turn(&thread, "Once more.").await.0.unwrap();
+        thread.wake_due().await;
+        assert!(thread.wakes());
+    });
+}

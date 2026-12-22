@@ -8,7 +8,9 @@ use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{Tool, ToolId, bash, edit, find, grep, is_object, ls, read, resolve, user, write};
+use super::{
+    Tool, ToolId, background, bash, edit, find, grep, is_object, ls, read, resolve, user, write,
+};
 
 /// The arguments of one call, in the type of its tool. It serializes as the JSON the tool reads,
 /// without fields the tool does not know.
@@ -17,6 +19,8 @@ use super::{Tool, ToolId, bash, edit, find, grep, is_object, ls, read, resolve, 
 pub enum Input {
     Read(read::Args),
     Bash(bash::Args),
+    BashOutput(background::Args),
+    BashStop(background::Args),
     Edit(edit::Args),
     Write(write::Args),
     Grep(grep::Args),
@@ -53,6 +57,8 @@ impl Input {
             None => read(arguments, Input::Other),
             Some(ToolId::Read) => read(arguments, Input::Read),
             Some(ToolId::Bash) => read(arguments, Input::Bash),
+            Some(ToolId::BashOutput) => read(arguments, Input::BashOutput),
+            Some(ToolId::BashStop) => read(arguments, Input::BashStop),
             Some(ToolId::Edit) => read(arguments, Input::Edit),
             Some(ToolId::Write) => read(arguments, Input::Write),
             Some(ToolId::Grep) => read(arguments, Input::Grep),
@@ -69,6 +75,11 @@ impl Input {
                 None => format!("Invalid arguments: {error}"),
             },
         })
+    }
+
+    /// Whether the call is a `bash` call that starts a background command.
+    pub fn is_background(&self) -> bool {
+        matches!(self, Input::Bash(args) if args.background == Some(true))
     }
 
     /// The path as the model wrote it.
