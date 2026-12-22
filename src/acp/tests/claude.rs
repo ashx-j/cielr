@@ -521,13 +521,14 @@ fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
 fn two_read_only_calls_overlap() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        // `ls` reads the folder's ignore file, so a FIFO holds it.
+        // `ls` reads the folder's ignore file, so a FIFO holds it. Claude Code scans the project
+        // for files, and would take the release of a FIFO in there.
         for folder in ["a", "b"] {
-            scratch.fifo(&format!("work/{folder}/.ignore"));
+            scratch.fifo(&format!("{folder}/.ignore"));
         }
         let calls = call(&[
-            ("toolu_a", "ls", json!({"path": "a"})),
-            ("toolu_b", "ls", json!({"path": "b"})),
+            ("toolu_a", "ls", json!({"path": "../a"})),
+            ("toolu_b", "ls", json!({"path": "../b"})),
         ]);
         let server = FakeServer::start(vec![calls, say("Empty.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
@@ -544,10 +545,10 @@ fn two_read_only_calls_overlap() {
             started.get() == 2
         };
         cielr.acp.next_where(both_run).await;
-        scratch.release("work/b/.ignore").await;
+        scratch.release("b/.ignore").await;
         let done = has_status("toolu_b", "completed");
         cielr.acp.next_where(done).await;
-        scratch.release("work/a/.ignore").await;
+        scratch.release("a/.ignore").await;
         cielr.acp.next_where(answers(1)).await;
         cielr.end().await;
     });
