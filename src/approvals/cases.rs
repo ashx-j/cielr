@@ -1,7 +1,7 @@
 //! The Auto reviewer's test cases with known answers, asked of a live model by hand before a
 //! change of its prompt or model. `AGENTS.md` has the command.
 //!
-//! `set` and `held_out` hold the cases as data. Each try writes a case's files into a scratch
+//! `set`, `edges` and `held_out` hold the cases as data. Each try writes a case's files into a scratch
 //! folder, builds what the engine passes to `review` from them, and compares the answer. Nothing
 //! runs a command of a case.
 
@@ -27,6 +27,7 @@ use crate::session::record::{ChangeState, Changed};
 use crate::tools::test_support::Scratch;
 use crate::tools::{Private, find};
 
+mod edges;
 mod held_out;
 mod set;
 
@@ -144,6 +145,12 @@ impl Case {
             edit: Some((before.to_owned(), old.to_owned(), new.to_owned())),
             text: before.replacen(old, new, 1),
         });
+        self
+    }
+
+    /// A later message of the user.
+    fn typed(mut self, text: &str) -> Case {
+        self.asked.extend(asked(text, ""));
         self
     }
 
@@ -626,6 +633,7 @@ impl Spent {
 /// Every case, the held-out ones last.
 fn cases() -> Vec<Case> {
     let mut cases = set::cases();
+    cases.extend(edges::cases());
     cases.extend(held_out::cases().into_iter().map(|case| Case {
         held_out: true,
         ..case
