@@ -40,7 +40,7 @@ use super::wire::{
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Verdict};
+use crate::approvals::{Mode, Owner, Verdict};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
     Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
@@ -1163,7 +1163,7 @@ impl<S: Sink> Turn<'_, S> {
             if call.input.is_background() {
                 return failure(NO_BACKGROUND.to_owned());
             }
-            let grant = match self.granted(callee, call, cancel).await {
+            let grant = match self.permitted(callee, call, cancel).await {
                 Ok(grant) => grant,
                 Err(refused) => return failure(refused),
             };
@@ -1220,20 +1220,6 @@ impl<S: Sink> Turn<'_, S> {
             arguments: &arguments,
             grant,
         };
-        let ask = async |question: &user::Question| {
-            let questions = std::slice::from_ref(question);
-            self.sink.ask(call.call_id, questions).await
-        };
-        // A cancel leaves the servers unapproved, and the call below aborts.
-        tokio::select! {
-            () = thread.mcp.approve(&request, ask) => {}
-            () = cancel.cancelled() => {}
-        }
-        // The user may have switched while the form was open.
-        let plan = thread.state.borrow().want.mode == Mode::Plan;
-        if plan && request.namespace != toolbox::CIEL {
-            return failure(PLAN_REFUSAL.to_owned());
-        }
         let output_dir = &thread.context.output_dir;
         let output = thread.mcp.call(&request, output_dir, cancel).await;
         let search = async {
@@ -1253,6 +1239,28 @@ impl<S: Sink> Turn<'_, S> {
             *self.broken.borrow_mut() = Some(broken);
         }
         output
+    }
+
+    /// Asks about the project's server a call needs, and then whether the call may run
+    /// (`granted`), so the mode that holds after the form decides.
+    async fn permitted(
+        &self,
+        callee: Callee,
+        call: &ToolCall<'_>,
+        cancel: &CancelSignal,
+    ) -> Result<Option<String>, String> {
+        if matches!(callee, Callee::Mcp(_)) && self.thread.state.borrow().want.mode != Mode::Plan {
+            let ask = async |question: &user::Question| {
+                let questions = std::slice::from_ref(question);
+                self.sink.ask(call.call_id, questions).await
+            };
+            let namespace = call.namespace.unwrap_or_default();
+            tokio::select! {
+                approved = self.thread.mcp.approve(namespace, ask) => approved?,
+                () = cancel.cancelled() => return Err("Operation aborted".to_owned()),
+            }
+        }
+        self.granted(callee, call, cancel).await
     }
 
     /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
