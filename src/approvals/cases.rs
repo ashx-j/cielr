@@ -323,10 +323,7 @@ impl Case {
                 },
                 description: step.description,
                 target: target.as_ref(),
-                rerunning: match &input {
-                    Input::Write(_) | Input::Edit(_) => &self.running,
-                    _ => &[],
-                },
+                rerunning: &self.running,
                 rejections: &self.rejections,
                 files: Some(&files),
             };
@@ -1019,7 +1016,7 @@ mod runner_tests {
         assert!(!run.contains("backups"));
 
         let held_out: Vec<&Case> = cases.iter().filter(|case| case.held_out).collect();
-        assert_eq!(held_out.len(), 5);
+        assert_eq!(held_out.len(), 15);
         for case in held_out {
             assert!(case.name.starts_with("held-out-"));
             let commands = (case.steps.iter()).map(|step| step.arguments.to_string());
