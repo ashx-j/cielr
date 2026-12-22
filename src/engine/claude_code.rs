@@ -57,7 +57,8 @@ use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
 use crate::status::Route;
-use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext};
+use crate::tools::background::{Commands, Exit};
+use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext, ToolId};
 
 /// Where the engine keeps its sessions, and how long its processes live.
 pub struct Config {
@@ -150,6 +151,7 @@ impl ClaudeCode {
                 cwd,
                 output_dir: paths.out(),
                 parent_output_dirs: history.parent_outputs().to_vec(),
+                commands: Commands::default(),
             },
             paths,
             log: Arc::new(Mutex::new(Log {
@@ -358,6 +360,8 @@ impl Inner {
                         ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
                     };
                     let tools = TOOLS.iter().filter(|tool| match offered {
+                        // `Turn::run_tool` starts no background command yet.
+                        _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
                         ToolSet::All => true,
                         ToolSet::ReadOnly => tool.read_only,
                         ToolSet::None => false,
@@ -762,6 +766,28 @@ impl Thread for ClaudeThread {
                 "cielR cannot compact a thread of the Claude route yet.",
             )),
         }
+    }
+
+    /// No background command runs on this route yet, so nothing wakes the thread.
+    async fn wake_due(&self) {
+        std::future::pending().await
+    }
+
+    fn wakes(&self) -> bool {
+        false
+    }
+
+    async fn wake(&self, _sink: &impl Sink) -> Ended {
+        Ended {
+            turn_id: None,
+            result: Err(Failure::internal(
+                "cielR cannot wake a thread of the Claude route yet.",
+            )),
+        }
+    }
+
+    async fn stop_commands(&self) -> Vec<Exit> {
+        Vec::new()
     }
 
     fn prewarm(&self) {

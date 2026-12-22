@@ -201,7 +201,7 @@ impl Answers {
             return Decision::Allow;
         }
         let bash = call.tool.is_some_and(|tool| tool.id == ToolId::Bash);
-        if mode == Mode::Plan && !bash {
+        if mode == Mode::Plan && (!bash || call.input.is_background()) {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);
@@ -479,7 +479,12 @@ pub struct Action {
 
 /// The arguments of another call of the turn, as the reviewer sees them.
 pub fn action_arguments(input: &Input) -> String {
-    escape_invisible(clip(&input.json(), REVIEW_OTHER_ACTION_MAX_CHARS).into_owned())
+    shown_arguments(&input.json())
+}
+
+/// `text` cut and escaped as the reviewer sees another action.
+pub fn shown_arguments(text: &str) -> String {
+    escape_invisible(clip(text, REVIEW_OTHER_ACTION_MAX_CHARS).into_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
