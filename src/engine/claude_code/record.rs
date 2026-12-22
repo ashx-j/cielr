@@ -18,11 +18,13 @@ use crate::identity::DISPLAY_NAME;
 use crate::limits::{
     CLAUDE_CODE_RESUME_POINTS, CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS,
 };
+use crate::mcp::toolbox::Offers;
 use crate::model::Usage;
 use crate::prompt::repeats::Latest;
 use crate::session::history::History;
 use crate::session::record::{
-    Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, TurnEnd,
+    Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, ToolsOffered,
+    TurnEnd,
 };
 
 /// The `prefix` record: the system prompt the thread runs with, and its tools.
@@ -30,7 +32,8 @@ use crate::session::record::{
 #[serde(rename_all = "camelCase")]
 pub struct Prefix {
     pub system_prompt: String,
-    /// The `tools/list` result with cielR's own tools.
+    /// The `tools/list` result with the tools that are always loaded: cielR's own, and `find_tools`
+    /// when the user had MCP servers at the thread's start or its last compaction.
     pub tools: Box<RawValue>,
     /// The thread also has Claude Code's own tools for the web.
     #[serde(default = "on")]
@@ -315,6 +318,10 @@ pub fn compaction(
         ..prefix.clone()
     };
     let mut start = vec![Record::Prefix(raw(&prefix)), logged.config()];
+    let offers = offers(history);
+    if !offers.is_empty() {
+        start.push(offered(&offers));
+    }
     let ended = |entry: &Entry| match &entry.record {
         // Its `used` counts the history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {
@@ -329,7 +336,9 @@ pub fn compaction(
     start.extend(rejections.into_iter().map(Record::Rejection));
     let still_there = |entry: &Entry| match &entry.record {
         Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
-        Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) => None,
+        Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) | Record::ToolsOffered(_) => {
+            None
+        }
         Record::TurnEnd(_) => ended(entry),
         record => Some(record.clone()),
     };
@@ -345,6 +354,28 @@ pub fn compaction(
         info: raw(info),
         start,
     })
+}
+
+/// The record of MCP tools the thread is offered from here on.
+pub fn offered(new: &Offers) -> Record {
+    Record::ToolsOffered(ToolsOffered {
+        item: raw(new),
+        // Each tool in `item` says so itself.
+        read_only: Vec::new(),
+    })
+}
+
+/// Every MCP tool the thread was offered.
+pub fn offers(history: &History) -> Offers {
+    let mut offers = Offers::default();
+    for entry in history.entries() {
+        if let Record::ToolsOffered(offered) = &entry.record
+            && let Ok(logged) = serde_json::from_str(offered.item.get())
+        {
+            offers.extend(logged);
+        }
+    }
+    offers
 }
 
 /// Where the thread's last exchange starts: the model's last answer with its calls, and the

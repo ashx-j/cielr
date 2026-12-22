@@ -897,9 +897,10 @@ impl<T: Thread + 'static> Session<T> {
     }
 }
 
-/// At most `TITLE_FILES` of `names`, and how many more there are.
+/// At most `TITLE_FILES` of `names`, paths as JSON strings, and how many more there are.
 fn first_names<T: AsRef<str>>(names: &[T]) -> String {
-    let shown: Vec<&str> = names.iter().take(TITLE_FILES).map(T::as_ref).collect();
+    let shown = names.iter().take(TITLE_FILES);
+    let shown: Vec<String> = shown.map(|name| cards::quoted(name.as_ref())).collect();
     let shown = shown.join(", ");
     match names.len().saturating_sub(TITLE_FILES) {
         0 => shown,

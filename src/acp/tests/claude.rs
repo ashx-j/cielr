@@ -26,6 +26,7 @@ use crate::tools::test_support::os_pid;
 
 mod faults;
 mod forks;
+mod mcp;
 mod processes;
 mod recovery;
 

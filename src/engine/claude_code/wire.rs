@@ -658,6 +658,11 @@ pub enum Control<'a> {
         skip_behaviors: bool,
     },
     GetSettings,
+    /// A message of cielR's MCP server `server_name` to Claude Code.
+    McpMessage {
+        server_name: &'a str,
+        message: sdk_server::ListChanged,
+    },
 }
 
 #[derive(Serialize)]
