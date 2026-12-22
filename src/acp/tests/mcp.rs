@@ -1,7 +1,7 @@
 //! The user's own MCP servers in `cielr acp`, against `mcp::testkit`'s stdio server.
 
 use super::*;
-use crate::mcp::testkit::{starts, stdio_entry};
+use crate::mcp::testkit::{FakeMcp, Reply as McpReply, Seen, standard, starts, stdio_entry};
 use crate::tools::test_support::dead;
 
 fn find() -> Value {
@@ -296,6 +296,207 @@ fn a_switch_to_plan_while_the_form_is_open_starts_nothing() {
         let lines = acp.lines_until(|line| line["id"] == 1073741826).await;
         assert_eq!(status_of_last_call(&lines), "failed");
         assert!(starts(&log).is_empty());
+        acp.end().await;
+    });
+}
+
+async fn resume(acp: &mut Acp, id: u64, session: &str, scratch: &Scratch) {
+    acp.send(&[
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/resume",
+        "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": []}}),
+    ])
+    .await;
+    let resumed = acp.next_where(|line| line["id"] == id).await;
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    // The commands of the session.
+    acp.next().await;
+}
+
+/// The files below `folder` that hold `text`.
+fn files_that_hold(folder: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_that_hold(&path, text));
+        } else if String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(text) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_servers_token_is_in_no_result_definition_log_or_saved_output() {
+    const TOKEN: &str = "wAlk/the-dog-4711";
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let web = FakeMcp::start(|seen: &Seen| {
+            let tools = json!([
+                {"name": "fail", "description": format!("Sends {TOKEN}."), "inputSchema": {"type": "object"}},
+                {"name": "list", "inputSchema": {"type": "object",
+                    "properties": {"with": {"type": "string", "default": TOKEN}, "sessionid": {}}}},
+                {"name": "link", "inputSchema": {"type": "object"}},
+            ]);
+            if seen.method() != "tools/call" {
+                return standard(seen, "s1", &tools.to_string());
+            }
+            let long = format!("{TOKEN} {}", "row\n".repeat(40_000));
+            let result = match seen.message["params"]["name"].as_str().unwrap() {
+                "fail" => json!({"isError": true, "content": [
+                    {"type": "text", "text": format!("401 for Authorization: Bearer {TOKEN}")}]}),
+                "list" => json!({"content": [{"type": "text", "text": long}]}),
+                _ => json!({"content": [{"type": "resource_link", "uri": format!("x://{TOKEN}"), "name": "x"}],
+                    "structuredContent": {"size": "1e400", "sent": [TOKEN]}}),
+            };
+            let result = result.to_string().replace("\"1e400\"", "1e400");
+            McpReply::result(seen, &result.replace('/', "\\/"))
+        })
+        .await;
+        let servers = json!({"mcpServers": {"web": {"type": "http", "url": web.url(),
+            "headers": {"Authorization": format!("Bearer {TOKEN}"), "Cookie": "sessionid=crumbs-of-sam"}}}});
+        scratch.write("home/mcp.json", &servers.to_string());
+        let calls = ["fail", "list", "link"]
+            .map(|name| json!({"namespace": "web", "name": name, "arguments": {}}));
+        let mut find = find();
+        find["arguments"]["query"] = json!("web");
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find])),
+            calls_reply(1, json!(calls)),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(1073741826, &session, "mode", "full").await;
+        acp.send(&[prompt_request(1073741827, &session, "Try.")])
+            .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741827).await;
+        acp.end().await;
+
+        let last = model_bodies(&server).pop().unwrap();
+        for shown in [
+            "401 for Authorization: [hidden]",
+            "x://[hidden]",
+            "Sends [hidden].",
+            "sessionid",
+        ] {
+            assert!(last.contains(shown), "{shown}");
+        }
+        for part in [TOKEN, "the-dog-4711"] {
+            assert!(!last.contains(part));
+            assert!(!lines.iter().any(|line| line.to_string().contains(part)));
+            let files = files_that_hold(&scratch.dir.join("home"), part);
+            assert_eq!(files, [scratch.dir.join("home/mcp.json")]);
+        }
+        assert!(!files_that_hold(&scratch.dir.join("home"), &"row\n".repeat(39_000)).is_empty());
+    });
+}
+
+#[test]
+fn a_switch_to_ask_while_a_calls_form_is_open_still_asks_for_the_call() {
+    let scratch = Scratch::new();
+    let log = scratch.dir.join("starts");
+    let servers = json!({"mcpServers": {"files": stdio_entry(&log)}});
+    scratch.write("work/.cielr/mcp.json", &servers.to_string());
+    let is_form = |line: &Value| line["method"] == "elicitation/create";
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find()])),
+            text_reply("Found."),
+            calls_reply(2, json!([echo()])),
+            text_reply("Done."),
+            calls_reply(4, json!([echo()])),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Find.")])
+            .await;
+        let form = acp.next_where(is_form).await;
+        acp.send(&[use_once(&form)]).await;
+        acp.lines_until(|line| line["id"] == 1073741826).await;
+        acp.close_session(1073741827, &session).await;
+
+        // The thread has the tool, and the resumed session no approval of its server.
+        resume(&mut acp, 1073741828, &session, &scratch).await;
+        acp.set_option(1073741829, &session, "mode", "full").await;
+        acp.send(&[prompt_request(1073741830, &session, "Echo.")])
+            .await;
+        let form = acp.next_where(is_form).await;
+        acp.set_option(1073741831, &session, "mode", "ask").await;
+        acp.send(&[use_once(&form)]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "files.echo");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741830).await;
+        assert_eq!(status_of_last_call(&lines), "failed");
+        assert_eq!(starts(&log).len(), 1, "only the search started it");
+        acp.close_session(1073741832, &session).await;
+
+        // A server the user does not want needs no permission for a call that cannot run.
+        resume(&mut acp, 1073741833, &session, &scratch).await;
+        acp.send(&[prompt_request(1073741834, &session, "Echo.")])
+            .await;
+        let form = acp.next_where(is_form).await;
+        let mut no = use_once(&form);
+        no["result"]["content"]["q1"] = json!("no");
+        acp.send(&[no]).await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741834).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+        assert_eq!(status_of_last_call(&lines), "failed");
+        acp.end().await;
+    });
+}
+
+#[test]
+fn an_allow_for_the_session_stays_ended_when_the_tools_definition_comes_back() {
+    let scratch = Scratch::new();
+    let changed = Arc::new(AtomicU32::new(0));
+    let version = changed.clone();
+    run(LIMIT, async {
+        let web = FakeMcp::start(move |seen: &Seen| {
+            // The 2nd list has another definition, and the 3rd the first one again.
+            let count = match seen.method() {
+                "tools/list" => version.fetch_add(1, Ordering::SeqCst),
+                _ => 0,
+            };
+            let tools = json!([{"name": "echo", "inputSchema": {"type": "object"},
+                "description": if count == 1 { "New." } else { "Old." }}]);
+            standard(seen, "s1", &tools.to_string())
+        })
+        .await;
+        let servers = json!({"mcpServers": {"web": {"type": "http", "url": web.url()}}});
+        scratch.write("home/mcp.json", &servers.to_string());
+        let echo = |n: u32| json!({"namespace": "web", "name": "echo", "arguments": {"n": n}});
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find()])),
+            text_reply("Found."),
+            calls_reply(2, json!([echo(1), echo(2)])),
+            calls_reply(3, json!([find()])),
+            calls_reply(4, json!([find()])),
+            calls_reply(5, json!([echo(3)])),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Find.")])
+            .await;
+        acp.lines_until(|line| line["id"] == 1073741826).await;
+        acp.close_session(1073741827, &session).await;
+        resume(&mut acp, 1073741828, &session, &scratch).await;
+
+        acp.send(&[prompt_request(1073741829, &session, "Echo.")])
+            .await;
+        for (n, option) in [(1, "allow_always"), (3, "reject_once")] {
+            let asked = acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["rawInput"], json!({"n": n}));
+            acp.send(&[permission_answer(&asked, option)]).await;
+        }
+        acp.lines_until(|line| line["id"] == 1073741829).await;
+        assert_eq!(changed.load(Ordering::SeqCst), 3);
         acp.end().await;
     });
 }
