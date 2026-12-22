@@ -36,14 +36,14 @@ use std::rc::Rc;
 
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
-use crate::auth::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
+use crate::auth::route::SignIn;
 use crate::auth::store::Store;
 use crate::engine::native::{Config, Native};
 use crate::identity::{self, NAME};
 use crate::limits;
+use crate::model::Api;
 use crate::model::responses::{self, Timing, http_client};
 use crate::prompt::instructions::Homes;
-use crate::status::Route;
 use server::Agent;
 
 #[cfg(test)]
@@ -65,11 +65,11 @@ pub fn main(args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if route != "chatgpt" {
+    let Some(api) = Api::parse(route) else {
         eprintln!("{NAME} acp: route {route} is not built yet");
         return ExitCode::FAILURE;
-    }
-    match serve() {
+    };
+    match serve(api) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{NAME} acp: {message}");
@@ -78,7 +78,7 @@ pub fn main(args: &[&str]) -> ExitCode {
     }
 }
 
-fn serve() -> Result<(), String> {
+fn serve(api: Api) -> Result<(), String> {
     let home = identity::home().map_err(|error| error.to_string())?;
     let homes = Homes::detect().map_err(|error| error.to_string())?;
     let url = responses::url()?;
@@ -90,19 +90,19 @@ fn serve() -> Result<(), String> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let http = http_client().map_err(|error| error.to_string())?;
-        let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), Endpoints::of_build());
+        let sign_in = SignIn::of(api, Store::new(&home), http.clone());
         let config = Config {
             home: home.clone(),
             homes: homes.clone(),
-            route: "chatgpt".to_owned(),
+            api,
             url,
             timing: Timing::default(),
         };
-        let signed_in = chatgpt.clone();
+        let threads = sign_in.clone();
         let engine = Native::new(config, http, move |registration| {
-            HeaderCredentials::of(&signed_in, registration)
+            threads.credentials(registration)
         });
-        let agent = Rc::new(Agent::new(engine, chatgpt, home, homes, Route::ChatGpt));
+        let agent = Rc::new(Agent::new(engine, sign_in, home, homes, api.route()));
         agent.serve().await;
         Ok::<_, String>(())
     })?;

@@ -11,6 +11,8 @@
 use std::fmt;
 
 use crate::acp::ErrorClass;
+use crate::limits;
+use crate::status::Route;
 
 mod anthropic;
 pub mod catalog;
@@ -38,9 +40,68 @@ pub trait Credentials {
     /// Fails with class `auth` when no new token can be had (a key route, a revoked sign-in).
     async fn refresh(&self, failed: &str) -> Result<String, ModelError>;
 
-    /// The command that signs this route in again, such as `cielr login chatgpt`. `auth`
-    /// errors name it.
-    fn login_command(&self) -> &str;
+    /// Whether `refresh` can give another token. Where it cannot, a 401 is final.
+    fn renews(&self) -> bool {
+        true
+    }
+
+    /// What signs this route in again, such as "run `cielr login chatgpt`". `auth` errors end
+    /// with it.
+    fn remedy(&self) -> &str;
+}
+
+/// A provider API as one route uses it. The routes on the Responses API share its encoder,
+/// decoder and client, and differ in what this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Api {
+    /// The documented ChatGPT plan route.
+    ChatGpt,
+    /// The OpenAI key route.
+    OpenAi,
+}
+
+/// A request field that only some routes take. The plan route refuses the whole request over a
+/// field it does not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    PromptCacheOptions,
+}
+
+impl Api {
+    /// The API of the route with id `route`. `None` on a route cielR does not call itself.
+    pub fn parse(route: &str) -> Option<Api> {
+        [Api::ChatGpt, Api::OpenAi]
+            .into_iter()
+            .find(|api| api.route().id() == route)
+    }
+
+    pub fn route(self) -> Route {
+        match self {
+            Api::ChatGpt => Route::ChatGpt,
+            Api::OpenAi => Route::OpenAi,
+        }
+    }
+
+    /// The fields the route takes beyond those every Responses route does.
+    fn fields(self) -> &'static [Field] {
+        match self {
+            Api::ChatGpt => &[],
+            Api::OpenAi => &[Field::PromptCacheOptions],
+        }
+    }
+
+    pub fn takes(self, field: Field) -> bool {
+        self.fields().contains(&field)
+    }
+
+    /// How often one request is sent again after the provider may have worked on it. A key pays
+    /// for both.
+    fn resends(self) -> u32 {
+        match self {
+            Api::ChatGpt => limits::MODEL_RETRIES,
+            Api::OpenAi => limits::MODEL_PAID_RESENDS,
+        }
+    }
 }
 
 /// A failed model request, in the shape of the contract's error data ("ACP: errors").

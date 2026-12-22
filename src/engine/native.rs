@@ -1,5 +1,5 @@
-//! The engine where cielR runs the model loop itself: route `chatgpt` over the Responses client,
-//! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
+//! The engine where cielR runs the model loop itself: routes `chatgpt` and `openai` over the
+//! Responses client. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
 //! How a thread's history becomes a request (`bodies`):
@@ -78,10 +78,10 @@ use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
-use crate::model::Credentials;
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
+use crate::model::{Api, Credentials};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
@@ -123,9 +123,9 @@ pub struct Config {
     pub home: PathBuf,
     /// Where the global instruction file is looked up.
     pub homes: Homes,
-    /// The route id written into each new thread's header, such as `chatgpt`.
-    pub route: String,
-    /// The Responses endpoint: `responses::URL` outside tests.
+    /// The route it serves. Each new thread's header names it.
+    pub api: Api,
+    /// The API's endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
 }
@@ -177,12 +177,13 @@ impl<C: Credentials> Native<C> {
             credentials,
             config.timing,
         )
+        .on(config.api)
         .for_session(header.cache_session());
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want, config.api);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -223,7 +224,7 @@ impl<C: Credentials> Engine for Native<C> {
             version: LOG_VERSION,
             session_id: thread.id,
             cwd: thread.cwd,
-            route: self.shared.config.route.clone(),
+            route: self.shared.config.api.route().id().to_owned(),
             registration: thread.registration,
             parent: None,
             cache_session: None,
@@ -258,7 +259,7 @@ impl<C: Credentials> Engine for Native<C> {
         let config = &self.shared.config;
         let (home, homes) = (config.home.clone(), config.homes.clone());
         let (route, source, turn) = (
-            config.route.clone(),
+            config.api.route().id().to_owned(),
             source.to_owned(),
             turn.map(str::to_owned),
         );
@@ -528,7 +529,7 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History, want: &Settings) -> LastUsed {
+    fn read(history: &History, want: &Settings, api: Api) -> LastUsed {
         let reported = history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
@@ -550,7 +551,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want).ok());
+                .and_then(|prefix| encode_front(prefix, want, api).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -643,6 +644,7 @@ impl<C: Credentials> NativeThread<C> {
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
+        let api = self.shared.config.api;
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
@@ -652,7 +654,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     logged_offers(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want),
+                    LastUsed::read(history, &want, api),
                 ))
             })
             .await?;
@@ -1184,7 +1186,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        encode_front(prefix, &want)
+        encode_front(prefix, &want, self.thread.shared.config.api)
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's

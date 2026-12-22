@@ -37,7 +37,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::sse::SseDecoder;
-use super::{Credentials, ErrorClass, ModelError, Usage};
+use super::{Api, Credentials, ErrorClass, Field, ModelError, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
@@ -64,12 +64,18 @@ pub fn url() -> Result<String, String> {
 /// document's `externalUsage` link.
 pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
-/// Error codes and types that mean the plan's limit is reached. Never retried.
-const USAGE_LIMIT_CODES: [&str; 4] = [
+/// Error codes and types that mean the plan's limit, or a key's credit or spend limit, is
+/// reached. Never retried.
+const USAGE_LIMIT_CODES: [&str; 9] = [
     "usage_limit_reached",
     "usage_not_included",
     "insufficient_quota",
     PLAN_LIMIT_CODE,
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
 ];
 const PLAN_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
@@ -83,11 +89,15 @@ const UNAVAILABLE_CODES: [&str; 2] = [
     "subscription_sharing_user_unavailable",
 ];
 
-/// The code or type of a failure inside the stream that is retried like a 5xx.
-const SERVER_ERROR_CODE: &str = "server_error";
+/// The codes and types of a failure inside the stream that is retried like a 5xx.
+const SERVER_ERROR_CODES: [&str; 3] = [
+    "server_error",
+    "server_is_overloaded",
+    "service_unavailable_error",
+];
 
-/// The code or type of a failure inside the stream that is retried like a plain 429.
-const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
+/// The codes and types of a failure inside the stream that is retried like a plain 429.
+const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
@@ -142,6 +152,9 @@ pub struct Prefix<'a> {
     pub system_prompt: &'a str,
     /// In a fixed order. Empty sends no `tools`.
     pub tools: &'a [Namespace<'a>],
+    /// No later request starts with this one's bytes, so storing them in the prompt cache, which
+    /// a key pays for, gains nothing.
+    pub one_off: bool,
 }
 
 #[derive(Serialize)]
@@ -157,8 +170,16 @@ struct Head<'a> {
     reasoning: Option<Reasoning<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<CacheOptions>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [Namespace<'a>],
+}
+
+/// With mode `explicit` and no breakpoint in the input, OpenAI writes nothing to its cache.
+#[derive(Serialize)]
+struct CacheOptions {
+    mode: &'static str,
 }
 
 #[derive(Serialize)]
@@ -179,7 +200,9 @@ struct Reasoning<'a> {
 /// The engine encodes it once per thread and after each compaction, and reuses the bytes for
 /// every request, also after a resume. No `instructions` field is sent: newer models bill it
 /// uncached on every request.
-pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
+pub fn encode_prefix(api: Api, prefix: &Prefix<'_>) -> Vec<u8> {
+    let uncached =
+        prefix.one_off && api.takes(Field::PromptCacheOptions) && !takes_cache_key(prefix.model);
     let head = Head {
         model: prefix.model,
         store: false,
@@ -193,6 +216,7 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
             summary: "auto",
         }),
         prompt_cache_key: prefix.prompt_cache_key,
+        prompt_cache_options: uncached.then_some(CacheOptions { mode: "explicit" }),
         tools: prefix.tools,
     };
     let mut out = to_json(&head);
@@ -201,6 +225,25 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     out.extend_from_slice(&to_json(prefix.system_prompt));
     out.push(b'}');
     out
+}
+
+/// Whether requests on `model` are routed by `prompt_cache_key`: on GPT models before 5.6. From
+/// 5.6 on OpenAI routes by the prompt itself and takes `prompt_cache_options`. Any other name
+/// counts as newer.
+pub fn takes_cache_key(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let number = |text: &str| -> Option<u32> {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let Some(major) = number(version) else {
+        return false;
+    };
+    let rest = &version[major.to_string().len()..];
+    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
+    (major, minor) < (5, 6)
 }
 
 /// The item that changes the thinking level from where it is appended on. The engine appends
@@ -685,7 +728,7 @@ impl Stream {
         &mut self,
         data: &str,
         on_event: &mut impl FnMut(StreamEvent<'_>),
-        login: &str,
+        remedy: &str,
     ) -> Result<Option<Finished>, Failure> {
         let event: WireEvent<'_> = serde_json::from_str(data).map_err(|error| {
             self.fatal(
@@ -731,7 +774,7 @@ impl Stream {
                 })?;
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
-                    return Err(self.provider_failure(raw, login));
+                    return Err(self.provider_failure(raw, remedy));
                 }
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
@@ -750,10 +793,10 @@ impl Stream {
             }
             "response.failed" => {
                 return Err(
-                    self.provider_failure(event.response.map_or("{}", RawValue::get), login)
+                    self.provider_failure(event.response.map_or("{}", RawValue::get), remedy)
                 );
             }
-            "error" => return Err(self.provider_failure(data, login)),
+            "error" => return Err(self.provider_failure(data, remedy)),
             _ => {}
         }
         Ok(None)
@@ -765,16 +808,17 @@ impl Stream {
     }
 
     /// A failure the provider reported inside the stream. Retried only before any output.
-    fn provider_failure(&self, json: &str, login: &str) -> Failure {
+    fn provider_failure(&self, json: &str, remedy: &str) -> Failure {
         let body = serde_json::from_str(json).unwrap_or(Value::Null);
-        let mut failure = classify(None, &body, None, self.request_id.as_deref(), login);
+        let mut failure = classify(None, &body, None, self.request_id.as_deref(), remedy);
         if self.output {
             failure.next = Next::Stop;
         }
         failure
     }
 
-    /// The connection broke off or went silent. Retried only before any output.
+    /// The connection broke off or went silent after the provider had the request. Retried only
+    /// before any output.
     fn broken(&self, lead: &str, detail: Option<String>) -> Failure {
         Failure {
             error: ModelError::new(
@@ -785,7 +829,7 @@ impl Stream {
             next: if self.output {
                 Next::Stop
             } else {
-                Next::Retry(None)
+                Next::Resend
             },
         }
     }
@@ -806,6 +850,9 @@ impl Stream {
 enum Next {
     /// Retry after the backoff, or after the wait the provider asked for.
     Retry(Option<Duration>),
+    /// Retry after the backoff, though the provider may have worked on this attempt. At most
+    /// `Api::resends` times.
+    Resend,
     /// Refresh the token and retry, once per request. A second time it is `Stop`.
     Refresh,
     Stop,
@@ -848,7 +895,7 @@ pub(super) fn classify(
     body: &Value,
     retry_after: Option<Duration>,
     request_id: Option<&str>,
-    login: &str,
+    remedy: &str,
 ) -> Failure {
     let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
     let field = |key: &str| error.get(key).and_then(Value::as_str);
@@ -860,7 +907,6 @@ pub(super) fn classify(
         code.is_some_and(|c| list.contains(&c)) || kind.is_some_and(|k| list.contains(&k))
     };
     let resets_at = find_key(body, "resets_at", 4);
-    let sign_in = || format!("so run `{login}`");
 
     let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
         let lead = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
@@ -873,10 +919,10 @@ pub(super) fn classify(
         let lead = "The request does not fit the model's context window".to_owned();
         (ErrorClass::ContextOverflow, Next::Stop, lead)
     } else if status == Some(401) {
-        let lead = format!("The provider refused the sign-in, {}", sign_in());
+        let lead = format!("The provider refused the sign-in, so {remedy}");
         (ErrorClass::Auth, Next::Refresh, lead)
     } else if code.is_some_and(|c| c == NOT_ELIGIBLE_CODE || c.starts_with("chatpass_v2_")) {
-        let lead = format!("The provider refused access, {}", sign_in());
+        let lead = format!("The provider refused access, so {remedy}");
         (ErrorClass::Auth, Next::Stop, lead)
     } else if status == Some(403) {
         // Signing in again does not help here, such as a region the provider does not serve.
@@ -885,10 +931,10 @@ pub(super) fn classify(
     } else if named(&UNAVAILABLE_CODES) {
         let lead = "The provider is unavailable".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
-    } else if status == Some(429) || named(&[RATE_LIMIT_CODE]) {
+    } else if status == Some(429) || named(&RATE_LIMIT_CODES) {
         let lead = "The provider's rate limit was hit".to_owned();
         (ErrorClass::RateLimit, Next::Retry(retry_after), lead)
-    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&[SERVER_ERROR_CODE]) {
+    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&SERVER_ERROR_CODES) {
         let lead = "The provider failed".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else {
@@ -898,7 +944,10 @@ pub(super) fn classify(
     let details = status
         .map(|status| format!("HTTP {status}"))
         .into_iter()
-        .chain(said.map(|said| format!("{:?}", cut(said, PROVIDER_WORDS_MAX_CHARS))));
+        .chain(said.map(|said| {
+            let said = without_keys(said);
+            format!("{:?}", cut(&said, PROVIDER_WORDS_MAX_CHARS))
+        }));
     Failure {
         error: ModelError {
             class,
@@ -911,6 +960,21 @@ pub(super) fn classify(
         },
         next,
     }
+}
+
+/// `text` with each word that holds an API key replaced. A provider's message about a wrong key
+/// repeats parts of it.
+fn without_keys(text: &str) -> Cow<'_, str> {
+    if !text.contains("sk-") {
+        return text.into();
+    }
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| match word.contains("sk-") {
+            true => Cow::Owned(word.replace(word.trim_end(), "[key]")),
+            false => Cow::Borrowed(word),
+        })
+        .collect::<String>()
+        .into()
 }
 
 /// `text` cut to its first `max` characters, with `…` at the cut.
@@ -1069,6 +1133,7 @@ pub struct Client<C> {
     /// Sent with each request, so the provider routes a thread's requests to the machine that
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
     session: Option<String>,
+    api: Api,
 }
 
 /// How `Client::attempt` got no answer from `send`.
@@ -1093,7 +1158,19 @@ impl<C: Credentials> Client<C> {
             refreshing: Mutex::new(()),
             timing,
             session: None,
+            api: Api::ChatGpt,
         }
+    }
+
+    /// Sends requests as the route of `api` takes them. Without it they are the plan route's.
+    pub fn on(mut self, api: Api) -> Self {
+        self.api = api;
+        self
+    }
+
+    /// `encode_prefix` for this client's route.
+    pub fn encode_prefix(&self, prefix: &Prefix<'_>) -> Vec<u8> {
+        encode_prefix(self.api, prefix)
     }
 
     pub fn for_session(mut self, id: &str) -> Self {
@@ -1106,7 +1183,8 @@ impl<C: Credentials> Client<C> {
     ///
     /// Before the first output event, a refused, reset or silent connection, a 429 without a
     /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
-    /// retried, up to `Timing::max_retries` times. A 401 refreshes the token once and retries.
+    /// retried, up to `Timing::max_retries` times, `Api::resends` of them after the provider had
+    /// the whole request. A 401 refreshes the token once and retries, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,
@@ -1118,7 +1196,8 @@ impl<C: Credentials> Client<C> {
             .token()
             .await
             .map_err(|error| before_stream(error, false))?;
-        let (mut retries, mut refreshed, mut reached) = (0, false, false);
+        let (mut retries, mut resends, mut reached) = (0, 0, false);
+        let mut renewable = self.credentials.renews();
         loop {
             let mut failure = match self.attempt(request, &token, &mut on_event).await {
                 Ok(finished) => return Ok(finished),
@@ -1127,8 +1206,8 @@ impl<C: Credentials> Client<C> {
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
             match failure.next {
-                Next::Refresh if !refreshed => {
-                    refreshed = true;
+                Next::Refresh if renewable => {
+                    renewable = false;
                     token = self
                         .refresh(&token)
                         .await
@@ -1137,6 +1216,13 @@ impl<C: Credentials> Client<C> {
                 Next::Retry(asked) if retries < self.timing.max_retries => {
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
+                }
+                Next::Resend
+                    if retries < self.timing.max_retries && resends < self.api.resends() =>
+                {
+                    sleep(self.timing.delay(retries, None)).await;
+                    retries += 1;
+                    resends += 1;
                 }
                 _ => return Err(failure.error),
             }
@@ -1195,8 +1281,8 @@ impl<C: Credentials> Client<C> {
             let mut got_event = false;
             while let Some(data) = decoder.next_event() {
                 got_event = true;
-                let login = self.credentials.login_command();
-                if let Some(finished) = stream.handle(&data, on_event, login)? {
+                let remedy = self.credentials.remedy();
+                if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     drain(response, self.timing.between_events);
                     return Ok(finished);
                 }
@@ -1217,9 +1303,10 @@ impl<C: Credentials> Client<C> {
     ) -> Result<(reqwest::Response, Stream), Failure> {
         // The body's writer and this attempt's connect and answer deadlines live only until the
         // answer arrives, so no timer of theirs fires while the stream runs.
+        let mut produced = false;
+        let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
-            let polled = Arc::new(AtomicBool::new(false));
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -1237,7 +1324,6 @@ impl<C: Credentials> Client<C> {
             let mut produce = pin!(write_body(tx, request));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
-            let mut produced = false;
             poll_fn(|cx| {
                 if !produced {
                     match produce.as_mut().poll(cx) {
@@ -1263,6 +1349,15 @@ impl<C: Credentials> Client<C> {
         };
 
         let mut stream = Stream::default();
+        // Without the whole request the provider did no work, so sending it again costs nothing.
+        let whole = produced && polled.load(Ordering::Relaxed);
+        let unanswered = |lead: &str, detail| {
+            let mut failure = Stream::default().broken(lead, detail);
+            if !whole {
+                failure.next = Next::Retry(None);
+            }
+            failure
+        };
         let mut response = match answer {
             Ok(response) => response,
             Err(NoAnswer::Body(path, error)) => {
@@ -1276,10 +1371,11 @@ impl<C: Credentials> Client<C> {
             }
             Err(NoAnswer::Http(error)) => {
                 let lead = "The connection to the provider failed";
-                return Err(stream.broken(lead, Some(error.to_string())));
+                return Err(unanswered(lead, Some(error.to_string())));
             }
             Err(NoAnswer::Deadline(what)) => {
-                return Err(stream.broken(&format!("The provider did not {what} in time"), None));
+                let lead = format!("The provider did not {what} in time");
+                return Err(unanswered(&lead, None));
             }
         };
         stream.request_id = response
@@ -1291,6 +1387,8 @@ impl<C: Credentials> Client<C> {
         let status = response.status();
         if !status.is_success() {
             let asked = retry_after(response.headers());
+            let final_answer = (response.headers().get("x-should-retry"))
+                .is_some_and(|value| value.as_bytes() == b"false");
             let mut body = Vec::new();
             let read = async {
                 while body.len() < ERROR_BODY_MAX_BYTES {
@@ -1304,14 +1402,17 @@ impl<C: Credentials> Client<C> {
             let _ = timeout_at(first_event, read).await;
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let login = self.credentials.login_command();
-            return Err(classify(
+            let mut failure = classify(
                 Some(status.as_u16()),
                 &json,
                 asked,
                 stream.request_id.as_deref(),
-                login,
-            ));
+                self.credentials.remedy(),
+            );
+            if final_answer && matches!(failure.next, Next::Retry(_)) {
+                failure.next = Next::Stop;
+            }
+            return Err(failure);
         }
         Ok((response, stream))
     }
@@ -1392,17 +1493,21 @@ mod tests {
             description: "Read a file.",
             parameters: params(),
         }];
-        encode_prefix(&Prefix {
-            model: "gpt-6.2",
-            effort: Some("medium"),
-            prompt_cache_key: None,
-            system_prompt: "You are cielR.",
-            tools: &[Namespace {
-                name: "cielr",
-                description: "cielR's tools.",
-                tools: &tools,
-            }],
-        })
+        encode_prefix(
+            Api::ChatGpt,
+            &Prefix {
+                model: "gpt-6.2",
+                effort: Some("medium"),
+                prompt_cache_key: None,
+                system_prompt: "You are cielR.",
+                tools: &[Namespace {
+                    name: "cielr",
+                    description: "cielR's tools.",
+                    tools: &tools,
+                }],
+                one_off: false,
+            },
+        )
     }
 
     fn user(text: &str) -> InputItem {
@@ -1747,6 +1852,38 @@ mod tests {
     }
 
     #[test]
+    fn a_key_pays_for_at_most_1_request_the_provider_may_have_worked_on() {
+        run(LIMIT, async {
+            // The answer began and broke off before any output, as while a model reasons.
+            let cut = || Reply::sse(&[CREATED]);
+            let server = FakeServer::start(vec![cut(), cut(), hello()]).await;
+            let client = client(server.url(), fast()).on(Api::OpenAi);
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            assert_eq!(result.expect_err("it fails").class, ErrorClass::Internal);
+            assert_eq!(server.seen().len(), 2);
+
+            // A refused request cost nothing, so it has the usual retries.
+            let busy = || Reply::status(503, &[], r#"{"error":{"code":"server_is_overloaded"}}"#);
+            let server = FakeServer::start(vec![busy(), busy(), busy(), hello()]).await;
+            let client = self::client(server.url(), fast()).on(Api::OpenAi);
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            result.expect("the last retry finished");
+        });
+    }
+
+    #[test]
+    fn an_answer_that_says_not_to_retry_is_final() {
+        run(LIMIT, async {
+            let busy = Reply::status(503, &[("x-should-retry", "false")], "{}");
+            let server = FakeServer::start(vec![busy, hello()]).await;
+            let client = client(server.url(), fast());
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            assert_eq!(result.expect_err("it fails").class, ErrorClass::Overloaded);
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+
+    #[test]
     fn retries_stop_at_the_cap() {
         run(LIMIT, async {
             let failed = || Reply::status(503, &[], r#"{"detail":"busy"}"#);
@@ -1858,7 +1995,7 @@ mod tests {
 
     #[test]
     fn only_sign_in_codes_name_the_login_command() {
-        let login = "cielr login chatgpt";
+        let login = "run `cielr login chatgpt`";
         for (code, class, names_login) in [
             ("chatpass_v2_scope_not_authorized", ErrorClass::Auth, true),
             (NOT_ELIGIBLE_CODE, ErrorClass::Auth, true),
@@ -2267,17 +2404,21 @@ mod tests {
                 description: "Read a file.",
                 parameters: params(),
             }];
-            let prefix = encode_prefix(&Prefix {
-                model: "gpt-5.5",
-                effort: Some("medium"),
-                prompt_cache_key: Some("ses_1"),
-                system_prompt: "You are cielR.",
-                tools: &[Namespace {
-                    name: "cielr",
-                    description: "cielR's tools.",
-                    tools: &tools,
-                }],
-            });
+            let prefix = encode_prefix(
+                Api::ChatGpt,
+                &Prefix {
+                    model: "gpt-5.5",
+                    effort: Some("medium"),
+                    prompt_cache_key: Some("ses_1"),
+                    system_prompt: "You are cielR.",
+                    tools: &[Namespace {
+                        name: "cielr",
+                        description: "cielR's tools.",
+                        tools: &tools,
+                    }],
+                    one_off: false,
+                },
+            );
             let found = [Namespace {
                 name: "ciel",
                 description: "Ciel's tools.",

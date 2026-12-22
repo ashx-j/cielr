@@ -26,9 +26,17 @@ use crate::session::{private_dir, private_file, sync_dir};
 pub struct AuthFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt: Option<ChatGptRoute>,
-    /// Routes this version does not handle (the key routes of phase 5), kept as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<KeyEntry>,
+    /// Routes this version does not handle, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// A key route.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct KeyEntry {
+    pub key: Secret,
 }
 
 /// The ChatGPT route: this machine's host id and every account signed in on it.

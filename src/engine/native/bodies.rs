@@ -15,6 +15,7 @@ use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
+use crate::model::Api;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::session::Paths;
@@ -611,7 +612,7 @@ pub(super) fn prefix_body(
 /// prefix's first one, so a level change keeps the cached front. Another model changes the
 /// front anyway, and sends the current level, which the new model may need. A model without
 /// levels sends none.
-pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
+pub(super) fn encode_front(prefix: &RawValue, want: &Settings, api: Api) -> Result<Front, Failure> {
     let body: PrefixBody = serde_json::from_str(prefix.get())
         .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
     let offered = body
@@ -622,37 +623,23 @@ pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, 
         .filter_map(|function| tools::find(&function.name))
         .collect();
     let bytes = with_namespaces(&body.tools, |tools| {
-        responses::encode_prefix(&responses::Prefix {
-            model: &want.model,
-            effort: match want.model == body.model {
-                true => want.effort.as_ref().and(body.effort.as_deref()),
-                false => want.effort.as_deref(),
+        responses::encode_prefix(
+            api,
+            &responses::Prefix {
+                model: &want.model,
+                effort: match want.model == body.model {
+                    true => want.effort.as_ref().and(body.effort.as_deref()),
+                    false => want.effort.as_deref(),
+                },
+                prompt_cache_key: body
+                    .prompt_cache_key
+                    .as_deref()
+                    .filter(|_| responses::takes_cache_key(&want.model)),
+                system_prompt: &body.system_prompt,
+                tools,
+                one_off: false,
             },
-            prompt_cache_key: body
-                .prompt_cache_key
-                .as_deref()
-                .filter(|_| sends_cache_key(&want.model)),
-            system_prompt: &body.system_prompt,
-            tools,
-        })
+        )
     });
     Ok(Front { bytes, offered })
-}
-
-/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
-/// on OpenAI routes by the prompt itself. Any other name sends none.
-fn sends_cache_key(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-") else {
-        return false;
-    };
-    let number = |text: &str| -> Option<u32> {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    let Some(major) = number(version) else {
-        return false;
-    };
-    let rest = &version[major.to_string().len()..];
-    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
-    (major, minor) < (5, 6)
 }

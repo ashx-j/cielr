@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
-use serde_json::{Map, json};
+use serde_json::json;
 
 use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
@@ -66,7 +66,7 @@ fn seed(home: &TempHome, registrations: Vec<Registration>, current: u32) {
             current: Some(current),
             registrations,
         }),
-        other: Map::new(),
+        ..AuthFile::default()
     };
     Store::new(&home.0).lock().unwrap().write(&file).unwrap();
 }

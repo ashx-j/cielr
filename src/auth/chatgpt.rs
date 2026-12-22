@@ -91,6 +91,10 @@ pub fn login_command() -> String {
     format!("{} login chatgpt", identity::NAME)
 }
 
+fn remedy() -> String {
+    format!("run `{}`", login_command())
+}
+
 /// The ChatGPT route's sign-ins in one cielR home. Cheap to clone.
 #[derive(Clone)]
 pub struct ChatGpt {
@@ -142,7 +146,7 @@ impl ChatGpt {
         ThreadCredentials {
             chatgpt: self.clone(),
             registration,
-            login: login_command(),
+            remedy: remedy(),
         }
     }
 
@@ -831,16 +835,17 @@ impl HeaderCredentials {
     pub fn of(chatgpt: &ChatGpt, registration: Option<&str>) -> HeaderCredentials {
         match registration.and_then(|text| text.parse().ok()) {
             Some(id) => HeaderCredentials::Registered(chatgpt.credentials(id)),
-            None => HeaderCredentials::Unreadable(login_command()),
+            None => HeaderCredentials::Unreadable(remedy()),
         }
     }
 
-    fn unreadable(login: &str) -> ModelError {
+    fn unreadable() -> ModelError {
         let mut error = ModelError::new(
             ErrorClass::Auth,
             false,
             format!(
-                "This thread names no ChatGPT account it was made under; start a new thread after `{login}`"
+                "This thread names no ChatGPT account it was made under; start a new thread after `{}`",
+                login_command()
             ),
         );
         error.before_stream = true;
@@ -852,21 +857,21 @@ impl Credentials for HeaderCredentials {
     async fn token(&self) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.token().await,
-            HeaderCredentials::Unreadable(login) => Err(HeaderCredentials::unreadable(login)),
+            HeaderCredentials::Unreadable(_) => Err(HeaderCredentials::unreadable()),
         }
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
-            HeaderCredentials::Unreadable(login) => Err(HeaderCredentials::unreadable(login)),
+            HeaderCredentials::Unreadable(_) => Err(HeaderCredentials::unreadable()),
         }
     }
 
-    fn login_command(&self) -> &str {
+    fn remedy(&self) -> &str {
         match self {
-            HeaderCredentials::Registered(credentials) => credentials.login_command(),
-            HeaderCredentials::Unreadable(login) => login,
+            HeaderCredentials::Registered(credentials) => credentials.remedy(),
+            HeaderCredentials::Unreadable(remedy) => remedy,
         }
     }
 }
@@ -876,7 +881,7 @@ impl Credentials for HeaderCredentials {
 pub struct ThreadCredentials {
     chatgpt: ChatGpt,
     registration: u32,
-    login: String,
+    remedy: String,
 }
 
 impl Credentials for ThreadCredentials {
@@ -902,8 +907,8 @@ impl Credentials for ThreadCredentials {
         self.chatgpt.refresh(self.registration, failed, true).await
     }
 
-    fn login_command(&self) -> &str {
-        &self.login
+    fn remedy(&self) -> &str {
+        &self.remedy
     }
 }
 
@@ -1068,7 +1073,7 @@ fn provider_words(text: &str) -> String {
 }
 
 /// Runs store work off the runtime. A failure is class `internal`, naming the file problem.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, ModelError> {
     let failed = |detail: String| {

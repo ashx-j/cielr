@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
@@ -57,6 +57,8 @@ struct Scratch {
     dir: PathBuf,
     /// The cielR home's folder name.
     home: &'static str,
+    /// The child's `OPENAI_API_KEY`.
+    key: Option<&'static str>,
 }
 
 impl Scratch {
@@ -75,7 +77,11 @@ impl Scratch {
         for folder in [home, "user", "claude-config", "codex-home", "work"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
         }
-        Scratch { dir, home }
+        Scratch {
+            dir,
+            home,
+            key: None,
+        }
     }
 
     fn home(&self) -> PathBuf {
@@ -117,7 +123,7 @@ impl Scratch {
                 current: Some(1),
                 registrations: vec![registration],
             }),
-            other: Map::new(),
+            ..AuthFile::default()
         };
         Store::new(&self.home())
             .lock()
@@ -196,6 +202,7 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude-config"))
         .env("CODEX_HOME", scratch.dir.join("codex-home"))
         .env(TEST_RESPONSES_URL_ENV, server.url())
+        .env("OPENAI_API_KEY", scratch.key.unwrap_or_default())
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -418,6 +425,57 @@ fn signed_out_exits_3_and_sends_nothing() {
         assert!(server.seen().is_empty());
     });
     assert_eq!(scratch.sessions(), Vec::<String>::new());
+}
+
+#[test]
+fn a_key_reaches_only_the_authorization_header() {
+    const KEY: &str = "sk-proj-secret-1";
+    let mut scratch = Scratch::new();
+    let args = ["--route", "openai", "--model", "gpt-6.2-sol"];
+    run(LIMIT, async {
+        let refused = json!({"error": {"code": "invalid_api_key", "type": "invalid_request_error",
+            "message": "Incorrect API key provided: sk-proj-***et-1. Find yours in the dashboard."}});
+        let print_key = call("call_1", "bash", json!({"command": "env && echo listed"}));
+        let server = FakeServer::start(vec![
+            answer("", &[print_key]),
+            text_answer("Hi."),
+            Reply::status(401, &[], &refused.to_string()),
+        ])
+        .await;
+        let ran = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(ran.code, i32::from(EXIT_SIGNED_OUT), "{ran:?}");
+        assert!(ran.stderr.contains("`cielr login openai`"), "{ran:?}");
+        assert!(server.seen().is_empty());
+
+        scratch.key = Some(KEY);
+        let worked = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(worked.code, 0, "{worked:?}");
+        let failed = cielr_run(&scratch, &server, &args, "Hello").await;
+        assert_eq!(failed.code, i32::from(EXIT_SIGNED_OUT), "{failed:?}");
+        assert!(failed.stderr.contains("Find yours"), "{failed:?}");
+
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3, "a refused key is not tried again");
+        for request in &seen {
+            assert_eq!(
+                request.header("authorization"),
+                Some(&*format!("Bearer {KEY}"))
+            );
+            assert!(!String::from_utf8_lossy(&request.body).contains("sk-"));
+        }
+        for ran in [worked, failed] {
+            assert!(
+                !ran.stdout.contains("sk-") && !ran.stderr.contains("sk-"),
+                "{ran:?}"
+            );
+        }
+        for id in scratch.sessions() {
+            let log = scratch.home().join("sessions").join(format!("{id}.jsonl"));
+            assert!(!fs::read_to_string(log).unwrap().contains("sk-"));
+        }
+        let listed = String::from_utf8_lossy(&seen[1].body);
+        assert!(listed.contains("\\nlisted"), "bash ran: {listed}");
+    });
 }
 
 #[test]
