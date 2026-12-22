@@ -5,7 +5,24 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc;
+
+use super::super::client::PromptRequest;
+use super::super::models::Models;
+use super::super::peer::Peer;
+use super::super::session::{Activation, Session};
+use super::super::stdio::Out;
 use super::*;
+use crate::approvals::Mode;
+use crate::auth::route::SignIn;
+use crate::engine::native::{self, Native};
+use crate::engine::{Engine, NewThread, Settings, ToolSet};
+use crate::model::Api;
+use crate::model::responses::{Timing, http_client};
+use crate::prompt::catalog::Catalog;
+use crate::prompt::instructions::Homes;
 use crate::tools::test_support::dead;
 
 /// How long a test watches for a wake that must not come: more than `BACKGROUND_WAKE_WAIT`.
@@ -814,5 +831,84 @@ fn a_kill_after_the_notice_of_a_command_the_user_stopped_tells_it_again_as_maybe
             "{body}"
         );
         assert_eq!(notices(&server, 3), 1);
+    });
+}
+
+#[test]
+fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
+    let scratch = Scratch::new();
+    scratch.fifo("holds/one");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([held("one")])),
+            text_reply("It runs."),
+            after(Duration::from_millis(500), text_reply("It ended.")),
+        ])
+        .await;
+        let (home, http) = (scratch.home(), http_client().unwrap());
+        let homes = Homes {
+            cielr: home.clone(),
+            user: None,
+        };
+        let sign_in = SignIn::of(Api::ChatGpt, Store::new(&home), http.clone());
+        let registration = sign_in.registration().await.unwrap();
+        let config = native::Config {
+            home,
+            homes: homes.clone(),
+            api: Api::ChatGpt,
+            url: server.url(),
+            timing: Timing::default(),
+        };
+        let engine = Native::new(config, http, move |id| sign_in.credentials(id));
+        let settings = Settings {
+            model: "gpt-6-astra".to_owned(),
+            effort: None,
+            tools: ToolSet::All,
+            mode: Mode::Full,
+        };
+        let thread = NewThread {
+            id: new_id(),
+            cwd: scratch.work().to_string_lossy().into_owned(),
+            registration,
+            settings,
+        };
+        let (sender, received) = mpsc::channel::<Vec<u8>>();
+        let lines = RefCell::new(Vec::<Value>::new());
+        let turns_ended = async |count| {
+            while lines.borrow().iter().filter(|line| turn_end(line)).count() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let new = received.try_iter();
+                (lines.borrow_mut())
+                    .extend(new.map(|line| serde_json::from_slice::<Value>(&line).unwrap()));
+            }
+        };
+        let session = Rc::new(Session::new(Activation {
+            peer: Rc::new(Peer::new(Out::to(sender))),
+            thread: engine.create(thread).await.unwrap(),
+            catalog: Arc::new(Catalog::read(&scratch.work(), &homes)),
+            models: Models(Vec::new()),
+            compaction: false,
+            notices: false,
+        }));
+        let wake = async {
+            let prompt = prompt_request(3, session.id(), "Start it.");
+            let prompt: PromptRequest = serde_json::from_value(prompt["params"].clone()).unwrap();
+            let (content, sent) = prompt.into_parts();
+            let request = serde_json::from_value(json!(3)).unwrap();
+            session.clone().prompt(request, content, sent).await;
+            turns_ended(1).await;
+            scratch.release("holds/one").await;
+            tokio::task::spawn_local(session.clone().wake_turns());
+            wait_for_requests(&server, 3).await;
+            // The answer is written without a sync, and the turn's end with one.
+            session.thread.fail_next_sync();
+            turns_ended(2).await;
+        };
+        tokio::task::LocalSet::new().run_until(wake).await;
+        let lines = lines.into_inner();
+        let last = lines.last().unwrap();
+        assert!(turn_end(last), "{lines:?}");
+        let error = &last["params"]["_meta"]["cielr"]["error"];
+        assert_eq!(error["class"], "internal", "{lines:?}");
     });
 }

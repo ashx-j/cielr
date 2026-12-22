@@ -765,7 +765,7 @@ impl<C: Credentials> NativeThread<C> {
     }
 
     #[cfg(test)]
-    pub(super) fn fail_next_sync(&self) {
+    pub fn fail_next_sync(&self) {
         let mut log = lock(&self.log);
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
