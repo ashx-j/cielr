@@ -178,6 +178,18 @@ fn replay_background_wake() {
     replay("background-wake");
 }
 
+#[cfg(unix)]
+#[test]
+fn replay_background_wake_error() {
+    replay("background-wake-error");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_stop() {
+    replay("background-stop");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();

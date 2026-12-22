@@ -359,7 +359,7 @@ pub struct NativeThread<C> {
     /// Bound to the thread's own registration.
     client: Client<C>,
     paths: Paths,
-    context: ToolContext,
+    pub(super) context: ToolContext,
     /// Holds the tools the log says the thread was offered from the first turn on (`lock_log`).
     mcp: Toolbox,
     log: Arc<Mutex<Log>>,
@@ -746,11 +746,13 @@ impl<C: Credentials> NativeThread<C> {
             Ok(())
         };
         let ended = turn.end().await;
+        let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
+        sink.ended(result.as_ref().copied());
         drop(running);
         // A model or mode change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
-            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
+            result,
             turn_id: Some(turn.id),
         }
     }
@@ -920,6 +922,18 @@ impl<C: Credentials> Thread for NativeThread<C> {
 
     async fn wake(&self, sink: &impl Sink) -> Ended {
         self.run_turn(Work::Wake, sink).await
+    }
+
+    async fn stop_command(&self, task_id: &str) -> Result<Option<Exit>, String> {
+        let commands = &self.context.commands;
+        commands.stop_for_user(task_id).await?;
+        if commands.waking().is_none() {
+            // Else a hold for this command would last until the next one ends.
+            self.wakes.release();
+        }
+        // A log that takes no more lines fails the next turn.
+        let _ = self.log_exits().await;
+        Ok(commands.unshown_exit(task_id))
     }
 
     async fn stop_commands(&self) -> Vec<Exit> {

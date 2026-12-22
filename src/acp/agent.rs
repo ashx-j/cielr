@@ -72,6 +72,16 @@ pub struct InitializeResponse {
     /// Always empty: sign-in happens in a terminal.
     pub auth_methods: [(); 0],
     pub agent_info: Implementation,
+    #[serde(rename = "_meta")]
+    pub meta: CielrMeta<WireMark>,
+}
+
+/// `_meta.cielr` of the `initialize` answer.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub struct WireMark {
+    pub wire_version: u32,
 }
 
 /// What cielR offers, in the `initialize` answer. See "ACP: initialize".
@@ -233,7 +243,7 @@ pub struct Usage {
     pub thought_tokens: u64,
 }
 
-/// `data` of a `-32000` error, inside `RpcError::Failed`.
+/// `data` of a `-32000` error, inside `RpcError::Failed`, and `error` of a `TurnMark`.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -291,6 +301,10 @@ pub struct TurnMark<'a> {
     pub turn_id: TurnId<'a>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_end: bool,
+    /// Why the turn failed. Only on the last update of a turn no prompt started, without `kept`
+    /// and `turn_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorData>,
 }
 
 /// The updates of "ACP: a turn".

@@ -49,6 +49,11 @@ impl Wakes {
         self.held.set(true);
     }
 
+    /// No turn is due any more.
+    pub fn release(&self) {
+        self.held.set(false);
+    }
+
     /// Whether the user has to write before another turn may send a request.
     pub fn used_up(&self) -> bool {
         self.row.get() == BACKGROUND_WAKES_IN_A_ROW

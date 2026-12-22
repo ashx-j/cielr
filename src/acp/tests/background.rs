@@ -46,6 +46,20 @@ async fn session(
     (server, acp, session)
 }
 
+fn stop_request(id: u64, session: &str, task: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "_cielr/background_stop",
+        "params": {"sessionId": session, "taskId": task}})
+}
+
+/// The task id of the next command that starts.
+async fn next_task(acp: &mut Acp) -> String {
+    let line = acp
+        .next_where(|line| background_kind(line) == "background_started")
+        .await;
+    let task = &line["params"]["update"]["rawOutput"]["taskId"];
+    task.as_str().unwrap().to_owned()
+}
+
 /// The `rawOutput` type of an update line, or "".
 fn background_kind(line: &Value) -> &str {
     let kind = &line["params"]["update"]["rawOutput"]["type"];
@@ -692,5 +706,79 @@ fn a_stop_between_turns_in_a_row_holds_the_next_one_until_the_user_writes() {
         acp.next_where(turn_end).await;
         acp.end().await;
         assert_eq!(notices(&server, 6), 3);
+    });
+}
+
+#[test]
+fn a_command_the_user_stops_during_a_turn_is_gone_before_the_answer_and_told_in_that_turn() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let child = format!("sleep 300 & echo {} > child; wait", os_pid("$!"));
+        let replies = vec![
+            calls_reply(0, json!([background(&child)])),
+            calls_reply(1, json!([bash(&wait_for("gate"))])),
+            text_reply("You stopped it."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &["gate"], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        let child = read_pid(&scratch.work().join("child")).await;
+        acp.next_where(|line| {
+            let update = &line["params"]["update"];
+            update["toolCallId"] == "call_1_0" && update["status"] == "in_progress"
+        })
+        .await;
+        // 2 stops at once, as from 2 clicks.
+        acp.send(&[4, 5].map(|id| stop_request(id, &session, &task)))
+            .await;
+        let lines = [acp.next().await, acp.next().await, acp.next().await];
+        assert!(exited(&lines[0]), "{lines:?}");
+        assert_eq!(
+            lines[0]["params"]["update"]["rawOutput"]["reason"],
+            "stopped"
+        );
+        assert!(turn_id(&lines[0]).is_string(), "{lines:?}");
+        assert!(dead(child));
+        for (line, id) in lines[1..].iter().zip([4, 5]) {
+            assert_eq!(*line, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+        }
+        scratch.release("holds/gate").await;
+        acp.next_where(|line| line["id"] == 3).await;
+        stays_quiet(&mut acp).await;
+        acp.end().await;
+        assert_eq!(notices(&server, 2), 1);
+        assert!(model_bodies(&server)[2].contains("was stopped by the user"));
+    });
+}
+
+#[test]
+fn a_stop_of_a_command_that_ended_but_still_shows_as_running_ends_it_and_no_wake_follows() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([held("one")])),
+            text_reply("It runs."),
+            text_reply("It ended."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        scratch.release("holds/one").await;
+        // The command ends, and its wake would come 1 s later.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        acp.send(&[stop_request(4, &session, &task)]).await;
+        let line = acp.next().await;
+        assert_eq!(line["params"]["update"]["rawOutput"]["reason"], "exited");
+        assert!(turn_id(&line).is_null(), "{line}");
+        assert_eq!(acp.next().await["result"], json!({}));
+        stays_quiet(&mut acp).await;
+        for (id, task) in [(5, task.as_str()), (6, "nope")] {
+            acp.send(&[stop_request(id, &session, task)]).await;
+            assert_eq!(acp.next().await["error"]["code"], -32602);
+        }
+        acp.prompt(7, &session, "And now?").await;
+        acp.end().await;
+        assert_eq!(notices(&server, 2), 1);
     });
 }
