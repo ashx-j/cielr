@@ -162,7 +162,7 @@ src/
 
 - Line 1 is a header: log format version, session id, cwd as Ciel sent it, route, the sign-in registration the thread was made under, parent id, and for a fork the session whose prompt cache it reads. It is written to a temp file and renamed into place.
 - A `prefix` line holds the exact system prompt and tool list of the thread. It is written at the first prompt and again after each compaction. A resume reuses it byte for byte.
-- Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's exit and whether the model has been told. Stream deltas are never written.
+- Each later line is one finished item with an increasing sequence number: user message, assistant text, thinking, tool call, tool result, turn end, compaction, config change, tools offered, the hashes of instruction blocks the thread holds, a background command's start, its exit and whether the model has been told. Stream deltas are never written.
 - A `turn end` line holds the turn id of the contract. On the Claude route it also holds the uuid of the turn's last `assistant` line and the current Claude Code session id.
 - **Write order for tools.** The tool call line is written and synced to disk before a tool that is not read-only runs. Its result line is written before the next model request is sent. The file is synced again at the end of each turn.
 - **Loading.** A partial last line is ignored when reading. Before the first append, under the session lock, it is cut off the file. A tool call without a result gets the result "interrupted, outcome unknown" and is never run again. A line whose sequence number repeats an earlier one is dropped. A bad line elsewhere fails the load with class `session_missing` and a message that names the file.
@@ -403,6 +403,8 @@ Done when:
 
 ## Phase 6: background shell
 
+The ChatGPT route has all of it. The Claude route needs rule 11 of `reference/claude-route.md`.
+
 1. `bash` gains `background: true`. Add `bash_output {taskId}` (read-only) and `bash_stop {taskId}`.
 2. The contract's background updates, with the ACP tool call `in_progress` while the command runs.
 3. The exit notice and the wake, per "Background commands" in the contract. On the Claude route follow rule 11 of `reference/claude-route.md`.
@@ -415,7 +417,7 @@ Done when, offline, on a native route and on the Claude route:
 - A command that ends by itself with no turn running starts a turn: updates arrive with no prompt open, the model's answer mentions the exit, and the last update is `usage_update`.
 - A prompt that arrives during that turn is answered when the turn ends.
 - 2 commands that end within 1 s of each other start 1 turn.
-- A command that ends during a turn is reported to the model with the next tool result and starts no extra turn.
+- A command that ends during a turn is reported to the model with the turn's next request and starts no extra turn.
 - A cancel leaves a background command running. `session/close` ends it.
 - cielR killed after writing an exit to the log and before the wake turn: after a resume the notice is sent once, marked as possibly repeated.
 

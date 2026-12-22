@@ -85,12 +85,23 @@ impl Model {
                 self.hangs = true;
                 Reply::Sse(vec![Part::Bytes(sse_body(&[started, delta])), Part::Hang])
             }
-            19..60 => {
+            // The turn ends with this answer's marker, then fails its call.
+            19..24 => {
+                let call = json!({"type": "response.output_item.done", "output_index": 0, "item":
+                    {"type": "function_call", "id": "fc", "call_id": format!("cut_{}", self.replies),
+                    "namespace": "cielr", "name": "ls", "arguments": "{}", "status": "completed"}});
+                let end = json!({"type": "response.incomplete", "response": {"id": "resp",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "usage": {"input_tokens": 10, "output_tokens": 1}}});
+                Reply::sse(&[started, &call.to_string(), &end.to_string()])
+            }
+            24..62 => {
                 let calls = 1 + self.random.below(3);
                 let calls: Vec<Value> = (0..calls).map(|_| self.call(&text)).collect();
                 calls_reply(self.replies, calls.into())
             }
-            60..70 => after(
+            62..72 => after(
                 Duration::from_millis(self.random.below(400)),
                 text_reply("Slow."),
             ),

@@ -82,7 +82,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel};
-use crate::limits::{BACKGROUND_WAKE_WAIT, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
@@ -566,8 +566,9 @@ impl LastUsed {
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
 /// for each background command that ran in the source, that it does not run here, and, in a cwd
-/// other than the source's, a prefix with the system prompt read there and the environment item. The rebuilt prefix starts from the source's current model and thinking
-/// level and the fork's own cache key, since the parent's cached front no longer matches.
+/// other than the source's, a prefix with the system prompt read there and the environment
+/// item. The rebuilt prefix starts from the source's current model and thinking level and the
+/// fork's own cache key, since the parent's cached front no longer matches.
 fn fork_records(
     history: &History,
     source_cwd: &str,
@@ -927,25 +928,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn wake_due(&self) {
-        let commands = &self.context.commands;
-        loop {
-            let (changed, freed) = (commands.changed(), self.turn_ended.notified());
-            let idle = self.state.borrow().turn.is_none();
-            let Some(ended_at) = commands.waking().filter(|_| idle) else {
-                tokio::select! {
-                    () = changed => {}
-                    () = freed => {}
-                }
-                continue;
-            };
-            // At once, so a kill during the wait loses no exit. A log that takes no more lines
-            // fails the wake.
-            let _ = self.log_exits().await;
-            tokio::time::sleep_until(ended_at + BACKGROUND_WAKE_WAIT).await;
-            if self.wakes() {
-                return;
-            }
-        }
+        // A log that takes no more lines fails the wake.
+        let log_exits = async || drop(self.log_exits().await);
+        let runs = || self.state.borrow().turn.is_some();
+        background::wake_due(&self.context.commands, runs, &self.turn_ended, log_exits).await;
     }
 
     fn wakes(&self) -> bool {

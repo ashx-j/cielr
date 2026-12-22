@@ -448,7 +448,7 @@ fn each_mode_treats_the_background_tools_as_the_contract_says() {
             let lines = acp.lines_until(|line| line["id"] == 3).await;
             assert!(!lines.iter().any(asks_permission), "{mode} {call}");
             assert!(
-                !lines.iter().any(|line| background_kind(line) != ""),
+                !lines.iter().any(|line| !background_kind(line).is_empty()),
                 "{mode} {call}"
             );
             let refused = model_bodies(&server)[1].contains("Plan mode does not allow this tool");

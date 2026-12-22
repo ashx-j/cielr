@@ -131,7 +131,8 @@ impl CancelSignal {
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
-/// started. A background command keeps running. The tools that talk to the user run through [`user::run`] instead.
+/// started. A background command keeps running. The tools that talk to the user run through
+/// [`user::run`] instead.
 pub async fn run(
     input: Input,
     call_id: &str,

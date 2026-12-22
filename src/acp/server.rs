@@ -5,8 +5,9 @@
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
 //! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
-//! session is closed, which kills its background commands, a token refresh still running is awaited so a rotated token is saved,
-//! and the process exits. Without such a refresh it is gone within 1 s.
+//! session is closed, which kills its background commands, a token refresh still running is
+//! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
+//! within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

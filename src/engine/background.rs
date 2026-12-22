@@ -2,7 +2,9 @@
 //! log on every engine. A command of this process is in the thread's `Commands` too. One of an
 //! earlier process, or of the thread this one was forked from, is only in the log.
 
-use crate::limits::BACKGROUND_NOTICE_COMMAND_MAX_CHARS;
+use tokio::sync::Notify;
+
+use crate::limits::{BACKGROUND_NOTICE_COMMAND_MAX_CHARS, BACKGROUND_WAKE_WAIT};
 use crate::session::record::{BackgroundExit, Entry, ExitReason, Record};
 use crate::tools::background::Commands;
 
@@ -155,6 +157,32 @@ pub fn notice(untold: &[Untold]) -> String {
 
 pub fn is_notice(text: &str) -> bool {
     text.starts_with(LEAD)
+}
+
+/// `Thread::wake_due` of any engine. `turn_runs` says whether a turn runs, `turn_ended` is
+/// signalled when one ended, and `log_exits` writes the exits the log does not hold yet.
+pub async fn wake_due(
+    commands: &Commands,
+    turn_runs: impl Fn() -> bool,
+    turn_ended: &Notify,
+    log_exits: impl AsyncFn(),
+) {
+    loop {
+        let (changed, freed) = (commands.changed(), turn_ended.notified());
+        let Some(ended_at) = commands.waking().filter(|_| !turn_runs()) else {
+            tokio::select! {
+                () = changed => {}
+                () = freed => {}
+            }
+            continue;
+        };
+        // At once, so a kill during the wait loses no exit.
+        log_exits().await;
+        tokio::time::sleep_until(ended_at + BACKGROUND_WAKE_WAIT).await;
+        if !turn_runs() && commands.waking().is_some() {
+            return;
+        }
+    }
 }
 
 /// The records before `cut` that a compaction carries over: the start of each command that runs

@@ -250,7 +250,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
     /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
     /// the MCP tools offered since, the summary, a new environment item, the mode, the open
-    /// background commands and the kept tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// background commands and the kept tail. `None` when the user interrupted. Adds the summary
+    /// requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
