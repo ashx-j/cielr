@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 use crate::model::testkit::read_request;
@@ -67,6 +68,8 @@ pub enum Reply {
     Close,
     /// Never answer.
     Hang,
+    /// Give this answer once the test notifies it.
+    Held(Arc<Notify>, Box<Reply>),
 }
 
 impl Reply {
@@ -203,7 +206,15 @@ async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
             shared.seen.push(seen);
             reply
         };
+        let reply = match reply {
+            Reply::Held(release, reply) => {
+                release.notified().await;
+                *reply
+            }
+            reply => reply,
+        };
         let bytes = match reply {
+            Reply::Held(..) => unreachable!("a held answer holds a plain one"),
             Reply::Close => return,
             Reply::Hang => std::future::pending().await,
             Reply::Accepted => b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_vec(),

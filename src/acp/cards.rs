@@ -11,8 +11,9 @@ use super::agent::{
     ToolCallUpdate, ToolKind,
 };
 use super::common::{ContentBlock, ToolCallId};
+use crate::approvals::path_text;
 use crate::engine;
-use crate::tools::{Content, Input, ToolOutput};
+use crate::tools::{Content, Input, ToolOutput, same_path};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
 /// request. With the call's `target`, the title says when it is outside the project or hidden.
@@ -136,8 +137,14 @@ fn target_note(call: &engine::ToolCall<'_>) -> String {
     };
     match target.place.warning() {
         None => String::new(),
-        Some(warning) if call.location == Some(&target.path) => format!(" ({warning})"),
-        Some(warning) => format!(" (resolves to {}, {warning})", target.path.display()),
+        Some(warning)
+            if call
+                .location
+                .is_some_and(|path| same_path(path, &target.path)) =>
+        {
+            format!(" ({warning})")
+        }
+        Some(warning) => format!(" (resolves to {}, {warning})", path_text(&target.path)),
     }
 }
 
@@ -163,6 +170,8 @@ mod tests {
             location: None,
             target: None,
             rejected: false,
+            changed: &[],
+            writes: 0,
         }
     }
 

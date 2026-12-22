@@ -117,6 +117,10 @@ const OPENING: &str = "first_message";
 /// The fewest tokens a message is cut to. A compaction with room for less keeps none.
 const WORDS_MIN_TOKENS: u64 = 100;
 
+/// The summary of a compaction with nothing to summarize.
+pub const NO_SUMMARY: &str =
+    "Nothing was summarized. The compaction only removed the images from tool results.";
+
 /// What the history's summary item says before the summary.
 const SUMMARY_LEAD: &str =
     "The conversation history before this point was compacted into the following summary:";
@@ -276,7 +280,10 @@ pub fn estimate(record: &Record) -> u64 {
         return 0;
     };
     let text = body.get();
-    let images = text.matches("\"blob\":").count() as u64;
+    let images = match record {
+        Record::User(_) | Record::ToolResult(_) => text.matches("\"blob\":").count() as u64,
+        _ => 0,
+    };
     text.len() as u64 / 4 + images * IMAGE_TOKENS
 }
 
@@ -297,13 +304,15 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Asked(_)
         | Record::Rejection(_)
         | Record::Review(_)
+        | Record::Changed(_)
+        | Record::Acted(_)
         | Record::Recovery(_) => None,
     }
 }
 
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
 /// `cut` on are kept.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Plan {
     pub cut: usize,
     /// The summary of the thread's last compaction, which the new one updates.
@@ -325,7 +334,7 @@ pub struct Plan {
 /// than `keep`. A history that is only such a message is summarized whole.
 pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     let (start, previous, kept_words) = match previous_summary(entries) {
-        Some((index, summary, words)) => (index + 1, Some(summary), words),
+        Some((index, summary, words)) => (index + 1, summary, words),
         None => (0, None, None),
     };
     let valid = cut_points(entries);
@@ -524,6 +533,24 @@ fn json_tokens(text: &str) -> u64 {
     json.len() as u64 / 4
 }
 
+/// A plan that keeps everything since the last summary and summarizes nothing, for a compaction
+/// that only takes images out.
+pub fn keep_all(entries: &[Entry]) -> Plan {
+    let (start, previous) = match previous_summary(entries) {
+        Some((index, summary, _)) => (index + 1, summary),
+        None => (0, None),
+    };
+    // What stands between is written anew from before the cut, such as the user's messages.
+    let valid = cut_points(entries);
+    Plan {
+        cut: (start..entries.len())
+            .find(|&index| valid[index])
+            .unwrap_or(entries.len()),
+        previous,
+        ..Plan::default()
+    }
+}
+
 /// Which entries a kept tail may start at: a user message, or the first item of a model
 /// answer, where no earlier tool call waits for its result. So a call and its result, and a
 /// reasoning item and the items it led to, stay together. An environment item is no such start:
@@ -566,9 +593,9 @@ pub fn is_environment(message: &RawValue) -> bool {
             .is_some_and(|text| text.starts_with("<environment>"))
 }
 
-/// The summary item of the compaction that starts `entries`, by its index, its summary, and the
-/// messages it keeps (`UserWords::text`).
-fn previous_summary(entries: &[Entry]) -> Option<(usize, String, Option<String>)> {
+/// The summary item of the compaction that starts `entries`, by its index, its summary if
+/// it made one, and the messages it keeps (`UserWords::text`).
+fn previous_summary(entries: &[Entry]) -> Option<(usize, Option<String>, Option<String>)> {
     let first = entries
         .first()
         .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
@@ -586,7 +613,8 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String, Option<String>)
         .strip_prefix("\n\n<summary>\n")?
         .strip_suffix("\n</summary>")?;
     let words = texts.next().map(Cow::into_owned);
-    Some((index, summary.to_owned(), words))
+    let summary = (summary != NO_SUMMARY).then(|| summary.to_owned());
+    Some((index, summary, words))
 }
 
 /// The first text of the history's summary item. The 2nd one is `UserWords::text`.

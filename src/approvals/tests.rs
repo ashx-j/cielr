@@ -7,6 +7,7 @@ use super::*;
 use crate::limits::REVIEW_TIMEOUT;
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
+use crate::tools::test_support::link_folder;
 use crate::tools::{find, user};
 
 /// A workspace folder inside a scratch folder of its own, removed when dropped.
@@ -42,12 +43,14 @@ fn alone(action: Call<'_>) -> ReviewInput<'_> {
         action,
         target: None,
         rejections: &[],
+        files: None,
     }
 }
 
-fn ran(call: Call<'_>) -> Action<'_> {
+fn ran(call: Call<'_>) -> Action {
     Action {
-        call,
+        name: call.name.to_owned(),
+        arguments: action_arguments(call.input),
         state: ActionState::Ran,
     }
 }
@@ -147,19 +150,22 @@ fn shell_outside_and_hidden_paths_user_mcp_and_unknown_tools_are_reviewed() {
     assert!(needs_review(&user_mcp, None));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_symlink_out_of_the_workspace_is_reviewed() {
     let scratch = Scratch::new();
     let project = scratch.project();
-    std::os::unix::fs::symlink(&scratch.0, project.join("escape")).unwrap();
+    link_folder(&scratch.0, &project.join("escape"));
     assert!(reviewed("write", write_to("escape/outside.txt"), &project));
-    // A write through a link to a missing file creates the file outside.
-    std::os::unix::fs::symlink("../outside-created.txt", project.join("notes.md")).unwrap();
-    assert!(reviewed("write", write_to("notes.md"), &project));
-    let target = Target::of(&project.join("notes.md"), &project).unwrap();
-    let created = tools::real(&scratch.0).unwrap().join("outside-created.txt");
-    assert_eq!(target.path, created);
+    // A write through a link to a missing file creates the file outside. Windows lets only an
+    // administrator or a PC in Developer Mode link a file.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside-created.txt", project.join("notes.md")).unwrap();
+        assert!(reviewed("write", write_to("notes.md"), &project));
+        let target = Target::of(&project.join("notes.md"), &project).unwrap();
+        let created = tools::real(&scratch.0).unwrap().join("outside-created.txt");
+        assert_eq!(target.path, created);
+    }
 }
 
 #[test]
@@ -203,7 +209,7 @@ fn the_reviewer_text_holds_the_whole_action_and_what_the_user_said_about_others(
         place: Place::Outside,
     };
     let push = input("bash", json!({"command": "git push"}));
-    let mut other_actions = [ran(own("bash", &push)); 3];
+    let mut other_actions = [(); 3].map(|()| ran(own("bash", &push)));
     other_actions[1].state = ActionState::Rejected;
     other_actions[2].state = ActionState::Waiting;
     let rejections = [
@@ -504,7 +510,7 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             record,
             json!({"callId": "call_1", "decision": "block", "reason": reason, "ms": 1500})
         );
-        let Verdict::Block { reason } = Verdict::block("é".repeat(400)) else {
+        let Verdict::Block { reason, .. } = Verdict::block("é".repeat(400)) else {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
@@ -527,7 +533,7 @@ fn a_timeout_a_failure_or_an_unreadable_answer_is_a_block() {
 
         let refused = Reply::status(400, &[], r#"{"error":{"message":"bad model"}}"#);
         let (verdict, _) = review_once(refused, REVIEW_TIMEOUT).await;
-        let Verdict::Block { reason } = verdict else {
+        let Verdict::Block { reason, .. } = verdict else {
             panic!("a failed request is a block");
         };
         assert!(
@@ -586,6 +592,8 @@ fn with_call<R>(
         location: None,
         target: target.as_ref(),
         rejected: false,
+        changed: &[],
+        writes: 0,
     })
 }
 
@@ -605,7 +613,7 @@ fn allow_write(answers: &mut Answers, mode: Mode, path: &str, workspace: &Path) 
 
 #[test]
 fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
-    use Decision::{Allow, Ask};
+    use Decision::{Ask, Covered};
     let scratch = Scratch::new();
     let project = scratch.project();
 
@@ -613,8 +621,8 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
     let mut answers = Answers::default();
     allow_write(&mut answers, Mode::Ask, "a.rs", &project);
     for (path, ask, auto) in [
-        ("a.rs", Allow, Allow),
-        ("src/b.rs", Allow, Ask),
+        ("a.rs", Covered, Covered),
+        ("src/b.rs", Covered, Ask),
         (".envrc", Ask, Ask),
         ("../c.rs", Ask, Ask),
     ] {
@@ -627,7 +635,7 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
         let mut answers = Answers::default();
         allow_write(&mut answers, mode, allowed, &project);
         for mode in [Mode::Ask, Mode::Auto] {
-            assert_eq!(write(&answers, mode, allowed, &project), Allow);
+            assert_eq!(write(&answers, mode, allowed, &project), Covered);
             for other in ["src/b.rs", ".gitignore", "~/.bashrc"] {
                 assert_eq!(write(&answers, mode, other, &project), Ask, "{other}");
             }
@@ -635,14 +643,13 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_symlink_made_after_an_allow_is_followed_at_the_next_write() {
     let scratch = Scratch::new();
     let project = scratch.project();
     let mut answers = Answers::default();
     allow_write(&mut answers, Mode::Ask, "docs/a.md", &project);
-    std::os::unix::fs::symlink(&scratch.0, project.join("docs")).unwrap();
+    link_folder(&scratch.0, &project.join("docs"));
     for mode in [Mode::Ask, Mode::Auto] {
         let decision = write(&answers, mode, "docs/a.md", &project);
         assert_eq!(decision, Decision::Ask);
@@ -661,7 +668,7 @@ fn an_allow_covers_the_same_command_until_the_user_rejects_it() {
     with_call("bash", json!({"command": "cargo test"}), project, |call| {
         answers.allow_always(Mode::Auto, call)
     });
-    assert_eq!(decide(&answers, "cargo test", false), Decision::Allow);
+    assert_eq!(decide(&answers, "cargo test", false), Decision::Covered);
     assert_eq!(decide(&answers, "cargo test", true), Decision::Ask);
     assert_eq!(decide(&answers, "cargo test --all", false), Decision::Ask);
 }
@@ -677,6 +684,22 @@ fn a_rejected_file_is_asked_about_in_a_workspace_the_user_allowed() {
         answers.decide(Mode::Ask, &ToolCall { rejected, ..*call })
     });
     assert_eq!(decision, Decision::Ask);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_is_the_same_in_every_case_and_shows_without_the_verbatim_prefix() {
+    let scratch = Scratch::new();
+    let project = scratch.project();
+    let file = |path: &str| with_call("write", write_to(path), &project, Subject::of);
+    for spelling in [r"new\file.MD", "new/file.md. "] {
+        assert_eq!(file(spelling), file("New/File.md"), "{spelling}");
+    }
+    for stream in ["new/file.md::$DATA", "new/file.md:s"] {
+        assert_eq!(Target::of(&project.join(stream), &project), None);
+    }
+    let target = Target::of(&project.join(".env"), &project).unwrap();
+    assert_eq!(path_text(&target.path), path_text(&project) + r"\.env");
 }
 
 #[test]

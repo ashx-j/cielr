@@ -44,6 +44,7 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
+use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::mcp::toolbox::HttpServer;
@@ -110,8 +111,8 @@ pub trait Thread {
     /// Sets the model from the next turn on.
     fn set_model(&self, model: &str);
 
-    /// Sets the thinking level from the next model request on. `None` for a model without
-    /// levels.
+    /// Sets the thinking level from the next model request on, or from the next turn on with a
+    /// model picked for it. `None` for a model without levels.
     fn set_effort(&self, effort: Option<&str>);
 
     /// Sets the mode from the next tool call on.
@@ -326,14 +327,23 @@ pub trait Sink {
     fn window(&self) -> u64 {
         0
     }
+
+    /// The thinking levels the turn's model offers, or `None` when unknown. No request names
+    /// another one.
+    fn efforts(&self) -> Option<&[String]> {
+        None
+    }
 }
 
 /// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
-    /// The mode, an earlier `AllowAlways` or the reviewer lets the call run.
+    /// The mode or the reviewer lets the call run.
     Allow,
-    /// The user allowed this one call.
+    /// An earlier `AllowAlways` lets the call run.
+    Covered,
+    /// The user allowed this one call. This and `AllowAlways` also accept the present content of
+    /// the files the review's `Verdict::Block` named, so the request has to name them.
     AllowOnce,
     /// The user allowed the call for the session, which ends an earlier rejection of it.
     AllowAlways,
@@ -442,6 +452,11 @@ pub struct ToolCall<'a> {
     /// The user rejected the same call before in the session, so only they may let it run.
     /// `Sink::permission` gets it, `Event::ToolCall` does not.
     pub rejected: bool,
+    /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
+    /// them, `Event::ToolCall` does not.
+    pub changed: &'a [NamedChange],
+    /// How many `write` and `edit` calls ran without an approval of that very call so far.
+    pub writes: usize,
 }
 
 /// How a turn ended, the contract's stop reasons.
