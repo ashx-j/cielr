@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::{Tool, ToolId, bash, edit, find, grep, is_object, ls, read, resolve, user, write};
@@ -53,7 +53,8 @@ impl Input {
             None => read(arguments, Input::Other),
             Some(ToolId::Read) => read(arguments, Input::Read),
             Some(ToolId::Bash) => read(arguments, Input::Bash),
-            Some(ToolId::Edit) => read(arguments, Input::Edit),
+            Some(ToolId::Edit) => read(arguments, Input::Edit)
+                .or_else(|error| broken_edit(arguments).map(Input::Edit).ok_or(error)),
             Some(ToolId::Write) => read(arguments, Input::Write),
             Some(ToolId::Grep) => read(arguments, Input::Grep),
             Some(ToolId::Find) => read(arguments, Input::Find),
@@ -96,6 +97,30 @@ impl Input {
     pub fn json(&self) -> String {
         serde_json::to_string(self).expect("arguments always serialize")
     }
+}
+
+/// The 1 replacement in `{"path": "a", "edits": "[{\"oldText\">old", "newText": "new"}`, which Haiku
+/// 5.5 sometimes sends: the start of the list is in a string, with `">` in place of `":"`. A wrong
+/// guess changes nothing, since the old text has to be in the file exactly once.
+fn broken_edit(arguments: &str) -> Option<edit::Args> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Broken {
+        path: String,
+        edits: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    }
+    if !is_object(arguments) {
+        return None;
+    }
+    let broken: Broken = serde_json::from_str(arguments).ok()?;
+    let old_text = broken.edits.strip_prefix(r#"[{"oldText">"#)?.to_owned();
+    let new_text = broken.new_text;
+    Some(edit::Args {
+        path: broken.path,
+        edits: vec![edit::Replace { old_text, new_text }],
+    })
 }
 
 /// Arguments the tool cannot read, as JSON: what the model sent, or a string of it when that is
@@ -142,5 +167,26 @@ mod tests {
             r#"{"path":"a","edits":[{"oldText":"b","newText":"c"}]}"#
         );
         assert_eq!(parse("ls", r#"{"limit":5}"#).json(), r#"{"limit":5}"#);
+    }
+
+    #[test]
+    fn an_edit_whose_list_starts_in_a_string_is_one_replacement_and_no_other_form_is() {
+        let parse = |text: &str| Input::parse(super::super::find("edit"), text);
+        let sent =
+            r#"{"path": "a.py", "edits": "[{\"oldText\">    return x", "newText": "    return y"}"#;
+        assert_eq!(
+            parse(sent).json(),
+            r#"{"path":"a.py","edits":[{"oldText":"    return x","newText":"    return y"}]}"#
+        );
+        for text in [
+            r#"{"path": "a.py", "edits": "[{\"oldText\">    return x"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\":\"    return x", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "    return x", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y", "all": true}"#,
+            r#"["a.py", "[{\"oldText\">x", "y"]"#,
+        ] {
+            let input = parse(text);
+            assert!(matches!(input, Input::Invalid { .. }), "{text}: {input:?}");
+        }
     }
 }

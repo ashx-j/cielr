@@ -96,6 +96,13 @@ impl Offers {
         }
     }
 
+    /// Adds the tools of `more` (`put`).
+    pub fn extend(&mut self, more: Offers) {
+        for (namespace, tool) in more.into_tools() {
+            self.put(&namespace, tool);
+        }
+    }
+
     fn into_tools(self) -> impl Iterator<Item = (String, Tool)> {
         self.0.into_iter().flat_map(|namespace| {
             let Namespace { name, tools } = namespace;
@@ -228,10 +235,7 @@ impl Toolbox {
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
     pub fn offer(&self, new: Offers) {
-        let mut offers = self.offers.borrow_mut();
-        for (namespace, tool) in new.into_tools() {
-            offers.put(&namespace, tool);
-        }
+        self.offers.borrow_mut().extend(new);
     }
 
     /// Reads every tool the thread is offered, with its latest definition.
