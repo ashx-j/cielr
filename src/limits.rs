@@ -243,17 +243,19 @@ pub const FOLDER_ENTRIES_MAX: usize = 1000;
 /// or a command's template. Past it the text is cut, and the prompt says so and names the file.
 pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
 
-/// The user's latest messages the Auto reviewer sees. Older ones are left out.
+/// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;
 
-/// Characters of one user message the Auto reviewer sees. A longer one keeps its start and end.
+/// Characters of a prompt's typed text, and of its other text, that the session log keeps for
+/// the Auto reviewer. A longer one keeps its start and end.
 pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
 
-/// The turn's earlier actions the Auto reviewer sees, the latest ones. Older ones are left out.
-pub const REVIEW_EARLIER_ACTIONS: usize = 20;
+/// The turn's other actions the Auto reviewer sees: the latest ones before the pending one, then
+/// the next ones after it.
+pub const REVIEW_OTHER_ACTIONS: usize = 20;
 
-/// Characters of one earlier action the Auto reviewer sees. A longer one keeps its start and end.
-pub const REVIEW_EARLIER_ACTION_MAX_CHARS: usize = 500;
+/// Characters of one other action the Auto reviewer sees. A longer one keeps its start and end.
+pub const REVIEW_OTHER_ACTION_MAX_CHARS: usize = 500;
 
 /// Characters of the pending action the Auto reviewer sees, its `path`, `command` or `url`
 /// first. A longer one keeps its start and end.

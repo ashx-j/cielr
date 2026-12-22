@@ -161,6 +161,7 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Compaction(_)
         | Record::Held(_)
         | Record::BackgroundExit(_)
+        | Record::Asked(_)
         | Record::Review(_) => None,
     }
 }

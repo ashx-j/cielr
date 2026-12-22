@@ -155,6 +155,7 @@ fn ruled(thread: &NativeThread<Account>, id: u64, request: &str) -> Prompt {
         dropped: (checked.dropped.into_iter())
             .map(|block| (0, block))
             .collect(),
+        asked: None,
     }
 }
 

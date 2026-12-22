@@ -9,7 +9,8 @@
 //! - `server` reads each line and runs its request. `session` keeps one session's options and
 //!   applies the contract's turn rules to its engine thread. `peer` sends cielR's lines and
 //!   matches the client's answers to cielR's own requests.
-//! - `prompt` turns a prompt's content into the engine's `Prompt`, `cards` turns tool calls
+//! - `prompt` turns a prompt's content into the engine's `Prompt`, `typed` finds the user's own
+//!   words in it for the Auto reviewer, `cards` turns tool calls
 //!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
 //!   and `models` reads the route's models.
 //!
@@ -28,6 +29,7 @@ mod questions;
 mod server;
 mod session;
 mod stdio;
+mod typed;
 
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -95,7 +97,6 @@ fn serve() -> Result<(), String> {
             route: "chatgpt".to_owned(),
             url,
             timing: Timing::default(),
-            review_limit: limits::REVIEW_TIMEOUT,
         };
         let signed_in = chatgpt.clone();
         let engine = Native::new(config, http, move |registration| {

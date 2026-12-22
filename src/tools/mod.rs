@@ -39,7 +39,7 @@ pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
 
-pub use private::Private;
+pub use private::{Private, real};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +163,11 @@ pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
             Some(resolve(cwd, path.as_deref().unwrap_or(".")))
         }
     }
+}
+
+/// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
+pub fn is_object(text: &str) -> bool {
+    text.trim_start().starts_with('{')
 }
 
 /// A failed result with `message` as its only content.

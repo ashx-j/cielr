@@ -61,6 +61,8 @@ pub enum Record {
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundExit(BackgroundExit),
+    /// What the user asked for in a kept message, written after its `User` and `Held` records.
+    Asked(Asked),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
 }
@@ -75,6 +77,8 @@ pub enum Record {
 /// - the summary, as a user message,
 /// - a new environment item,
 /// - a `Config` with the mode, unless it is `ask`,
+/// - what the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records hold before the
+///   tail, as they are, since the Auto reviewer reads the user's words from nothing else,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
@@ -161,6 +165,20 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
+/// The part of a prompt the Auto reviewer reads, each text cut to
+/// `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as the model
+/// reads it, with text the user did not type, so the reviewer never reads that.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The user's own words, a command such as `/fix the parser` as they typed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    /// Text that cannot authorize anything: the command or skill a prompt expanded to, or a
+    /// message another agent or a scheduled task sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
@@ -235,6 +253,7 @@ impl Record {
             Record::TurnEnd(_)
             | Record::Held(_)
             | Record::BackgroundExit(_)
+            | Record::Asked(_)
             | Record::Review(_) => {}
         }
     }

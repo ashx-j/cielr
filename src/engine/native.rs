@@ -51,7 +51,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -91,6 +91,13 @@ const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
 
+/// What a block says when the review's log line could not be written.
+const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
 
@@ -105,8 +112,6 @@ pub struct Config {
     /// The Responses endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
-    /// How long a review in mode `auto` may take: `limits::REVIEW_TIMEOUT` outside tests.
-    pub review_limit: Duration,
 }
 
 /// The native engine of one process. Its threads share its HTTP client and its tool scheduler.
@@ -640,6 +645,7 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
+            rejected: RefCell::new(Vec::new()),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = match work {
@@ -698,7 +704,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.turn.as_mut().filter(|turn| turn.open) else {
-            return Err(Steer::NoTurn(prompt));
+            return Err(Steer::NoTurn(Box::new(prompt)));
         };
         let size = prompt.size();
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
@@ -857,6 +863,8 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
+    rejected: RefCell<Vec<String>>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -1099,14 +1107,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Adds a prompt to the next request's new input, followed by its held blocks. A block the
-    /// repeat check dropped goes back in when the thread no longer holds it. Its images are
-    /// written to the session's image folder now. An unsent image file costs disk only.
+    /// Adds a prompt to the next request's new input, followed by its held blocks and what the
+    /// user asked for in it. A block the repeat check dropped goes back in when the thread no
+    /// longer holds it. Its images are written to the session's image folder now. An unsent
+    /// image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
+        let asked = prompt.asked.take();
         let body = self
             .thread
             .with_log(move |log| {
@@ -1135,6 +1145,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 dropped: Vec::new(),
             });
         }
+        pending.extend(asked.map(|asked| Pending {
+            record: Record::Asked(asked),
+            prompt: None,
+            dropped: Vec::new(),
+        }));
         Ok(())
     }
 
@@ -1482,6 +1497,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
+            Some(tool) if !tools::is_object(&call.arguments) => error_output(format!(
+                "Invalid arguments for {}: expected a JSON object",
+                tool.name
+            )),
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {
@@ -1528,21 +1547,32 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.read_only {
             return None;
         }
-        let asked = event_call(call, Some(tool), location);
-        let review = async |model: &ReviewModel| self.review(call, model).await;
-        let permission = tokio::select! {
+        let target = self.target(location).await;
+        let asked = ToolCall {
+            target: target.as_ref(),
+            ..event_call(call, Some(tool), location)
+        };
+        let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
+        let mut permission = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => Permission::Cancel,
             permission = self.sink.permission(&asked, review) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
         };
+        // A command still running in the background may have moved a symlink meanwhile.
+        if permission == Permission::Allow && self.target(location).await != target {
+            permission = Permission::Reject(MOVED.to_owned());
+        }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
-        let permission = match self.cancel.is_cancelled() {
-            true => Permission::Cancel,
-            false => permission,
-        };
+        if self.cancel.is_cancelled() {
+            permission = Permission::Cancel;
+        }
         match permission {
             Permission::Allow => None,
-            Permission::Reject(reason) => Some(error_output(reason)),
+            Permission::Reject(reason) => {
+                self.rejected.borrow_mut().push(call.call_id.clone());
+                Some(error_output(reason))
+            }
             Permission::Cancel => {
                 self.thread.interrupt();
                 Some(error_output(CANCELLED.to_owned()))
@@ -1572,6 +1602,7 @@ fn event_call<'a>(
         arguments: &call.arguments,
         tool,
         location,
+        target: None,
     }
 }
 
