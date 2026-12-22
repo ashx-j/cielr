@@ -6,7 +6,8 @@
 //! lines are sent in order, with their placeholders filled, and each of cielR's lines must
 //! match its pattern. A case's sidecar, `reference/wire/<case>.model.json`, holds what the wire
 //! does not show (`Sidecar`): the fake model's answers, what the model requests must hold, and
-//! the files and held commands the case needs.
+//! the files and held commands the case needs. `background` tests background commands and
+//! wakes, and `background_series` runs random ones.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -26,6 +27,11 @@ use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
+
+#[cfg(unix)]
+mod background;
+#[cfg(unix)]
+mod background_series;
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.

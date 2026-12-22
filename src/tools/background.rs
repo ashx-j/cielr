@@ -361,9 +361,14 @@ impl Commands {
         });
     }
 
-    /// The record that says the model was told how this command ended.
+    /// The record that says the model was told how this command ended, unless it was before.
     pub fn told_record(&self, task_id: &str) -> Option<BackgroundExit> {
-        self.exit(task_id).map(|exit| exit.record(true))
+        self.ended(|ended| {
+            ended
+                .into_iter()
+                .find(|ended| ended.exit.task_id == task_id && !ended.told)
+                .map(|ended| ended.exit.record(true))
+        })
     }
 
     /// When the first command ended that an idle thread must wake for.
@@ -544,4 +549,188 @@ fn new_task_id() -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::Commands;
+    use crate::limits::{
+        BACKGROUND_COMMANDS_PER_THREAD, BACKGROUND_EXIT_OUTPUT_BYTES, COMMAND_OUTPUT_MAX_BYTES,
+        TOOL_RESULT_MAX_BYTES,
+    };
+    use crate::session::record::ExitReason;
+    use crate::tools::test_support::{Scratch, call, dead, run_test, text};
+    use crate::tools::{Background, ToolContext};
+
+    /// Starts `command` in the background and returns its task id.
+    async fn start(ctx: &ToolContext, command: &str) -> String {
+        let arguments = json!({"command": command, "background": true});
+        let output = call("bash", arguments, ctx).await;
+        match output.background {
+            Some(Background::Started { task_id }) => task_id,
+            _ => panic!("{}", text(&output)),
+        }
+    }
+
+    async fn ended(commands: &Commands, task_id: &str) -> super::Exit {
+        loop {
+            let changed = commands.changed();
+            if let Some(exit) = commands.exit(task_id) {
+                return exit;
+            }
+            changed.await;
+        }
+    }
+
+    /// The process id a command wrote to `path`.
+    async fn pid(path: &Path) -> u32 {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && text.ends_with('\n')
+            {
+                return text.trim().parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn gone(pid: u32) {
+        while !dead(pid) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn what_a_command_left_running_is_gone_once_it_ended() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            // One holds the output pipes, one does not.
+            let task = start(
+                &ctx,
+                "sleep 300 & echo $! > held; sleep 300 > /dev/null 2>&1 & echo $! > free; echo up; exit 3",
+            )
+            .await;
+            let exit = ended(&ctx.commands, &task).await;
+            assert_eq!((exit.reason, exit.exit_code), (ExitReason::Exited, Some(3)));
+            assert_eq!(exit.output, "up\n");
+            for name in ["held", "free"] {
+                gone(pid(&scratch.path(name)).await).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_stop_ends_a_command_with_everything_it_started() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let task = start(&ctx, "echo up; sleep 300 & echo $! > child; wait").await;
+            let child = pid(&scratch.path("child")).await;
+            let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
+            assert_eq!(text(&seen), "up");
+            assert!(seen.background.is_none());
+
+            let stopped = call("bash_stop", json!({"taskId": task}), &ctx).await;
+            assert_eq!(text(&stopped), "Stopped.");
+            assert!(matches!(stopped.background, Some(Background::Told { .. })));
+            gone(child).await;
+            assert!(ctx.commands.waking().is_none(), "a stop wakes nobody");
+            let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
+            assert_eq!(text(&seen), "up\n\n[The command was stopped.]");
+        });
+    }
+
+    #[test]
+    fn a_background_command_has_no_timeout_unless_the_call_sets_one() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let arguments = json!({"command": "sleep 300", "background": true, "timeout": 0.1});
+            let started = call("bash", arguments, &ctx).await;
+            let Some(Background::Started { task_id }) = started.background else {
+                panic!("{}", text(&started));
+            };
+            let exit = ended(&ctx.commands, &task_id).await;
+            assert_eq!((exit.reason, exit.exit_code), (ExitReason::TimedOut, None));
+        });
+    }
+
+    #[test]
+    fn a_thread_runs_at_most_8_and_an_ended_one_makes_room() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let mut tasks = Vec::new();
+            for index in 0..BACKGROUND_COMMANDS_PER_THREAD {
+                // Each has its own output file, as each call has its own id.
+                let ctx = ToolContext {
+                    output_dir: scratch.path(&index.to_string()),
+                    ..ctx.clone()
+                };
+                tasks.push(start(&ctx, "sleep 300").await);
+            }
+            let arguments = json!({"command": "sleep 300", "background": true});
+            let refused = call("bash", arguments, &ctx).await;
+            assert!(refused.is_error);
+            assert_eq!(
+                text(&refused),
+                "8 background commands already run, the most a thread may have. Stop one with bash_stop first."
+            );
+            call("bash_stop", json!({"taskId": tasks[0]}), &ctx).await;
+            start(&ctx, "true").await;
+            ctx.commands.stop_all().await;
+            assert!(ctx.commands.running().is_empty());
+        });
+    }
+
+    #[test]
+    fn output_past_the_files_limit_leaves_only_its_end_in_memory() {
+        run_test(Duration::from_secs(60), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let command = format!(
+                "head -c {} /dev/zero | tr '\\0' 'a'; echo; echo done; echo ü",
+                COMMAND_OUTPUT_MAX_BYTES + 1024 * 1024
+            );
+            let task = start(&ctx, &command).await;
+            let exit = ended(&ctx.commands, &task).await;
+            assert_eq!(exit.output.len(), BACKGROUND_EXIT_OUTPUT_BYTES);
+            assert!(exit.output.ends_with("a\ndone\nü\n"));
+            let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
+            assert!(text(&seen).starts_with("done\nü\n\n[Showing lines 2-3 of 3"));
+            assert!(text(&seen).contains("[The file holds the first 50.0MB only.]"));
+            assert!(text(&seen).ends_with("[The command exited with code 0.]"));
+            let file = ctx.output_dir.join("call_1.log");
+            assert_eq!(
+                std::fs::metadata(file).unwrap().len(),
+                COMMAND_OUTPUT_MAX_BYTES
+            );
+            let kept = ctx.commands.0.list.lock().unwrap();
+            let written = kept[0].written.lock().unwrap();
+            assert!(written.unsaved.len() <= 2 * TOOL_RESULT_MAX_BYTES);
+        });
+    }
+
+    #[test]
+    fn a_task_id_the_thread_does_not_have_names_the_ones_that_run() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let task = start(&ctx, "sleep 300").await;
+            for tool in ["bash_output", "bash_stop"] {
+                let output = call(tool, json!({"taskId": "nope"}), &ctx).await;
+                assert!(output.is_error);
+                assert_eq!(
+                    text(&output),
+                    format!("There is no background command nope. Running: {task}.")
+                );
+            }
+        });
+    }
 }

@@ -1729,12 +1729,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         Some(Background::Started { task_id }) => {
                             records.extend(commands.started(&task_id).map(Record::BackgroundStart));
                         }
-                        Some(Background::Told { task_id }) => {
+                        Some(Background::Told { task_id }) if !told.contains(&task_id) => {
                             records
                                 .extend(commands.told_record(&task_id).map(Record::BackgroundExit));
                             told.push(task_id);
                         }
-                        None => {}
+                        Some(Background::Told { .. }) | None => {}
                     }
                 }
                 log.append(records, false)?;
