@@ -126,7 +126,6 @@ struct ElicitationCapabilities {
     form: Option<Empty>,
 }
 
-#[expect(dead_code, reason = "a later slice of phase 2 sends compactions")]
 impl ClientCapabilities {
     /// Whether cielR may send `compaction_update`.
     pub fn compaction(&self) -> bool {
@@ -351,9 +350,32 @@ pub enum ElicitationResponse {
         /// Answers by field name, `q1` to `q4`.
         #[serde(default)]
         content: BTreeMap<String, Answer>,
+        #[serde(rename = "_meta", default)]
+        #[cfg_attr(test, serde(skip_serializing_if = "serde_json::Value::is_null"))]
+        meta: serde_json::Value,
     },
     Decline,
     Cancel,
+}
+
+/// `_meta.cielr` of an accepted form.
+#[derive(Deserialize)]
+pub struct AnswerMeta {
+    answer: Answering,
+}
+
+#[derive(Deserialize)]
+struct Answering {
+    from: Sender,
+}
+
+impl AnswerMeta {
+    /// Whether the client says that the user gave the answers. A field cielR cannot read says
+    /// nothing: a response has no way to fail, and the answers still count for the model.
+    pub fn by_user(meta: serde_json::Value) -> bool {
+        serde_json::from_value::<CielrMeta<AnswerMeta>>(meta)
+            .is_ok_and(|meta| meta.cielr.answer.from == Sender::User)
+    }
 }
 
 /// The answer to one question: a choice's value or free text, or several values. Anything

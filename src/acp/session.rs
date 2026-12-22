@@ -4,7 +4,8 @@
 //! **Prompts reach the engine one at a time, in the order they arrived** (`Session::prompt`).
 //! A prompt that arrives while a turn takes steering joins it with `Thread::steer`. Otherwise it
 //! starts a turn, and the next prompt waits until that turn started, so it steers into it
-//! rather than racing it for the thread.
+//! rather than racing it for the thread. A `/compact` prompt takes no steering: it waits until
+//! every turn finished, and starts a turn of its own.
 //!
 //! **Each turn has a `View`**: what the ACP side knows of it. Its `Sink` sends the engine's
 //! events as `session/update`s with the turn's id, answers a steered prompt once its message is
@@ -23,10 +24,10 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use super::agent::{
-    self, AgentNotification, AgentRequest, ConfigCategory, ConfigKind, ConfigOption, ConfigValue,
-    ErrorData, PermissionOption, PermissionOptionKind, PlanEntry, PlanEntryStatus, PlanPriority,
-    PromptMark, PromptResponse, ProposedPlan, RequestPermissionRequest, SessionNotification,
-    SessionUpdate, StopReason, TurnMark,
+    self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
+    ConfigOption, ConfigValue, ErrorData, PermissionOption, PermissionOptionKind, PlanEntry,
+    PlanEntryStatus, PlanPriority, PromptMark, PromptResponse, ProposedPlan,
+    RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
 };
 use super::cards;
 use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
@@ -38,11 +39,13 @@ use super::prompt::{self, Built};
 use super::questions;
 use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
 use crate::engine::{
-    Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread, ToolCall, new_id,
+    CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
+    ToolCall, new_id,
 };
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
-use crate::tools::user::{Question, TodoStatus};
+use crate::session::record::arrived;
+use crate::tools::user::{Question, Reply, TodoStatus};
 
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
@@ -56,6 +59,8 @@ pub struct Session<T> {
     pub thread: T,
     catalog: Arc<Catalog>,
     models: Models,
+    /// The client takes `compaction_update`.
+    compaction: bool,
     mode: Cell<Mode>,
     answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
@@ -73,36 +78,53 @@ pub struct Session<T> {
     idle: Notify,
 }
 
+/// What a turn the ACP side starts does.
+enum Work {
+    Prompt(Prompt),
+    /// `/compact`, with the instructions for the summary.
+    Compact(Option<String>),
+}
+
 /// Counts the prompts on their way to the engine.
 #[derive(Default)]
 struct Arrivals {
     count: Cell<usize>,
+    /// A `/compact` waits for the running turn to end. The prompts behind it do not join that
+    /// turn, so its review must not wait for them.
+    held_back: Cell<bool>,
     changed: Notify,
 }
 
 impl Arrivals {
-    /// Completes once no prompt is on its way.
+    /// Completes once no prompt that can join the running turn is on its way.
     async fn delivered(&self) {
-        while self.count.get() > 0 {
+        while self.count.get() > 0 && !self.held_back.get() {
             self.changed.notified().await;
         }
     }
 }
 
 /// One prompt on its way, until it is dropped.
-struct Arrival(Rc<Arrivals>);
+struct Arrival {
+    arrivals: Rc<Arrivals>,
+    /// `Asked::order`.
+    order: u64,
+}
 
 impl Arrival {
     fn new(arrivals: &Rc<Arrivals>) -> Arrival {
         arrivals.count.set(arrivals.count.get() + 1);
-        Arrival(arrivals.clone())
+        Arrival {
+            arrivals: arrivals.clone(),
+            order: arrived(),
+        }
     }
 }
 
 impl Drop for Arrival {
     fn drop(&mut self) {
-        self.0.count.set(self.0.count.get() - 1);
-        self.0.changed.notify_waiters();
+        self.arrivals.count.set(self.arrivals.count.get() - 1);
+        self.arrivals.changed.notify_waiters();
     }
 }
 
@@ -212,6 +234,8 @@ pub struct Activation<T> {
     pub thread: T,
     pub catalog: Arc<Catalog>,
     pub models: Models,
+    /// The client offered the `session.compaction` capability.
+    pub compaction: bool,
 }
 
 impl<T: Thread + 'static> Session<T> {
@@ -221,6 +245,7 @@ impl<T: Thread + 'static> Session<T> {
             thread,
             catalog,
             mut models,
+            compaction,
         } = activation;
         let settings = thread.settings();
         models.include(&settings.model);
@@ -229,6 +254,7 @@ impl<T: Thread + 'static> Session<T> {
             id: thread.id().to_owned(),
             catalog,
             models,
+            compaction,
             mode: Cell::new(settings.mode),
             thread,
             answers: RefCell::new(Answers::default()),
@@ -383,10 +409,15 @@ impl<T: Thread + 'static> Session<T> {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
         let prompt = match built {
-            Ok(Built::Prompt(prompt)) => prompt,
-            Ok(Built::Compact) => {
-                let failure = Failure::not_built("Compaction");
-                return self.answer(request, Err(&failure), Tokens::default(), false, None);
+            Ok(Built::Prompt(mut prompt)) => {
+                if let Some(asked) = &mut prompt.asked {
+                    asked.order = arrival.order;
+                }
+                prompt
+            }
+            Ok(Built::Compact(instructions)) => {
+                drop(arrival);
+                return self.compact(request, id, instructions, cancels).await;
             }
             Err(failure) => {
                 return self.answer(request, Err(&failure), Tokens::default(), false, None);
@@ -400,23 +431,51 @@ impl<T: Thread + 'static> Session<T> {
                 Err(Steer::QueueFull(failure)) => {
                     return self.answer(request, Err(&failure), Tokens::default(), false, None);
                 }
-                Err(Steer::NoTurn(prompt)) => prompt,
+                Err(Steer::NoTurn(prompt)) => *prompt,
             },
         };
+        let view = self.open_view(request, id);
+        tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Prompt(prompt)));
+        drop(arrival);
+        view.wait_started().await;
+    }
+
+    /// A `/compact` prompt: its turn takes no steering, so it starts once every running turn
+    /// has ended. The prompts after it wait.
+    async fn compact(
+        self: &Rc<Self>,
+        request: RequestId,
+        prompt: u64,
+        instructions: Option<String>,
+        cancels: u64,
+    ) {
+        self.arrivals.held_back.set(true);
+        self.arrivals.changed.notify_waiters();
+        self.wait_idle().await;
+        self.arrivals.held_back.set(false);
+        if self.cancels.get() != cancels {
+            return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
+        }
+        let view = self.open_view(request, prompt);
+        let work = Work::Compact(instructions);
+        tokio::task::spawn_local(self.clone().run_turn(view.clone(), work));
+        view.wait_started().await;
+    }
+
+    /// The view of a new turn for prompt `prompt`, the turn a later prompt steers into.
+    fn open_view(&self, request: RequestId, prompt: u64) -> Rc<View> {
         let size = (self.models.get(&self.thread.settings().model))
             .and_then(|model| model.context_window)
             .unwrap_or(0);
         let view = Rc::new(View::new(size));
         view.open.borrow_mut().push(Open {
             request,
-            prompt: id,
+            prompt,
             early: false,
         });
         *self.current.borrow_mut() = Some(view.clone());
         self.live.borrow_mut().push(view.clone());
-        tokio::task::spawn_local(self.clone().run_turn(view.clone(), prompt));
-        drop(arrival);
-        view.wait_started().await;
+        view
     }
 
     /// A prompt `steer` took into `view`'s turn: every earlier open prompt is answered once it
@@ -460,12 +519,17 @@ impl<T: Thread + 'static> Session<T> {
         }
     }
 
-    async fn run_turn(self: Rc<Self>, view: Rc<View>, prompt: Prompt) {
+    async fn run_turn(self: Rc<Self>, view: Rc<View>, work: Work) {
         let sink = TurnSink {
             session: &self,
             view: &view,
         };
-        let ended = self.thread.turn(prompt, &sink).await;
+        let ended = match work {
+            Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
+            Work::Compact(instructions) => {
+                self.thread.compact(instructions.as_deref(), &sink).await
+            }
+        };
         self.finish(&view, ended);
     }
 
@@ -520,6 +584,11 @@ impl<T: Thread + 'static> Session<T> {
     /// of the process.
     pub async fn stop_turns(&self) {
         self.cancel();
+        self.wait_idle().await;
+    }
+
+    /// Waits until every turn has finished.
+    async fn wait_idle(&self) {
         loop {
             let idle = self.idle.notified();
             if self.live.borrow().is_empty() {
@@ -658,7 +727,9 @@ impl<T: Thread + 'static> Session<T> {
             .request(AgentRequest::RequestPermission(request))
             .await;
         let outcome = answer
-            .and_then(|raw| serde_json::from_str::<RequestPermissionResponse>(raw.get()).ok())
+            .and_then(|answer| {
+                serde_json::from_str::<RequestPermissionResponse>(answer.result.get()).ok()
+            })
             .map(|answer| answer.outcome);
         // The user may have switched to a mode that refuses the call while the question was open.
         if let Some(PermissionOutcome::Selected { option_id }) = &outcome
@@ -683,12 +754,7 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
-    async fn ask(
-        &self,
-        view: &View,
-        call_id: &str,
-        questions: &[Question],
-    ) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
         if view.cancelled.get() || !self.peer.forms.get() {
             return None;
         }
@@ -796,6 +862,28 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 };
                 session.update(view, update, turn_end);
             }
+            Event::Compaction { id, state } => {
+                if !session.compaction {
+                    return;
+                }
+                let (status, summary, error) = match state {
+                    CompactionState::InProgress => (CompactionStatus::InProgress, None, None),
+                    CompactionState::Completed { summary } => {
+                        (CompactionStatus::Completed, Some(vec![text(summary)]), None)
+                    }
+                    CompactionState::Failed { error } => {
+                        (CompactionStatus::Failed, None, Some(error.to_owned()))
+                    }
+                    CompactionState::Cancelled => (CompactionStatus::Cancelled, None, None),
+                };
+                let update = SessionUpdate::CompactionUpdate {
+                    compaction_id: id.to_owned(),
+                    status,
+                    summary,
+                    error,
+                };
+                session.update(view, update, false);
+            }
         }
     }
 
@@ -811,8 +899,12 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.arrivals.delivered().await;
     }
 
-    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
+    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
         self.session.ask(self.view, call_id, questions).await
+    }
+
+    fn window(&self) -> u64 {
+        self.view.size
     }
 }
 

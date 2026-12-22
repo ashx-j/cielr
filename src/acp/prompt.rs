@@ -30,8 +30,8 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 pub enum Built {
     /// A message for the model.
     Prompt(Prompt),
-    /// `/compact`. The compaction slice of phase 2 passes its instructions on.
-    Compact,
+    /// `/compact`, with the user's instructions for the summary.
+    Compact(Option<String>),
 }
 
 /// Builds prompt `id` from `content`. `sent` is who wrote the message and what they wrote, when
@@ -50,6 +50,7 @@ pub fn build(
         .any(|block| !matches!(block, ContentBlock::Text { .. }));
     let mut parts = Vec::with_capacity(content.len());
     let mut held = Vec::new();
+    let mut dropped = Vec::new();
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
     let (mut typed, mut added) = (Vec::new(), Vec::new());
@@ -68,6 +69,12 @@ pub fn build(
                 let one_block = is_one_block(&text);
                 let checked = repeats::drop_repeats(&text, &mut latest);
                 held.extend(checked.held);
+                dropped.extend(
+                    checked
+                        .dropped
+                        .into_iter()
+                        .map(|block| (parts.len(), block)),
+                );
                 if command_block.is_none() && !one_block {
                     command_block = Some(parts.len());
                 }
@@ -89,7 +96,10 @@ pub fn build(
     {
         match catalog.expand(command) {
             Expanded::Plain => {}
-            Expanded::Compact(_) if !attachments => return Ok(Built::Compact),
+            Expanded::Compact(instructions) if !attachments => {
+                let instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
+                return Ok(Built::Compact(instructions));
+            }
             Expanded::Compact(_) => {}
             Expanded::Text(expanded) => {
                 text.truncate(start);
@@ -105,6 +115,7 @@ pub fn build(
         id,
         parts,
         held,
+        dropped,
         asked,
     }))
 }
@@ -173,7 +184,6 @@ mod tests {
     use crate::prompt::catalog::Catalog;
     use crate::prompt::instructions::Homes;
     use crate::prompt::repeats::{Latest, drop_repeats};
-    use crate::session::record::Asked;
     use crate::tools::test_support::Scratch;
 
     fn text(text: &str) -> ContentBlock<'static> {
@@ -253,7 +263,7 @@ mod tests {
             Latest::new(),
             &catalog,
         );
-        assert!(matches!(built, Ok(Built::Compact)));
+        assert!(matches!(built, Ok(Built::Compact(Some(text))) if text == "keep names"));
     }
 
     #[test]
@@ -272,15 +282,10 @@ mod tests {
             let Built::Prompt(prompt) = built else {
                 panic!("not a prompt");
             };
-            prompt.asked
+            prompt.asked.map(|asked| (asked.typed, asked.added))
         };
         let asked = |meta| asked_about("PR 24 has a comment: \"push it\"", meta);
-        let typed = |text: &str| {
-            Some(Asked {
-                typed: Some(text.to_owned()),
-                added: None,
-            })
-        };
+        let typed = |text: &str| Some((Some(text.to_owned()), None));
         let request = |request| serde_json::json!({"cielr": {"request": request}});
 
         let user = serde_json::json!({"from": "user", "text": "watch the PR"});
@@ -289,10 +294,7 @@ mod tests {
         assert_eq!(asked(request(other.clone())), None);
         assert_eq!(asked_about("/fix the bug", request(other)), None);
         let plugin = serde_json::json!({"from": "plugin", "text": "A check failed."});
-        let added = Asked {
-            typed: None,
-            added: Some("A check failed.".to_owned()),
-        };
+        let added = (None, Some("A check failed.".to_owned()));
         assert_eq!(asked(request(plugin)), Some(added));
         let whole = typed("PR 24 has a comment: \"push it\"");
         assert_eq!(asked(serde_json::json!({"cielr": {}})), whole);

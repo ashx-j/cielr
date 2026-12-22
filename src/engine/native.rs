@@ -2,7 +2,7 @@
 //! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
-//! How a thread's history becomes a request:
+//! How a thread's history becomes a request (`bodies`):
 //!
 //! - The log's `prefix` record holds the system prompt, the tool list, and the thread's first
 //!   model, thinking level and cache key (`PrefixBody`). Each turn encodes the front of its
@@ -27,10 +27,21 @@
 //! without a result the result "interrupted", as loading does: a turn dropped midway, or one
 //! that failed to write its results, leaves such calls behind.
 //!
+//! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
+//! `engine::compaction` for its decisions): `Turn::make_room` decides before each request, and
+//! again when the provider refuses it as too large. It compacts at most once for each, and only
+//! the provider's refusal can end the turn. What earlier tries did is in `recovery` records.
+//! `/compact` runs a turn that only compacts. The summary request goes out first, and only a
+//! written `compaction` record replaces the history, so a failure leaves the old one.
+//!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
 //! one at a time in the order they were asked for, also when their caller was dropped, so a
 //! dropped turn's last write ends before the next turn reads the history.
+
+mod bodies;
+mod compact;
+mod review;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -40,51 +51,44 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
+use self::bodies::{
+    ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
+    message_body, output_record, prefix_body, result_record,
+};
+use self::compact::{Fit, Room};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id,
+    Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
-use crate::approvals::{
-    self, Action, ActionState, Mode, Owner, Rejections, ReviewInput, ReviewModel, Target, Verdict,
-    needs_review,
-};
-use crate::limits::{
-    REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT, REVIEW_USER_MESSAGES,
-    STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
-};
+use crate::acp::ErrorClass;
+use crate::approvals::{Mode, Rejections, ReviewModel};
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::Credentials;
 use crate::model::responses::{
-    self, Client, Content, Finished, Function, InputItem, ItemView, Namespace, Request, Status,
-    StreamEvent, Timing,
+    self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
+use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
-use crate::prompt::repeats::Latest;
-use crate::prompt::{self, SystemPrompt};
+use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{
-    self, Asked, Entry, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
+    self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{
-    self, CancelSignal, Input, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput,
-};
+use crate::tools::{self, CancelSignal, Input, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
 const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
-
-/// The image types a stored item may name. A request needs the type as a `&'static str`.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
@@ -162,8 +166,8 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let rejections = Rejections::read(&history);
-        let used = last_used(&history);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -175,6 +179,7 @@ impl<C: Credentials> Native<C> {
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
+                order_base: 0,
             })),
             log_order: Arc::default(),
             state: RefCell::new(State {
@@ -183,6 +188,7 @@ impl<C: Credentials> Native<C> {
                 latest,
                 rejections,
                 used,
+                used_seq,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -333,17 +339,38 @@ pub struct NativeThread<C> {
 struct Log {
     history: History,
     writer: Option<LogWriter>,
+    /// The highest `Asked::order` the log held when this process took its lock. What the client
+    /// sent comes after it in the order it arrived.
+    order_base: u64,
 }
 
 impl Log {
+    /// Takes the session lock, unless this process holds it.
+    fn lock(&mut self) -> Result<(), session::Error> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        self.writer = Some(self.history.lock()?);
+        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some(asked.order),
+            _ => None,
+        });
+        self.order_base = orders.max().unwrap_or(0);
+        Ok(())
+    }
+
     fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }
 
-    /// Appends `records` in order, then syncs when `sync` is set.
+    /// Appends `records` in order, then syncs when `sync` is set. Gives each `Asked` its place
+    /// in the thread.
     fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
         let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in records {
+        for mut record in records {
+            if let Record::Asked(asked) = &mut record {
+                asked.order += self.order_base;
+            }
             writer.append(&mut self.history, record)?;
         }
         if sync {
@@ -364,7 +391,25 @@ struct State {
     rejections: Rejections,
     /// The tokens in the context window after the last model request.
     used: u64,
+    /// The sequence number of the last record `used` counts. Compaction estimates the records
+    /// after it.
+    used_seq: u64,
     turn: Option<Running>,
+}
+
+impl State {
+    /// The settings of the running turn's requests. A model picked during the turn waits for
+    /// the next one, and one without thinking levels leaves this turn's model its level.
+    fn turn_settings(&self) -> Settings {
+        let mut settings = self.want.clone();
+        if let Some(model) = &self.logged.model
+            && *model != settings.model
+        {
+            settings.model = model.clone();
+            settings.effort = settings.effort.or_else(|| self.logged.effort.clone());
+        }
+        settings
+    }
 }
 
 /// The running turn, as `steer` and `interrupt` reach it.
@@ -446,14 +491,48 @@ impl Logged {
     }
 }
 
-/// The `used` of the last `turn_end` record that has one, or 0.
-fn last_used(history: &History) -> u64 {
-    (history.entries().iter().rev())
-        .find_map(|entry| match &entry.record {
-            Record::TurnEnd(end) => end.used,
-            _ => None,
+/// The context size a history's last `turn_end` with one gives, or an estimate of the whole
+/// history, as after a first turn that was interrupted or a crash after a compaction.
+struct LastUsed {
+    /// The sequence number of the last `turn_end`, or of the compaction that starts the history,
+    /// or 0.
+    at: u64,
+    used: u64,
+    /// The last record `used` counts.
+    used_seq: u64,
+}
+
+impl LastUsed {
+    fn read(history: &History, want: &Settings) -> LastUsed {
+        let reported = history.entries().iter().rev().find_map(|entry| {
+            let Record::TurnEnd(end) = &entry.record else {
+                return None;
+            };
+            // 0 is a turn that ended before its first answer.
+            end.used.filter(|used| *used > 0).map(|used| LastUsed {
+                at: entry.seq,
+                used,
+                used_seq: end.used_seq.unwrap_or(entry.seq),
+            })
+        });
+        reported.unwrap_or_else(|| {
+            let marks =
+                |record: &Record| matches!(record, Record::TurnEnd(_) | Record::Compaction(_));
+            let last = history
+                .entries()
+                .iter()
+                .rev()
+                .find(|entry| marks(&entry.record));
+            let front = history
+                .prefix()
+                .and_then(|prefix| encode_front(prefix, want).ok());
+            LastUsed {
+                at: last.map_or(0, |entry| entry.seq),
+                used: front.map_or(0, |front| compact::estimated(history, &front)),
+                used_seq: last_seq(history),
+            }
         })
-        .unwrap_or(0)
+    }
 }
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
@@ -536,18 +615,18 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks and rejections again, because the lock reloads a log another process appended to
-    /// since it was read.
+    /// since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let (logged, latest, rejections) = self
-            .with_log(|log| {
-                if log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
-                }
+        let want = self.settings();
+        let (logged, latest, rejections, last) = self
+            .with_log(move |log| {
+                log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
-                    Rejections::read(history),
+                    Rejections::read(history.entries()),
+                    LastUsed::read(history, &want),
                 ))
             })
             .await?;
@@ -555,7 +634,88 @@ impl<C: Credentials> NativeThread<C> {
         state.logged = logged;
         state.latest = latest;
         state.rejections = rejections;
+        if last.at > state.used_seq {
+            (state.used, state.used_seq) = (last.used, last.used_seq);
+        }
         Ok(())
+    }
+
+    /// Runs one turn of `work`: a prompt's, or a compaction's, which takes no steering and waits
+    /// for a running turn to end.
+    async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
+        let id = new_id();
+        let steerable = matches!(work, Work::Prompt(_));
+        let cancel = loop {
+            // Made before the check, so a slot freed right after it still wakes this call.
+            let freed = self.turn_ended.notified();
+            {
+                let mut state = self.state.borrow_mut();
+                match &state.turn {
+                    Some(running) if running.open && steerable => {
+                        return Ended {
+                            turn_id: None,
+                            result: Err(Failure::internal(
+                                "a turn is already running on this thread",
+                            )),
+                        };
+                    }
+                    // Interrupted, failed or ending: it takes no more prompts.
+                    Some(_) => {}
+                    None => {
+                        let cancel = CancelSignal::default();
+                        state.turn = Some(Running {
+                            id: id.clone(),
+                            cancel: cancel.clone(),
+                            queue: VecDeque::new(),
+                            queued_bytes: 0,
+                            open: steerable,
+                        });
+                        break cancel;
+                    }
+                }
+            }
+            freed.await;
+        };
+        let running = TurnSlot(self);
+        let turn = Turn {
+            thread: self,
+            id,
+            cancel,
+            sink,
+            pending: RefCell::new(Vec::new()),
+            answered: Cell::new(false),
+            wrote: Cell::new(false),
+            proposed: Cell::new(false),
+            rejected: RefCell::new(Vec::new()),
+        };
+        turn.emit(Event::TurnStarted { turn_id: &turn.id });
+        let stop = match work {
+            Work::Prompt(prompt) => turn.run(prompt).await,
+            Work::Compact(instructions) => turn.run_compact(instructions).await,
+        };
+        // Ended, failed or interrupted: a steer from here on starts a new turn.
+        if let Some(running) = &mut self.state.borrow_mut().turn {
+            running.open = false;
+        }
+        let committed = if turn.answered.get() {
+            turn.commit(Vec::new(), false).await
+        } else {
+            Ok(())
+        };
+        let ended = turn.end().await;
+        drop(running);
+        // A model or mode change made during the turn is logged only once the turn is over.
+        let _ = self.log_settings().await;
+        Ended {
+            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
+            turn_id: Some(turn.id),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_sync(&self) {
+        let mut log = lock(&self.log);
+        log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
 
     /// Makes every later log write fail, the way a full disk does.
@@ -579,75 +739,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
-        let id = new_id();
-        let cancel = loop {
-            // Made before the check, so a slot freed right after it still wakes this call.
-            let freed = self.turn_ended.notified();
-            {
-                let mut state = self.state.borrow_mut();
-                match &state.turn {
-                    Some(running) if running.open => {
-                        return Ended {
-                            turn_id: None,
-                            result: Err(Failure::internal(
-                                "a turn is already running on this thread",
-                            )),
-                        };
-                    }
-                    // Interrupted, failed or ending: it takes no more prompts.
-                    Some(_) => {}
-                    None => {
-                        let cancel = CancelSignal::default();
-                        state.turn = Some(Running {
-                            id: id.clone(),
-                            cancel: cancel.clone(),
-                            queue: VecDeque::new(),
-                            queued_bytes: 0,
-                            open: true,
-                        });
-                        break cancel;
-                    }
-                }
-            }
-            freed.await;
-        };
-        let running = TurnSlot(self);
-        let turn = Turn {
-            thread: self,
-            id,
-            cancel,
-            sink,
-            pending: RefCell::new(Vec::new()),
-            answered: Cell::new(false),
-            wrote: Cell::new(false),
-            proposed: Cell::new(false),
-            rejected: RefCell::new(Vec::new()),
-        };
-        turn.emit(Event::TurnStarted { turn_id: &turn.id });
-        let stop = turn.run(prompt).await;
-        // Ended, failed or interrupted: a steer from here on starts a new turn.
-        if let Some(running) = &mut self.state.borrow_mut().turn {
-            running.open = false;
-        }
-        let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false).await
-        } else {
-            Ok(())
-        };
-        let ended = turn.end().await;
-        drop(running);
-        // A model or mode change made during the turn is logged only once the turn is over.
-        let _ = self.log_settings().await;
-        Ended {
-            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
-            turn_id: Some(turn.id),
-        }
+        self.run_turn(Work::Prompt(prompt), sink).await
     }
 
     fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
         let mut state = self.state.borrow_mut();
         let Some(turn) = state.turn.as_mut().filter(|turn| turn.open) else {
-            return Err(Steer::NoTurn(prompt));
+            return Err(Steer::NoTurn(Box::new(prompt)));
         };
         let size = prompt.size();
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
@@ -703,7 +801,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 let mut logged = Logged::read(&log.history);
                 let mut changes = records(&mut logged);
                 if !changes.is_empty() && log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
+                    log.lock()?;
                     logged = Logged::read(&log.history);
                     changes = records(&mut logged);
                 }
@@ -733,9 +831,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().latest.clone()
     }
 
-    /// Phase 2 ("Compaction" in `reference/native-routes.md`).
-    async fn compact(&self, _instructions: Option<&str>, _sink: &impl Sink) -> Result<(), Failure> {
-        Err(Failure::not_built("Compaction"))
+    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
+        self.run_turn(Work::Compact(instructions), sink).await
     }
 
     /// Opens a connection to the provider in the process's pool with a `HEAD` of the endpoint,
@@ -773,6 +870,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 }
 
+/// What a turn does.
+enum Work<'a> {
+    Prompt(Prompt),
+    /// `/compact`, with the user's instructions for the summary.
+    Compact(Option<&'a str>),
+}
+
 /// Clears the thread's running turn when the turn's future ends or is dropped, and wakes a
 /// `turn` call that waits for it.
 struct TurnSlot<'s, C>(&'s NativeThread<C>);
@@ -808,6 +912,9 @@ struct Turn<'t, C, S> {
 struct Pending {
     record: Record,
     prompt: Option<u64>,
+    /// The blocks the repeat check took out of a prompt's message that the thread still held
+    /// when it was staged, to put back after a compaction.
+    dropped: Vec<(usize, Dropped)>,
 }
 
 /// A function call of a finished response, copied out of its item.
@@ -827,12 +934,6 @@ struct Round {
     appended: Cell<usize>,
 }
 
-/// The front of a turn's requests and the cielR tools its prefix offers.
-struct Front {
-    bytes: Vec<u8>,
-    offered: Vec<&'static Tool>,
-}
-
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn emit(&self, event: Event<'_>) {
         self.sink.event(event);
@@ -842,8 +943,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run(&self, prompt: Prompt) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
-        self.answer_open_calls().await?;
-        let front = self.front().await?;
+        self.repair_history().await?;
+        let mut front = self.front().await?;
         let first = !lock(&thread.log)
             .history
             .entries()
@@ -857,17 +958,38 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.pending.borrow_mut().push(Pending {
                 record: Record::User(message_body("developer", &[PartBody::text(&text)])),
                 prompt: None,
+                dropped: Vec::new(),
             });
         }
+        let mut fit = Fit::Unchecked;
+        let mut refusal = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            let Some(finished) = self.request(&front.bytes).await? else {
+            match self.make_room(&mut fit, refusal.take()).await? {
+                Room::Send => {}
+                Room::Again(new) => {
+                    front = new.unwrap_or(front);
+                    continue;
+                }
+                Room::Cancelled => return Ok(Stop::Cancelled),
+            }
+            let finished = match self.request(&front.bytes).await {
+                Err(failure)
+                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
+                {
+                    refusal = Some(failure);
+                    continue;
+                }
+                result => result?,
+            };
+            let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
+            fit = Fit::Unchecked;
             let Finished {
                 items,
                 usage,
@@ -882,7 +1004,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 false => Vec::new(),
             };
             let used = usage.uncached_input + usage.cached_input + usage.output;
-            self.thread.state.borrow_mut().used = used;
+            let used_seq = last_seq(&lock(&self.thread.log).history);
+            {
+                let mut state = self.thread.state.borrow_mut();
+                (state.used, state.used_seq) = (used, used_seq);
+            }
             self.emit(Event::Usage {
                 usage,
                 used,
@@ -922,11 +1048,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if !self.wrote.get() {
             return Ok(());
         }
-        let end = Record::TurnEnd(TurnEnd {
-            turn_id: self.id.clone(),
-            used: Some(self.thread.state.borrow().used),
-            claude: None,
-        });
+        let end = {
+            let state = self.thread.state.borrow();
+            Record::TurnEnd(TurnEnd {
+                turn_id: self.id.clone(),
+                used: Some(state.used),
+                used_seq: Some(state.used_seq),
+                claude: None,
+            })
+        };
         self.thread
             .with_log(move |log| log.append(vec![end], true))
             .await
@@ -994,11 +1124,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
-    /// user asked for in it. Its images are written to the session's image folder now. An
-    /// unsent image file costs disk only.
+    /// user asked for in it. A block the repeat check dropped goes back in when the thread no
+    /// longer holds it. Its images are written to the session's image folder now. An unsent
+    /// image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
+        prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
+        let dropped = mem::take(&mut prompt.dropped);
         let asked = prompt.asked.take();
         let body = self
             .thread
@@ -1019,17 +1152,70 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         pending.push(Pending {
             record: Record::User(body),
             prompt: Some(id),
+            dropped,
         });
         if !held.is_empty() {
             pending.push(Pending {
                 record: Record::Held(Held { blocks: held }),
                 prompt: None,
+                dropped: Vec::new(),
             });
         }
         pending.extend(asked.map(|asked| Pending {
             record: Record::Asked(asked),
             prompt: None,
+            dropped: Vec::new(),
         }));
+        Ok(())
+    }
+
+    /// Puts back into each staged prompt the dropped blocks the thread no longer holds after a
+    /// compaction, and holds them, as `stage` does.
+    fn restore_staged(&self) -> Result<(), Failure> {
+        let latest = &self.thread.state.borrow().latest;
+        let pending = &mut *self.pending.borrow_mut();
+        let mut index = 0;
+        while index < pending.len() {
+            let entry = &mut pending[index];
+            index += 1;
+            let Record::User(body) = &mut entry.record else {
+                continue;
+            };
+            if entry.dropped.is_empty() {
+                continue;
+            }
+            let source = body.clone();
+            let mut message: StoredMessage = serde_json::from_str(source.get())
+                .map_err(|error| Failure::internal(format!("a staged message: {error}")))?;
+            let restored =
+                restore(
+                    &mut entry.dropped,
+                    latest,
+                    &mut message.content,
+                    |part| match part {
+                        PartBody::InputText { text } => Some(text.to_mut()),
+                        PartBody::InputImage { .. } => None,
+                    },
+                );
+            if restored.is_empty() {
+                continue;
+            }
+            *body = message_body("user", &message.content);
+            // `stage` puts a prompt's held blocks right after its message.
+            match pending.get_mut(index).map(|next| &mut next.record) {
+                Some(Record::Held(held)) => {
+                    held.blocks.splice(0..0, restored);
+                }
+                _ => pending.insert(
+                    index,
+                    Pending {
+                        record: Record::Held(Held { blocks: restored }),
+                        prompt: None,
+                        dropped: Vec::new(),
+                    },
+                ),
+            }
+        }
         Ok(())
     }
 
@@ -1056,11 +1242,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         !turn.open
     }
 
-    /// Gives each call the history holds without a result the result "interrupted", in memory
-    /// and in the log, so no request sends a call without its output.
-    async fn answer_open_calls(&self) -> Result<(), Failure> {
+    /// Repairs the answer a dropped or failed turn left half written: gives each call without a
+    /// result the result "interrupted", in memory and in the log, and drops the reasoning items
+    /// nothing follows, so the provider takes the next request.
+    async fn repair_history(&self) -> Result<(), Failure> {
         let results = {
-            let log = lock(&self.thread.log);
+            let mut log = lock(&self.thread.log);
+            log.history.drop_cut_reasoning();
             let mut open: Vec<&record::ToolCall> = Vec::new();
             for entry in log.history.entries() {
                 match &entry.record {
@@ -1084,15 +1272,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(results, false).await
     }
 
+    /// Waits for the connection `prewarm` opens, so the next request reuses it. Returns false
+    /// when the user interrupted.
+    async fn warmed(&self) -> bool {
+        let warming = self.thread.warming.borrow_mut().take();
+        let Some(warming) = warming else {
+            return true;
+        };
+        tokio::select! {
+            _ = warming => true,
+            () = self.cancel.cancelled() => false,
+        }
+    }
+
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
     async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
-        let warming = self.thread.warming.borrow_mut().take();
-        if let Some(warming) = warming {
-            tokio::select! {
-                _ = warming => {}
-                () = self.cancel.cancelled() => return Ok(None),
-            }
+        if !self.warmed().await {
+            return Ok(None);
         }
         let output_began = Cell::new(false);
         let result = {
@@ -1198,6 +1395,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Kind::Reasoning => Record::Thinking(item),
                 Kind::Other => Record::Assistant(item),
             });
+        }
+        // An answer that broke off after its reasoning. The next request must not hold it.
+        while matches!(records.last(), Some(Record::Thinking(_))) {
+            records.pop();
         }
         let sync = calls
             .iter()
@@ -1333,7 +1534,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     if tool.talks_to_user() {
                         let mode = self.thread.state.borrow().want.mode;
                         let (id, input) = (&call.call_id, &call.input);
-                        let output = user::run(id, input, mode, self.sink, &self.cancel).await;
+                        let (mut output, asked) =
+                            user::run(id, input, mode, self.sink, &self.cancel).await;
+                        // Before the answer's later calls, whose review reads it.
+                        if let Some(asked) = asked
+                            && let Err(failure) =
+                                self.append(vec![Record::Asked(asked)], false).await
+                        {
+                            output = error_output(failure.message);
+                        }
                         if tool.id == ToolId::ProposePlan && !output.is_error {
                             self.proposed.set(true);
                         }
@@ -1355,84 +1564,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             output: &output,
         });
         output
-    }
-
-    /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
-    /// review is allowed. A steering message that arrives while a review runs may change what
-    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
-    /// time its review took.
-    async fn review(&self, call: &Call, target: Option<&Target>, model: &ReviewModel) -> Verdict {
-        let thread = self.thread;
-        let action = approvals::Call {
-            owner: Owner::Cielr,
-            name: &call.name,
-            input: &call.input,
-        };
-        if !needs_review(&action, target) {
-            return Verdict::Allow;
-        }
-        loop {
-            self.sink.delivered().await;
-            let (seen, waiting) = {
-                let (state, log) = (thread.state.borrow(), lock(&thread.log));
-                let turn = state.turn.as_ref().expect("a running turn has its slot");
-                let rejected = self.rejected.borrow();
-                let mut seen =
-                    ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
-                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
-                (seen, turn.queue.len())
-            };
-            let other_actions: Vec<Action> = (seen.actions.iter())
-                .map(|(name, input, state)| Action {
-                    call: approvals::Call {
-                        owner: Owner::Cielr,
-                        name,
-                        input,
-                    },
-                    state: *state,
-                })
-                .collect();
-            let input = ReviewInput {
-                workspace: &thread.context.cwd,
-                instructions: seen.instructions.as_deref(),
-                asked: &seen.asked,
-                other_actions: &other_actions,
-                action,
-                target,
-                rejections: &seen.rejections,
-            };
-            let started = Instant::now();
-            let verdict = approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
-            let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
-            let logged = self.append(vec![record], false).await;
-            self.sink.delivered().await;
-            let state = thread.state.borrow();
-            let turn = state.turn.as_ref().expect("a running turn has its slot");
-            if turn.queue.len() > waiting {
-                continue;
-            }
-            return match (logged, verdict) {
-                (Ok(()), verdict) => verdict,
-                (Err(_), Verdict::Allow) => Verdict::block(UNLOGGED_REVIEW),
-                (Err(_), Verdict::Block { reason }) => {
-                    Verdict::block(format!("{reason} {UNLOGGED_REVIEW}"))
-                }
-            };
-        }
-    }
-
-    /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
-    /// call without a location, such as `bash`. Fails for a path that leads nowhere.
-    async fn target(&self, location: Option<&Path>) -> Result<Option<Target>, String> {
-        let Some(path) = location.map(Path::to_owned) else {
-            return Ok(None);
-        };
-        let cwd = self.thread.context.cwd.clone();
-        let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
-        match target.ok().flatten() {
-            None => Err(tools::UNREACHABLE.to_owned()),
-            target => Ok(target),
-        }
     }
 
     /// Remembers what the user answered about a rejected call, in the log too.
@@ -1508,95 +1639,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 }
 
-/// What the Auto reviewer sees of a thread, copied out of its history: the instruction files,
-/// what the user asked for last and the running turn's other calls, oldest first.
-struct ReviewContext {
-    instructions: Option<String>,
-    asked: Vec<Asked>,
-    /// Each call's name, input and state.
-    actions: Vec<(String, Input, ActionState)>,
-    rejections: Vec<Subject>,
-}
-
-impl ReviewContext {
-    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
-    /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
-    /// a prompt only its `Asked`.
-    fn read(
-        history: &History,
-        queue: &VecDeque<Prompt>,
-        rejected: &[String],
-        call_id: &str,
-    ) -> ReviewContext {
-        let instructions = history
-            .prefix()
-            .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
-            .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = history.entries();
-        let queued = queue
-            .iter()
-            .rev()
-            .filter_map(|prompt| prompt.asked.as_ref());
-        let logged = entries
-            .iter()
-            .rev()
-            .filter_map(|entry| match &entry.record {
-                Record::Asked(asked) => Some(asked),
-                _ => None,
-            });
-        let mut asked: Vec<Asked> = (queued.chain(logged))
-            .take(REVIEW_USER_MESSAGES)
-            .cloned()
-            .collect();
-        asked.reverse();
-
-        let mut calls: Vec<&record::ToolCall> = (entries.iter().rev())
-            .take_while(|entry| !matches!(entry.record, Record::TurnEnd(_)))
-            .filter_map(|entry| match &entry.record {
-                Record::ToolCall(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        calls.reverse();
-        let pending = calls.iter().position(|call| call.call_id == call_id);
-        let (before, after) = calls.split_at(pending.unwrap_or(calls.len()));
-        let before = &before[before.len().saturating_sub(REVIEW_OTHER_ACTIONS)..];
-        let after = after
-            .iter()
-            .skip(1)
-            .take(REVIEW_OTHER_ACTIONS - before.len());
-        let ran = before
-            .iter()
-            .map(|call| match rejected.contains(&call.call_id) {
-                true => (call, ActionState::Rejected),
-                false => (call, ActionState::Ran),
-            });
-        let actions = ran
-            .chain(after.map(|call| (call, ActionState::Waiting)))
-            .filter_map(|(call, state)| match responses::view(&call.item) {
-                Ok(ItemView::FunctionCall {
-                    namespace,
-                    name,
-                    arguments,
-                    ..
-                }) => {
-                    let input = Input::parse(named(namespace.as_deref(), &name), &arguments);
-                    let name = match namespace.as_deref() {
-                        Some(NAMESPACE) | None => name.into_owned(),
-                        Some(namespace) => format!("{namespace}.{name}"),
-                    };
-                    Some((name, input, state))
-                }
-                _ => None,
-            })
-            .collect();
-        ReviewContext {
-            instructions,
-            asked,
-            actions,
-            rejections: Vec::new(),
-        }
-    }
+/// The sequence number of the history's last record, or 0.
+fn last_seq(history: &History) -> u64 {
+    history.entries().last().map_or(0, |entry| entry.seq)
 }
 
 /// A call's tool, if cielR offers it, and the path it works on.
@@ -1652,501 +1697,6 @@ fn shown_name(call: &Call) -> String {
         None => call.name.clone(),
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Requests from the history
-// ---------------------------------------------------------------------------------------------
-
-/// The history's items lent to one request, followed by the new input. Dropping it puts every
-/// borrowed body back into its record.
-struct Lent<'l> {
-    log: &'l Mutex<Log>,
-    items: Vec<InputItem>,
-    /// For each item taken from a record: that record's index in the history.
-    from: Vec<Option<usize>>,
-}
-
-impl<'l> Lent<'l> {
-    fn new(log: &'l Mutex<Log>, paths: &Paths, pending: &[Pending]) -> Result<Lent<'l>, Failure> {
-        let blobs = paths.blobs();
-        let mut guard = lock(log);
-        let entries = guard.history.entries_mut();
-        let (mut items, mut from) = (Vec::new(), Vec::new());
-        for (index, entry) in entries.iter_mut().enumerate() {
-            let item = match request_body(&mut entry.record) {
-                None => continue,
-                Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
-                Some(body) => Ok((
-                    InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
-                    Some(index),
-                )),
-            };
-            match item {
-                Ok((item, index)) => {
-                    items.push(item);
-                    from.push(index);
-                }
-                Err(failure) => {
-                    give_back(entries, items, &from);
-                    return Err(failure);
-                }
-            }
-        }
-        for pending in pending {
-            // Held blocks are cielR's own record, not request input.
-            let Record::User(body) = &pending.record else {
-                continue;
-            };
-            let item = match has_blobs(body) {
-                false => InputItem::Raw(body.clone()),
-                true => match blob_item(body, &blobs) {
-                    Ok(item) => item,
-                    Err(failure) => {
-                        give_back(entries, items, &from);
-                        return Err(failure);
-                    }
-                },
-            };
-            items.push(item);
-            from.push(None);
-        }
-        drop(guard);
-        Ok(Lent { log, items, from })
-    }
-}
-
-impl Drop for Lent<'_> {
-    fn drop(&mut self) {
-        let mut log = lock(self.log);
-        give_back(
-            log.history.entries_mut(),
-            mem::take(&mut self.items),
-            &self.from,
-        );
-    }
-}
-
-/// Puts each lent body back into the record it came from. It goes by the record's kind only:
-/// the lent slot holds `null` now, which `request_body` cannot tell from a model change.
-fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>]) {
-    for (item, from) in items.into_iter().zip(from) {
-        if let (InputItem::Raw(body), Some(index)) = (item, from)
-            && let Some(slot) = item_body(&mut entries[*index].record)
-        {
-            *slot = body;
-        }
-    }
-}
-
-/// The body of a record that is a request item. `None` for a record the model never sees, and
-/// for a `config` record that is not a provider item, such as a model change.
-fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::Config(body) if !is_provider_item(body) => None,
-        record => item_body(record),
-    }
-}
-
-/// The body of a record of a kind that can be a request item.
-fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::User(body)
-        | Record::Assistant(body)
-        | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
-        Record::ToolCall(call) => Some(&mut call.item),
-        Record::ToolResult(result) => Some(&mut result.item),
-        Record::Prefix(_)
-        | Record::TurnEnd(_)
-        | Record::Compaction(_)
-        | Record::Held(_)
-        | Record::BackgroundExit(_)
-        | Record::Asked(_)
-        | Record::Rejection(_)
-        | Record::Review(_) => None,
-    }
-}
-
-/// Whether a `config` body is an item for the provider, such as a `configuration_update`.
-fn is_provider_item(body: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Kind<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: Option<Cow<'a, str>>,
-    }
-    serde_json::from_str::<Kind>(body.get()).is_ok_and(|kind| kind.kind.is_some())
-}
-
-/// Whether a stored item names image files, and so needs `blob_item` before a request sends
-/// it. In JSON text, `"blob":` with its quotes unescaped can only be a key.
-fn has_blobs(body: &RawValue) -> bool {
-    body.get().contains("\"blob\":")
-}
-
-/// A stored message or tool result with images, as a request item that reads each image from
-/// its file.
-fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
-    #[derive(Deserialize)]
-    struct Stored<'a> {
-        #[serde(default, borrow)]
-        role: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        content: Option<Vec<PartBody<'a>>>,
-        #[serde(default, borrow)]
-        call_id: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        namespace: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        name: Option<Cow<'a, str>>,
-        #[serde(default, borrow)]
-        output: Option<Vec<PartBody<'a>>>,
-    }
-    let stored: Stored = serde_json::from_str(body.get())
-        .map_err(|error| Failure::internal(format!("a stored item is malformed: {error}")))?;
-    let content = |parts: Vec<PartBody>| {
-        parts
-            .into_iter()
-            .map(|part| match part {
-                PartBody::InputText { text } => Content::Text(text.into()),
-                PartBody::InputImage { blob, mime } => {
-                    match IMAGE_TYPES.into_iter().find(|known| *known == mime) {
-                        Some(mime) => Content::Image {
-                            path: blobs.join(&*blob),
-                            mime,
-                        },
-                        None => Content::Text(format!("[an image of type {mime}]").into()),
-                    }
-                }
-            })
-            .collect()
-    };
-    Ok(match (stored.call_id, stored.output) {
-        (Some(call_id), Some(output)) => InputItem::ToolOutput {
-            call_id: call_id.into(),
-            namespace: stored.namespace.map(Into::into),
-            name: stored.name.unwrap_or_default().into(),
-            output: content(output),
-        },
-        _ => InputItem::Message {
-            role: match stored.role.as_deref() {
-                Some("developer") => responses::Role::Developer,
-                _ => responses::Role::User,
-            },
-            content: content(stored.content.unwrap_or_default()),
-        },
-    })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Stored bodies
-// ---------------------------------------------------------------------------------------------
-
-/// The `prefix` record of a native thread. `tools` are kept in cielR's own shape and encoded
-/// into the provider's namespaces with each turn's front.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PrefixBody<'a> {
-    #[serde(borrow)]
-    model: Cow<'a, str>,
-    /// The thread's first thinking level. The request's top-level level stays at it while the
-    /// thread keeps its first model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<Cow<'a, str>>,
-    /// The session id the thread was made under. A fork in its parent's cwd keeps its parent's
-    /// until its first compaction, so its first request can read the parent's cached front.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prompt_cache_key: Option<Cow<'a, str>>,
-    #[serde(borrow)]
-    system_prompt: Cow<'a, str>,
-    #[serde(borrow)]
-    tools: Vec<StoredNamespace<'a>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredNamespace<'a> {
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow)]
-    description: Cow<'a, str>,
-    #[serde(borrow)]
-    tools: Vec<StoredFunction<'a>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct StoredFunction<'a> {
-    #[serde(borrow)]
-    name: Cow<'a, str>,
-    #[serde(borrow)]
-    description: Cow<'a, str>,
-    #[serde(borrow)]
-    parameters: &'a RawValue,
-}
-
-/// A `config` record that is not a provider item: a model or mode change. Read back from a
-/// `configuration_update` item too, for its thinking level.
-#[derive(Serialize, Deserialize)]
-struct ConfigBody {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(default, skip_serializing)]
-    reasoning: Option<ReasoningBody>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mode: Option<Mode>,
-}
-
-#[derive(Deserialize)]
-struct ReasoningBody {
-    effort: String,
-}
-
-/// A part of a stored message or tool result. Text is the provider's `input_text`. An image
-/// names its file in the session's image folder, and `blob_item` turns it into an
-/// `input_image` when a request is written.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum PartBody<'a> {
-    InputText {
-        #[serde(borrow)]
-        text: Cow<'a, str>,
-    },
-    InputImage {
-        #[serde(borrow)]
-        blob: Cow<'a, str>,
-        #[serde(borrow)]
-        mime: Cow<'a, str>,
-    },
-}
-
-impl<'a> PartBody<'a> {
-    fn text(text: &'a str) -> PartBody<'a> {
-        PartBody::InputText {
-            text: Cow::Borrowed(text),
-        }
-    }
-
-    /// Writes an image to the session's image folder and names it.
-    fn image(writer: &mut LogWriter, data: &[u8], mime: &str) -> io::Result<PartBody<'static>> {
-        let extension = mime.strip_prefix("image/").unwrap_or("bin");
-        let blob = writer.write_blob(data, extension)?;
-        Ok(PartBody::InputImage {
-            blob: Cow::Owned(blob),
-            mime: Cow::Owned(mime.to_owned()),
-        })
-    }
-}
-
-/// A user or developer message: `{"type":"message","role":...,"content":[...]}`. Without
-/// images it is the exact item a request sends.
-fn message_body(role: &str, parts: &[PartBody]) -> Box<RawValue> {
-    #[derive(Serialize)]
-    struct Message<'a> {
-        r#type: &'static str,
-        role: &'a str,
-        content: &'a [PartBody<'a>],
-    }
-    raw(&Message {
-        r#type: "message",
-        role,
-        content: parts,
-    })
-}
-
-/// A tool result, `{"type":"function_call_output","call_id","namespace","name","output"}`, with
-/// the call's id, namespace and name. A text-only output is a plain string, as lunR sends it.
-fn output_body(
-    call_id: &str,
-    namespace: Option<&str>,
-    name: &str,
-    output: &[PartBody],
-) -> Box<RawValue> {
-    #[derive(Serialize)]
-    struct Output<'a> {
-        r#type: &'static str,
-        call_id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        namespace: Option<&'a str>,
-        name: &'a str,
-        output: OutputValue<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum OutputValue<'a> {
-        Text(&'a str),
-        Parts(&'a [PartBody<'a>]),
-    }
-    let output = match output {
-        [] => OutputValue::Text(""),
-        [PartBody::InputText { text }] => OutputValue::Text(text),
-        parts => OutputValue::Parts(parts),
-    };
-    raw(&Output {
-        r#type: "function_call_output",
-        call_id,
-        namespace,
-        name,
-        output,
-    })
-}
-
-/// A text-only result of `call`.
-fn result_record(call: &Call, text: &str) -> Record {
-    Record::ToolResult(ToolResult {
-        call_id: call.call_id.clone(),
-        item: output_body(
-            &call.call_id,
-            call.namespace.as_deref(),
-            &call.name,
-            &[PartBody::text(text)],
-        ),
-        interrupted: false,
-    })
-}
-
-/// A tool's output as its result record. Images go to the session's image folder.
-fn output_record(call: &Call, output: &ToolOutput, writer: &mut LogWriter) -> io::Result<Record> {
-    let mut parts = Vec::with_capacity(output.content.len());
-    for content in &output.content {
-        parts.push(match content {
-            tools::Content::Text(text) => PartBody::text(text),
-            tools::Content::Image { mime_type, data } => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(io::Error::other)?;
-                PartBody::image(writer, &bytes, mime_type)?
-            }
-        });
-    }
-    Ok(Record::ToolResult(ToolResult {
-        call_id: call.call_id.clone(),
-        item: output_body(&call.call_id, call.namespace.as_deref(), &call.name, &parts),
-        interrupted: false,
-    }))
-}
-
-/// The result loading gives a call the log holds no result for (`History::load`).
-fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
-    let namespace = match responses::view(&call.item) {
-        Ok(ItemView::FunctionCall { namespace, .. }) => namespace.map(Cow::into_owned),
-        _ => None,
-    };
-    output_body(
-        &call.call_id,
-        namespace.as_deref(),
-        &call.name,
-        &[PartBody::text(record::INTERRUPTED)],
-    )
-}
-
-/// The `prefix` record of a thread's first prompt.
-fn prefix_body(settings: &Settings, system_prompt: &str, cache_key: &str) -> Box<RawValue> {
-    let offered: Vec<StoredFunction> = TOOLS
-        .iter()
-        .filter(|tool| match settings.tools {
-            ToolSet::All => true,
-            ToolSet::ReadOnly => tool.read_only,
-            ToolSet::None => false,
-        })
-        .map(|tool| StoredFunction {
-            name: Cow::Borrowed(tool.name),
-            description: Cow::Borrowed(tool.description),
-            parameters: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
-        })
-        .collect();
-    let tools = match offered.is_empty() {
-        true => Vec::new(),
-        false => vec![StoredNamespace {
-            name: Cow::Borrowed(NAMESPACE),
-            description: Cow::Borrowed(NAMESPACE_DESCRIPTION),
-            tools: offered,
-        }],
-    };
-    raw(&PrefixBody {
-        model: Cow::Borrowed(&settings.model),
-        effort: settings.effort.as_deref().map(Cow::Borrowed),
-        prompt_cache_key: Some(Cow::Borrowed(cache_key)),
-        system_prompt: Cow::Borrowed(system_prompt),
-        tools,
-    })
-}
-
-/// Encodes the front of a turn's requests from the thread's `prefix` record and its current
-/// model. While the thread keeps its first model, the top-level thinking level stays the
-/// prefix's first one, so a level change keeps the cached front. Another model changes the
-/// front anyway, and sends the current level, which the new model may need. A model without
-/// levels sends none.
-fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
-    let body: PrefixBody = serde_json::from_str(prefix.get())
-        .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
-    let functions: Vec<Vec<Function>> = body
-        .tools
-        .iter()
-        .map(|namespace| {
-            namespace
-                .tools
-                .iter()
-                .map(|function| Function {
-                    name: &function.name,
-                    description: &function.description,
-                    parameters: function.parameters,
-                })
-                .collect()
-        })
-        .collect();
-    let namespaces: Vec<Namespace> = body
-        .tools
-        .iter()
-        .zip(&functions)
-        .map(|(namespace, tools)| Namespace {
-            name: &namespace.name,
-            description: &namespace.description,
-            tools,
-        })
-        .collect();
-    let offered = body
-        .tools
-        .iter()
-        .filter(|namespace| namespace.name == NAMESPACE)
-        .flat_map(|namespace| &namespace.tools)
-        .filter_map(|function| tools::find(&function.name))
-        .collect();
-    let bytes = responses::encode_prefix(&responses::Prefix {
-        model: &want.model,
-        effort: match want.model == body.model {
-            true => want.effort.as_ref().and(body.effort.as_deref()),
-            false => want.effort.as_deref(),
-        },
-        prompt_cache_key: body
-            .prompt_cache_key
-            .as_deref()
-            .filter(|_| sends_cache_key(&want.model)),
-        system_prompt: &body.system_prompt,
-        tools: &namespaces,
-    });
-    Ok(Front { bytes, offered })
-}
-
-/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
-/// on OpenAI routes by the prompt itself. Any other name sends none.
-fn sends_cache_key(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-") else {
-        return false;
-    };
-    let number = |text: &str| -> Option<u32> {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    let Some(major) = number(version) else {
-        return false;
-    };
-    let rest = &version[major.to_string().len()..];
-    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
-    (major, minor) < (5, 6)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------------------------
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")

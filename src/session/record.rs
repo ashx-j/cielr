@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
@@ -51,7 +52,7 @@ impl Header {
 /// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
 /// Bodies typed `Box<RawValue>` are the engine's own JSON: provider items as the provider sent
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Record {
     /// The exact system prompt and tool list. Written at the first prompt. After a compaction
@@ -72,12 +73,15 @@ pub enum Record {
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundExit(BackgroundExit),
-    /// What the user asked for in a kept message, written after its `User` and `Held` records.
+    /// What the user asked for in a kept message, written after its `User` and `Held` records, or
+    /// the answers to an `ask_user` call, written when they come.
     Asked(Asked),
     /// The user rejected a call, or allowed that call later.
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
+    /// A request that did not fit, or a summary request.
+    Recovery(Recovery),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -85,23 +89,26 @@ pub enum Record {
 /// stays until the new one is complete.
 ///
 /// `start` holds, in request order, every record the thread needs from before the cut:
-/// - the rebuilt `Prefix`, and `ToolsOffered` with the found tools the thread still offers,
-/// - the summary, as the provider's item,
-/// - a `Config` for each setting changed from the prefix, such as the thinking level,
-/// - the kept tail,
-/// - a `Held` with the instruction blocks of the kept tail's messages, so the repeat check
-///   still sees them,
-/// - the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records, as they are, since the
-///   Auto reviewer reads the user's words from nothing else,
-/// - the `Rejection` of each rejected call the user has not allowed for the session, in order, since a
-///   rejected call asks the user again for the rest of the session,
+/// - the rebuilt `Prefix`, with the thread's model and thinking level at the compaction, and
+///   one `ToolsOffered` with every found tool the thread offered,
+/// - the summary, as a user message,
+/// - a new environment item,
+/// - a `Config` with the mode, unless it is `ask`,
+/// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
+///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
+///   the user's words from nothing else,
+/// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
+///   for the session there, in order, since a rejected call asks the user again,
+/// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
+///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
+///   Its `Recovery` records go, since they are about the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
 /// `start` holds only what cielR's own records need. In memory the records of `start` follow
 /// the compaction's entry as entries of their own, with its sequence number, and the
 /// compaction keeps an empty `start` (see `History::entries`).
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Compaction {
     /// The engine's own JSON about the compaction, such as its id and what started it.
@@ -111,7 +118,7 @@ pub struct Compaction {
 
 /// A tool call as the model made it. Written, and synced when the tool is not read-only,
 /// before the tool runs.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub call_id: String,
@@ -121,7 +128,7 @@ pub struct ToolCall {
 
 /// A tool's result, written before the next model request. `interrupted` marks the result
 /// loading made for a call that had none (see `INTERRUPTED`).
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub call_id: String,
@@ -138,6 +145,10 @@ pub struct TurnEnd {
     /// The tokens in the context window after the turn's last model request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used: Option<u64>,
+    /// The sequence number of the last record `used` counts, on native routes. A turn can end
+    /// with records its last model request did not hold, such as tool results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_seq: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
@@ -153,12 +164,12 @@ pub struct ClaudeTurn {
 }
 
 /// Instruction blocks of a kept message, by tag name and a hash of the whole block.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Held {
     pub blocks: Vec<HeldBlock>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HeldBlock {
     pub name: String,
     pub hash: String,
@@ -166,7 +177,7 @@ pub struct HeldBlock {
 
 /// A background command's exit, and whether the model has been told. Written again with
 /// `told: true` once it has.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundExit {
     pub command_id: String,
@@ -175,11 +186,16 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-/// The part of a prompt the Auto reviewer reads, each text cut to
-/// `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as the model
-/// reads it, with text the user did not type, so the reviewer never reads that.
+/// The part of a prompt the Auto reviewer reads, or the answers to an `ask_user` call,
+/// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
+/// the model reads it, with text the user did not type, so the reviewer never reads that.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
+    /// Its place among what the client sent, from `arrived` until the log gives it a place after
+    /// every record it held when the process took its lock. The records of a thread are not
+    /// always in this order: a prompt sent while a form is open is kept after the form's answer.
+    #[serde(default, alias = "sent_at")]
+    pub order: u64,
     /// The user's own words, a command such as `/fix the parser` as they typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
@@ -187,6 +203,38 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
+    /// The client said that the user gave `answers`. Without it another agent may have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
+    /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answered>,
+}
+
+/// The number of the next message the client sent to this process, counted from 1.
+pub fn arrived() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// A question the model asked and how it was answered. The model wrote `question` and
+/// `options`, and `typed` is what the user, or another agent that answered for them, wrote.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub question: String,
+    /// One, or several where the question takes several.
+    pub answers: Vec<Answer>,
+}
+
+/// One answer: `typed`, or one of `options` by the label the user saw. The client gives only an
+/// option's value. When that fits several options, or an option and typed text, the answer
+/// holds each it can be.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
 
 /// What the user answered about one call, for later calls that match `subject`. The latest one
@@ -221,7 +269,7 @@ fn as_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
     serializer.serialize_str(&path.to_string_lossy())
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     pub call_id: String,
@@ -238,6 +286,31 @@ pub struct Review {
 pub enum ReviewDecision {
     Allow,
     Block,
+}
+
+/// What a native route's thread learned while it made room for a request. A compaction that
+/// succeeds drops these records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// The provider refused a request to `model` because it does not fit the window. `context` is
+    /// its size as cielR counts it.
+    Overflow { model: String, context: u64 },
+    /// A summary request, written before it goes out, so a thread that crashed asks another way
+    /// next, as long as there is one. `request` is a hash of all that sets its answer, and `context` the size of the
+    /// thread.
+    Summary { request: String, context: u64 },
+    /// The provider turned that summary request away before it wrote anything, which costs
+    /// nothing, so a later turn may send it again.
+    Unpaid { request: String },
+    /// The provider read that summary request and gave no summary, such as a refusal. It would
+    /// say the same again, so the request never goes out twice.
+    Refused { request: String },
+    /// The summary that request brought for a part of the history, for the next try when a later
+    /// part fails.
+    Part { request: String, summary: String },
+    /// Every way to ask was used up, some by a broken connection or a stop. Those count as new.
+    StartOver,
 }
 
 /// A record with its sequence number, as loading reads it and `History` keeps it.
@@ -297,7 +370,8 @@ impl Record {
             | Record::BackgroundExit(_)
             | Record::Asked(_)
             | Record::Rejection(_)
-            | Record::Review(_) => {}
+            | Record::Review(_)
+            | Record::Recovery(_) => {}
         }
     }
 }

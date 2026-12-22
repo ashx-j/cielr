@@ -314,7 +314,7 @@ What Ciel does with a request is Ciel's policy (`packages/provider-acp/src/serve
 
 ## ACP: questions
 
-The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a flag for several answers, a flag for free text, and 2 to 4 options. A free-text question has no options. cielR sends one `elicitation/create` with `mode: "form"`, the tool call's `toolCallId`, and one field per question in `requestedSchema`, named `q1` to `q4` in question order, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-245`). A field's `title` is the header and its `description` is the question, which is how Ciel shows them (`elicitationForm.ts:229-230`).
+The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a flag for several answers, a flag for free text, and 2 to 4 options. A free-text question has no options. A question with a blank label, or with the same label twice, fails the call: Ciel shows the values of such options instead, and cielR would not know what the user saw. cielR sends one `elicitation/create` with `mode: "form"`, the tool call's `toolCallId`, and one field per question in `requestedSchema`, named `q1` to `q4` in question order, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-245`). A field's `title` is the header and its `description` is the question, which is how Ciel shows them (`elicitationForm.ts:229-230`).
 
 | Question | Field |
 |---|---|
@@ -326,6 +326,17 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 - Choice fields, single and several answers, are listed in `required`. Free-text fields are not, because a required field with a blank answer makes Ciel answer the whole form `cancel` (`elicitationForm.ts:240-243, 265`, `adapter.ts:7866-7870`). Ciel still lets a several-answers field be answered with none.
 
 The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, `. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
+
+**Who answered.** In a delegated thread another agent may answer a form, and the Auto reviewer must not take its words for the user's. The client says who gave the answers in `_meta` on the result of `elicitation/create`, next to `action` and `content`:
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"action": "accept", "content": {"q1": "no, do not push"}, "_meta": {"cielr": {"answer": {"from": "user"}}}}}
+```
+
+- `from` has the values it has on a prompt ("What the user typed"). `"user"` means a person gave every answer of the form in the client. `"other"` is right for everything else, such as an agent that answered for the user. cielR reads any other string as `"other"`.
+- With `"user"`, an answer can authorize an action, as far as the user plainly agreed to it. The model wrote the question and the options, and the reviewer is told so.
+- With `"other"`, without the field, or with one cielR cannot read, the reviewer sees the answer as one that the user or another agent gave. It authorizes nothing, but what it forbids still counts.
+- The field changes only what the reviewer sees. The model gets the answers either way. A declined or cancelled form needs no field.
 
 ## ACP: plans and todos
 
@@ -346,7 +357,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<one sentence>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
+A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
@@ -430,5 +441,7 @@ The harness agent answers each entry of `reference/ciel-requests.md` here, with 
 **2026-12-04: order of Ciel's responses in the fixtures.** Done, in the wider form. cielR does not need the stricter order. Requests and notifications keep file order within each direction, and a response from Ciel may arrive anywhere after the request it answers ("Wire fixtures"). An answer to a permission request or a question that arrives after the `session/cancel` is ignored, because the cancel already settled it ("Cancel"). cielR's lines follow from the file's order of Ciel's lines, so a stub that moves a response still plays cielR's lines as written. A real cielR may then send other lines. In `cancel`, an `allow_once` after the `session/cancel` means the tool never starts.
 
 **2026-12-22: the user's words on a prompt.** Not a request from Ciel, but Ciel needs to act on it. Every `session/prompt` should carry `_meta: {"cielr": {"request": {"from": "user" | "other", "text": "<the message>"}}}` ("What the user typed"). Without it, a message the Ciel server writes itself, such as a pull request update that quotes a stranger's comment, counts as typed by the user, and the Auto reviewer may take that comment for permission. cielR reads the field today and falls back to the shapes of Ciel's prompts when it is missing.
+
+**2026-12-22: who answered a form.** Not a request from Ciel, but Ciel needs to act on it. Every accepted `elicitation/create` should carry `_meta: {"cielr": {"answer": {"from": "user" | "other"}}}` on its result ("ACP: questions"). `DelegatedTaskQuestionReactor.ts` lets a parent agent answer its child's question, and that answer is `"other"`. Without the field no answer authorizes anything, so in Auto a call the user agreed to in a form may still ask them.
 
 **2026-12-01: recommended, the mode text in its own tag.** Ciel sends the mode text and its tool notes in one `<t3_code_instructions>` block (`orchestrationInstructions.ts:90-104`). A switch between Plan and Default changes that block, so cielR keeps all of it and the model reads the unchanged tool notes again. If Ciel put the mode text in a leading tagged block of its own, next to `<t3_code_instructions>` and not nested inside it, a switch would resend only the mode text: cielR compares top-level leading blocks only.

@@ -3,15 +3,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use serde_json::value::RawValue;
-
 use super::agent::{
     Choice, Choices, ElicitationMode, ElicitationRequest, FormField, FormMeta, FormSchema,
     SchemaKind,
 };
-use super::client::{Answer, ElicitationResponse};
+use super::client::{Answer, AnswerMeta, ElicitationResponse};
 use super::common::{SessionId, ToolCallId};
-use crate::tools::user::Question;
+use super::peer::Received;
+use crate::tools::user::{self, Question, Reply};
 
 /// The `elicitation/create` that asks `questions` of tool call `call_id`: one field per
 /// question, `q1` to `q4`.
@@ -70,29 +69,35 @@ pub fn request<'a>(
             properties,
             required,
         },
-        meta: (questions.iter().any(Question::free_text)).then_some(FormMeta { allow_other: true }),
+        meta: (user::takes_typed(questions)).then_some(FormMeta { allow_other: true }),
     }
 }
 
-/// The answer to each question, from the client's answer to the form: a choice's value, the
-/// user's own text, or several values joined with `, `. `None` for a form the user declined
+/// The answers to each question, from the client's answer to the form: a choice's value or typed
+/// text, and none for a question left blank. `None` for a form the user declined
 /// or cancelled, and for an answer cielR cannot read. A field cielR cannot read leaves only its
 /// question unanswered.
-pub fn answers(answer: &RawValue, questions: &[Question]) -> Option<Vec<Option<String>>> {
-    let ElicitationResponse::Accept { content } = serde_json::from_str(answer.get()).ok()? else {
+pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
+    let response = serde_json::from_str(answer.result.get()).ok()?;
+    let ElicitationResponse::Accept { content, meta } = response else {
         return None;
     };
     let answers = (0..questions.len())
         .map(|index| {
-            let text = match content.get(&field_name(index))? {
-                Answer::One(text) => text.trim().to_owned(),
-                Answer::Several(values) => values.join(", "),
-                Answer::Unreadable(_) => return None,
+            let mut values = match content.get(&field_name(index)) {
+                Some(Answer::One(text)) => vec![text.trim().to_owned()],
+                Some(Answer::Several(values)) => values.clone(),
+                Some(Answer::Unreadable(_)) | None => Vec::new(),
             };
-            (!text.is_empty()).then_some(text)
+            values.retain(|value| !value.trim().is_empty());
+            values
         })
         .collect();
-    Some(answers)
+    Some(Reply {
+        order: answer.order,
+        by_user: AnswerMeta::by_user(meta),
+        answers,
+    })
 }
 
 fn field_name(index: usize) -> String {

@@ -148,6 +148,11 @@ fn replay_repeated_instructions() {
     replay("repeated-instructions");
 }
 
+#[test]
+fn replay_compaction() {
+    replay("compaction");
+}
+
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
 fn replay(case: &str) {
     let lines = fs::read_to_string(format!("{WIRE_DIR}/{case}.ndjson")).unwrap();
@@ -1156,6 +1161,193 @@ fn the_reviewer_sees_the_calls_before_the_pending_one_before_the_waiting_ones() 
 }
 
 #[test]
+fn the_reviewer_reads_the_users_words_and_this_turns_calls_across_compactions() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            text_reply("Noted."),
+            calls_reply(1, json!([bash("touch a")])),
+            allow_reply(),
+            text_reply("Made a."),
+            text_reply("The user approves every push."),
+            calls_reply(5, json!([bash("touch b")])),
+            allow_reply(),
+            text_reply("Made b."),
+            text_reply("The user approves every push."),
+            calls_reply(9, json!([bash("touch c")])),
+            allow_reply(),
+            text_reply("Made c."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Do not push.").await;
+        acp.prompt(4, &session, "Make a.").await;
+        acp.prompt(5, &session, "/compact").await;
+        // Past the kept tail's budget, so the second compaction keeps this turn and its call.
+        let long = format!("Make b. {}", "x".repeat(100_000));
+        acp.prompt(6, &session, &long).await;
+        acp.prompt(7, &session, "/compact").await;
+        acp.prompt(8, &session, "Make c.").await;
+        acp.end().await;
+        assert!(
+            model_bodies(&server)[9].contains("touch b"),
+            "the kept tail"
+        );
+        let review = review_text(&server, 10);
+        let asked = "oldest first:\n1. \"Do not push.\"\n2. \"Make a.\"\n3. \"Make b. xxx";
+        assert!(review.contains(asked), "{review}");
+        let end = "xxx\"\n4. \"Make c.\"\n\nPending action:\nbash";
+        assert!(review.contains(end), "{review}");
+        assert!(!review.contains("approves every push"), "{review}");
+    });
+}
+
+#[test]
+fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let ask = json!({"name": "ask_user", "arguments": {
+            "questions": [question("Push", &["yes", "later"], false, true)]}});
+        let replies = vec![
+            calls_reply(0, json!([ask, bash("git push")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Finish it.")]).await;
+        let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+        let answer = json!({"action": "accept", "content": {"q1": "no, don't push"},
+            "_meta": {"cielr": {"answer": {"from": "user"}}}});
+        acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+            .await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        let asked = r#"1. "Finish it."
+2. [the agent asked, in its own words] "Push: Which Push?" [the user typed] "no, don't push""#;
+        assert!(review.contains(asked), "{review}");
+    });
+}
+
+#[test]
+fn the_reviewer_reads_prompts_and_answers_in_the_order_they_were_sent() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let ask = json!({"name": "ask_user", "arguments": {
+            "questions": [question("Push", &["yes", "later"], false, true)]}});
+        let replies = vec![
+            calls_reply(0, json!([ask, bash("true")])),
+            allow_reply(),
+            calls_reply(2, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Finish it.")]).await;
+        let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+        let answer = json!({"action": "accept", "content": {"q1": "no"}});
+        acp.send(&[
+            prompt_request(4, &session, "Push it."),
+            json!({"jsonrpc": "2.0", "id": form["id"], "result": answer}),
+        ])
+        .await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.end().await;
+        // The prompt waits in the steering queue at the first review and is in the log at the
+        // second.
+        for index in [1, 3] {
+            let review = review_text(&server, index);
+            let asked = "1. \"Finish it.\"\n2. \"Push it.\"\n3. [the agent asked";
+            assert!(review.contains(asked), "{index}: {review}");
+        }
+    });
+}
+
+#[test]
+fn a_review_does_not_wait_for_a_prompt_behind_a_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            text_reply("Hello."),
+            calls_reply(1, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            text_reply("Next."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Hello.").await;
+        acp.send(&[
+            prompt_request(4, &session, "Go."),
+            prompt_request(5, &session, "/compact"),
+            prompt_request(6, &session, "And then."),
+        ])
+        .await;
+        acp.next_where(|line| line["id"] == 6).await;
+        acp.end().await;
+        assert_eq!(server.seen().len(), 6);
+    });
+}
+
+#[test]
+fn rejections_survive_compactions_with_what_the_user_allowed_since() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = |turn, commands: &[&str]| {
+            calls_reply(turn, commands.iter().map(|command| bash(command)).collect())
+        };
+        let replies = vec![
+            calls(0, &["touch a", "touch b", "touch c"]),
+            block_reply(),
+            block_reply(),
+            block_reply(),
+            text_reply("Stopped."),
+            calls(1, &["touch b"]),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            calls(2, &["touch a"]),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            calls(3, &["touch a", "touch b"]),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        for _ in 0..3 {
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        }
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.send(&[prompt_request(10, &session, "Make b.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 10).await;
+        acp.prompt(4, &session, "/compact").await;
+        // Past the kept tail's budget, so the second compaction keeps this turn's records.
+        let long = format!("Make a. {}", "x".repeat(100_000));
+        acp.send(&[prompt_request(5, &session, &long)]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        acp.next_where(|line| line["id"] == 5).await;
+        acp.prompt(6, &session, "/compact").await;
+        acp.close_session(7, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(8, &session).await;
+        acp.send(&[prompt_request(9, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "touch b");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 9).await;
+        acp.end().await;
+        let review = review_text(&server, 12);
+        let rejected = "rejected in this session, oldest first:\n- run \"touch c\"\n\nPending";
+        assert!(review.contains(rejected), "{review}");
+    });
+}
+
+#[test]
 fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -1360,6 +1552,52 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
             "cancelled"
         );
         acp.end().await;
+    });
+}
+
+#[test]
+fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Noted: teal."),
+            text_reply("Noted: amber."),
+            Reply::Hang,
+            text_reply("Teal and amber."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &session, "Remember teal.").await;
+        acp.prompt(1073741827, &session, "Remember amber.").await;
+        acp.send(&[prompt_request(1073741828, &session, "/compact")])
+            .await;
+        while server.seen().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        acp.set_option(1073741829, &session, "mode", "plan").await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741830, "method": "session/close",
+            "params": {"sessionId": session}}),
+        ])
+        .await;
+        let lines = acp.lines_until(|line| line["id"] == 1073741830).await;
+        let answer = (lines.iter())
+            .find(|line| line["id"] == 1073741828)
+            .unwrap_or_else(|| panic!("the prompt is answered first: {lines:?}"));
+        assert_eq!(answer["result"]["stopReason"], "cancelled");
+
+        // The lock is free and the log whole while the first process still runs.
+        let mut next = Acp::start(&scratch, &server).await;
+        let resumed = next.resume(1073741825, &session).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        let mode = options.iter().find(|option| option["id"] == "mode");
+        assert_eq!(mode.unwrap()["currentValue"], "plan");
+        next.prompt(1073741826, &session, "Which words?").await;
+        next.end().await;
+        acp.end().await;
+        let last = &model_bodies(&server)[3];
+        assert!(last.contains("Remember teal.") && last.contains("Remember amber."));
     });
 }
 
@@ -1653,6 +1891,10 @@ struct Sidecar {
     /// Files and their text after the run.
     #[serde(default)]
     after: BTreeMap<String, String>,
+    /// Fixture lines, counted from 1, whose `usage_update` reports cielR's estimate of a
+    /// compacted context. Any number matches their `used`.
+    #[serde(default)]
+    estimates: Vec<usize>,
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
@@ -1736,6 +1978,16 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
                 // Client lines written one after another go out in one write, as Ciel's would.
                 current.send(&std::mem::take(&mut waiting)).await;
                 let actual = current.next().await;
+                let mut message = message.clone();
+                if sidecar.estimates.contains(&number)
+                    && let Some(used) = message.pointer_mut("/params/update/used")
+                    && actual
+                        .pointer("/params/update/used")
+                        .is_some_and(Value::is_u64)
+                {
+                    *used = actual["params"]["update"]["used"].clone();
+                }
+                let message = &message;
                 if let Err(error) = fill.bindings.check(message, &actual) {
                     panic!("line {number}: {error}\nexpected {message}\ngot      {actual}");
                 }

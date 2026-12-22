@@ -315,6 +315,7 @@ async fn run_turn(
         asked: approvals::asked(&prompt, ""),
         parts: vec![Part::Text(prompt)],
         held: Vec::new(),
+        dropped: Vec::new(),
     };
 
     let (stopped, result) = if options.print {
@@ -519,7 +520,8 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         | Event::Text(_)
         | Event::Thinking(_)
         | Event::Todos(_)
-        | Event::PlanProposed { .. } => return None,
+        | Event::PlanProposed { .. }
+        | Event::Compaction { .. } => return None,
     })
 }
 

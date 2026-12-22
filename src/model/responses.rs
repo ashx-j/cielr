@@ -527,9 +527,10 @@ pub enum Status {
 /// What the engine reads from a finished item, borrowed from its JSON.
 #[derive(Debug, PartialEq)]
 pub enum ItemView<'a> {
-    /// Assistant text, its parts joined. A refusal's text counts as text.
+    /// Assistant text, its parts joined. A refusal's text counts as text, and sets `refused`.
     Message {
         text: String,
+        refused: bool,
     },
     /// A tool call. Dispatch on `namespace` and `name`, and answer with the same `call_id`.
     FunctionCall {
@@ -577,6 +578,7 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
     })?;
     Ok(match &*fields.kind {
         "message" => ItemView::Message {
+            refused: fields.content.iter().any(|part| part.refusal.is_some()),
             text: fields
                 .content
                 .iter()
@@ -1469,7 +1471,8 @@ mod tests {
             assert_eq!(
                 view(item),
                 Ok(ItemView::Message {
-                    text: "Hello".into()
+                    text: "Hello".into(),
+                    refused: false,
                 })
             );
 

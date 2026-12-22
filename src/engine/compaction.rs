@@ -1,0 +1,752 @@
+//! What compaction on the native routes decides from a thread's history: when to compact,
+//! where to cut, and the text of the summary request ("Compaction" in
+//! `reference/native-routes.md`). A port of `shouldCompact`, `findCutPoint` and the summary
+//! prompts of lunR's `compaction.ts` at `4b03013b`. `native::compact` sends the request and
+//! writes the compaction.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use crate::limits::{
+    COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
+    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
+    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+};
+use crate::model::responses::{self, Function, ItemView, Namespace};
+use crate::session::record::{Entry, Record, Recovery};
+
+/// The estimate of one image, lunR's.
+pub const IMAGE_TOKENS: u64 = 1_200;
+
+/// The system prompt of the summary request.
+pub const SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+const PROMPT: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user, each with the reason the user gave, in the user's own words where they are short]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+const UPDATE_PROMPT: &str = r#"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered, each with the reason the user gave, in the user's own words where they are short]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected] (preserve all previous with their reasons, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+/// What the history's summary item says before the summary.
+const SUMMARY_LEAD: &str =
+    "The conversation history before this point was compacted into the following summary:";
+
+/// The reserve below the window and the tail to keep, for a model's window. 0 is a window
+/// cielR does not know, which keeps the defaults.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub reserve: u64,
+    pub keep: u64,
+}
+
+pub fn budget(window: u64) -> Budget {
+    let capped = |tokens: u64, percent: u64| match window {
+        0 => tokens,
+        window => tokens.min(window * percent / 100),
+    };
+    Budget {
+        reserve: capped(COMPACTION_RESERVE_TOKENS, COMPACTION_RESERVE_MAX_PERCENT),
+        keep: capped(COMPACTION_KEEP_TOKENS, COMPACTION_KEEP_MAX_PERCENT),
+    }
+}
+
+/// The size of the next request, for `Attempts::due`.
+#[derive(Debug, Clone, Copy)]
+pub struct Size<'a> {
+    pub model: &'a str,
+    /// The model's window, 0 when cielR does not know it.
+    pub window: u64,
+    /// Its tokens: `used` and an estimate of what came since.
+    pub context: u64,
+    /// The size the provider reported last, and the last record it counts.
+    pub used: u64,
+    pub used_seq: u64,
+}
+
+/// What a thread's log says about making room, from the `Recovery` records since its last
+/// compaction. It is all a turn knows about earlier tries, its own included.
+#[derive(Debug, Default)]
+pub struct Attempts<'a> {
+    /// The model and size of a request the provider refused, until it answers another one.
+    refused: Option<(&'a str, u64)>,
+    /// The summary requests that went out since the last `Recovery::StartOver`, and the ones
+    /// that never bring a summary.
+    requested: HashSet<&'a str>,
+    never: HashSet<&'a str>,
+    /// The summary each request for a part of the history brought.
+    parts: HashMap<&'a str, &'a str>,
+    /// Those the provider turned away unpaid in a turn that has not ended.
+    unpaid: Vec<&'a str>,
+    /// The sequence number of the last summary request, and the size of the thread then.
+    last: Option<(u64, u64)>,
+}
+
+impl<'a> Attempts<'a> {
+    pub fn read(entries: &'a [Entry]) -> Attempts<'a> {
+        let mut attempts = Attempts::default();
+        for entry in entries {
+            match &entry.record {
+                Record::Recovery(Recovery::Overflow { model, context }) => {
+                    attempts.refused = Some((model, *context));
+                }
+                Record::Recovery(Recovery::Summary { request, context }) => {
+                    attempts.requested.insert(request);
+                    attempts.last = Some((entry.seq, *context));
+                }
+                Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::Recovery(Recovery::Refused { request }) => {
+                    attempts.never.insert(request);
+                }
+                Record::Recovery(Recovery::Part { request, summary }) => {
+                    attempts.parts.insert(request, summary);
+                }
+                Record::Recovery(Recovery::StartOver) => attempts.requested.clear(),
+                Record::TurnEnd(_) => {
+                    for request in attempts.unpaid.drain(..) {
+                        attempts.requested.remove(request);
+                    }
+                }
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_) => {
+                    attempts.refused = None;
+                }
+                _ => {}
+            }
+        }
+        attempts
+    }
+
+    /// Whether the thread already sent this summary request, so it must ask another way.
+    pub fn requested(&self, request: &str) -> bool {
+        self.requested.contains(request) || self.never.contains(request)
+    }
+
+    /// The summary this request for a part of the history already brought.
+    pub fn part(&self, request: &str) -> Option<&'a str> {
+        self.parts.get(request).copied()
+    }
+
+    /// Whether a request that brought no summary may bring one when it goes out again.
+    pub fn can_start_over(&self) -> bool {
+        (self.requested.iter())
+            .any(|request| !self.never.contains(request) && !self.parts.contains_key(request))
+    }
+
+    /// Whether to compact before a request of `size`: the provider refused one that was no
+    /// larger, or the size passes a limit and, after a summary that failed, grew since.
+    pub fn due(&self, size: &Size<'_>) -> bool {
+        if (self.refused).is_some_and(|(model, at)| model == size.model && size.context >= at) {
+            return true;
+        }
+        let Some(growth) = growth_to_retry(size.context, size.window) else {
+            return false;
+        };
+        self.last.is_none_or(|(seq, at)| {
+            // The provider may since have reported that the estimate was too high.
+            let at = match size.used_seq > seq {
+                true => at.min(size.used),
+                false => at,
+            };
+            size.context >= at + growth
+        })
+    }
+}
+
+/// How much a context of `context` tokens must grow after a failed summary before the next try,
+/// when it passes a limit: the window less the reserve, or the ceiling.
+fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
+    let reserve = budget(window).reserve;
+    if window != 0 && context > window.saturating_sub(reserve) {
+        Some(reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100)
+    } else {
+        (context > COMPACTION_CEILING_TOKENS).then_some(COMPACTION_RETRY_TOKENS)
+    }
+}
+
+/// Tokens a record adds to a request, estimated as 1 per 4 bytes and 1,200 per image.
+pub fn estimate(record: &Record) -> u64 {
+    let Some(body) = body(record) else {
+        return 0;
+    };
+    let text = body.get();
+    let images = text.matches("\"blob\":").count() as u64;
+    text.len() as u64 / 4 + images * IMAGE_TOKENS
+}
+
+fn body(record: &Record) -> Option<&RawValue> {
+    match record {
+        Record::User(body)
+        | Record::Assistant(body)
+        | Record::Thinking(body)
+        | Record::Config(body)
+        | Record::ToolsOffered(body) => Some(body),
+        Record::ToolCall(call) => Some(&call.item),
+        Record::ToolResult(result) => Some(&result.item),
+        Record::Prefix(_)
+        | Record::TurnEnd(_)
+        | Record::Compaction(_)
+        | Record::Held(_)
+        | Record::BackgroundExit(_)
+        | Record::Asked(_)
+        | Record::Rejection(_)
+        | Record::Review(_)
+        | Record::Recovery(_) => None,
+    }
+}
+
+/// A compaction to make: the history before `cut` becomes the summary, and the entries from
+/// `cut` on are kept.
+#[derive(Debug)]
+pub struct Plan {
+    pub cut: usize,
+    /// The summary of the thread's last compaction, which the new one updates.
+    pub previous: Option<String>,
+    /// The summarized items as text, one per item, oldest first.
+    pub parts: Vec<String>,
+}
+
+/// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
+/// `None` when nothing before a possible cut can be summarized.
+///
+/// Walks back from the newest entry until the kept entries reach `keep`, then cuts at the next
+/// possible cut, as lunR does. When the whole history stays under `keep`, which happens when the
+/// provider counts far more tokens than the bytes suggest, it cuts at the last possible cut
+/// instead of keeping everything, so the compaction still makes room. It does the same when
+/// nothing before its cut can be summarized, as when the history starts with a message larger
+/// than `keep`. A history that is only such a message is summarized whole.
+pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
+    let (start, previous) = match previous_summary(entries) {
+        Some((index, summary)) => (index + 1, Some(summary)),
+        None => (0, None),
+    };
+    let valid = cut_points(entries);
+    let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
+    let last = *candidates.last()?;
+    let mut cut = last;
+    let mut kept = 0;
+    for index in (start..entries.len()).rev() {
+        kept += estimate(&entries[index].record);
+        if kept >= keep {
+            let after = candidates.iter().find(|&&c| c >= index);
+            let before = candidates.iter().rev().find(|&&c| c <= index);
+            cut = *after.or(before).expect("there is a candidate");
+            break;
+        }
+    }
+    // No call waits for its result when a turn compacts, so the end is a possible cut too.
+    let whole = (kept >= keep).then_some(entries.len());
+    let (cut, parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
+        .map(|cut| {
+            let parts: Vec<String> = (entries[start..cut].iter())
+                .filter_map(|entry| serialize(&entry.record))
+                .collect();
+            (cut, parts)
+        })
+        .find(|(_, parts)| !parts.is_empty())?;
+    Some(Plan {
+        cut,
+        previous,
+        parts,
+    })
+}
+
+/// Which entries a kept tail may start at: a user message, or the first item of a model
+/// answer, where no earlier tool call waits for its result. So a call and its result, and a
+/// reasoning item and the items it led to, stay together. An environment item is no such start:
+/// a fork into another cwd ends with one, and a tail of only that would lose the last answer.
+fn cut_points(entries: &[Entry]) -> Vec<bool> {
+    let mut open: Vec<&str> = Vec::new();
+    let mut after_output = false;
+    entries
+        .iter()
+        .map(|entry| {
+            let output = matches!(
+                entry.record,
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
+            );
+            let starts = match entry.record {
+                Record::User(ref body) => !is_environment(body),
+                _ => output && !after_output,
+            };
+            let valid = starts && open.is_empty();
+            match &entry.record {
+                Record::ToolCall(call) => open.push(&call.call_id),
+                Record::ToolResult(result) => open.retain(|id| *id != result.call_id),
+                _ => {}
+            }
+            after_output = output;
+            valid
+        })
+        .collect()
+}
+
+/// Whether a message is an environment item (`prompt::environment`).
+pub fn is_environment(message: &RawValue) -> bool {
+    let Ok(item) = serde_json::from_str::<TextItem>(message.get()) else {
+        return false;
+    };
+    let text = item.content.as_deref().and_then(|parts| parts.first());
+    item.role.as_deref() == Some("developer")
+        && text
+            .and_then(|part| part.text.as_deref())
+            .is_some_and(|text| text.starts_with("<environment>"))
+}
+
+/// The summary item of the compaction that starts `entries`, by its index, and its summary.
+fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
+    let first = entries
+        .first()
+        .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
+    let (index, body) = (entries.iter().enumerate().skip(1))
+        .take_while(|(_, entry)| entry.seq == first.seq)
+        .find_map(|(index, entry)| match &entry.record {
+            Record::User(body) => Some((index, body)),
+            _ => None,
+        })?;
+    let text = message_text(body)?;
+    let summary = text
+        .strip_prefix(SUMMARY_LEAD)?
+        .strip_prefix("\n\n<summary>\n")?
+        .strip_suffix("\n</summary>")?;
+    Some((index, summary.to_owned()))
+}
+
+/// The text of the history's summary item.
+pub fn summary_message(summary: &str) -> String {
+    format!("{SUMMARY_LEAD}\n\n<summary>\n{summary}\n</summary>")
+}
+
+/// The user message of a summary request.
+pub fn request_text(
+    parts: &[Cow<'_, str>],
+    previous: Option<&str>,
+    instructions: Option<&str>,
+) -> String {
+    let mut text = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        parts.join("\n\n")
+    );
+    if let Some(previous) = previous {
+        text.push_str(&format!(
+            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+        ));
+    }
+    text.push_str(match previous {
+        Some(_) => UPDATE_PROMPT,
+        None => PROMPT,
+    });
+    if let Some(instructions) = instructions {
+        text.push_str(&format!("\n\nAdditional focus: {instructions}"));
+    }
+    text
+}
+
+/// An item as the summary request shows it, or `None` for one the summary leaves out, such as
+/// a developer message or a reasoning item without a summary.
+fn serialize(record: &Record) -> Option<String> {
+    let (label, text) = match record {
+        Record::User(body) => {
+            let item: TextItem = serde_json::from_str(body.get()).ok()?;
+            if item.role.as_deref() == Some("developer") {
+                return None;
+            }
+            ("User", join(item.content.unwrap_or_default(), ""))
+        }
+        Record::Assistant(body) => match responses::view(body) {
+            Ok(ItemView::Message { text, .. }) => ("Assistant", text),
+            _ => return None,
+        },
+        Record::Thinking(body) => {
+            let item: TextItem = serde_json::from_str(body.get()).ok()?;
+            (
+                "Assistant thinking",
+                join(item.summary.unwrap_or_default(), "\n"),
+            )
+        }
+        Record::ToolCall(call) => match responses::view(&call.item) {
+            Ok(ItemView::FunctionCall {
+                name, arguments, ..
+            }) => ("Assistant tool call", format!("{name}({arguments})")),
+            _ => return None,
+        },
+        Record::ToolResult(result) => {
+            let text = output_text(&result.item)?;
+            let text = cut_middle(&text, COMPACTION_SUMMARY_RESULT_MAX_CHARS).into_owned();
+            ("Tool result", text)
+        }
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| format!("[{label}]: {text}"))
+}
+
+/// The text of a tool result's output, its text parts joined.
+fn output_text(item: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Result<'a> {
+        #[serde(borrow)]
+        output: Output<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Output<'a> {
+        Text(Cow<'a, str>),
+        Parts(#[serde(borrow)] Vec<TextPart<'a>>),
+    }
+    let result: Result = serde_json::from_str(item.get()).ok()?;
+    Some(match result.output {
+        Output::Text(text) => text.into_owned(),
+        Output::Parts(parts) => join(parts, ""),
+    })
+}
+
+/// The text of a message item, its parts joined.
+fn message_text(item: &RawValue) -> Option<String> {
+    let item: TextItem = serde_json::from_str(item.get()).ok()?;
+    Some(join(item.content?, ""))
+}
+
+/// The fields of a message or reasoning item that hold text.
+#[derive(Deserialize)]
+struct TextItem<'a> {
+    #[serde(default, borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<Vec<TextPart<'a>>>,
+    #[serde(default, borrow)]
+    summary: Option<Vec<TextPart<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct TextPart<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+fn join(parts: Vec<TextPart>, separator: &str) -> String {
+    let texts: Vec<Cow<str>> = parts.into_iter().filter_map(|part| part.text).collect();
+    texts.join(separator)
+}
+
+/// `text` with at most `max` characters: its first and last `max / 2`, around a line that says
+/// how many were cut.
+pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= max {
+        return Cow::Borrowed(text);
+    }
+    let half = max / 2;
+    let byte = |chars: usize| {
+        text.char_indices()
+            .nth(chars)
+            .map_or(text.len(), |(i, _)| i)
+    };
+    Cow::Owned(format!(
+        "{}\n[... {} characters cut ...]\n{}",
+        &text[..byte(half)],
+        count - 2 * half,
+        &text[byte(count - half)..]
+    ))
+}
+
+/// Every tool the `tools_offered` records of `entries` offer, as one `additional_tools` item. A
+/// tool offered twice keeps its latest definition in its first place.
+pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
+    #[derive(Deserialize)]
+    struct Offered<'a> {
+        #[serde(borrow)]
+        tools: Vec<OfferedNamespace<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct OfferedNamespace<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(default, borrow)]
+        description: Cow<'a, str>,
+        #[serde(default, borrow)]
+        tools: Vec<OfferedFunction<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct OfferedFunction<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(default, borrow)]
+        description: Cow<'a, str>,
+        #[serde(borrow)]
+        parameters: &'a RawValue,
+    }
+    let mut merged: Vec<OfferedNamespace> = Vec::new();
+    for entry in entries {
+        let Record::ToolsOffered(body) = &entry.record else {
+            continue;
+        };
+        let Ok(offered) = serde_json::from_str::<Offered>(body.get()) else {
+            continue;
+        };
+        for namespace in offered.tools {
+            let Some(known) = merged.iter_mut().find(|n| n.name == namespace.name) else {
+                merged.push(namespace);
+                continue;
+            };
+            for function in namespace.tools {
+                match known.tools.iter_mut().find(|f| f.name == function.name) {
+                    Some(slot) => *slot = function,
+                    None => known.tools.push(function),
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    let functions: Vec<Vec<Function>> = (merged.iter())
+        .map(|namespace| {
+            (namespace.tools.iter())
+                .map(|function| Function {
+                    name: &function.name,
+                    description: &function.description,
+                    parameters: function.parameters,
+                })
+                .collect()
+        })
+        .collect();
+    let namespaces: Vec<Namespace> = (merged.iter().zip(&functions))
+        .map(|(namespace, tools)| Namespace {
+            name: &namespace.name,
+            description: &namespace.description,
+            tools,
+        })
+        .collect();
+    Some(responses::additional_tools(&namespaces))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::value::RawValue;
+
+    use super::{Budget, budget, cut_middle, cut_points, growth_to_retry, plan, request_text};
+    use crate::limits::{
+        COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
+        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    };
+    use crate::session::record::{Entry, Record, ToolCall, ToolResult};
+
+    fn raw(json: &str) -> Box<RawValue> {
+        RawValue::from_string(json.to_owned()).unwrap()
+    }
+
+    fn entries(records: Vec<Record>) -> Vec<Entry> {
+        (records.into_iter().enumerate())
+            .map(|(seq, record)| Entry {
+                seq: seq as u64 + 1,
+                record,
+            })
+            .collect()
+    }
+
+    fn user(text: &str) -> Record {
+        Record::User(raw(&format!(
+            r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}"#
+        )))
+    }
+
+    fn call(id: &str) -> Record {
+        Record::ToolCall(ToolCall {
+            call_id: id.to_owned(),
+            name: "read".to_owned(),
+            item: raw(&format!(
+                r#"{{"type":"function_call","call_id":"{id}","namespace":"cielr","name":"read","arguments":"{{}}"}}"#
+            )),
+        })
+    }
+
+    fn result(id: &str, size: usize) -> Record {
+        Record::ToolResult(ToolResult {
+            call_id: id.to_owned(),
+            item: raw(&format!(
+                r#"{{"type":"function_call_output","call_id":"{id}","name":"read","output":"{}"}}"#,
+                "o".repeat(size)
+            )),
+            interrupted: false,
+        })
+    }
+
+    fn assistant(text: &str) -> Record {
+        Record::Assistant(raw(&format!(
+            r#"{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{text}"}}]}}"#
+        )))
+    }
+
+    #[test]
+    fn the_reserve_and_the_kept_tail_are_capped_on_small_windows() {
+        let defaults = Budget {
+            reserve: COMPACTION_RESERVE_TOKENS,
+            keep: COMPACTION_KEEP_TOKENS,
+        };
+        assert_eq!(budget(272_000), defaults);
+        assert_eq!(budget(0), defaults, "an unknown window keeps the defaults");
+        assert_eq!(
+            budget(32_000),
+            Budget {
+                reserve: 8_000,
+                keep: 12_800
+            }
+        );
+    }
+
+    #[test]
+    fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
+        let reserve = COMPACTION_RESERVE_TOKENS;
+        assert_eq!(growth_to_retry(272_000 - reserve, 272_000), None);
+        let half = Some(reserve / 2);
+        assert_eq!(growth_to_retry(272_000 - reserve + 1, 272_000), half);
+        assert_eq!(growth_to_retry(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let past = COMPACTION_CEILING_TOKENS + 1;
+        let retry = Some(COMPACTION_RETRY_TOKENS);
+        assert_eq!(growth_to_retry(past, 1_000_000), retry);
+        assert_eq!(growth_to_retry(past, 0), retry);
+    }
+
+    #[test]
+    fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
+        for previous in [None, Some("OLD")] {
+            let text = request_text(&["[User]: hi".into()], previous, None);
+            let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
+            assert!(line("- **[Decision]**").contains("reason"), "{text}");
+            let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
+            let first = constraints.lines().next().unwrap();
+            assert!(first.contains("reason the user gave"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_first_and_last_half_of_the_limit() {
+        let max = COMPACTION_SUMMARY_RESULT_MAX_CHARS;
+        let fits = "é".repeat(max);
+        assert_eq!(cut_middle(&fits, max), fits);
+        let long = format!(
+            "{}{}{}",
+            "a".repeat(max / 2),
+            "é".repeat(10),
+            "z".repeat(max / 2)
+        );
+        let cut = cut_middle(&long, max);
+        assert_eq!(
+            cut,
+            format!(
+                "{}\n[... 10 characters cut ...]\n{}",
+                "a".repeat(max / 2),
+                "z".repeat(max / 2)
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_call_from_its_result_or_an_answer_from_its_reasoning() {
+        let history = entries(vec![
+            Record::Prefix(raw("{}")),
+            user("hi"),
+            call("a"),
+            call("b"),
+            result("a", 10),
+            result("b", 10),
+            Record::Thinking(raw(r#"{"type":"reasoning","summary":[]}"#)),
+            assistant("done"),
+        ]);
+        assert_eq!(
+            cut_points(&history),
+            [false, true, true, false, false, false, true, false]
+        );
+        // The kept tokens pass the budget inside the calls' results, so the cut comes after them.
+        let plan = plan(&history, 1).unwrap();
+        assert_eq!(plan.cut, 6);
+        assert_eq!(plan.parts.len(), 5);
+    }
+
+    #[test]
+    fn a_history_under_the_kept_budget_keeps_its_last_answer() {
+        let history = entries(vec![
+            Record::Prefix(raw("{}")),
+            user("hi"),
+            assistant("hello"),
+            user("again"),
+            assistant("hello again"),
+        ]);
+        let plan = plan(&history, COMPACTION_KEEP_TOKENS).unwrap();
+        assert_eq!(plan.cut, 4);
+        assert_eq!(
+            plan.parts,
+            ["[User]: hi", "[Assistant]: hello", "[User]: again"]
+        );
+        assert!(super::plan(&history[..2], COMPACTION_KEEP_TOKENS).is_none());
+    }
+}
