@@ -669,6 +669,7 @@ impl<T: Thread + 'static> Session<T> {
         }
         let settled = |mode| match self.answers.borrow().decide(mode, call) {
             Decision::Allow => Some(Permission::Allow),
+            Decision::Covered => Some(Permission::Covered),
             Decision::Refuse(reason) => Some(Permission::Refuse(reason.to_owned())),
             Decision::Ask => None,
         };
@@ -677,6 +678,7 @@ impl<T: Thread + 'static> Session<T> {
             return permission;
         }
         let mut unapproved = None;
+        let mut accepts = Vec::new();
         if mode == Mode::Auto && !call.rejected {
             let thread_model = self.thread.settings().model;
             let model = approvals::review_model(None, &self.models.0, &thread_model);
@@ -686,10 +688,12 @@ impl<T: Thread + 'static> Session<T> {
             if let Some(permission) = settled(mode) {
                 return permission;
             }
-            if mode == Mode::Auto {
-                match verdict {
-                    Verdict::Allow => return Permission::Allow,
-                    Verdict::Block { reason } => unapproved = Some(reason),
+            match verdict {
+                Verdict::Allow if mode == Mode::Auto => return Permission::Allow,
+                Verdict::Allow => {}
+                Verdict::Block { reason, files } => {
+                    unapproved = (mode == Mode::Auto).then_some(reason);
+                    accepts = files;
                 }
             }
         }
@@ -699,15 +703,29 @@ impl<T: Thread + 'static> Session<T> {
             kind,
         };
         let mut tool_call = cards::tool_call(call);
+        let title = tool_call.title.to_mut();
+        let changed = self.answers.borrow().changed_since(mode, call);
+        if !changed.is_empty() {
+            let names: Vec<&str> = (changed.iter())
+                .map(|change| change.content.name.as_str())
+                .collect();
+            let names = names.join(", ");
+            title.push_str(&format!(
+                " ({names} changed since you allowed this command)"
+            ));
+        }
+        if !accepts.is_empty() {
+            let names = accepts.join(", ");
+            title.push_str(&format!(
+                " (an allow also accepts the present content of {names})"
+            ));
+        }
         // The reason is one sentence that may end in a period, and the texts below add their own.
         let unapproved = unapproved
             .as_deref()
             .map(|reason| reason.trim_end_matches('.'));
         if let Some(reason) = unapproved {
-            tool_call.title = Cow::Owned(format!(
-                "{} (not approved by the reviewer: {reason})",
-                tool_call.title
-            ));
+            title.push_str(&format!(" (not approved by the reviewer: {reason})"));
         }
         let rejected = match unapproved {
             Some(reason) => format!("{REJECTED} The reviewer did not approve it: {reason}."),

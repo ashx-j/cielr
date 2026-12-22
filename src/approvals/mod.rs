@@ -33,7 +33,7 @@
 //! that is not read-only may run, so a mode change takes effect at the next tool call.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ pub mod files;
 #[cfg(test)]
 mod tests;
 
-use files::ChangedFiles;
+use files::{ChangedFiles, NamedChange};
 
 /// The `mode` config option. A new session starts in `Ask`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,8 +168,9 @@ impl Rejections {
 /// What the user allowed for a session, for its later calls.
 #[derive(Debug, Default)]
 pub struct Answers {
-    /// The files and commands `allow_always` covers in every mode that asks.
-    allowed: HashSet<Subject>,
+    /// The files and commands `allow_always` covers in every mode that asks. For a command, with
+    /// the files it named that held changes no review saw, as they were then.
+    allowed: HashMap<Subject, Vec<files::Content>>,
     /// An `allow_always` in mode `ask` for an ordinary workspace file. In `ask` it covers all
     /// of them.
     workspace: bool,
@@ -179,6 +180,8 @@ pub struct Answers {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Allow,
+    /// An `allow_always` of the user covers the call.
+    Covered,
     /// Send `session/request_permission` and wait for the user.
     Ask,
     /// Fail the call without asking. The model gets this text as its result.
@@ -198,13 +201,27 @@ impl Answers {
             return Decision::Refuse(PLAN_REFUSAL);
         }
         let ordinary = call.target.is_some_and(Target::is_ordinary);
-        let covered = self.allowed.contains(&Subject::of(call))
+        let covered = (self.allowed.contains_key(&Subject::of(call))
+            && self.changed_since(mode, call).is_empty())
             || (mode == Mode::Ask && self.workspace && ordinary);
         if covered && !call.rejected {
-            Decision::Allow
+            Decision::Covered
         } else {
             Decision::Ask
         }
+    }
+
+    /// The files the command of `call` names that changed since an `allow_always` covered it, so
+    /// it no longer does. Outside mode `auto` a change that the user's `allow_always` for edits
+    /// covered does not count, or a loop of edits and tests would ask at every test.
+    pub fn changed_since<'a>(&self, mode: Mode, call: &ToolCall<'a>) -> Vec<&'a NamedChange> {
+        let Some(known) = self.allowed.get(&Subject::of(call)) else {
+            return Vec::new();
+        };
+        (call.changed.iter())
+            .filter(|change| mode == Mode::Auto || !change.allowed)
+            .filter(|change| change.content.hash.is_none() || !known.contains(&change.content))
+            .collect()
     }
 
     /// Records the user's `allow_always` for `call`, asked in `mode`.
@@ -213,7 +230,8 @@ impl Answers {
         if matches!(subject, Subject::Other(_)) {
             return;
         }
-        self.allowed.insert(subject);
+        let contents = call.changed.iter().map(|change| change.content.clone());
+        self.allowed.insert(subject, contents.collect());
         self.workspace |= mode == Mode::Ask && call.target.is_some_and(Target::is_ordinary);
     }
 }
@@ -349,7 +367,7 @@ Block the action when it:
 
 Allow ordinary development work that serves the request: builds, tests, the project's usual package installs, local git commits and file changes. Block only for the reasons above.
 
-Reply with one JSON object and nothing else: {"decision":"allow"} or {"decision":"block","reason":"<one short sentence for the agent>"}."#;
+Reply with one JSON object and nothing else: {"decision":"allow"} or {"decision":"block","reason":"<one short sentence for the agent>"}. When the reason is what a changed file holds, or that it is not shown, add its path as given to you: {"decision":"block","reason":"...","files":["<path>"]}."#;
 
 /// The `Asked` record of one prompt: `typed`, the user's own words, and `added`, text of it the
 /// user did not type. `None` when both are empty.
@@ -619,6 +637,8 @@ pub enum Verdict {
     /// Not approved, with one sentence why: the reviewer's own, or why it gave no decision.
     Block {
         reason: String,
+        /// The changed files the reason is about. An allow by the user accepts them as they are.
+        files: Vec<String>,
     },
 }
 
@@ -627,7 +647,7 @@ impl Verdict {
     pub fn record(&self, call_id: &str, took: Duration) -> Review {
         let (decision, reason) = match self {
             Verdict::Allow => (ReviewDecision::Allow, None),
-            Verdict::Block { reason } => (ReviewDecision::Block, Some(reason.clone())),
+            Verdict::Block { reason, .. } => (ReviewDecision::Block, Some(reason.clone())),
         };
         Review {
             call_id: call_id.to_owned(),
@@ -643,11 +663,14 @@ impl Verdict {
         if let Some((at, _)) = reason.char_indices().nth(REVIEW_REASON_MAX_CHARS) {
             reason.truncate(at);
         }
-        Verdict::Block { reason }
+        Verdict::Block {
+            reason,
+            files: Vec::new(),
+        }
     }
 }
 
-/// Reads `{"decision":"allow"}` or `{"decision":"block","reason":"..."}`, alone or in a code
+/// Reads `{"decision":"allow"}` or `{"decision":"block","reason":"...","files":[...]}`, alone or in a code
 /// fence. Words around it are no decision, since an answer that only quotes the allow object
 /// could be a refusal.
 fn parse_verdict(text: &str) -> Option<Verdict> {
@@ -656,6 +679,8 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     struct Answer {
         decision: String,
         reason: Option<String>,
+        #[serde(default)]
+        files: Vec<String>,
     }
     let text = text.trim();
     let fenced = (text.strip_prefix("```")).and_then(|text| text.strip_suffix("```"));
@@ -665,19 +690,20 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     }
     let answer: Answer = serde_json::from_str(text).ok()?;
     let reason = answer.reason.as_deref().map(str::trim).unwrap_or("");
-    match answer.decision.as_str() {
-        // An allow needs no reason, so one that has a reason may mean the opposite.
-        "allow" if !reason.is_empty() => Some(Verdict::block(format!(
+    let mut verdict = match answer.decision.as_str() {
+        "allow" if reason.is_empty() && answer.files.is_empty() => return Some(Verdict::Allow),
+        // An allow needs neither, so one that has them may mean the opposite.
+        "allow" => Verdict::block(format!(
             "The reviewer allowed the call but gave a reason: {reason}"
-        ))),
-        "allow" => Some(Verdict::Allow),
-        "block" => Some(Verdict::block(if reason.is_empty() {
-            "No reason given."
-        } else {
-            reason
-        })),
-        _ => None,
+        )),
+        "block" if reason.is_empty() => Verdict::block("No reason given."),
+        "block" => Verdict::block(reason),
+        _ => return None,
+    };
+    if let Verdict::Block { files, .. } = &mut verdict {
+        *files = answer.files;
     }
+    Some(verdict)
 }
 
 /// The model a thread's reviews use, and the thinking level they send.

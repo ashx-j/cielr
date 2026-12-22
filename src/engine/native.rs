@@ -963,6 +963,8 @@ struct Granted {
     target: Option<Target>,
     /// The user or a review saw this very call, so what it writes needs no other review.
     approved: bool,
+    /// An `allow_always` of the user covers the call.
+    covered: bool,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1616,10 +1618,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
         let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
-            let Granted { target, approved } = granted;
+            let Granted {
+                target,
+                approved,
+                covered,
+            } = granted;
             if let Some(target) = &target
                 && !approved
-                && let Err(failure) = self.log_unseen(&target.path).await
+                && let Err(failure) = self.log_unseen(&target.path, covered).await
             {
                 return error_output(failure.message);
             }
@@ -1679,15 +1685,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(Granted::default());
         }
         let target = self.target(location).await?;
+        let changed = self.named_changes(call).await;
         let mut asked = ToolCall {
             target: target.as_ref(),
+            changed: &changed,
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let reviewed = Cell::new(false);
+        let cited = RefCell::new(Vec::new());
         let review = async |model: &ReviewModel| {
-            let verdict = self.review(call, owner, target.as_ref(), model).await;
+            let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
+            cited.replace(files);
             reviewed.set(
                 verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
             );
@@ -1713,8 +1723,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             self.answered(rejection).await;
         }
+        if allowed {
+            let named = if ended { &changed[..] } else { &[] };
+            self.accept(cited.take(), named).await;
+        }
+        let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
-        if (allowed || matches!(permission, Permission::Allow))
+        if (allowed || covered || matches!(permission, Permission::Allow))
             && self.target(location).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
@@ -1724,9 +1739,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => Ok(Granted {
+            Permission::Allow
+            | Permission::Covered
+            | Permission::AllowOnce
+            | Permission::AllowAlways => Ok(Granted {
                 target,
                 approved: allowed || reviewed.get(),
+                covered,
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));
@@ -1785,6 +1804,7 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         location,
         target: None,
         rejected: false,
+        changed: &[],
     }
 }
 

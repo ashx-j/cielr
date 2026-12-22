@@ -506,7 +506,7 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             record,
             json!({"callId": "call_1", "decision": "block", "reason": reason, "ms": 1500})
         );
-        let Verdict::Block { reason } = Verdict::block("é".repeat(400)) else {
+        let Verdict::Block { reason, .. } = Verdict::block("é".repeat(400)) else {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
@@ -529,7 +529,7 @@ fn a_timeout_a_failure_or_an_unreadable_answer_is_a_block() {
 
         let refused = Reply::status(400, &[], r#"{"error":{"message":"bad model"}}"#);
         let (verdict, _) = review_once(refused, REVIEW_TIMEOUT).await;
-        let Verdict::Block { reason } = verdict else {
+        let Verdict::Block { reason, .. } = verdict else {
             panic!("a failed request is a block");
         };
         assert!(
@@ -588,6 +588,7 @@ fn with_call<R>(
         location: None,
         target: target.as_ref(),
         rejected: false,
+        changed: &[],
     })
 }
 
@@ -607,7 +608,7 @@ fn allow_write(answers: &mut Answers, mode: Mode, path: &str, workspace: &Path) 
 
 #[test]
 fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
-    use Decision::{Allow, Ask};
+    use Decision::{Ask, Covered};
     let scratch = Scratch::new();
     let project = scratch.project();
 
@@ -615,8 +616,8 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
     let mut answers = Answers::default();
     allow_write(&mut answers, Mode::Ask, "a.rs", &project);
     for (path, ask, auto) in [
-        ("a.rs", Allow, Allow),
-        ("src/b.rs", Allow, Ask),
+        ("a.rs", Covered, Covered),
+        ("src/b.rs", Covered, Ask),
         (".envrc", Ask, Ask),
         ("../c.rs", Ask, Ask),
     ] {
@@ -629,7 +630,7 @@ fn allow_always_of_a_file_covers_what_the_mode_it_was_given_in_says() {
         let mut answers = Answers::default();
         allow_write(&mut answers, mode, allowed, &project);
         for mode in [Mode::Ask, Mode::Auto] {
-            assert_eq!(write(&answers, mode, allowed, &project), Allow);
+            assert_eq!(write(&answers, mode, allowed, &project), Covered);
             for other in ["src/b.rs", ".gitignore", "~/.bashrc"] {
                 assert_eq!(write(&answers, mode, other, &project), Ask, "{other}");
             }
@@ -663,7 +664,7 @@ fn an_allow_covers_the_same_command_until_the_user_rejects_it() {
     with_call("bash", json!({"command": "cargo test"}), project, |call| {
         answers.allow_always(Mode::Auto, call)
     });
-    assert_eq!(decide(&answers, "cargo test", false), Decision::Allow);
+    assert_eq!(decide(&answers, "cargo test", false), Decision::Covered);
     assert_eq!(decide(&answers, "cargo test", true), Decision::Ask);
     assert_eq!(decide(&answers, "cargo test --all", false), Decision::Ask);
 }

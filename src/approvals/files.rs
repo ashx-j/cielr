@@ -7,7 +7,11 @@
 //!    `ChangedFiles::read` reads the files as they are on disk: whole when the command names
 //!    them, else the lines that are not in `before`.
 //! 3. The reviewer judges the shown changes with the command, so an allowed review marks them
-//!    seen (`ChangedFiles::seen`). A later command that names a seen file shows it again.
+//!    seen (`ChangedFiles::into_seen`). A later command that names a seen file shows it again.
+//! 4. When a review blocks because of files (`ChangedFiles::cited`), the user's allow marks these
+//!    seen, so they do not block every later command.
+//!
+//! `named` gives the changes that end what an `allow_always` covers.
 //!
 //! A shown text is the agent's, so `section` gives it as a JSON string on 1 line.
 
@@ -16,12 +20,14 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use super::{clip, json_string};
+use super::{Verdict, clip, json_string};
+use ring::digest::{Context, SHA256};
+
 use crate::limits::{
     REVIEW_FILE_CONTEXT_LINES, REVIEW_FILE_MAX_BYTES, REVIEW_FILES_LISTED, REVIEW_FILES_MAX_CHARS,
     REVIEW_OTHER_ACTION_MAX_CHARS,
 };
-use crate::prompt::repeats::hash;
+use crate::prompt::repeats::{hash, hex};
 use crate::session::record::{ChangeState, Changed, Entry, Lines, Record};
 use crate::tools::{self, Private};
 
@@ -48,24 +54,119 @@ pub fn before(path: &Path, private: &Private) -> Option<Lines> {
     text(path, private).ok().map(|text| Lines::of(&text))
 }
 
+/// Why a file cannot be shown, with the hash of its content if that could be read.
+struct Unread {
+    why: &'static str,
+    hash: Option<String>,
+}
+
 /// Reads a changed file. A command may have put something else in its place meanwhile, so it
 /// follows no symlink and opens no private path, since the text goes to the provider.
-fn text(path: &Path, private: &Private) -> Result<String, &'static str> {
+fn text(path: &Path, private: &Private) -> Result<String, Unread> {
+    let unread = |why| Unread { why, hash: None };
+    let failed = |_| unread(UNREADABLE);
     let found = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(MISSING),
-        found => found.map_err(|_| UNREADABLE)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Err(unread(MISSING)),
+        found => found.map_err(failed)?,
     };
     if !found.is_file() || tools::real(path).as_deref() != Some(path) || private.denies(path) {
-        return Err(UNREADABLE);
+        return Err(unread(UNREADABLE));
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(REVIEW_FILE_MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|_| UNREADABLE)?;
-    if bytes.len() as u64 > REVIEW_FILE_MAX_BYTES {
-        return Err(TOO_LONG);
+    let mut file = fs::File::open(path).map_err(failed)?;
+    let mut start = file.by_ref().take(REVIEW_FILE_MAX_BYTES + 1);
+    start.read_to_end(&mut bytes).map_err(failed)?;
+    let long = bytes.len() as u64 > REVIEW_FILE_MAX_BYTES;
+    if !long && let Ok(text) = str::from_utf8(&bytes) {
+        return Ok(text.to_owned());
     }
-    String::from_utf8(bytes).map_err(|_| UNREADABLE)
+    let mut digest = Context::new(&SHA256);
+    while !bytes.is_empty() {
+        digest.update(&bytes);
+        bytes.clear();
+        let mut next = file.by_ref().take(REVIEW_FILE_MAX_BYTES);
+        next.read_to_end(&mut bytes).map_err(failed)?;
+    }
+    Err(Unread {
+        why: if long { TOO_LONG } else { UNREADABLE },
+        hash: Some(hex(digest.finish())),
+    })
+}
+
+/// A path as the reviewer and the user read it, a JSON string: relative inside `workspace`.
+fn shown_path(path: &Path, workspace: &Path) -> String {
+    let path = path.strip_prefix(workspace).unwrap_or(path);
+    json_string(&clip(
+        &path.to_string_lossy(),
+        REVIEW_OTHER_ACTION_MAX_CHARS,
+    ))
+}
+
+/// A file a command names, with changes no review saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedChange {
+    pub content: Content,
+    /// `ChangeState::Unseen::allowed`.
+    pub allowed: bool,
+}
+
+/// A changed file and what it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Content {
+    pub path: PathBuf,
+    /// From `shown_path`.
+    pub name: String,
+    /// The SHA-256 of the content, `None` when it cannot be read.
+    pub hash: Option<String>,
+}
+
+impl Content {
+    /// The record that marks the file as seen.
+    pub fn into_seen(self) -> Option<Record> {
+        let state = ChangeState::Seen { hash: self.hash? };
+        let path = self.path;
+        Some(Record::Changed(Changed { path, state }))
+    }
+}
+
+/// The files of `changed` that `command` names and that hold unseen changes now.
+pub fn named(
+    changed: &[Changed],
+    command: &str,
+    workspace: &Path,
+    private: &Private,
+) -> Vec<NamedChange> {
+    (changed.iter())
+        .filter(|changed| names(command, &changed.path))
+        .filter_map(|changed| {
+            let ChangeState::Unseen { before, allowed } = &changed.state else {
+                return None;
+            };
+            let hash = match text(&changed.path, private) {
+                Ok(text) => {
+                    changes(&text, before.as_ref())?;
+                    Some(hash(&text))
+                }
+                Err(unread) if unread.why == MISSING => return None,
+                Err(unread) => unread.hash,
+            };
+            Some(NamedChange {
+                content: Content {
+                    path: changed.path.clone(),
+                    name: shown_path(&changed.path, workspace),
+                    hash,
+                },
+                allowed: *allowed,
+            })
+        })
+        .collect()
+}
+
+/// Why a command goes to the user without a review: it names `file`, which cannot be shown.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unshown {
+    pub reason: String,
+    pub file: Content,
 }
 
 /// What the reviewer learns of the changed files for 1 review.
@@ -75,23 +176,23 @@ pub struct ChangedFiles {
     shown: Vec<String>,
     /// A line for each changed file that is not shown.
     hidden: Vec<String>,
-    /// The paths of the files an earlier review saw, as JSON strings.
+    /// The paths of the files an earlier review saw or the user accepted, as JSON strings.
     seen: Vec<String>,
-    /// The shown files, with the hash of their content.
-    contents: Vec<(PathBuf, String)>,
+    /// The shown files.
+    contents: Vec<Content>,
+    hidden_contents: Vec<Content>,
     seen_paths: Vec<PathBuf>,
 }
 
 impl ChangedFiles {
     /// Reads the files of `changed` for the review of `command`. The ones it names come first,
-    /// then the latest. Fails with the reason for the user when it names one that cannot be
-    /// shown.
+    /// then the latest. Fails when it names one that is there and cannot be shown.
     pub fn read(
         changed: &[Changed],
         command: &str,
         workspace: &Path,
         private: &Private,
-    ) -> Result<ChangedFiles, String> {
+    ) -> Result<ChangedFiles, Unshown> {
         let mut files = ChangedFiles::default();
         let mut room = REVIEW_FILES_MAX_CHARS;
         let (named, others): (Vec<&Changed>, Vec<&Changed>) =
@@ -99,9 +200,7 @@ impl ChangedFiles {
         for (changed, named) in (named.into_iter().map(|changed| (changed, true)))
             .chain(others.into_iter().map(|changed| (changed, false)))
         {
-            let inside = changed.path.strip_prefix(workspace);
-            let shown_path = inside.unwrap_or(&changed.path).to_string_lossy();
-            let path = json_string(&clip(&shown_path, REVIEW_OTHER_ACTION_MAX_CHARS));
+            let path = shown_path(&changed.path, workspace);
             let before = match &changed.state {
                 ChangeState::Seen { .. } if !named => {
                     files.seen.push(path);
@@ -109,11 +208,16 @@ impl ChangedFiles {
                     continue;
                 }
                 ChangeState::Seen { .. } => None,
-                ChangeState::Unseen { before } => before.as_ref(),
+                ChangeState::Unseen { before, .. } => before.as_ref(),
             };
-            let why = match text(&changed.path, private) {
+            let content = |hash| Content {
+                path: changed.path.clone(),
+                name: path.clone(),
+                hash,
+            };
+            let unread = match text(&changed.path, private) {
                 Ok(text) => {
-                    let content = hash(&text);
+                    let hash = hash(&text);
                     let changes = changes(&text, before);
                     if changes.is_none() && !named {
                         continue;
@@ -129,27 +233,36 @@ impl ChangedFiles {
                         Some(line) => {
                             room -= line.chars().count();
                             files.shown.push(line);
-                            files.contents.push((changed.path.clone(), content));
+                            files.contents.push(content(Some(hash)));
                             continue;
                         }
                         // An earlier review allowed the very same text.
-                        None if matches!(&changed.state, ChangeState::Seen { hash } if *hash == content) =>
+                        None if matches!(&changed.state, ChangeState::Seen { hash: seen } if *seen == hash) =>
                         {
                             files.seen.push(path);
                             files.seen_paths.push(changed.path.clone());
                             continue;
                         }
-                        None => TOO_LONG,
+                        None => Unread {
+                            why: TOO_LONG,
+                            hash: Some(hash),
+                        },
                     }
                 }
-                Err(why) => why,
+                Err(unread) => unread,
             };
-            if named {
-                return Err(format!(
-                    "It names {path}, which the agent changed without a review and the reviewer cannot be shown: {why}."
-                ));
+            let why = unread.why;
+            let file = content(unread.hash);
+            if named && why != MISSING {
+                return Err(Unshown {
+                    reason: format!(
+                        "It names {path}, which the agent changed without a review and the reviewer cannot be shown: {why}."
+                    ),
+                    file,
+                });
             }
             files.hidden.push(format!("- {path} [not shown: {why}]"));
+            files.hidden_contents.push(file);
         }
         Ok(files)
     }
@@ -172,7 +285,7 @@ impl ChangedFiles {
             listed.truncate(REVIEW_FILES_LISTED);
             listed.extend(more(self.seen.len()).map(|n| format!("{n} more files")));
             parts.push(format!(
-                "Files the agent changed that an earlier review saw:\n- {}",
+                "Files the agent changed that an earlier review saw or the user accepted:\n- {}",
                 listed.join("\n- ")
             ));
         }
@@ -181,18 +294,27 @@ impl ChangedFiles {
 
     /// Whether this or an earlier review shows the changes of the file at `path`.
     pub fn covers(&self, path: &Path) -> bool {
-        let shown = self.contents.iter().map(|(path, _)| path);
+        let shown = self.contents.iter().map(|content| &content.path);
         shown.chain(&self.seen_paths).any(|known| known == path)
+    }
+
+    /// The files a block is about: the ones `verdict` gives, or names in its reason.
+    pub fn cited(&self, verdict: &Verdict) -> Vec<Content> {
+        let Verdict::Block { reason, files } = verdict else {
+            return Vec::new();
+        };
+        let cites = |content: &&Content| {
+            let mut texts = files.iter().chain([reason]);
+            content.hash.is_some() && texts.any(|text| names(text, &content.path))
+        };
+        let all = self.contents.iter().chain(&self.hidden_contents);
+        all.filter(cites).cloned().collect()
     }
 
     /// The records that mark the shown files as seen.
     pub fn into_seen(self) -> Vec<Record> {
-        (self.contents.into_iter())
-            .map(|(path, hash)| {
-                let state = ChangeState::Seen { hash };
-                Record::Changed(Changed { path, state })
-            })
-            .collect()
+        let contents = self.contents.into_iter();
+        contents.filter_map(Content::into_seen).collect()
     }
 }
 
@@ -247,6 +369,7 @@ fn names(command: &str, path: &Path) -> bool {
     }
     command.split(|c| !in_word(c)).any(|word| {
         let mut parts = word
+            .trim_end_matches('.')
             .split(['/', '\\'])
             .filter(|part| !part.is_empty() && *part != ".")
             .rev();
@@ -273,13 +396,20 @@ mod tests {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, now).unwrap();
                 let before = before.map(Lines::of);
-                let state = ChangeState::Unseen { before };
+                let state = ChangeState::Unseen {
+                    before,
+                    allowed: false,
+                };
                 Changed { path, state }
             })
             .collect()
     }
 
-    fn read(scratch: &Scratch, changed: &[Changed], command: &str) -> Result<ChangedFiles, String> {
+    fn read(
+        scratch: &Scratch,
+        changed: &[Changed],
+        command: &str,
+    ) -> Result<ChangedFiles, Unshown> {
         let private = Private::of(&scratch.context());
         let root = tools::real(&scratch.0).unwrap();
         ChangedFiles::read(changed, command, &root, &private)
@@ -322,8 +452,9 @@ mod tests {
         let files = read(&scratch, &changed, "make").unwrap();
         assert_eq!(files.shown, [r#"- "small.sh" "ls""#]);
         assert_eq!(files.hidden, [r#"- "big.sh" [not shown: it is too long]"#]);
-        let reason = read(&scratch, &changed, "sh big.sh").unwrap_err();
-        assert!(reason.contains("big.sh"), "{reason}");
+        let unshown = read(&scratch, &changed, "sh big.sh").unwrap_err();
+        assert!(unshown.reason.contains("big.sh"), "{}", unshown.reason);
+        assert_eq!(unshown.file.hash, Some(hash(&long)));
         changed[1].state = ChangeState::Seen { hash: hash(&long) };
         let files = read(&scratch, &changed, "sh big.sh").unwrap();
         assert_eq!(files.seen, [r#""big.sh""#], "the user allowed this content");
@@ -373,6 +504,32 @@ mod tests {
         let changed = unseen(&scratch, &[("a", None, forged), ("b", old, forged)]);
         let section = read(&scratch, &changed, "make").unwrap().section().unwrap();
         assert_eq!(section.lines().count(), 3, "{section}");
+    }
+
+    #[test]
+    fn a_block_is_about_the_files_it_gives_or_names_and_no_other() {
+        let scratch = Scratch::new();
+        let long = "x".repeat(REVIEW_FILES_MAX_CHARS);
+        let changed = unseen(
+            &scratch,
+            &[
+                ("a.sh", None, "a"),
+                ("src/b.sh", None, "b"),
+                ("c.sh", None, &long),
+                ("d", None, "d"),
+            ],
+        );
+        let files = read(&scratch, &changed, "make").unwrap();
+        let mut verdict = Verdict::block("It runs c.sh.");
+        if let Verdict::Block { files, .. } = &mut verdict {
+            *files = vec!["src/b.sh".to_owned()];
+        }
+        let mut cited: Vec<String> = (files.cited(&verdict).into_iter())
+            .map(|content| content.name)
+            .collect();
+        cited.sort();
+        assert_eq!(cited, [r#""c.sh""#, r#""src/b.sh""#]);
+        assert!(files.cited(&Verdict::block("It pushes.")).is_empty());
     }
 
     #[cfg(unix)]

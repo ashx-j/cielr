@@ -303,8 +303,12 @@ pub enum ChangeState {
         /// The lines it had before them. `None` when all of it counts as changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Lines>,
+        /// An `allow_always` of the user covered each of these changes, or a later one covers a
+        /// command that names the file. No matter in mode `auto`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allowed: bool,
     },
-    /// A review, or the user, allowed the content with this SHA-256.
+    /// A review allowed the content with this SHA-256, or the user did when a request named it.
     Seen { hash: String },
 }
 

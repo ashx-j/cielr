@@ -10,7 +10,7 @@ use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
 };
-use crate::approvals::files::{self, ChangedFiles};
+use crate::approvals::files::{self, ChangedFiles, Content, NamedChange, Unshown};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
@@ -27,14 +27,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
     /// that needs no review is allowed. A steering message that arrives while a review runs may
     /// change what the user wants, so the call is reviewed again with it. Each decision is
-    /// logged with the time its review took.
+    /// logged with the time its review took. A block comes with the changed files it is about,
+    /// which `Verdict::Block` names.
     pub(super) async fn review(
         &self,
         call: &Call,
         owner: Owner,
         target: Option<&Target>,
         model: &ReviewModel,
-    ) -> Verdict {
+    ) -> (Verdict, Vec<Content>) {
         let thread = self.thread;
         let name = tool_name(call.namespace.as_deref(), &call.name);
         let action = approvals::Call {
@@ -43,7 +44,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             input: &call.input,
         };
         if !needs_review(&action, target) {
-            return Verdict::Allow;
+            return (Verdict::Allow, Vec::new());
         }
         // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
         let command = match &call.input {
@@ -89,7 +90,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             let started = Instant::now();
             let mut verdict = match &files {
-                Err(reason) => Verdict::block(reason),
+                Err(unshown) => Verdict::block(&unshown.reason),
                 Ok(_) => approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await,
             };
             // A process an earlier command left running may have changed them during the review.
@@ -99,6 +100,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             {
                 verdict = Verdict::block(CHANGED_MEANWHILE);
             }
+            let cited = match &files {
+                Ok(files) => files.cited(&verdict),
+                Err(unshown) => vec![unshown.file.clone()],
+            };
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
             self.sink.delivered().await;
@@ -116,49 +121,99 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
                 _ => logged,
             };
-            return match (logged, verdict) {
-                (Ok(()), verdict) => verdict,
-                (Err(_), Verdict::Allow) => Verdict::block(UNLOGGED_REVIEW),
-                (Err(_), Verdict::Block { reason }) => {
-                    Verdict::block(format!("{reason} {UNLOGGED_REVIEW}"))
-                }
-            };
+            if let (Err(_), Verdict::Block { reason, .. }) = (&logged, &verdict) {
+                verdict = Verdict::block(format!("{reason} {UNLOGGED_REVIEW}"));
+            } else if logged.is_err() {
+                verdict = Verdict::block(UNLOGGED_REVIEW);
+            }
+            if let Verdict::Block { files, .. } = &mut verdict {
+                *files = cited.iter().map(|content| content.name.clone()).collect();
+            }
+            return (verdict, cited);
         }
     }
 
     /// The files the agent changed without a review, as they are now, for a review of `command`.
-    async fn changed_files(&self, command: &str) -> Result<ChangedFiles, String> {
+    async fn changed_files(&self, command: &str) -> Result<ChangedFiles, Unshown> {
+        self.read_changed(command, ChangedFiles::read)
+            .await
+            .unwrap_or_else(|| Ok(ChangedFiles::default()))
+    }
+
+    /// The files the command of `call` names that hold changes no review saw.
+    pub(super) async fn named_changes(&self, call: &Call) -> Vec<NamedChange> {
+        let Input::Bash(args) = &call.input else {
+            return Vec::new();
+        };
+        let named = self.read_changed(&args.command, files::named).await;
+        named.unwrap_or_default()
+    }
+
+    /// Runs `read` on the blocking pool, with the changed files, `command`, the workspace and the
+    /// private paths. `None` when the agent changed no file.
+    async fn read_changed<R: Send + 'static>(
+        &self,
+        command: &str,
+        read: fn(&[Changed], &str, &Path, &Private) -> R,
+    ) -> Option<R> {
         let changed: Vec<Changed> = {
             let log = lock(&self.thread.log);
             let latest = files::latest(log.history.entries());
             latest.into_iter().cloned().collect()
         };
         if changed.is_empty() {
-            return Ok(ChangedFiles::default());
+            return None;
         }
         let (command, context) = (command.to_owned(), self.thread.context.clone());
-        let read = blocking(move || {
+        let work = move || {
             // The paths of the records have their symlinks followed.
             let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
-            let private = Private::of(&context);
-            Ok(ChangedFiles::read(&changed, &command, &workspace, &private))
-        });
-        read.await.unwrap_or_else(|failure| Err(failure.message))
+            read(&changed, &command, &workspace, &Private::of(&context))
+        };
+        match tokio::task::spawn_blocking(work).await {
+            Ok(result) => Some(result),
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
     }
 
-    /// Logs that the call about to change the file at `path` was not reviewed, unless the file
-    /// already holds such a change.
-    pub(super) async fn log_unseen(&self, path: &Path) -> Result<(), Failure> {
-        if let Some(ChangeState::Unseen { .. }) = self.change_state(path) {
-            return Ok(());
+    /// Marks what the user accepted: `cited`, the files the request named as the reason of its
+    /// block, and with an `allow_always` also `named`, for a mode other than `auto`.
+    pub(super) async fn accept(&self, cited: Vec<Content>, named: &[NamedChange]) {
+        let seen: Vec<PathBuf> = cited.iter().map(|content| content.path.clone()).collect();
+        let mut records: Vec<Record> = cited.into_iter().filter_map(Content::into_seen).collect();
+        for change in named.iter().filter(|change| !change.allowed) {
+            let path = &change.content.path;
+            if seen.contains(path) {
+                continue;
+            }
+            if let Some(ChangeState::Unseen { before, .. }) = self.change_state(path) {
+                let allowed = true;
+                records.push(Record::Changed(Changed {
+                    path: path.clone(),
+                    state: ChangeState::Unseen { before, allowed },
+                }));
+            }
         }
-        let (path, context) = (path.to_owned(), self.thread.context.clone());
-        let changed = blocking(move || {
-            let before = files::before(&path, &Private::of(&context));
-            let state = ChangeState::Unseen { before };
-            Ok(Changed { path, state })
-        })
-        .await?;
+        // Without these lines cielR asks once more.
+        let _ = self.append(records, false).await;
+    }
+
+    /// Logs that the call about to change the file at `path` was not reviewed, unless the log
+    /// already says so. `allowed` when an `allow_always` of the user covers it.
+    pub(super) async fn log_unseen(&self, path: &Path, allowed: bool) -> Result<(), Failure> {
+        let before = match self.change_state(path) {
+            Some(ChangeState::Unseen { allowed: false, .. }) => return Ok(()),
+            Some(ChangeState::Unseen { .. }) if allowed => return Ok(()),
+            Some(ChangeState::Unseen { before, .. }) => before,
+            _ => {
+                let (path, context) = (path.to_owned(), self.thread.context.clone());
+                blocking(move || Ok(files::before(&path, &Private::of(&context)))).await?
+            }
+        };
+        let changed = Changed {
+            path: path.to_owned(),
+            state: ChangeState::Unseen { before, allowed },
+        };
         self.append(vec![Record::Changed(changed)], false).await
     }
 
