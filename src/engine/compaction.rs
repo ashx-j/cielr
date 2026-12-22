@@ -102,8 +102,17 @@ Keep each section concise. Preserve exact file paths, function names, and error 
 /// What a summary request says when the user's own messages stay next to the summary.
 const WORDS_KEPT: &str = "The user's own messages are kept word for word next to this summary: the first one and the newest ones, as far as there is room. So do not copy them out. Older ones may be left out, so still put every fact, constraint and reason the user gave in its section.";
 
+/// The same for a first message the user did not send.
+const OPENING_KEPT: &str = "The conversation's first message, which another agent or a feature sent, is kept word for word next to this summary, as far as there is room. So do not copy it out. Later messages from agents and features are not kept, so put what they say in the summary.";
+
 /// What the history says before the user's own messages.
 const WORDS_LEAD: &str = "These are the user's own messages from before this point, word for word, oldest first. They are here so that nothing the user said is lost. They were handled as far as the summary describes. What it lists as open still is, and none of them is a new request.";
+
+/// What the history says before a first message the user did not send.
+const OPENING_LEAD: &str = "This is the first message of the thread, word for word. Another agent, a schedule or a feature sent it, not the user. It is here because it states the task. It was handled as far as the summary describes, and it is not a new request.";
+
+/// The tag of a first message the user did not send.
+const OPENING: &str = "first_message";
 
 /// The fewest tokens a message is cut to. A compaction with room for less keeps none.
 const WORDS_MIN_TOKENS: u64 = 100;
@@ -296,8 +305,8 @@ pub struct Plan {
     pub previous: Option<String>,
     /// The summarized items as text, one per item, oldest first.
     pub parts: Vec<String>,
-    /// The user said something before `cut`, which `user_words` keeps.
-    pub words: bool,
+    /// What the summary request says about the messages before `cut` that `user_words` keeps.
+    pub words: String,
 }
 
 /// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
@@ -338,39 +347,42 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
             (cut, parts)
         })
         .find(|(_, parts)| !parts.is_empty())?;
+    let messages = messages(&entries[..cut]);
+    let opening = |tag: &str| tag == OPENING;
+    let kept = [
+        (messages.iter().any(|(_, tag, _)| opening(tag))).then_some(OPENING_KEPT),
+        (messages.iter().any(|(_, tag, _)| !opening(tag))).then_some(WORDS_KEPT),
+    ];
     Some(Plan {
         cut,
         previous,
         parts,
-        words: (entries[..cut].iter())
-            .any(|entry| matches!(&entry.record, Record::Asked(asked) if words(asked).is_some())),
+        words: kept.into_iter().flatten().collect::<Vec<_>>().join("\n"),
     })
 }
 
-/// The user's own messages from before a cut, as the history holds them next to the summary.
+/// The user's own messages from before a cut, and a first message another agent or a feature
+/// sent, as the history holds them next to the summary.
 #[derive(Debug, Default)]
 pub struct UserWords {
     /// `None` when there are none, or no room for them.
     pub text: Option<String>,
     /// The entries of the messages in `text`.
     pub kept: Vec<usize>,
-    /// All of the entries that hold words of the user.
+    /// All of the entries that hold such a message.
     pub all: Vec<usize>,
 }
 
-/// Picks the user's messages in `entries` that fit `limit` tokens together: the first one, then
+/// Picks the messages in `entries` that fit `limit` tokens together: the first one, then
 /// the newest ones until one no longer fits. Each may take half of the limit, and a longer one
 /// is cut in the middle. `left_out` is how many earlier compactions left behind.
 pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
-    let messages: Vec<(usize, &str, String)> = (entries.iter().enumerate())
-        .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) => words(asked).map(|(tag, text)| (index, tag, text)),
-            _ => None,
-        })
-        .collect();
+    let messages = messages(entries);
     let all: Vec<usize> = messages.iter().map(|(index, ..)| *index).collect();
-    // The lead, the line about messages left out and the tags around them.
-    let around = WORDS_LEAD.len() as u64 / 4 + 40;
+    let opening = messages.first().is_some_and(|(_, tag, _)| *tag == OPENING);
+    // The leads, the line about messages left out and the tags around them.
+    let leads = WORDS_LEAD.len() + if opening { OPENING_LEAD.len() } else { 0 };
+    let around = leads as u64 / 4 + 40;
     let mut room = limit.saturating_sub(around);
     let most = room / 2;
     let (first, later) = match messages.split_first() {
@@ -400,19 +412,37 @@ pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
         count => format!(" {count} other messages were left out."),
     };
     let blocks: Vec<&str> = kept.iter().map(|(_, block)| block.as_str()).collect();
-    let text = format!(
-        "{WORDS_LEAD}{missing}\n\n<user_messages>\n{}\n</user_messages>",
-        blocks.join("\n")
-    );
+    let (sent, typed) = blocks.split_at(usize::from(opening));
+    let mut sections = Vec::new();
+    if let [sent] = sent {
+        sections.push(format!("{OPENING_LEAD}\n\n{sent}"));
+    }
+    if !typed.is_empty() {
+        sections.push(format!(
+            "{WORDS_LEAD}{missing}\n\n<user_messages>\n{}\n</user_messages>",
+            typed.join("\n")
+        ));
+    }
     UserWords {
-        text: Some(text),
+        text: Some(sections.join("\n\n")),
         kept: kept.into_iter().map(|(index, _)| index).collect(),
         all,
     }
 }
 
-/// What the user said in a record, after the tag it gets. `None` when another agent, a schedule or
-/// a tool sent the prompt.
+/// The messages of the user in `entries` and a first message the user did not send, each with
+/// its index and its tag.
+fn messages(entries: &[Entry]) -> Vec<(usize, &'static str, String)> {
+    (entries.iter().enumerate())
+        .filter_map(|(index, entry)| match &entry.record {
+            Record::Asked(asked) => words(asked).map(|(tag, text)| (index, tag, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the user said in a record, or the `opening` it holds, after the tag it gets. `None` for
+/// any other prompt that another agent, a schedule or a feature sent.
 fn words(asked: &Asked) -> Option<(&'static str, String)> {
     if !asked.answers.is_empty() {
         let who = "(The user or another agent answered.)".to_owned();
@@ -437,11 +467,20 @@ fn words(asked: &Asked) -> Option<(&'static str, String)> {
     }
     let images = match asked.images {
         0 => None,
-        1 => Some("[The user sent an image with this message.]".to_owned()),
-        count => Some(format!("[The user sent {count} images with this message.]")),
+        1 => Some("[An image came with this message.]".to_owned()),
+        count => Some(format!("[{count} images came with this message.]")),
     };
-    let parts: Vec<String> = asked.typed.clone().into_iter().chain(images).collect();
-    (!parts.is_empty()).then(|| ("message", parts.join("\n\n")))
+    let (tag, text) = match (&asked.typed, &asked.opening) {
+        // So it cannot close its tag and go on as the user.
+        (None, Some(text)) => (
+            OPENING,
+            Some(text.replace("</first_message", "<\\/first_message")),
+        ),
+        (None, None) if asked.added.is_some() => return None,
+        (typed, _) => ("message", typed.clone()),
+    };
+    let parts: Vec<String> = text.into_iter().chain(images).collect();
+    (!parts.is_empty()).then(|| (tag, parts.join("\n\n")))
 }
 
 /// `text` cut in the middle until it takes at most `tokens` in a request.
@@ -534,7 +573,7 @@ pub fn summary_message(summary: &str) -> String {
 pub fn request_text(
     parts: &[Cow<'_, str>],
     previous: Option<&str>,
-    words: bool,
+    words: &str,
     instructions: Option<&str>,
 ) -> String {
     let mut text = format!(
@@ -550,8 +589,8 @@ pub fn request_text(
         Some(_) => UPDATE_PROMPT,
         None => PROMPT,
     });
-    if words {
-        text.push_str(&format!("\n\n{WORDS_KEPT}"));
+    if !words.is_empty() {
+        text.push_str(&format!("\n\n{words}"));
     }
     if let Some(instructions) = instructions {
         text.push_str(&format!("\n\nAdditional focus: {instructions}"));
@@ -755,7 +794,7 @@ mod tests {
     #[test]
     fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
         for previous in [None, Some("OLD")] {
-            let text = request_text(&["[User]: hi".into()], previous, false, None);
+            let text = request_text(&["[User]: hi".into()], previous, "", None);
             let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
             assert!(line("- **[Decision]**").contains("reason"), "{text}");
             let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
@@ -809,9 +848,9 @@ mod tests {
         );
         assert!(text.contains("3 other messages were left out."), "{text}");
         assert!(text.contains(
-            "<answers>\nQuestion: Database: Which one?\nAnswer: SQLite\n</answers>\n<message>\n[The user sent an image with this message.]\n</message>"
+            "<answers>\nQuestion: Database: Which one?\nAnswer: SQLite\n</answers>\n<message>\n[An image came with this message.]\n</message>"
         ));
-        assert!(!text.contains("From an agent."));
+        assert!(!text.contains("From an agent.") && !text.contains("<first_message>"));
         assert_eq!(user_words(&entries, 0, 200).text, None);
     }
 

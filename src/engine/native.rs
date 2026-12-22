@@ -1186,13 +1186,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
     /// user asked for in it. A block the repeat check dropped goes back in when the thread no
     /// longer holds it. Its images are written to the session's image folder now. An unsent
-    /// image file costs disk only.
+    /// image file costs disk only. Of the messages other agents sent only the thread's first
+    /// keeps its `Asked::opening`.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         prompt.restore(&self.thread.state.borrow().latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
-        let asked = prompt.asked.take();
+        let mut asked = prompt.asked.take();
+        let is_message = |record: &Record| matches!(record, Record::User(_));
+        let started = (self.pending.borrow().iter()).any(|pending| is_message(&pending.record))
+            || (lock(&self.thread.log).history.entries().iter())
+                .any(|entry| is_message(&entry.record));
+        if let (true, Some(asked)) = (started, &mut asked) {
+            asked.opening = None;
+        }
         let body = self
             .thread
             .with_log(move |log| {

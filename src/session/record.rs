@@ -219,7 +219,11 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
-    /// How many images the user sent with the prompt.
+    /// The thread's first message when another agent, a schedule or a feature sent it, cut to
+    /// `limits::ASKED_TYPED_MAX_CHARS`. Only a compaction reads it. It is not the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    /// How many images came with a prompt of the user or with `opening`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub images: usize,
     /// The client said that the user gave `answers`. Without it another agent may have.

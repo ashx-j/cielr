@@ -346,18 +346,20 @@ Reply with one JSON object and nothing else: {"decision":"allow"} or {"decision"
 /// The `Asked` record of one prompt: `typed`, the user's own words, and `added`, text of it the
 /// user did not type. `None` when both are empty.
 pub fn asked(typed: &str, added: &str) -> Option<Asked> {
-    let kept = |text: &str, max| {
-        let text = text.trim();
-        (!text.is_empty()).then(|| clip(text, max).into_owned())
-    };
-    let typed = kept(typed, ASKED_TYPED_MAX_CHARS);
-    let added = kept(added, REVIEW_USER_MESSAGE_MAX_CHARS);
+    let typed = clipped(typed, ASKED_TYPED_MAX_CHARS);
+    let added = clipped(added, REVIEW_USER_MESSAGE_MAX_CHARS);
     (typed.is_some() || added.is_some()).then(|| Asked {
         order: arrived(),
         typed,
         added,
         ..Asked::default()
     })
+}
+
+/// `text` trimmed and cut to `max` characters, or `None` when it is empty.
+pub fn clipped(text: &str, max: usize) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| clip(text, max).into_owned())
 }
 
 /// The `Asked` record of the answers to `questions` in `reply`, none for a question left blank.

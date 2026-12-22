@@ -18,7 +18,7 @@ use super::common::ContentBlock;
 use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
-use crate::limits::IMAGE_MAX_BYTES;
+use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
 
@@ -95,6 +95,11 @@ pub fn build(
         Some(from) => from == Sender::User,
         None => !typed.is_empty() || added.is_empty(),
     };
+    // Before a command in it expands.
+    let opening = match by_user {
+        true => None,
+        false => approvals::clipped(&added.join("\n"), ASKED_TYPED_MAX_CHARS),
+    };
     if let Some(index) = command_block
         && let Part::Text(text) = &mut parts[index]
         && let Some((start, command)) = command(text)
@@ -119,8 +124,11 @@ pub fn build(
     let images = (parts.iter())
         .filter(|part| matches!(part, Part::Image { .. }))
         .count();
-    if by_user && images > 0 {
+    if (by_user || opening.is_some()) && images > 0 {
         asked.get_or_insert_default().images = images;
+    }
+    if let Some(asked) = &mut asked {
+        asked.opening = opening;
     }
     Ok(Built::Prompt(Prompt {
         id,
@@ -313,26 +321,28 @@ mod tests {
     }
 
     #[test]
-    fn only_the_users_own_images_count_as_theirs() {
+    fn a_message_another_agent_sent_and_its_image_are_kept_apart_from_the_users() {
         let scratch = Scratch::new();
         let catalog = catalog(&scratch);
-        for (text, from, images) in [
-            ("Look.", None, Some(1)),
-            ("Look.", Some("user"), Some(1)),
-            ("Look.", Some("other"), None),
-            (
-                "[Ciel: the agent in Ciel thread \"x\" sent this message, not the user.]\nLook.",
-                None,
-                Some(0),
-            ),
+        let noted =
+            "[Ciel: the agent in Ciel thread \"x\" sent this message, not the user.]\nLook.";
+        let user = serde_json::json!({"from": "user", "text": "Look."});
+        let other = serde_json::json!({"from": "other", "text": "Look."});
+        let hidden = serde_json::json!({"from": "other"});
+        for (text, request_meta, expected) in [
+            ("Look.", None, Some((None, 1))),
+            ("Look.", Some(user), Some((None, 1))),
+            ("Look.", Some(other), Some((Some("Look."), 1))),
+            (noted, None, Some((Some(noted), 1))),
+            ("Look.", Some(hidden), None),
         ] {
             let mut request = serde_json::json!({
                 "sessionId": "s",
                 "prompt": [{"type": "text", "text": text},
                     {"type": "image", "data": "AAAA", "mimeType": "image/png"}],
             });
-            if let Some(from) = from {
-                request["_meta"] = serde_json::json!({"cielr": {"request": {"from": from}}});
+            if let Some(meta) = &request_meta {
+                request["_meta"] = serde_json::json!({"cielr": {"request": meta}});
             }
             let request: PromptRequest = serde_json::from_value(request).unwrap();
             let (content, sent) = request.into_parts();
@@ -340,7 +350,9 @@ mod tests {
             let Built::Prompt(prompt) = built else {
                 panic!("not a prompt");
             };
-            assert_eq!(prompt.asked.map(|asked| asked.images), images, "{from:?}");
+            let asked = prompt.asked.as_ref();
+            let kept = asked.map(|asked| (asked.opening.as_deref(), asked.images));
+            assert_eq!(kept, expected, "{request_meta:?}");
         }
     }
 

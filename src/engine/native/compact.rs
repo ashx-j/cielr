@@ -403,7 +403,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let text = compaction::request_text(
                 &parts,
                 previous.as_deref(),
-                plan.words,
+                &plan.words,
                 info.instructions,
             );
             let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
