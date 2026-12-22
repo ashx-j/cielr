@@ -534,6 +534,27 @@ pub(crate) mod test_support {
         }
     }
 
+    /// When `pid` started, in 100 ns steps from 1601. `None` when it is gone or not ours to ask.
+    #[cfg(windows)]
+    pub fn created(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let mut times = [FILETIME::default(); 4];
+        let [created, ended, kernel, user] = &mut times;
+        // SAFETY: plain Win32 calls on a handle this function owns.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            GetProcessTimes(process, created, ended, kernel, user);
+            CloseHandle(process);
+        }
+        Some(u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
+    }
+
     /// Whether `pid` is gone or a zombie waiting to be reaped.
     #[cfg(unix)]
     pub fn dead(pid: u32) -> bool {
