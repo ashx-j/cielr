@@ -43,3 +43,4 @@ The tests read the home folder and write to the temp folder. Set `USERPROFILE`, 
 - `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
 - `reference/climb.md`: read before you improve cielR's memory or CPU, or review such a change.
 - `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.
+- `spike/claude-tool-search-cache.mjs`: run with a real sign-in to see whether a tool search keeps the prompt cache. It costs about 4 Haiku requests.

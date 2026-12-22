@@ -18,6 +18,11 @@
 //!
 //! The model is a flag of the process, so a change stops it, and the next turn starts another.
 //! A thinking level goes to the running process.
+//!
+//! MCP tools (`mcp::toolbox`): a prompt's turn lists the servers' tools before it uses the
+//! process, and logs the new ones. cielR serves them next to its own (`sdk_server::with_offers`),
+//! also in a process started ahead, which has those of the log. `Offering` adds later ones to a
+//! running process.
 mod compact;
 pub mod models;
 pub mod process;
@@ -49,9 +54,10 @@ use super::{
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections};
 use crate::limits;
+use crate::mcp::client::{self, HttpClients};
 use crate::mcp::sdk_server;
-use crate::mcp::toolbox::HttpServer;
-use crate::model::Usage;
+use crate::mcp::toolbox::{HttpServer, Offers, Toolbox};
+use crate::model::{Api, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
@@ -125,6 +131,7 @@ pub struct ClaudeCode {
 
 struct Shared {
     config: Config,
+    mcp: HttpClients,
     scheduler: Scheduler,
 }
 
@@ -133,6 +140,7 @@ impl ClaudeCode {
         ClaudeCode {
             shared: Rc::new(Shared {
                 config,
+                mcp: HttpClients::default(),
                 scheduler: Scheduler::default(),
             }),
         }
@@ -151,8 +159,13 @@ impl ClaudeCode {
             resumed,
             turn: None,
         };
+        let mcp = Toolbox::new(self.shared.mcp.clone(), client::Timing::default());
+        // The names Claude takes are the same here.
+        let mcp = mcp.on(Api::Anthropic);
+        mcp.restore(record::offers(&history));
         ClaudeThread(Rc::new(Inner {
             shared: self.shared.clone(),
+            mcp,
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
@@ -247,6 +260,7 @@ struct Inner {
     shared: Rc<Shared>,
     paths: Paths,
     context: ToolContext,
+    mcp: Toolbox,
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
     log_order: Arc<tokio::sync::Mutex<()>>,
@@ -321,7 +335,7 @@ impl Inner {
     /// Returns whether another process ran turns since this one read the log: Claude Code's
     /// transcript grew too, so a Claude Code started before the lock lacks them.
     async fn lock_log(&self) -> Result<bool, Failure> {
-        let (logged, latest, rejections, used, moved) = self
+        let (logged, latest, offers, rejections, used, moved) = self
             .with_log(|log| {
                 let last = |history: &History| history.entries().last().map(|entry| entry.seq);
                 let before = last(&log.history);
@@ -330,12 +344,14 @@ impl Inner {
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     record::held(history),
+                    record::offers(history),
                     Rejections::read(history.entries()),
                     record::used(history),
                     last(history) != before,
                 ))
             })
             .await?;
+        self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         (state.logged, state.latest) = (logged, latest);
         state.rejections = rejections;
@@ -343,6 +359,19 @@ impl Inner {
             state.used = used;
         }
         Ok(moved)
+    }
+
+    /// Offers the thread MCP tools it did not have. A process gets them from `Offering::update`.
+    async fn offer(&self, new: Offers) -> Result<(), Failure> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let record = record::offered(&new);
+        self.with_log(move |log| log.append(vec![record], false))
+            .await
+            .map_err(log_failure)?;
+        self.mcp.offer(new);
+        Ok(())
     }
 
     /// What Claude Code starts with: the instruction files as they are now, which reach the
@@ -410,6 +439,8 @@ impl Inner {
                         _ => SessionFlags::New(new_id()),
                     },
                     prefix: prefix.clone(),
+                    tools: (self.mcp)
+                        .with_offers(|offers| sdk_server::with_offers(&prefix.tools, offers)),
                     transcript: self.shared.config.transcripts,
                     used_so_far: match settled {
                         true => logged.used_so_far,
@@ -568,6 +599,10 @@ impl Inner {
         }
         if let Some(process) = slot.as_mut() {
             process.set_effort(want.effort.as_deref());
+            (self
+                .mcp
+                .with_offers(|offers| process.offering.update(offers)))
+            .await;
         }
         Ok(Lease::new(slot))
     }
@@ -615,10 +650,16 @@ impl Inner {
         if empty && matches!(work, Work::Compact(_)) {
             return Err(compact::nothing());
         }
+        let start = async {
+            if matches!(work, Work::Prompt(_)) {
+                self.offer(self.mcp.connect().await).await?;
+            }
+            self.lease(moved).await
+        };
         let lease = tokio::select! {
             biased;
             () = turn.cancel.cancelled() => return Ok(Stop::Cancelled),
-            lease = self.lease(moved) => lease?,
+            lease = start => lease?,
         };
         match work {
             Work::Prompt(prompt) => turn.run(prompt, lease).await,
@@ -790,8 +831,9 @@ impl Thread for ClaudeThread {
         self.0.state.borrow_mut().want.mode = mode;
     }
 
-    /// Not used on this route yet: `sdk_server` offers cielR's own tools only.
-    fn set_mcp_servers(&self, _servers: Vec<HttpServer>) {}
+    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
+        self.0.mcp.set_servers(servers);
+    }
 
     async fn log_settings(&self) -> Result<(), Failure> {
         self.0.log_settings().await
@@ -850,6 +892,7 @@ impl Thread for ClaudeThread {
     async fn close(&self) -> Result<(), Failure> {
         self.0.set_upkeep(None);
         self.0.stop_process().await;
+        self.0.mcp.close().await;
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         self.0

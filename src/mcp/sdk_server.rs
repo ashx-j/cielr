@@ -4,14 +4,20 @@
 //! the process and running the calls is `engine::claude_code`.
 //!
 //! cielR's own tools carry the always-load mark, so they are in every request from the first
-//! one. A tool without it is deferred: Claude Code names it to the model, which loads it with
-//! Claude Code's tool search.
+//! one. The thread's MCP tools (`toolbox`) come without it and are deferred: Claude Code names them
+//! to the model, which loads one with Claude Code's tool search. cielR calls them itself, so
+//! Claude Code never learns of their servers.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
+use super::toolbox::Offers;
+use super::warn;
 use crate::identity;
-use crate::limits::CLAUDE_TOOL_RESULT_MAX_CHARS;
+use crate::limits::{CLAUDE_TOOL_RESULT_MAX_CHARS, MCP_TOOL_NAME_MAX_BYTES};
+use crate::model::schema;
 use crate::tools::{Content, Tool, ToolOutput};
 
 /// The server's name. Claude Code offers its tools as `mcp__cielr__<tool>`.
@@ -19,6 +25,10 @@ pub const SERVER: &str = "cielr";
 
 /// What Claude Code puts in front of the name of a tool of `SERVER`.
 pub const TOOL_PREFIX: &str = "mcp__cielr__";
+
+/// Between an MCP tool's namespace and its name. No tool of cielR's own has it in its name, and the
+/// toolbox offers no tool whose namespace has.
+const NAMESPACE_END: &str = "__";
 
 /// The MCP version cielR answers when Claude Code names none.
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -39,6 +49,8 @@ pub struct Message {
 pub enum Asked {
     /// A plain answer, ready to send.
     Answer(Reply),
+    /// The answer to `tools/list`.
+    Tools(Reply),
     Call(Call),
     /// Claude Code gave up on the call with this JSON-RPC id.
     Cancelled {
@@ -148,12 +160,12 @@ impl Message {
                     .map_or(PROTOCOL_VERSION.to_owned(), |hello| hello.protocol_version);
                 let result = serde_json::json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": true}},
                     "serverInfo": {"name": SERVER, "version": identity::VERSION},
                 });
                 Asked::Answer(Reply::new(id, &result))
             }
-            "tools/list" => Asked::Answer(Reply::new(id, tools)),
+            "tools/list" => Asked::Tools(Reply::new(id, tools)),
             "tools/call" => match (id, serde_json::from_str::<CallParams>(params)) {
                 (Some(id), Ok(call)) => Asked::Call(Call {
                     rpc_id: id.get().to_owned(),
@@ -177,52 +189,120 @@ impl Message {
     }
 }
 
+/// The message that tells Claude Code to ask for `tools/list` again.
+#[derive(Serialize)]
+pub struct ListChanged {
+    jsonrpc: &'static str,
+    method: &'static str,
+}
+
+pub const LIST_CHANGED: ListChanged = ListChanged {
+    jsonrpc: "2.0",
+    method: "notifications/tools/list_changed",
+};
+
+/// One tool of a `tools/list` result.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Offered<'a> {
+    name: Cow<'a, str>,
+    description: &'a str,
+    input_schema: Cow<'a, RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<Annotations>,
+    #[serde(rename = "_meta")]
+    meta: Meta,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Annotations {
+    /// Claude Code runs calls of such tools at the same time.
+    read_only_hint: bool,
+}
+
+impl Annotations {
+    fn of(read_only: bool) -> Option<Annotations> {
+        read_only.then_some(Annotations {
+            read_only_hint: true,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Meta {
+    #[serde(
+        rename = "anthropic/alwaysLoad",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    always_load: bool,
+    /// Claude Code puts a longer result in a file and gives the model its first 2 KB.
+    #[serde(rename = "anthropic/maxResultSizeChars")]
+    max_result_size: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ToolList {
+    tools: Vec<Box<RawValue>>,
+}
+
 /// The `tools/list` result that offers cielR's own `tools`, each always loaded.
 pub fn tool_list(tools: impl IntoIterator<Item = &'static Tool>) -> Box<RawValue> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Offered {
-        name: &'static str,
-        description: &'static str,
-        input_schema: &'static RawValue,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        annotations: Option<Annotations>,
-        #[serde(rename = "_meta")]
-        meta: Meta,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Annotations {
-        /// Claude Code runs calls of such tools at the same time.
-        read_only_hint: bool,
-    }
-    #[derive(Serialize)]
-    struct Meta {
-        #[serde(rename = "anthropic/alwaysLoad")]
-        always_load: bool,
-        /// Claude Code puts a longer result in a file and gives the model its first 2 KB.
-        #[serde(rename = "anthropic/maxResultSizeChars")]
-        max_result_size: usize,
-    }
-    #[derive(Serialize)]
-    struct ToolList {
-        tools: Vec<Offered>,
-    }
-    let tools = tools.into_iter().map(|tool| Offered {
-        name: tool.name,
-        description: tool.description,
-        input_schema: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
-        annotations: tool.read_only.then_some(Annotations {
-            read_only_hint: true,
-        }),
-        meta: Meta {
-            always_load: true,
-            max_result_size: CLAUDE_TOOL_RESULT_MAX_CHARS,
-        },
+    let tools = tools.into_iter().map(|tool| {
+        raw(&Offered {
+            name: tool.name.into(),
+            description: tool.description,
+            input_schema: Cow::Borrowed(
+                serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+            ),
+            annotations: Annotations::of(tool.read_only),
+            meta: Meta {
+                always_load: true,
+                max_result_size: CLAUDE_TOOL_RESULT_MAX_CHARS,
+            },
+        })
     });
     raw(&ToolList {
         tools: tools.collect(),
     })
+}
+
+/// The `tools/list` result with the tools of `own` (`tool_list`), each byte for byte, and then
+/// the thread's MCP tools, deferred. `mcp_tool` reads their names back.
+pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
+    let mut list: ToolList = serde_json::from_str(own.get()).expect("`tool_list` made it");
+    for namespace in offers.namespaces() {
+        for tool in &namespace.tools {
+            let name = format!("{}{NAMESPACE_END}{}", namespace.name, tool.name);
+            if TOOL_PREFIX.len() + name.len() > MCP_TOOL_NAME_MAX_BYTES {
+                warn(&format!(
+                    "leaving out tool {} of MCP server {}: its name is too long for Claude",
+                    tool.name, namespace.name
+                ));
+                continue;
+            }
+            // The toolbox offers no tool without one.
+            let Some(input_schema) = schema::parameters(&tool.input_schema) else {
+                continue;
+            };
+            list.tools.push(raw(&Offered {
+                name: name.into(),
+                description: tool.description.as_deref().unwrap_or_default(),
+                input_schema: Cow::Owned(input_schema),
+                annotations: Annotations::of(tool.annotations.read_only_hint),
+                meta: Meta {
+                    always_load: false,
+                    max_result_size: CLAUDE_TOOL_RESULT_MAX_CHARS,
+                },
+            }));
+        }
+    }
+    raw(&list)
+}
+
+/// The namespace and the name of the MCP tool that `with_offers` calls `name`.
+pub fn mcp_tool(name: &str) -> Option<(&str, &str)> {
+    name.split_once(NAMESPACE_END)
 }
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

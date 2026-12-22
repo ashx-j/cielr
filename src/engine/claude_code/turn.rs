@@ -9,6 +9,7 @@
 //!   Code asks for it at once, before the answer has ended, so `Live::early` holds it until the
 //!   answer's usage is known, which the contract sends first.
 //! - **Compactions.** `compact` handles their lines.
+//! - **MCP tools.** A call of one runs here too (`Callee`), so Claude Code sees only its result.
 //! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
 //!   not started, then waits until it has let go of every frame. A Claude Code that does not
 //!   is killed.
@@ -31,7 +32,7 @@ use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
 
 use super::compact::Compactions;
-use super::process::{self, Output, Process, SessionFlags};
+use super::process::{self, Offering, Output, Process, SessionFlags};
 use super::record::Recovered;
 use super::wire::{
     self, AssistantBlock, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage,
@@ -39,7 +40,7 @@ use super::wire::{
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
-use crate::approvals::Verdict;
+use crate::approvals::{Owner, Verdict};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
     Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
@@ -47,6 +48,7 @@ use crate::engine::{
 use crate::identity::NAME;
 use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
 use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
+use crate::mcp::toolbox::{self, Found};
 use crate::model::Usage;
 use crate::model::responses::iso_8601;
 use crate::prompt::repeats::Latest;
@@ -596,7 +598,7 @@ impl<S: Sink> Turn<'_, S> {
                 self.stream(event, live).await?;
                 if live.answer.is_none() {
                     for (request_id, call) in mem::take(&mut live.early) {
-                        calls.push(self.call(request_id, call, live));
+                        calls.push(self.call(request_id, call, live, process));
                     }
                 }
             }
@@ -650,7 +652,7 @@ impl<S: Sink> Turn<'_, S> {
                 self.answered_whole(live).await?;
                 match live.answer {
                     Some(_) => live.early.push((request_id, call)),
-                    None => calls.push(self.call(request_id, call, live)),
+                    None => calls.push(self.call(request_id, call, live, process)),
                 }
             }
             Line::CallCancelled { rpc_id } => {
@@ -913,13 +915,15 @@ impl<S: Sink> Turn<'_, S> {
         if live.card(id).is_some() {
             return;
         }
-        let own = name.strip_prefix(TOOL_PREFIX);
-        let (tool, input) = resolve(own, arguments);
+        let served = name.strip_prefix(TOOL_PREFIX);
+        let named = served.map(|name| self.named(name));
+        let tool = named.as_ref().and_then(|named| named.callee.own());
+        let input = read(tool, arguments);
         let location = input.location(&self.thread.context.cwd);
         self.emit(Event::ToolCall(ToolCall {
             call_id: id,
-            namespace: own.map(|_| SERVER),
-            name: own.unwrap_or(name),
+            namespace: named.as_ref().map(|named| named.namespace),
+            name: named.as_ref().map_or(name, |named| named.name),
             input: &input,
             tool,
             location: location.as_deref(),
@@ -933,9 +937,30 @@ impl<S: Sink> Turn<'_, S> {
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
             id: id.to_owned(),
-            built_in: own.is_none(),
+            built_in: served.is_none(),
             state: CardState::Announced,
         });
+    }
+
+    /// The tool that Claude Code calls `name` on cielR's server.
+    fn named<'n>(&self, name: &'n str) -> Named<'n> {
+        let of_server = |callee| Named {
+            namespace: SERVER,
+            name,
+            callee,
+        };
+        if let Some(tool) = tools::find(name) {
+            return of_server(Callee::Own(tool));
+        }
+        let mcp = sdk_server::mcp_tool(name).and_then(|(namespace, name)| {
+            let found = self.thread.mcp.find(namespace, name)?;
+            Some(Named {
+                namespace,
+                name,
+                callee: Callee::Mcp(found),
+            })
+        });
+        mcp.unwrap_or(of_server(Callee::Unknown))
     }
 
     /// The results Claude Code wrote into the history: those of its own tools, and of a call
@@ -1045,6 +1070,7 @@ impl<S: Sink> Turn<'_, S> {
         request_id: String,
         call: sdk_server::Call,
         live: &mut Live,
+        process: &Process,
     ) -> Running<'c> {
         let sdk_server::Call {
             rpc_id,
@@ -1061,7 +1087,8 @@ impl<S: Sink> Turn<'_, S> {
         if live.ending.is_some() {
             cancel.cancel();
         }
-        let run = self.run_call(call_id.clone(), name, arguments, cancel.clone());
+        let offering = process.offering.clone();
+        let run = self.run_call(call_id.clone(), name, arguments, offering, cancel.clone());
         Running {
             request_id,
             rpc_id,
@@ -1076,21 +1103,23 @@ impl<S: Sink> Turn<'_, S> {
         call_id: String,
         name: String,
         arguments: String,
+        offering: Offering,
         cancel: CancelSignal,
     ) -> ToolOutput {
-        let (tool, input) = resolve(Some(&name), &arguments);
-        let output = match tool {
-            None => failure(format!("Tool {name} does not exist.")),
+        let named = self.named(&name);
+        let input = read(named.callee.own(), &arguments);
+        let output = match named.callee {
+            Callee::Unknown => failure(format!("Tool {name} does not exist.")),
             // A call that never runs is never `in_progress`.
-            Some(_) if cancel.is_cancelled() => failure("Operation aborted".to_owned()),
-            Some(tool) => {
+            _ if cancel.is_cancelled() => failure("Operation aborted".to_owned()),
+            callee => {
                 let location = input.location(&self.thread.context.cwd);
                 let asked = ToolCall {
                     call_id: &call_id,
-                    namespace: Some(SERVER),
-                    name: &name,
+                    namespace: Some(named.namespace),
+                    name: named.name,
                     input: &input,
-                    tool: Some(tool),
+                    tool: callee.own(),
                     location: location.as_deref(),
                     target: None,
                     rejected: false,
@@ -1099,7 +1128,7 @@ impl<S: Sink> Turn<'_, S> {
                     writes: 0,
                     grant: None,
                 };
-                self.run_tool(tool, &asked, &cancel).await
+                self.run_tool(callee, &asked, offering, &cancel).await
             }
         };
         self.emit(Event::ToolDone {
@@ -1112,12 +1141,17 @@ impl<S: Sink> Turn<'_, S> {
     /// Logs a call, asks whether it may run, runs it and logs how it ended.
     async fn run_tool(
         &self,
-        tool: &'static Tool,
+        callee: Callee,
         call: &ToolCall<'_>,
+        offering: Offering,
         cancel: &CancelSignal,
     ) -> ToolOutput {
-        let made = record::tool_call(call.call_id, call.name, &call.input.json());
-        if let Err(broken) = self.append(vec![made], !tool.read_only).await {
+        let name = match (callee, call.namespace) {
+            (Callee::Mcp(_), Some(namespace)) => format!("{namespace}.{}", call.name),
+            _ => call.name.to_owned(),
+        };
+        let made = record::tool_call(call.call_id, &name, &call.input.json());
+        if let Err(broken) = self.append(vec![made], !callee.read_only()).await {
             let message = broken.message.clone();
             *self.broken.borrow_mut() = Some(broken);
             return failure(message);
@@ -1129,12 +1163,15 @@ impl<S: Sink> Turn<'_, S> {
             if call.input.is_background() {
                 return failure(NO_BACKGROUND.to_owned());
             }
-            if let Some(refused) = self.refusal(tool, call, cancel).await {
+            if let Some(refused) = self.refusal(callee, call, cancel).await {
                 return refused;
             }
             self.emit(Event::ToolRunning {
                 call_id: call.call_id,
             });
+            let Callee::Own(tool) = callee else {
+                return self.run_mcp(call, offering, cancel).await;
+            };
             if tool.talks_to_user() {
                 let mode = self.thread.state.borrow().want.mode;
                 let (id, input) = (call.call_id, call.input);
@@ -1149,9 +1186,10 @@ impl<S: Sink> Turn<'_, S> {
                 tools::run(call.input.clone(), call.call_id, context, cancel).await
             }
         };
-        let lane = match tool.read_only {
-            true => Lane::Read,
-            false => Lane::Alone,
+        let lane = match callee {
+            _ if !callee.read_only() => Lane::Alone,
+            Callee::Mcp(_) => Lane::Remote,
+            _ => Lane::Read,
         };
         let scheduler = &self.thread.shared.scheduler;
         let mut outputs = scheduler.run_in_order(vec![(lane, run)]).await;
@@ -1163,15 +1201,57 @@ impl<S: Sink> Turn<'_, S> {
         output
     }
 
-    /// Asks the sink whether a call that is not read-only may run. Returns the failed result
-    /// of a call that may not. A cancelled permission request interrupts the turn.
+    /// Runs a call of an MCP tool. The tools a server lists after its `tool_search` reach Claude
+    /// Code before the call's result does, so the next model request names them.
+    async fn run_mcp(
+        &self,
+        call: &ToolCall<'_>,
+        mut offering: Offering,
+        cancel: &CancelSignal,
+    ) -> ToolOutput {
+        let (thread, arguments) = (self.thread, call.input.json());
+        let request = toolbox::Call {
+            call_id: call.call_id,
+            namespace: call.namespace.unwrap_or_default(),
+            name: call.name,
+            arguments: &arguments,
+            grant: None,
+        };
+        let output_dir = &thread.context.output_dir;
+        let output = thread.mcp.call(&request, output_dir, cancel).await;
+        let search = async {
+            let new = thread.mcp.find_new().await;
+            if !new.is_empty() {
+                thread.offer(new).await?;
+                (thread.mcp.with_offers(|offers| offering.update(offers))).await;
+            }
+            Ok(())
+        };
+        let searched = tokio::select! {
+            searched = search => searched,
+            () = cancel.cancelled() => Ok(()),
+        };
+        if let Err(broken) = searched {
+            *self.broken.borrow_mut() = Some(broken);
+        }
+        output
+    }
+
+    /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
+    /// cielR's, and every one of Ciel's. Returns the failed result of a call that may not. A
+    /// cancelled permission request interrupts the turn.
     async fn refusal(
         &self,
-        tool: &'static Tool,
+        callee: Callee,
         call: &ToolCall<'_>,
         cancel: &CancelSignal,
     ) -> Option<ToolOutput> {
-        if tool.read_only {
+        let free = match callee {
+            Callee::Own(tool) => tool.read_only,
+            Callee::Mcp(found) => found.owner == Owner::Ciel,
+            Callee::Unknown => false,
+        };
+        if free {
             return None;
         }
         let review = async |_: &_| Verdict::block(NO_REVIEWER);
@@ -1234,14 +1314,45 @@ impl<S: Sink> Turn<'_, S> {
     }
 }
 
-/// The cielR tool named `own`, and what the call gives it.
-fn resolve(own: Option<&str>, arguments: &str) -> (Option<&'static Tool>, Input) {
-    let tool = own.and_then(tools::find);
+/// The tool of a call that Claude Code makes on cielR's server.
+struct Named<'n> {
+    namespace: &'n str,
+    name: &'n str,
+    callee: Callee,
+}
+
+#[derive(Clone, Copy)]
+enum Callee {
+    Own(&'static Tool),
+    Mcp(Found),
+    /// None the thread is offered. The call fails.
+    Unknown,
+}
+
+impl Callee {
+    fn own(self) -> Option<&'static Tool> {
+        match self {
+            Callee::Own(tool) => Some(tool),
+            _ => None,
+        }
+    }
+
+    fn read_only(self) -> bool {
+        match self {
+            Callee::Own(tool) => tool.read_only,
+            Callee::Mcp(found) => found.read_only,
+            Callee::Unknown => false,
+        }
+    }
+}
+
+/// The arguments of a call of `tool`, or of a tool that is not cielR's.
+fn read(tool: Option<&'static Tool>, arguments: &str) -> Input {
     let arguments = match arguments.trim() {
         "" => "{}",
         arguments => arguments,
     };
-    (tool, Input::parse(tool, arguments))
+    Input::parse(tool, arguments)
 }
 
 /// The failure a `result` line reports, in the contract's classes.
