@@ -216,6 +216,7 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         | Event::PlanProposed { .. }
         | Event::BackgroundStarted { .. }
         | Event::BackgroundExited(_)
+        | Event::Notice { .. }
         | Event::Compaction { .. } => return,
         Event::Kept { prompt } => Seen::Kept(*prompt),
         Event::ToolCall(call) => Seen::Call(call.call_id.to_owned()),

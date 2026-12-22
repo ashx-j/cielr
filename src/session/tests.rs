@@ -705,7 +705,7 @@ fn a_claude_fork_copies_only_turn_ends() {
             used: None,
             used_seq: None,
             claude: Some(ClaudeTurn {
-                last_assistant_uuid: "a1".to_owned(),
+                resume_at: "a1".to_owned(),
                 claude_session_id: "cc1".to_owned(),
             }),
         });
@@ -739,7 +739,7 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         used: None,
         used_seq: None,
         claude: Some(ClaudeTurn {
-            last_assistant_uuid: uuid.to_owned(),
+            resume_at: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),
         }),
     })

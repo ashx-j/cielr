@@ -28,8 +28,8 @@ use tokio::sync::Notify;
 
 use super::agent::{
     self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
-    ConfigOption, ConfigValue, ErrorData, PermissionOption, PermissionOptionKind, PlanEntry,
-    PlanEntryStatus, PlanPriority, PromptMark, PromptResponse, ProposedPlan,
+    ConfigOption, ConfigValue, ErrorData, NoticeSeverity, PermissionOption, PermissionOptionKind,
+    PlanEntry, PlanEntryStatus, PlanPriority, PromptMark, PromptResponse, ProposedPlan,
     RequestPermissionRequest, SessionNotification, SessionUpdate, StopReason, TurnMark,
 };
 use super::cards;
@@ -67,6 +67,8 @@ pub struct Session<T> {
     models: Models,
     /// The client takes `compaction_update`.
     compaction: bool,
+    /// The client takes `notice`.
+    notices: bool,
     mode: Cell<Mode>,
     answers: RefCell<Answers>,
     /// Counts the cancels, so a prompt that waited through one is cancelled too.
@@ -252,6 +254,8 @@ pub struct Activation<T> {
     pub models: Models,
     /// The client offered the `session.compaction` capability.
     pub compaction: bool,
+    /// The client offered the `session.notices` capability.
+    pub notices: bool,
 }
 
 impl<T: Thread + 'static> Session<T> {
@@ -262,6 +266,7 @@ impl<T: Thread + 'static> Session<T> {
             catalog,
             mut models,
             compaction,
+            notices,
         } = activation;
         let settings = thread.settings();
         models.include(&settings.model);
@@ -277,6 +282,7 @@ impl<T: Thread + 'static> Session<T> {
             catalog,
             models,
             compaction,
+            notices,
             mode: Cell::new(settings.mode),
             thread,
             answers: RefCell::new(Answers::default()),
@@ -961,6 +967,17 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     size: view.size(),
                 };
                 session.update(view, update, turn_end);
+            }
+            Event::Notice { title, description } => {
+                if !session.notices {
+                    return;
+                }
+                let notice = SessionUpdate::Notice {
+                    severity: NoticeSeverity::Warning,
+                    title: title.into(),
+                    description: description.into(),
+                };
+                session.update(view, notice, false);
             }
             Event::Compaction { id, state } => {
                 if !session.compaction {

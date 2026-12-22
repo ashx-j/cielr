@@ -249,20 +249,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ => None,
         })
     }
-
-    /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
-    /// call without a location, such as `bash`. Fails for a path that leads nowhere.
-    pub(super) async fn target(&self, location: Option<&Path>) -> Result<Option<Target>, String> {
-        let Some(path) = location.map(Path::to_owned) else {
-            return Ok(None);
-        };
-        let cwd = self.thread.context.cwd.clone();
-        let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
-        match target.ok().flatten() {
-            None => Err(tools::UNREACHABLE.to_owned()),
-            target => Ok(target),
-        }
-    }
 }
 
 /// A file right before a call that changes it without a review.

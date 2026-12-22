@@ -14,10 +14,6 @@
 //!   "Environment").
 //!
 //! A command that daemonizes out of its group (or job) is outside every guarantee.
-#![expect(
-    dead_code,
-    reason = "the engine starts its children through this from phase 1 item 4"
-)]
 
 use std::io;
 use std::process::ExitStatus;
@@ -141,6 +137,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
 
 impl Child {
     /// The child's process id, which on Unix is also its process group id.
+    #[cfg(all(test, target_os = "linux"))]
     pub fn id(&self) -> Option<u32> {
         self.inner.id()
     }
