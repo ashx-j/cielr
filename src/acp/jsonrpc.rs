@@ -117,7 +117,8 @@ pub struct ErrorResponse {
 pub enum RpcError {
     /// `-32000`, for every failure of "ACP: errors".
     Failed(ErrorData),
-    /// `-32602`: a value a config option does not offer, or params cielR cannot read.
+    /// `-32602`: a value a config option does not offer, a background command that does not run,
+    /// or params cielR cannot read.
     InvalidParams(String),
     /// `-32601`.
     MethodNotFound(String),

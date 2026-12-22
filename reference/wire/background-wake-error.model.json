@@ -1,0 +1,74 @@
+{
+  "files": {
+    "bin/npm": "#!/bin/sh\nhold() {\n  [ -p \"../holds/$1\" ] && cat \"../holds/$1\" > /dev/null\n}\ncase \"$2\" in\n  build) hold build; printf '> demo@1.0.0 build\\n> tsc\\n' ;;\n  dev) printf '> demo@1.0.0 dev\\n> vite\\n\\n  ready in 300 ms\\n'; hold dev; sleep 300 ;;\n  watch) printf '> demo@1.0.0 watch\\n> tsc -w\\n'; hold watch; sleep 300 ;;\nesac\n",
+    "work/package.json": "{\n  \"name\": \"demo\",\n  \"scripts\": { \"build\": \"tsc\", \"dev\": \"vite\", \"watch\": \"tsc -w\" }\n}\n"
+  },
+  "fifos": [
+    "holds/build"
+  ],
+  "release": {
+    "14": "holds/build"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "npm run build",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        30,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The build runs."
+      ],
+      "usage": [
+        9650,
+        9600,
+        20,
+        0
+      ]
+    },
+    {
+      "status": 429,
+      "body": {
+        "error": {
+          "code": "usage_limit_reached",
+          "resets_at": 1893456000
+        }
+      }
+    },
+    {
+      "text": [
+        "The build passed."
+      ],
+      "usage": [
+        9740,
+        9670,
+        20,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 3,
+      "has": [
+        "exited with code 0",
+        "And now?"
+      ],
+      "count": {
+        "<background_commands>": 1
+      }
+    }
+  ]
+}

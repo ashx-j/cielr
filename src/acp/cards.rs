@@ -62,7 +62,9 @@ pub fn background_started<'a>(call_id: &'a str, task_id: &'a str) -> ToolCallUpd
 /// The `tool_call_update` that ends the call of a background command.
 pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
     let (reason, completed) = match exit.reason {
-        record::ExitReason::Stopped => (ExitReason::Stopped, true),
+        record::ExitReason::Stopped | record::ExitReason::StoppedByUser => {
+            (ExitReason::Stopped, true)
+        }
         record::ExitReason::TimedOut => (ExitReason::TimedOut, false),
         // A command of this process is never lost or a fork's.
         record::ExitReason::Exited | record::ExitReason::Lost | record::ExitReason::Forked => {
