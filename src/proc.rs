@@ -13,9 +13,9 @@
 //!   "Environment").
 //!
 //! A command that daemonizes out of its group (or job) is outside every guarantee.
-#![expect(
-    dead_code,
-    reason = "the engine starts its children through this from phase 1 item 4"
+#![cfg_attr(
+    not(all(test, unix)),
+    expect(dead_code, reason = "only tests ask for a child's id so far")
 )]
 
 use std::io;
@@ -132,6 +132,28 @@ impl Child {
         Ok(status)
     }
 
+    /// Waits for the child itself to exit and leaves it unreaped, so [`Child::kill_group`] still
+    /// reaches what it left running: an unreaped child keeps its group's id taken. Cancel-safe.
+    #[cfg(unix)]
+    pub async fn exited(&mut self) -> io::Result<()> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Some(pid) = self.inner.id() else {
+            return Ok(());
+        };
+        // Made before the first look, so an exit right after it still wakes this call.
+        let mut ended = signal(SignalKind::child())?;
+        while runs(pid) {
+            ended.recv().await;
+        }
+        Ok(())
+    }
+
+    /// Waits for the child itself to exit. Its job still holds what it left running.
+    #[cfg(windows)]
+    pub async fn exited(&mut self) -> io::Result<()> {
+        self.inner.wait().await.map(drop)
+    }
+
     /// Kills the child and every process in its group (on Windows, its job) with no grace
     /// period. Does nothing once [`Child::wait`] has reaped the child.
     pub fn kill_group(&mut self) {
@@ -146,6 +168,18 @@ impl Child {
         #[cfg(windows)]
         self.job.terminate();
         let _ = self.inner.start_kill();
+    }
+}
+
+/// Whether child `pid` has not exited yet.
+#[cfg(unix)]
+fn runs(pid: u32) -> bool {
+    // SAFETY: waitid only fills `info`, for which all zeroes is a valid value. WNOWAIT leaves the
+    // child to be reaped by `wait`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid, &mut info, options) == 0 && info.si_pid() == 0
     }
 }
 

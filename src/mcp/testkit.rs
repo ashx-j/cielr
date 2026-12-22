@@ -251,3 +251,84 @@ async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
         }
     }
 }
+
+/// Where a `stdio_child` notes each start: 1 line with its process id.
+const STARTS_ENV: &str = "CIELR_TEST_MCP_STARTS";
+
+/// What `stdio_child` gives back only when asked.
+pub const SECRET_ENV: &str = "CIELR_TEST_MCP_SECRET";
+
+/// The entry of an `mcp.json` for the stdio server `stdio_child`, which notes its starts in
+/// `starts`.
+pub fn stdio_entry(starts: &std::path::Path) -> Value {
+    serde_json::json!({
+        "command": std::env::current_exe().unwrap(),
+        "args": ["mcp::testkit::stdio_child", "--exact", "--ignored", "--nocapture"],
+        "env": {STARTS_ENV: starts, SECRET_ENV: "token-very-secret"},
+    })
+}
+
+/// The process ids `stdio_child` noted in `starts`.
+pub fn starts(starts: &std::path::Path) -> Vec<u32> {
+    let text = std::fs::read_to_string(starts).unwrap_or_default();
+    text.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+/// A stdio server whose tools do what their names say. The test harness's own lines on stdout
+/// are the log lines a client has to skip.
+#[test]
+#[ignore = "the tests run it as a stdio server"]
+fn stdio_child() {
+    use std::io::{BufRead, Write};
+
+    let Some(starts) = std::env::var_os(STARTS_ENV) else {
+        return;
+    };
+    let mut file = (std::fs::OpenOptions::new().create(true).append(true))
+        .open(starts)
+        .unwrap();
+    writeln!(file, "{}", std::process::id()).unwrap();
+    let tools = ["echo", "leave_child", "die", "flood", "hang", "leak"]
+        .map(|name| serde_json::json!({"name": name, "description": format!("Does {name}."), "inputSchema": {"type": "object"}}));
+    let mut stdout = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let text = |text: &str| serde_json::json!({"content": [{"type": "text", "text": text}]});
+        let result = match message["method"].as_str().unwrap() {
+            "initialize" => serde_json::json!({"protocolVersion": "2024-11-05"}),
+            "tools/list" => serde_json::json!({"tools": tools}),
+            "tools/call" => match message["params"]["name"].as_str().unwrap() {
+                "leave_child" => {
+                    let sleep = match cfg!(windows) {
+                        true => ("ping", ["-n", "300", "127.0.0.1"].as_slice()),
+                        false => ("sleep", ["300"].as_slice()),
+                    };
+                    let child = std::process::Command::new(sleep.0).args(sleep.1).spawn();
+                    text(&child.unwrap().id().to_string())
+                }
+                "die" => {
+                    // Its child keeps stdout open.
+                    let _ = std::process::Command::new("sleep").arg("300").spawn();
+                    std::process::exit(1)
+                }
+                "flood" => loop {
+                    let _ = writeln!(stdout, "{}", "x".repeat(100_000));
+                },
+                "hang" => continue,
+                "leak" => {
+                    let secret = std::env::var(SECRET_ENV).unwrap();
+                    let error =
+                        serde_json::json!({"code": -32602, "message": format!("bad {secret}")});
+                    let answer =
+                        serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "error": error});
+                    writeln!(stdout, "{answer}").unwrap();
+                    continue;
+                }
+                name => text(&format!("ran {name}")),
+            },
+            _ => continue,
+        };
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+        writeln!(stdout, "{answer}").unwrap();
+    }
+}

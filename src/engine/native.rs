@@ -30,7 +30,8 @@
 //! MCP tools (`mcp::toolbox`): a turn lists the servers' tools before its first request. The
 //! ones there at the thread's first prompt go into the prefix, in a namespace next to cielR's
 //! own. Any later one goes into the history as an `additional_tools` item where it was found, a
-//! `tools_offered` record, so the front of the requests stays the same.
+//! `tools_offered` record, so the front of the requests stays the same. The user's own servers
+//! add only `find_tools` to the front, and the tools a search finds come later.
 //!
 //! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
 //! `engine::compaction` for its decisions): `Turn::make_room` decides before each request, and
@@ -844,6 +845,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
 
     fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
         self.mcp.set_servers(servers);
+        self.mcp.use_folders(mcp::user::Folders {
+            home: self.shared.config.home.clone(),
+            cwd: self.context.cwd.clone(),
+        });
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
@@ -1717,6 +1722,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             arguments: &call.input.json(),
         };
         let output_dir = &self.thread.context.output_dir;
+        let ask = async |question: &user::Question| {
+            let questions = std::slice::from_ref(question);
+            self.sink.ask(&call.call_id, questions).await
+        };
+        // A cancel leaves the servers unapproved, and the call below aborts.
+        self.uninterrupted(self.thread.mcp.approve(&request, ask))
+            .await;
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
@@ -1728,12 +1740,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
-    /// cielR's, and every one of Ciel's in every mode. Fails with the text of the failed result
-    /// of a call that may not. A cancelled permission request interrupts the turn.
+    /// cielR's, `find_tools` outside mode `plan`, and every one of Ciel's in every mode. Fails
+    /// with the text of the failed result of a call that may not. A cancelled permission request
+    /// interrupts the turn.
     async fn granted(&self, call: &Call, callee: &Callee) -> Result<Granted, String> {
         let (owner, free, location) = match callee {
             Callee::Own { tool, location } => (Owner::Cielr, tool.read_only, location.as_deref()),
-            Callee::Mcp(found) => (found.owner, found.owner == Owner::Ciel, None),
+            Callee::Mcp(found) => {
+                let free = match found.owner {
+                    Owner::Ciel => true,
+                    Owner::Cielr => self.thread.state.borrow().want.mode != Mode::Plan,
+                    Owner::UserMcp => false,
+                };
+                (found.owner, free, None)
+            }
             Callee::Unknown => (Owner::Cielr, false, None),
         };
         if free {

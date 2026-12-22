@@ -31,6 +31,8 @@ use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
 use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
 
+mod mcp;
+
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.
 const LINE_WAIT: Duration = Duration::from_secs(10);
