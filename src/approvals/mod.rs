@@ -119,8 +119,9 @@ impl Subject {
             (Some(target), _) => Subject::File(tools::file_key(&target.path)),
             (None, Input::Bash(args)) => Subject::Command(args.command.clone()),
             (None, input) => {
-                let namespace = call.namespace.unwrap_or_default();
-                Subject::Other(format!("{namespace}.{} {}", call.name, input.json()))
+                let namespace = call.namespace.map(|name| format!("{name}."));
+                let namespace = namespace.unwrap_or_default();
+                Subject::Other(format!("{namespace}{} {}", call.name, input.json()))
             }
         }
     }
@@ -403,6 +404,14 @@ pub fn asked(typed: &str, added: &str) -> Option<Asked> {
     })
 }
 
+/// Whether the user typed a prompt with this record, or sent it as images alone. One without a
+/// record holds nothing the user typed.
+pub fn by_user(asked: Option<&Asked>) -> bool {
+    asked.is_some_and(|asked| {
+        asked.typed.is_some() || (asked.added.is_none() && asked.opening.is_none())
+    })
+}
+
 /// `text` trimmed and cut to `max` characters, or `None` when it is empty.
 pub fn clipped(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
@@ -569,15 +578,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
     }
     if !input.rejections.is_empty() {
         let lines: Vec<String> = (input.rejections.iter())
-            .map(|subject| {
-                let (what, text) = match subject {
-                    Subject::File(path) => ("change the file", path_text(path).into()),
-                    Subject::Command(command) => ("run", Cow::Borrowed(command.as_str())),
-                    Subject::Other(call) => ("call", Cow::Borrowed(call.as_str())),
-                };
-                let text = json_string(&clip(&text, REVIEW_OTHER_ACTION_MAX_CHARS));
-                format!("- {what} {text}")
-            })
+            .map(|subject| format!("- {}", rejected_text(subject)))
             .collect();
         sections.push(format!(
             "Actions the user rejected in this session, oldest first:\n{}",
@@ -601,6 +602,17 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
     }
     sections.push(pending);
     Some(sections.join("\n\n"))
+}
+
+/// A rejected call as a reviewer reads it.
+pub fn rejected_text(subject: &Subject) -> String {
+    let (what, text) = match subject {
+        Subject::File(path) => ("change the file", path_text(path).into()),
+        Subject::Command(command) => ("run", Cow::Borrowed(command.as_str())),
+        Subject::Other(call) => ("call", Cow::Borrowed(call.as_str())),
+    };
+    let text = json_string(&clip(&text, REVIEW_OTHER_ACTION_MAX_CHARS));
+    format!("{what} {text}")
 }
 
 /// A question of the model's and its answer, with who wrote which text. In a delegated thread

@@ -352,7 +352,7 @@ Done when these tests pass with the real `claude` binary against a fake upstream
 - `/compact` from the client compacts, and the client sees `compaction_update` go from `in_progress` to `completed`. An ordinary turn sends no `compaction_update`.
 - A Ciel tool that is not in the first request is found through tool search and called. The always-loaded tools in the request are the same before and after, byte for byte.
 - The model's `ask_user`, `todo_write` and `propose_plan` calls work as in phase 2, and `propose_plan` ends the turn.
-- Mode `auto`: Claude Code is started with the auto flags, and a `can_use_tool` request from it becomes a permission request whose answer goes back to Claude Code.
+- Mode `auto`: a call Claude Code's safety check approves runs with no permission request, and one it flags becomes a permission request that carries the reason.
 - Release and resume in a new process. On `session/resume` Claude Code is started once, also when a model change follows within 100 ms. On `session/new` it is started at the first prompt.
 - A fork in a new process while the source's Claude Code is running a turn: the fork holds the history up to the source's last finished turn.
 - A fork from an earlier turn, and a fork of that fork from a turn it inherited.
@@ -370,7 +370,7 @@ And these live checks pass:
 - In a 3-turn thread, the cache-read tokens of each request are at least 90% of the previous request's total input tokens. The same holds for the first request after Claude Code was stopped and started again, and after a release and `--resume`. A thread that rewrites its history to the cache on every request costs about 25 times more for that history, and lunR lost caching this way once.
 - After the model loads a tool through tool search, the next request still reads the cache.
 - A web search runs and shows as a tool card.
-- In mode `auto`, an ordinary shell command runs with no prompt, and a command that deletes a folder outside the workspace reaches the user. If Claude Code's safety check does not run for cielR's tools, build the fallback in `reference/claude-route.md` and report it.
+- In mode `auto`, an ordinary shell command runs with no prompt, and a command that deletes a folder outside the workspace reaches the user.
 - Every item under "Unverified" in `reference/claude-route.md` is moved to "Verified" with what you saw, or reported to Ash.
 - The budgets are measured and reported.
 - `dist/cielr` is updated and you told Ash that the Ciel agent can start phase D.

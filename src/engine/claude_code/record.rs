@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
-use crate::approvals::{Mode, Rejections};
+use crate::approvals::{Mode, Rejections, files};
 use crate::engine::compaction::{asked_before, cut_middle};
 use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
@@ -293,6 +293,8 @@ pub fn compaction(
     start.extend(asked_before(entries, cut, &[]));
     let rejections = Rejections::read(&entries[..cut]).into_records();
     start.extend(rejections.into_iter().map(Record::Rejection));
+    let changed = files::latest(&entries[..cut]).into_iter().cloned();
+    start.extend(changed.map(Record::Changed));
     let still_there = |entry: &Entry| match &entry.record {
         Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
         Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) => None,

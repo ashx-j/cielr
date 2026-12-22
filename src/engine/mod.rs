@@ -31,6 +31,7 @@
 //! Compaction: a native turn compacts its history when the context grows past its limit or the
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
+mod changed;
 pub mod claude_code;
 mod compaction;
 mod log;

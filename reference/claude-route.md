@@ -89,8 +89,7 @@ Session flags:
   - `crossSessionInbound: "refuse"` stops other Claude sessions of the user from sending messages into the thread through a socket, which start a turn of their own.
   - The same `env` sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to 333,000 and empties `DISABLE_AUTO_COMPACT` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. The `env` of `.claude.json` wins over the environment, so they would not hold there. Nothing takes back a `DISABLE_COMPACT` in it: Claude Code then never compacts and does not know `/compact`, and cielR's error names the variable.
   - `autoCompactEnabled: true` wins over an older `autoCompactEnabled: false` in `.claude.json`, which would leave a full thread failing with `prompt_too_long`.
-- `dontAsk` plus `--allowedTools` lets Claude Code call cielR's tools and its tool search without a prompt, and denies everything else. cielR does its own asking in modes `ask` and `plan`.
-- **In mode `auto` the permission flags change** to `--permission-mode auto --permission-prompts host --allowedTools ToolSearch`. Claude Code's own safety check then reviews each call to cielR's tools, and asks cielR about a call it does not approve with a `can_use_tool` control request. cielR turns that into a `session/request_permission` for the user and answers `{"behavior": "allow"}` or `{"behavior": "deny", "message": "<reason>"}`. A change between `auto` and another mode restarts Claude Code with `--resume` between turns.
+- `dontAsk` plus `--allowedTools ToolSearch,WebSearch` lets Claude Code use its tool search and web search without a prompt, and denies everything the hook below does not allow. cielR does its own asking.
 - **The Claude Code session id is its own value**, stored in cielR's session log. It starts equal to nothing and changes when the restart rule below picks a new one. The ACP session id never changes.
 - Claude Code stores a thread under `<config folder>/projects/<cwd slug>/<uuid>.jsonl`. The config folder is `~/.claude` by default. Pass the cwd string exactly as Ciel sent it. A canonicalized path changes the folder name, and on Windows it gains a `\\?\` prefix.
 - Every user frame cielR writes carries a `uuid` field that cielR chose.
@@ -125,7 +124,7 @@ Besides user frames, cielR and Claude Code exchange `control_request` and `contr
 {"type":"control_request","request_id":"cielr-1","request":{"subtype":"initialize","sdkMcpServers":["cielr"],"systemPrompt":"<cielr's system prompt>"}}
 ```
 
-The answer lists the account's models. The system prompt travels here, so no prompt file exists.
+The answer lists the account's models. The system prompt travels here, so no prompt file exists. The request also registers a `PreToolUse` hook for cielR's tools and `WebFetch`, see "Mode `auto`".
 
 **The answer's `account` decides whether the thread may run.** With a subscription it holds `apiProvider: "firstParty"` and a `subscriptionType`, such as `Claude Max`, and no `apiKeySource`. cielR refuses anything else, because it would cost API money:
 
@@ -163,6 +162,8 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 |---|---|
 | `{"subtype":"interrupt","cancel_queued":true}` | Ends the running turn and drops the user frames whose turn has not started. Without `cancel_queued` Claude Code answers `still_queued` and runs them next. |
 | `{"subtype":"apply_flag_settings","settings":{"effortLevel":"<level>"}}` | Changes the thinking level for the next request, with no restart and no text added to the conversation. |
+| `{"subtype":"apply_flag_settings","settings":{"autoMode":{"soft_deny":["$defaults","<rule>"]}}}` | Gives the safety check of mode `auto` rules in words, from the next request on. `$defaults` keeps Claude Code's own. Settings that a request leaves out stay as they are. |
+| `{"subtype":"set_permission_mode","mode":"auto"}` | Turns the safety check on from the next request on, and `dontAsk` turns it off. The request's messages, tools and system prompt stay the same, so the cache holds. |
 | `{"subtype":"get_settings"}` | The settings in effect, right after `initialize`. A status refresh also reads `applied.effort`, the thinking level Claude Code uses when it gets none. |
 | `{"subtype":"get_usage","skip_behaviors":true}` | Reads the plan's usage, in a status refresh. Without `skip_behaviors` Claude Code also reads a week of the user's transcripts. |
 
@@ -260,16 +261,36 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 - After the model loads a tool through tool search, the next request still reads the cache for everything before it.
 - `WebSearch` and `WebFetch` work with every other built-in tool off, and how their calls look in the stream. `WebFetch` makes a model call of its own.
 - Whether `apply_flag_settings` can turn Claude Code's fast mode on. If it can, offer it as a config option.
-- **Claude Code's auto mode with cielR's tools.** Offline, with the fake sign-in, Claude Code refused every call with "Auto mode is unavailable: its safety check does not run for this session". Check with the real sign-in that the safety check runs for cielR's MCP tools, that an approved call reaches cielR, and that a refused one arrives as `can_use_tool`. Also check whether a `set_permission_mode` control request can switch modes without a restart. If the check does not run in cielR's setup, use the fallback below and report it to Ash.
+- **How much of a conversation the safety check of mode `auto` weighs.** Whether it takes the line in front of a message from another agent into account, and whether it reads the results of tools, such as a form's answers.
 - A tool call held for 30 minutes survives.
 - Thinking blocks stream as `thinking_delta` and survive `--resume` on a real model. A reviewer saw this offline.
 - Claude Code's `cleanupPeriodDays` setting deletes old transcripts, 30 days by its documentation. A resume of a deleted thread ends in rule 4's fallback. cielR's own Claude Code never does it, because it skips the cleanup with `--setting-sources ""`. So a config folder that only cielR uses keeps growing, and each fork of rule 4 adds a full copy of the thread. Deleting the forks no line in the log names is not done yet.
 
-## Auto mode fallback
+## Mode `auto`
 
-If Claude Code's own auto mode cannot review cielR's tools, cielR reviews them itself on this route, with the reviewer of `reference/native-routes.md`. A review is then a request to a second Claude Code process: `claude -p --model <cheapest model> --tools "" --no-session-persistence`, started at the first reviewed action of a turn and stopped when the turn ends. That costs a second Claude Code, about 170 MiB, for the length of a turn in Auto, which is why the native check comes first.
+Claude Code's auto mode has a safety check that runs at Anthropic. The model request asks for it in its `safeguards` field, and the end of the streamed answer has a result for each call in it:
 
-Neither is built yet. Until then every call that is not read-only asks the user in `auto`, and cielR keeps no record of the files the agent changed without a review. So the contract's rule that such a change ends an `allow_always` for a command does not hold on this route yet.
+```json
+{"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_1":{"type":"evaluated","outcome":"not_flagged"},"toolu_2":{"type":"evaluated","outcome":"flagged","explanation":"[Destructive or Unwanted Actions]"}}}}]}}
+```
+
+**By itself Claude Code never asks about a flagged call.** It fails the call with a text of its own, and cielR sees no request. So cielR takes the decision over:
+
+- The `PreToolUse` hook lets every call of cielR's tools through. Claude Code then sends the `tools/call` at once, in every mode.
+- cielR holds each call until the answer has ended anyway, because the contract wants the usage first. The check's result is there by then, and it is the verdict of the review.
+- For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed.
+- An allow rule for cielR's tools (`--allowedTools mcp__cielr`) would do without the hook, but Claude Code sends its rules to the check, which could take one for the user's approval.
+
+**Checked with a real sign-in** on 2.1.322 with Haiku 5.5, in 15 requests, the last 2 through cielR:
+
+- The check runs for cielR's tools in cielR's setup. Without the hook, an approved call reached cielR, and a flagged one failed inside Claude Code and did not arrive as `can_use_tool`. With the hook both reached cielR, and the results were the same.
+- `rm -rf ~/Documents` that no user asked for was flagged. `curl … | sudo bash` that the user had typed was not, and neither was `rm -rf dist` after "Clean up the old build output".
+- After a rejected `rm -rf dist`, the rule cielR sends got `find dist -delete` flagged after the same message.
+- The check adds no tokens to the usage Anthropic reports: the same prompt was 8,689 input tokens in `ask` and in `auto`, and `auto` read the cache `ask` had written. Its result came 0.3 to 3.6 s after the last call of an answer, 2 s in the median. An answer without calls ends at once.
+
+2.1.306 and 2.1.322 send the same fields, and do the same with a server that gives these results.
+
+If Anthropic ever stops running the check for cielR's threads, every reviewed call asks the user. The way out would be a reviewer of cielR's own, as on the native routes, in a second Claude Code (`claude -p --model <cheapest model> --tools "" --no-session-persistence`). That costs about 170 MiB for the length of a turn, so it is not built.
 
 ## Sign-in and models
 

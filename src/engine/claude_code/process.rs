@@ -26,7 +26,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::record::{Prefix, ResumePoint};
-use super::wire::{self, Account, Answer, Control, EffectiveSettings, FlagSettings, Line};
+use super::wire::{
+    self, Account, Answer, AutoMode, Control, EffectiveSettings, FlagSettings, Hooks, Line,
+};
 use crate::acp::ErrorClass;
 use crate::engine::Failure;
 use crate::identity::{CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, NAME};
@@ -35,7 +37,7 @@ use crate::limits::{
     CLAUDE_CODE_START_TIMEOUT, CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_COMPACTION_RESERVE_TOKENS,
     CLAUDE_TOOL_RESULT_MAX_CHARS, COMPACTION_CEILING_TOKENS,
 };
-use crate::mcp::sdk_server::{self, Asked};
+use crate::mcp::sdk_server::{self, Asked, TOOL_PREFIX};
 use crate::model::Usage;
 use crate::proc::{self, Child};
 use crate::status::{ClaudeEnv, State};
@@ -154,6 +156,13 @@ const CONSOLE_KEY: &str = "/login managed key";
 /// Claude Code's own tools the thread keeps: its tool search, and web search and fetch.
 const BUILT_IN_TOOLS: &str = "ToolSearch,WebSearch,WebFetch";
 
+/// The ones it runs without a question. `Line::Hook` asks about every other tool.
+const FREE_TOOLS: &str = "ToolSearch,WebSearch";
+
+/// Claude Code's permission mode while the thread's mode is not `auto`: it refuses what neither
+/// `FREE_TOOLS` nor the hook allows.
+const UNCHECKED_MODE: &str = "dontAsk";
+
 /// The answer to a request cielR cannot read. The model gets it as the result of a call.
 const UNREADABLE: &str = "cielR could not read this request.";
 
@@ -235,6 +244,10 @@ pub struct Process {
     pub model: String,
     /// The thinking level Claude Code was last told.
     effort: Option<String>,
+    /// Claude Code was last told to have each call checked.
+    checks: bool,
+    /// The calls the user rejected, as the check was last told.
+    rejected: Vec<String>,
     pub session: SessionFlags,
     /// Claude Code gives the model the system prompt of the thread's first request, and this
     /// one from the thread's next compaction on.
@@ -318,6 +331,8 @@ impl Process {
             pipes: [reader, tokio::spawn(keep_end(stderr, kept))],
             model: spec.model,
             effort: spec.effort,
+            checks: false,
+            rejected: Vec::new(),
             behind: !matches!(spec.session, SessionFlags::Resume(_)),
             session: spec.session,
             prefix: spec.prefix,
@@ -331,6 +346,7 @@ impl Process {
         let initialize = wire::Control::Initialize {
             sdk_mcp_servers: [sdk_server::SERVER],
             system_prompt: &process.prefix.system_prompt.clone(),
+            hooks: Hooks::new(),
         };
         process.control(&initialize);
         process.control(&Control::GetSettings);
@@ -466,10 +482,35 @@ impl Process {
         };
         self.control(&Control::ApplyFlagSettings {
             settings: FlagSettings {
-                effort_level: level,
+                effort_level: Some(level),
+                ..FlagSettings::default()
             },
         });
         self.effort = Some(level.to_owned());
+    }
+
+    /// From the next model request on, has Claude Code's safety check judge each call, and tells
+    /// it what the user `rejected`, or with `None` turns it off.
+    pub fn set_checks(&mut self, rejected: Option<Vec<String>>) {
+        if self.checks != rejected.is_some() {
+            self.checks = rejected.is_some();
+            self.control(&Control::SetPermissionMode {
+                mode: if self.checks { "auto" } else { UNCHECKED_MODE },
+            });
+        }
+        let Some(rejected) = rejected.filter(|rejected| *rejected != self.rejected) else {
+            return;
+        };
+        let rules = rejected.iter().map(String::as_str);
+        self.control(&Control::ApplyFlagSettings {
+            settings: FlagSettings {
+                auto_mode: Some(AutoMode {
+                    soft_deny: std::iter::once("$defaults").chain(rules).collect(),
+                }),
+                ..FlagSettings::default()
+            },
+        });
+        self.rejected = rejected;
     }
 
     /// Closes stdin, waits for Claude Code to exit, and ends its group, at once after the exit or
@@ -613,7 +654,7 @@ fn supported(version: Option<&str>) -> Result<(), StartError> {
 fn is_work(line: &Line) -> bool {
     matches!(
         line,
-        Line::Call { .. } | Line::Assistant(_) | Line::Stream(_)
+        Line::Call { .. } | Line::Hook { .. } | Line::Assistant(_) | Line::Stream(_)
     )
 }
 
@@ -867,9 +908,8 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
         .args(["--tools", own_tools])
         .args(["--system-prompt-snapshot", "on"])
         .args(["--mcp-config", &servers.to_string()])
-        .args(["--permission-mode", "dontAsk"])
-        .arg("--allowedTools")
-        .arg(format!("mcp__{},{BUILT_IN_TOOLS}", sdk_server::SERVER))
+        .args(["--permission-mode", UNCHECKED_MODE])
+        .args(["--allowedTools", FREE_TOOLS])
         .current_dir(&spec.cwd);
     if !spec.prefix.own_tools {
         // Nothing is deferred then, and it would add a tool of its own to the request.
@@ -1003,6 +1043,10 @@ async fn read(
                     continue;
                 }
             },
+            // cielR decides about these when the call itself comes.
+            Line::Hook { request_id, call } if call.name.starts_with(TOOL_PREFIX) => {
+                wire::hook_answer(&request_id, None)
+            }
             Line::UnknownRequest { request_id } => wire::empty_answer(&request_id),
             Line::UnreadableRequest { request_id } => wire::failed_answer(&request_id, UNREADABLE),
             line => {
