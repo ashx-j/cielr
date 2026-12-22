@@ -56,7 +56,7 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -70,9 +70,10 @@ use self::bodies::{
 };
 use self::compact::{Fit, Room};
 use super::compaction;
+use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id, restore,
+    Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, lands_in, new_id, of_route, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -92,7 +93,7 @@ use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History, LogWriter};
+use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
@@ -114,10 +115,6 @@ const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session l
 
 /// What a block says when a changed file the review showed is not the same after it.
 const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
-
-/// The result of a write whose path led elsewhere once it was approved.
-const MOVED: &str =
-    "The path leads to another file than when this call was approved, so it did not run.";
 
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
@@ -343,17 +340,6 @@ impl<C: Credentials> Engine for Native<C> {
     }
 }
 
-/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
-fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
-    match header.route == route {
-        true => Ok(()),
-        false => Err(session::Error::Missing(format!(
-            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
-            header.session_id, header.route
-        ))),
-    }
-}
-
 /// One thread on a native route.
 pub struct NativeThread<C> {
     shared: Rc<Shared<C>>,
@@ -371,53 +357,6 @@ pub struct NativeThread<C> {
     turn_ended: Notify,
     /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
-}
-
-/// The history and, from the first prompt on, the writer that holds the session lock.
-struct Log {
-    history: History,
-    writer: Option<LogWriter>,
-    /// The highest `Asked::order` the log held when this process took its lock. What the client
-    /// sent comes after it in the order it arrived.
-    order_base: u64,
-}
-
-impl Log {
-    /// Takes the session lock, unless this process holds it.
-    fn lock(&mut self) -> Result<(), session::Error> {
-        if self.writer.is_some() {
-            return Ok(());
-        }
-        self.writer = Some(self.history.lock()?);
-        #[cfg(windows)]
-        crate::tools::remove_command_files(&self.history.paths().out());
-        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some(asked.order),
-            _ => None,
-        });
-        self.order_base = orders.max().unwrap_or(0);
-        Ok(())
-    }
-
-    fn writer(&mut self) -> io::Result<&mut LogWriter> {
-        self.writer.as_mut().ok_or_else(not_locked)
-    }
-
-    /// Appends all of `records` in order or, when that fails, none, then syncs when `sync` is
-    /// set. Gives each `Asked` its place in the thread.
-    fn append(&mut self, mut records: Vec<Record>, sync: bool) -> io::Result<()> {
-        let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in &mut records {
-            if let Record::Asked(asked) = record {
-                asked.order += self.order_base;
-            }
-        }
-        writer.append_all(&mut self.history, records)?;
-        if sync {
-            writer.sync()?;
-        }
-        Ok(())
-    }
 }
 
 struct State {
@@ -646,23 +585,6 @@ fn environment_cwd(history: &History) -> Option<String> {
     cwd.map(str::to_owned)
 }
 
-/// The latest block of each name the `Held` records of `history` name.
-fn held_blocks(history: &History) -> Latest {
-    let mut latest = Latest::new();
-    for entry in history.entries() {
-        hold(&mut latest, &entry.record);
-    }
-    latest
-}
-
-/// Makes the blocks of a `Held` record the latest of their names.
-fn hold(latest: &mut Latest, record: &Record) {
-    if let Record::Held(held) = record {
-        let blocks = held.blocks.iter();
-        latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
-    }
-}
-
 impl<C: Credentials> NativeThread<C> {
     /// Runs `work` on the log on the blocking pool. The log stays in its mutex, so a caller
     /// that is dropped while it waits loses nothing. Operations run in the order they were
@@ -672,16 +594,7 @@ impl<C: Credentials> NativeThread<C> {
         &self,
         work: impl FnOnce(&mut Log) -> R + Send + 'static,
     ) -> R {
-        let order = self.log_order.clone().lock_owned().await;
-        let log = self.log.clone();
-        let work = move || {
-            let _order = order;
-            work(&mut lock(&log))
-        };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        ordered(&self.log, &self.log_order, work).await
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
@@ -830,9 +743,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
             || turn.queued_bytes + size > STEERING_QUEUE_MAX_BYTES
         {
-            return Err(Steer::QueueFull(Failure::internal(format!(
-                "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
-            ))));
+            return Err(Steer::queue_full());
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
@@ -1794,7 +1705,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if free {
             return Ok(Granted::default());
         }
-        let target = self.target(location).await?;
+        let cwd = &self.thread.context.cwd;
+        let target = lands_in(location, cwd).await?;
         let changed = self.named_changes(call).await;
         let mut asked = ToolCall {
             target: target.as_ref(),
@@ -1840,7 +1752,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
-            && self.target(location).await != Ok(target.clone())
+            && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
         }
@@ -1954,26 +1866,4 @@ fn shown_name(call: &Call) -> String {
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")
-}
-
-fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
-    log.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn not_locked() -> io::Error {
-    io::Error::other("the session log is not locked")
-}
-
-fn log_failure(error: io::Error) -> Failure {
-    Failure::internal(format!("cannot write the session log: {error}"))
-}
-
-/// Runs file work on the blocking pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
-) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }

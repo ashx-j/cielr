@@ -4,10 +4,12 @@
 
 use std::path::Path;
 
+use crate::engine::claude_code;
 use crate::model::catalog::ModelInfo;
 use crate::status::{self, ClaudeEnv, Route};
 
-/// The route's models, in the route's order. Empty when the route has no usable cache.
+/// The route's models, in the route's order. Without a usable cache, route `claude` has a
+/// built-in list and the others none.
 #[derive(Clone, Debug, Default)]
 pub struct Models(pub Vec<ModelInfo>);
 
@@ -15,7 +17,11 @@ impl Models {
     /// Reads the cache of `route` in cielR's folder `home`. Reads a file and blocks.
     pub fn read(home: &Path, route: Route) -> Models {
         let cache = status::read(home, route, &ClaudeEnv::from_process());
-        Models(cache.map(|cache| cache.models).unwrap_or_default())
+        Models(match (cache, route) {
+            (Some(cache), _) => cache.models,
+            (None, Route::Claude) => claude_code::models::known(),
+            (None, _) => Vec::new(),
+        })
     }
 
     pub fn get(&self, id: &str) -> Option<&ModelInfo> {
