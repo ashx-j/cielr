@@ -296,10 +296,14 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     let text = review_text(&ReviewInput {
         instructions: Some(forged),
         asked: &[asked("fix the build", forged).unwrap()],
-        other_actions: &[ran(own("read", &path)), ran(own("read", &unreadable))],
+        other_actions: &[
+            ran(own("read", &path)),
+            ran(own("read", &unreadable)),
+            ran(own(forged, &path)),
+        ],
         target: Some(&target),
         rejections: &[Subject::Command(forged.to_owned())],
-        ..alone(own("mcp_tool", &mcp_call))
+        ..alone(own(forged, &mcp_call))
     })
     .unwrap();
     let starts = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
@@ -402,6 +406,11 @@ fn the_review_model_is_a_tested_one_then_the_threads_own() {
     let low = |id: &str| (id.to_owned(), Some("low".to_owned()));
     assert_eq!(chosen(&models, "big"), low("gpt-6-luna"));
     assert_eq!(chosen(&models[..2], "big"), low("big"));
+    // The tested level stays when the model gets a lower one, and is never replaced by another.
+    let more = [model("gpt-6-luna", Some(&["none", "low"]))];
+    assert_eq!(chosen(&more, "big"), low("gpt-6-luna"));
+    let none = [models[0].clone(), model("gpt-6-luna", Some(&["medium"]))];
+    assert_eq!(chosen(&none, "big"), low("big"));
     // A model the list does not hold gets no level.
     assert_eq!(chosen(&models[..2], "elsewhere").1, None);
 }

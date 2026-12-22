@@ -45,7 +45,7 @@ use crate::limits::{
     REVIEW_OTHER_ACTION_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_USER_MESSAGE_MAX_CHARS,
     REVIEW_USER_MESSAGES,
 };
-use crate::model::catalog::ModelInfo;
+use crate::model::catalog::{ModelInfo, takes_level};
 use crate::model::responses::{
     self, Client, Content, InputItem, ItemView, Prefix, Request, Role, Status,
 };
@@ -556,7 +556,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
                     ActionState::Rejected => "[rejected, it did not run] ",
                     ActionState::Waiting => "[waits to run after the pending action] ",
                 };
-                format!("- {label}{} {}", action.name, action.arguments)
+                format!("- {label}{} {}", tool_text(&action.name), action.arguments)
             })
             .collect();
         sections.push(format!(
@@ -582,7 +582,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
         ));
     }
     sections.extend(input.files.and_then(ChangedFiles::section));
-    let mut pending = format!("Pending action:\n{} {arguments}", action.name);
+    let mut pending = format!("Pending action:\n{} {arguments}", tool_text(action.name));
     if let Input::Bash(args) = action.input
         && sets_variable(&args.command)
     {
@@ -630,6 +630,11 @@ fn answer_line(answered: &Answered, by_user: bool) -> String {
         line.push_str(" [approves nothing: it may be another agent's answer]");
     }
     line
+}
+
+/// A tool's name without the quotes of a JSON string, since a normal one needs no escape.
+fn tool_text(name: &str) -> String {
+    json_string(name).trim_matches('"').to_owned()
 }
 
 fn typed_string(text: &str) -> String {
@@ -790,8 +795,8 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewModel {
     pub id: String,
-    /// The model's lowest thinking level. `None` sends no level: a model without levels, or one
-    /// the model list does not hold.
+    /// The level a tested model passed at, else the model's lowest one. `None` sends no level: a
+    /// model without levels, or one the model list does not hold.
     pub effort: Option<String>,
 }
 
@@ -807,18 +812,27 @@ fn effort_rank(level: &str) -> usize {
         .unwrap_or(EFFORT_ORDER.len())
 }
 
-/// The models that review, the first one a route has. A name joins this list after it
-/// passed the reviewer's test cases, so a new model never becomes the reviewer by itself.
-const REVIEW_MODELS: [&str; 1] = ["gpt-6-luna"];
+/// The models that review, each with its thinking level, the first one a route has. A pair joins
+/// this list after it passed the reviewer's test cases, so a new model or level never becomes the
+/// reviewer by itself.
+const REVIEW_MODELS: [(&str, &str); 1] = [("gpt-6-luna", "low")];
 
-/// Picks the review model: one of `REVIEW_MODELS` that `models` holds, else the thread's own
-/// model. It thinks at its lowest level.
+/// Picks the review model: one of `REVIEW_MODELS` that `models` holds with its level, else the
+/// thread's own model at its lowest level.
 pub fn review_model(models: &[ModelInfo], thread_model: &str) -> ReviewModel {
-    let offered = |id: &&str| models.iter().any(|model| model.id == *id);
-    let id = (REVIEW_MODELS.into_iter().find(offered)).unwrap_or(thread_model);
+    let offered = |(id, level): &(&str, &str)| {
+        let takes = |model: &ModelInfo| takes_level(model.efforts.as_deref(), level);
+        models.iter().any(|model| model.id == *id && takes(model))
+    };
+    if let Some((id, level)) = REVIEW_MODELS.into_iter().find(offered) {
+        return ReviewModel {
+            id: id.to_owned(),
+            effort: Some(level.to_owned()),
+        };
+    }
     let effort = models
         .iter()
-        .find(|model| model.id == id)
+        .find(|model| model.id == thread_model)
         .and_then(|model| model.efforts.as_ref())
         .and_then(|levels| {
             levels
@@ -828,7 +842,7 @@ pub fn review_model(models: &[ModelInfo], thread_model: &str) -> ReviewModel {
                 .map(|(_, level)| level.clone())
         });
     ReviewModel {
-        id: id.to_owned(),
+        id: thread_model.to_owned(),
         effort,
     }
 }
