@@ -143,15 +143,21 @@ fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
     let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
     let helper = json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper"});
     let env = json!({"ANTHROPIC_BASE_URL": "https://gateway.example", "ANTHROPIC_API_KEY": ""});
+    let profiles = json!({"ANTHROPIC_CONFIG_DIR": "/etc/anthropic"});
+    let of = |env| json!({"env": env});
+    let refused = "claude_unavailable";
     let cases = [
-        (account, env, "claude_unavailable", "ANTHROPIC_BASE_URL,"),
-        (helper, json!({}), "auth", "apiKeyHelper"),
+        (&account, of(env), refused, "ANTHROPIC_BASE_URL,"),
+        (&account, of(profiles), refused, "ANTHROPIC_CONFIG_DIR"),
+        // Claude Code answered with an error.
+        (&account, Value::Null, refused, "did not say"),
+        (&helper, of(json!({})), "auth", "apiKeyHelper"),
     ];
     run(LIMIT, async {
-        for (account, env, class, named) in cases {
+        for (account, settings, class, named) in cases {
             let scratch = Scratch::new();
             let server = FakeServer::start(vec![]).await;
-            let about = json!({"account": account, "effective": {"env": env}});
+            let about = json!({"account": account, "effective": settings});
             let program = scripted_as(&scratch, &about, "        pass");
             let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
             let session = cielr.acp.new_session(&scratch).await;
@@ -407,28 +413,66 @@ fn a_finished_call_reaches_the_model_after_its_turn_failed_and_the_next_one_died
 }
 
 #[test]
-fn a_first_turn_that_dies_keeps_the_results_of_its_finished_rounds() {
+fn a_kept_prompt_stays_whole_after_a_cancel_or_a_refusal_and_an_idle_stop() {
+    with_claude(1, async |binary| {
+        for cancelled in [false, true] {
+            let scratch = Scratch::new();
+            let looking = json!({"type": "text", "text": "Looking."});
+            let second = match cancelled {
+                true => answer(&[looking], "end_turn", Duration::from_secs(60)),
+                false => refuse(429, "rate_limit_error", "Slow down.", &[]),
+            };
+            let server = FakeServer::start(vec![say("Hi."), second, say("Next.")]).await;
+            let warm = Some(Duration::from_millis(300));
+            let mut cielr = Cielr::start(&scratch, &server, &binary, warm).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.turn(1, &session, "Hello.").await;
+            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+            let long = format!("{}MIDDLE-4711 {}", "a ".repeat(15_000), "b ".repeat(15_000));
+            let mut prompt = prompt_request(2, &session, &long);
+            let image = json!({"type": "image", "data": png, "mimeType": "image/png"});
+            prompt["params"]["prompt"]
+                .as_array_mut()
+                .unwrap()
+                .push(image);
+            cielr.acp.send(&[prompt]).await;
+            if cancelled {
+                cielr.acp.next_where(is_text).await;
+                cielr.acp.send(&[cancel(&session)]).await;
+            }
+            assert!(kept(&cielr.acp.next_where(answers(2)).await));
+            cielr.wait_for(0, SOON).await;
+            cielr.turn(3, &session, "Go on.").await;
+            let last = requests(&server).pop().unwrap();
+            let held = ["image/png", "MIDDLE-4711"].map(|text| count(&last, text));
+            assert_eq!(held, [1, 1], "cancelled: {cancelled}");
+            cielr.end().await;
+        }
+    });
+}
+
+/// A block over what a recovered message may hold, so the text that brings it back lacks its middle.
+#[test]
+fn instructions_a_recovery_cut_reach_the_model_again() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let round = |n: u32| {
-            let command = json!({"command": format!("echo $(({n} + 1000))-out")});
-            call(&[(&format!("toolu_{n}"), "bash", command)])
-        };
-        let replies = vec![round(1), round(2), round(3), Reply::Hang, say("Done.")];
-        let server = FakeServer::start(replies).await;
+        let server = FakeServer::start(["1", "2", "3"].map(say).into()).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
-        cielr.acp.set_option(1, &session, "mode", "full").await;
-        let prompt = prompt_request(2, &session, "Investigate.");
-        cielr.acp.send(&[prompt]).await;
-        wait_for_requests(&server, 4).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        kill(cielr.process());
-        cielr.acp.next_where(answers(2)).await;
-        cielr.turn(3, &session, "Go on.").await;
-        let last = requests(&server).pop().unwrap();
-        for once in ["Investigate.", "1001-out", "1002-out", "1003-out"] {
-            assert_eq!(count(&last, once), 1, "{once}");
+        let half = "x ".repeat(8_000);
+        let block = format!("<rules>{half}Be brief. {half}</rules>");
+        let prompt = |text: &str| format!("{block}\n<user_request>{text}</user_request>");
+        cielr.turn(1, &session, &prompt("One.")).await;
+        for id in [2, 4] {
+            cielr.end().await;
+            if id == 2 {
+                fs::remove_dir_all(scratch.dir.join("claude/projects")).unwrap();
+            }
+            cielr = Cielr::start(&scratch, &server, &binary, None).await;
+            cielr.acp.resume(id, &session).await;
+            cielr.turn(id + 1, &session, &prompt("Again.")).await;
+            let last = requests(&server).pop().unwrap();
+            assert_eq!(count(&last, "Be brief."), 1, "after {id}");
         }
         cielr.end().await;
     });
@@ -501,7 +545,7 @@ fn a_tool_of_claude_codes_own_ends_as_it_did() {
 /// sends a line, `echo` is the prompt's, `u` its uuid. It writes its arguments to `starts`.
 fn scripted(scratch: &Scratch, body: &str) -> PathBuf {
     let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
-    scripted_as(scratch, &json!({"account": account}), body)
+    scripted_as(scratch, &json!({"account": account, "effective": {}}), body)
 }
 
 /// `scripted`, with `about` as the answer to every control request.
@@ -520,7 +564,7 @@ for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "control_request":
         out({{"type": "control_response", "response": {{"subtype": "success",
-            "request_id": m["request_id"], "response": {about}}}}})
+            "request_id": m["request_id"], "response": json.loads({about:?})}}}})
     if m["type"] == "user":
         u = m["uuid"]
         echo = {{"type": "user", "uuid": u, "isReplay": True, "message": m["message"]}}
@@ -528,10 +572,44 @@ for line in sys.stdin:
 {body}
 "#,
         starts = scratch.dir.join("starts"),
+        about = about.to_string(),
     );
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+#[test]
+fn a_command_claude_code_left_running_ends_when_claude_code_exits() {
+    run(LIMIT, async {
+        for by_itself in [false, true] {
+            let scratch = Scratch::new();
+            let server = FakeServer::start(vec![]).await;
+            let left = scratch.dir.join("left");
+            let end = match by_itself {
+                true => "sys.exit(1)",
+                false => r#"out(echo); done("Hi."); out(completed)"#,
+            };
+            let body = format!(
+                r#"        import subprocess
+        quiet = subprocess.DEVNULL
+        command = subprocess.Popen(["sleep", "300"], stdout=quiet, stderr=quiet)
+        with open({left:?}, "w") as left:
+            left.write(str(command.pid))
+        {end}"#
+            );
+            let program = scripted(&scratch, &body);
+            let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.turn(1, &session, "Hello.").await;
+            let command = fs::read_to_string(left).unwrap().parse().unwrap();
+            if by_itself {
+                wait_until_gone(command).await;
+            }
+            cielr.acp.end().await;
+            wait_until_gone(command).await;
+        }
+    });
 }
 
 #[test]

@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
-use serde_json::{Map, json};
+use serde_json::json;
 
 use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use super::testkit::{FakeOAuth, TempHome};
 use crate::acp::ErrorClass;
+use crate::limits::BLOCKING_THREADS;
 use crate::model::Credentials;
 use crate::model::responses::http_client;
 use crate::model::testkit::{join2, run};
@@ -66,7 +67,7 @@ fn seed(home: &TempHome, registrations: Vec<Registration>, current: u32) {
             current: Some(current),
             registrations,
         }),
-        other: Map::new(),
+        ..AuthFile::default()
     };
     Store::new(&home.0).lock().unwrap().write(&file).unwrap();
 }
@@ -202,6 +203,39 @@ fn two_401s_at_once_make_one_refresh() {
             ("access-1".into(), "access-1".into())
         );
     });
+    assert_eq!(fake.token_forms().len(), 1);
+}
+
+#[test]
+fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
+    fake.set_token_delay(Duration::from_millis(200));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(BLOCKING_THREADS)
+        .build()
+        .unwrap();
+    let tokens = runtime.block_on(async {
+        let chatgpt = chatgpt(&home, &fake);
+        let refreshes = [(); BLOCKING_THREADS + 1].map(|()| {
+            let thread = chatgpt.credentials(1);
+            tokio::spawn(async move { thread.refresh("a1").await.unwrap() })
+        });
+        let all = async {
+            let mut tokens = Vec::new();
+            for refresh in refreshes {
+                tokens.push(refresh.await.unwrap());
+            }
+            tokens
+        };
+        tokio::time::timeout(Duration::from_secs(5), all).await
+    });
+    // A drop would wait for a blocking thread that waits for the lock.
+    runtime.shutdown_background();
+    let tokens = tokens.expect("the refreshes wait for each other");
+    assert!(tokens.iter().all(|token| token == "access-1"), "{tokens:?}");
     assert_eq!(fake.token_forms().len(), 1);
 }
 
@@ -639,6 +673,33 @@ fn a_damaged_file_is_reported_by_place_not_content() {
     let error = store.read().unwrap_err().to_string();
     assert!(!error.contains("eyJSECRET"), "{error}");
     assert!(error.contains("line 1"), "{error}");
+}
+
+/// Windows refuses a rename while a program has either file open without sharing its deletion.
+#[cfg(windows)]
+#[test]
+fn a_rename_waits_until_another_program_closed_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let home = TempHome::new();
+    std::fs::create_dir_all(&home.0).unwrap();
+    let (from, to) = (home.0.join("from"), home.0.join("to"));
+    for held in [&from, &to] {
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        let open = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(held)
+            .unwrap();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(open);
+        });
+        super::store::rename_retrying(&from, &to).unwrap();
+        closes.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+    }
 }
 
 #[cfg(unix)]

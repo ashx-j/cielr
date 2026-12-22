@@ -2,9 +2,11 @@
 //! questions" and "ACP: plans and todos" in `reference/contract.md`). They reach the user
 //! through the turn's `Sink`, so the engine runs them with [`run`] rather than `tools::run`.
 
-use serde::Deserialize;
+use std::collections::HashSet;
 
-use super::{CancelSignal, Tool, ToolId, ToolOutput, failure, parse, text_output};
+use serde::{Deserialize, Serialize};
+
+use super::{CancelSignal, Input, ToolOutput, failure, text_output};
 use crate::approvals::{self, Mode};
 use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
@@ -18,7 +20,7 @@ const TODOS_UPDATED: &str = "Todo list updated.";
 const PLAN_SHOWN: &str = "The plan is shown to the user. They answer in their next message.";
 
 /// One question of an `ask_user` call. A question without options takes free text only.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Question {
     pub question: String,
@@ -38,21 +40,38 @@ impl Question {
     }
 }
 
+/// Whether the user may type an answer to every single-choice question of the form. The client's
+/// flag for it is form-wide, so one question that takes free text opens all of them.
+pub fn takes_typed(questions: &[Question]) -> bool {
+    questions.iter().any(Question::free_text)
+}
+
+/// The client's answer to an `ask_user` form.
+#[derive(Debug)]
+pub struct Reply {
+    /// When it came, as `Asked::order`.
+    pub order: u64,
+    /// The client said that the user gave the answers.
+    pub by_user: bool,
+    /// One per question, or several where it takes several, and none for one left blank.
+    pub answers: Vec<Vec<String>>,
+}
+
 /// One option of a question: what the user sees, and what the answer holds.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Choice {
     pub label: String,
     pub value: String,
 }
 
 /// One item of the todo list, which `todo_write` replaces as a whole.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Todo {
     pub content: String,
     pub status: TodoStatus,
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
@@ -60,19 +79,19 @@ pub enum TodoStatus {
     Completed,
 }
 
-#[derive(Deserialize)]
-struct AskArgs {
-    questions: Vec<Question>,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct AskArgs {
+    pub questions: Vec<Question>,
 }
 
-#[derive(Deserialize)]
-struct TodoArgs {
-    todos: Vec<Todo>,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct TodoArgs {
+    pub todos: Vec<Todo>,
 }
 
-#[derive(Deserialize)]
-struct PlanArgs {
-    plan: String,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct PlanArgs {
+    pub plan: String,
 }
 
 /// Runs one call of a tool that talks to the user, in the thread's `mode`. `ask_user` waits
@@ -81,37 +100,33 @@ struct PlanArgs {
 /// a steering message waits as the call ends. Returns the user's answers to `ask_user` too, for
 /// the caller to log before another call runs.
 pub async fn run(
-    tool: &Tool,
     call_id: &str,
-    arguments: &str,
+    input: &Input,
     mode: Mode,
     sink: &impl Sink,
     cancel: &CancelSignal,
 ) -> (ToolOutput, Option<Asked>) {
     let mut asked = None;
     let result = async {
-        match tool.id {
-            ToolId::AskUser => {
-                let AskArgs { questions } = parse(tool, arguments)?;
-                check(&questions)?;
-                let answers = tokio::select! {
+        match input {
+            Input::AskUser(AskArgs { questions }) => {
+                check(questions)?;
+                let reply = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
-                    answers = sink.ask(call_id, &questions) => answers,
+                    reply = sink.ask(call_id, questions) => reply,
                 };
                 // Answers read in the same batch as a cancel resolve before the cancel is seen.
-                let answers = answers.filter(|_| !cancel.is_cancelled());
-                asked = (answers.as_deref())
-                    .and_then(|answers| approvals::answered(&questions, answers));
-                Ok(text_output(answer_text(&questions, answers.as_deref())))
+                let reply = reply.filter(|_| !cancel.is_cancelled());
+                asked = (reply.as_ref()).and_then(|reply| approvals::answered(questions, reply));
+                let answers = reply.as_ref().map(|reply| &reply.answers[..]);
+                Ok(text_output(answer_text(questions, answers)))
             }
-            ToolId::TodoWrite => {
-                let TodoArgs { todos } = parse(tool, arguments)?;
-                sink.event(Event::Todos(&todos));
+            Input::TodoWrite(TodoArgs { todos }) => {
+                sink.event(Event::Todos(todos));
                 Ok(text_output(TODOS_UPDATED.to_owned()))
             }
-            ToolId::ProposePlan => {
-                let PlanArgs { plan } = parse(tool, arguments)?;
+            Input::ProposePlan(PlanArgs { plan }) => {
                 if mode != Mode::Plan {
                     return Err(
                         "propose_plan works only in Plan mode. Carry on with the task.".into(),
@@ -120,10 +135,10 @@ pub async fn run(
                 if plan.trim().is_empty() {
                     return Err("The plan is empty.".into());
                 }
-                sink.event(Event::PlanProposed { plan: &plan });
+                sink.event(Event::PlanProposed { plan });
                 Ok(text_output(PLAN_SHOWN.to_owned()))
             }
-            _ => Err(format!("{} does not talk to the user", tool.name)),
+            _ => Err("This tool does not talk to the user".into()),
         }
     };
     let output = result.await.unwrap_or_else(failure);
@@ -145,6 +160,18 @@ fn check(questions: &[Question]) -> Result<(), String> {
                 "Question {} has {options} options. Give it {ASK_USER_MIN_OPTIONS} to {ASK_USER_MAX_OPTIONS}, or none for a free-text question.",
                 index + 1
             ));
+        }
+        // Ciel trims a label, and shows the value of an option whose label is blank or taken.
+        let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+        let mut labels = HashSet::new();
+        for option in &question.options {
+            let label = option.label.trim_matches(blank);
+            if label.is_empty() || !labels.insert(label) {
+                return Err(format!(
+                    "Question {} has a blank label or 2 options with the same label. Give each option its own label.",
+                    index + 1
+                ));
+            }
         }
     }
     Ok(())

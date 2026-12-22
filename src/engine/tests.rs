@@ -19,19 +19,22 @@ use super::{
     Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
-use crate::model::{Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
-use crate::tools::user::Question;
+use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
+use crate::tools::user::{self, Question};
 
 mod compaction;
 mod mcp;
+mod recovery;
+mod requests;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -99,8 +102,8 @@ impl Credentials for Account {
         self.token().await
     }
 
-    fn login_command(&self) -> &str {
-        "cielr login chatgpt"
+    fn remedy(&self) -> &str {
+        "run `cielr login chatgpt`"
     }
 }
 
@@ -117,13 +120,17 @@ fn fast() -> Timing {
 /// An engine on `scratch` whose registrations are `accounts`. A thread with no registration
 /// uses `default`.
 fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Account> {
+    engine_as(scratch, url, accounts, Api::ChatGpt)
+}
+
+fn engine_as(scratch: &Scratch, url: String, accounts: Accounts, api: Api) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
             cielr: scratch.home(),
             user: None,
         },
-        route: "chatgpt".to_owned(),
+        api,
         url,
         timing: fast(),
     };
@@ -136,8 +143,13 @@ fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Acc
 }
 
 fn engine(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
+    engine_on(scratch, server.url(), Api::ChatGpt)
+}
+
+/// An engine of `api`'s route, signed in.
+fn engine_on(scratch: &Scratch, url: String, api: Api) -> Native<Account> {
     let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
-    engine_with(scratch, server.url(), Rc::new(RefCell::new(accounts)))
+    engine_as(scratch, url, Rc::new(RefCell::new(accounts)), api)
 }
 
 fn settings(effort: Option<&str>) -> Settings {
@@ -367,6 +379,7 @@ fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
             Record::TurnEnd(_) => "turn_end",
             Record::Asked(_) => "asked",
             Record::Review(_) => "review",
+            Record::Compaction(_) => "compaction",
             _ => "other",
         })
         .collect()
@@ -579,12 +592,15 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
     });
 }
 
-#[cfg(unix)]
 #[test]
 fn an_interrupt_kills_the_tool_process_group() {
     let scratch = Scratch::new();
     let pid_file = scratch.file("grandchild.pid");
-    let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+    let command = format!(
+        "sleep 300 & echo {} > {}; wait",
+        os_pid("$!"),
+        in_shell(&pid_file)
+    );
     run(LIMIT, async {
         let server = FakeServer::start(vec![answer(&[call(
             "call_1",
@@ -609,7 +625,7 @@ fn an_interrupt_kills_the_tool_process_group() {
             .trim()
             .parse()
             .unwrap();
-        while !crate::tools::test_support::dead(grandchild) {
+        while !dead(grandchild) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
@@ -705,6 +721,32 @@ fn cielr_killed_right_after_a_write_ran() {
         let result = output_of(&input(&server, 0), "call_1");
         assert_eq!(result["output"], INTERRUPTED);
         assert_eq!(result["namespace"], "cielr");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_resumed_thread_removes_the_command_file_a_killed_cielr_left() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("a", "b"), text_answer("c", "d")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+
+        let out = crate::session::Paths::new(&scratch.home(), &id)
+            .unwrap()
+            .out();
+        fs::create_dir_all(&out).unwrap();
+        let [command, log] = ["call_1.command", "call_1.log"].map(|name| out.join(name));
+        fs::write(&command, "sleep 60").unwrap();
+        fs::write(&log, "output").unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+        assert!(!command.exists());
+        assert!(log.exists());
     });
 }
 
@@ -974,7 +1016,7 @@ impl Sink for ReviewOnBrokenLog<'_> {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
-        let Verdict::Block { reason } = review(&model).await else {
+        let Verdict::Block { reason, .. } = review(&model).await else {
             panic!("a review that cannot be logged is a block");
         };
         self.reason.replace(reason.clone());
@@ -1015,12 +1057,72 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
     }
 }
 
+/// A sink in mode `auto` with a message on its way, which reaches the thread the second time a
+/// review waits for messages, so after the verdict on the first review.
+struct SteerAfterVerdict<'t> {
+    thread: &'t NativeThread<Account>,
+    waits: Cell<u32>,
+}
+
+impl Sink for SteerAfterVerdict<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        match review(&model).await {
+            Verdict::Allow => Permission::Allow,
+            Verdict::Block { reason, .. } => Permission::Reject(reason),
+        }
+    }
+
+    async fn delivered(&self) {
+        self.waits.set(self.waits.get() + 1);
+        if self.waits.get() == 2 {
+            let message = Prompt {
+                asked: approvals::asked("Do not touch it.", ""),
+                ..prompt(2, "Do not touch it.")
+            };
+            self.thread.steer(message).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer(r#"{"decision":"block","reason":"The user said no."}"#, ""),
+            text_answer("Stopped", "."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = SteerAfterVerdict {
+            thread: &thread,
+            waits: Cell::new(0),
+        };
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!scratch.file("ran").exists());
+        let review = String::from_utf8(server.seen()[2].body.clone()).unwrap();
+        assert!(review.contains("Do not touch it."), "{review}");
+    });
+}
+
 /// A sink that points the link `docs` out of the project before it allows a call, as a command
 /// left running could while the user decides.
-#[cfg(unix)]
 struct AllowAfterMove<'t>(&'t Scratch);
 
-#[cfg(unix)]
 impl Sink for AllowAfterMove<'_> {
     fn event(&self, _event: Event<'_>) {}
 
@@ -1029,12 +1131,11 @@ impl Sink for AllowAfterMove<'_> {
         _call: &super::ToolCall<'_>,
         _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        std::os::unix::fs::symlink("..", self.0.file("docs")).unwrap();
+        link_folder(&self.0.0, &self.0.file("docs"));
         Permission::Allow
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_write_whose_path_moved_after_it_was_approved_does_not_run() {
     let scratch = Scratch::new();
@@ -1122,7 +1223,7 @@ fn a_prompt_sent_right_after_an_interrupt_starts_the_next_turn() {
     let scratch = Scratch::new();
     let started = scratch.file("started");
     run(LIMIT, async {
-        let command = format!("touch {}; sleep 30", started.display());
+        let command = format!("touch {}; sleep 30", in_shell(&started));
         let server = FakeServer::start(vec![
             answer(&[call("call_1", "bash", json!({"command": command}))]),
             text_answer("o", "k"),
@@ -1219,7 +1320,7 @@ fn a_call_a_dropped_turn_left_gets_the_result_interrupted() {
     let scratch = Scratch::new();
     let started = scratch.file("started");
     run(LIMIT, async {
-        let command = format!("touch {}; sleep 30", started.display());
+        let command = format!("touch {}; sleep 30", in_shell(&started));
         let server = FakeServer::start(vec![
             answer(&[call("call_1", "bash", json!({"command": command}))]),
             text_answer("o", "k"),
@@ -1443,12 +1544,103 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<user::Reply> {
         if self.cancel {
             self.thread.interrupt();
         }
-        Some(questions.iter().map(|_| vec!["jest".to_owned()]).collect())
+        Some(user::Reply {
+            order: 1,
+            by_user: true,
+            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+        })
     }
+}
+
+#[test]
+fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_answer("o", "k"),
+            text_answer("o", "k"),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let asking = |id, text: &str| Prompt {
+            asked: approvals::asked(text, ""),
+            ..prompt(id, text)
+        };
+        let created = new_thread(&engine, &scratch, None).await;
+        let id = created.id().to_owned();
+        let sink = Listen::new(|_| {});
+        let ended = created.turn(asking(1, "first"), &sink).await;
+        ended.result.unwrap();
+        created.close().await.unwrap();
+
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        let (steering, waiting) = (asking(3, "mine 1"), asking(2, "mine 2"));
+        let theirs = json!({"order": 1_000_000, "typed": "theirs"});
+        compaction::append_records(&scratch, &id, &[("asked", theirs)]);
+        let steering = Cell::new(Some(steering));
+        let sink = Listen::new(|event| {
+            if let Event::Text("o") = event
+                && let Some(prompt) = steering.take()
+            {
+                thread.steer(prompt).map_err(|_| "no turn").unwrap();
+            }
+        });
+        // The steering message arrived first and is logged last.
+        thread.turn(waiting, &sink).await.result.unwrap();
+        let history = History::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
+        let mut asked: Vec<_> = (history.entries().iter())
+            .filter_map(|entry| match &entry.record {
+                Record::Asked(asked) => Some((asked.order, asked.typed.as_deref().unwrap())),
+                _ => None,
+            })
+            .collect();
+        asked.sort();
+        let texts: Vec<_> = asked.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, ["first", "theirs", "mine 1", "mine 2"]);
+    });
+}
+
+#[test]
+fn reasoning_whose_answer_broke_off_never_reaches_a_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+            "encrypted_content": "x"});
+        let server = FakeServer::start(vec![
+            text_answer("o", "k"),
+            cut_off(
+                &[message("Half"), reasoning.to_string()],
+                "max_output_tokens",
+            ),
+            text_answer("o", "k"),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        turn(&thread, "first").await.0.unwrap();
+        thread.close().await.unwrap();
+        // A crash after the first line of an answer.
+        compaction::append_records(&scratch, thread.id(), &[("thinking", reasoning)]);
+
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        for text in ["second", "third"] {
+            turn(&thread, text).await.0.unwrap();
+        }
+        for index in [1, 2] {
+            let items = input(&server, index);
+            assert!(items.iter().all(|item| item["type"] != "reasoning"));
+        }
+        assert!(
+            String::from_utf8(body(&server, 2))
+                .unwrap()
+                .contains("Half")
+        );
+    });
 }
 
 #[test]
@@ -1509,8 +1701,14 @@ fn bad_questions_and_an_empty_plan_fail_and_the_turn_goes_on() {
         let five = vec![json!({"question": "Why?", "header": "Why"}); 5];
         let one_option = json!({"question": "Which?", "header": "Which",
             "options": [{"label": "A", "value": "a"}]});
+        let labels = |labels: [&str; 2]| {
+            let options = labels.map(|label| json!({"label": label, "value": "v"}));
+            json!({"questions": [{"question": "Which?", "header": "Which", "options": options}]})
+        };
         let server = FakeServer::start(vec![
             answer(&[
+                call("call_4", "ask_user", labels(["Push", "Push "])),
+                call("call_5", "ask_user", labels(["Push", "\u{feff}"])),
                 call("call_1", "ask_user", json!({"questions": five})),
                 call("call_2", "ask_user", json!({"questions": [one_option]})),
                 call("call_3", "propose_plan", json!({"plan": " \n"})),
@@ -1531,6 +1729,12 @@ fn bad_questions_and_an_empty_plan_fail_and_the_turn_goes_on() {
             output_of(&second, "call_2")["output"],
             "Question 1 has 1 options. Give it 2 to 4, or none for a free-text question."
         );
+        for id in ["call_4", "call_5"] {
+            assert_eq!(
+                output_of(&second, id)["output"],
+                "Question 1 has a blank label or 2 options with the same label. Give each option its own label."
+            );
+        }
         assert_eq!(output_of(&second, "call_3")["output"], "The plan is empty.");
     });
 }

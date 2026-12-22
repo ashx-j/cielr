@@ -41,13 +41,13 @@ use tokio::time::sleep;
 use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
-use super::log::{Log, blocking, held_blocks, lock, log_failure, ordered};
+use super::log::{Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
-    new_id,
+    new_id, of_route,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{Mode, Rejections};
 use crate::limits;
 use crate::mcp::sdk_server;
 use crate::mcp::toolbox::HttpServer;
@@ -55,7 +55,7 @@ use crate::model::Usage;
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
-use crate::session::history::{History, LogWriter};
+use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
 use crate::status::Route;
@@ -138,7 +138,8 @@ impl ClaudeCode {
         let state = State {
             want,
             logged: Logged::read(&history),
-            latest: held_blocks(&history),
+            latest: record::held(&history),
+            rejections: Rejections::read(history.entries()),
             used: record::used(&history),
             in_step: false,
             resumed,
@@ -149,11 +150,13 @@ impl ClaudeCode {
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
+                parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
+                order_base: 0,
             })),
             log_order: Arc::default(),
             state: RefCell::new(state),
@@ -175,6 +178,7 @@ impl Engine for ClaudeCode {
             cwd: thread.cwd,
             route: Route::Claude.id().to_owned(),
             registration: None,
+            cache_session: None,
             parent: None,
         };
         let home = self.shared.config.home.clone();
@@ -185,8 +189,15 @@ impl Engine for ClaudeCode {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<ClaudeThread, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history =
-            blocking(move || History::load(&home, &id, record::interrupted_result)).await?;
+        let history = blocking(move || {
+            of_route(
+                &history::read_header(&home, &id)?,
+                Route::Claude.id(),
+                "resume",
+            )?;
+            History::load(&home, &id, record::interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let prompted = logged.model.is_some();
         let want = match logged.model {
@@ -250,6 +261,8 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages.
     latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
     /// The tokens in the context window after the last model request or compaction.
     used: u64,
     /// The running Claude Code's session holds what the log does, since the last turn's end.
@@ -301,17 +314,16 @@ impl Inner {
     /// Returns whether another process ran turns since this one read the log: Claude Code's
     /// transcript grew too, so a Claude Code started before the lock lacks them.
     async fn lock_log(&self) -> Result<bool, Failure> {
-        let (logged, latest, used, moved) = self
+        let (logged, latest, rejections, used, moved) = self
             .with_log(|log| {
                 let last = |history: &History| history.entries().last().map(|entry| entry.seq);
                 let before = last(&log.history);
-                if log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
-                }
+                log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
-                    held_blocks(history),
+                    record::held(history),
+                    Rejections::read(history.entries()),
                     record::used(history),
                     last(history) != before,
                 ))
@@ -319,6 +331,7 @@ impl Inner {
             .await?;
         let mut state = self.state.borrow_mut();
         (state.logged, state.latest) = (logged, latest);
+        state.rejections = rejections;
         if moved {
             state.used = used;
         }
@@ -657,7 +670,7 @@ impl Inner {
             }
             let mut change = Logged::read(&log.history).change(&want);
             if change.is_some() && log.writer.is_none() {
-                log.writer = Some(log.history.lock()?);
+                log.lock()?;
                 change = Logged::read(&log.history).change(&want);
             }
             match change {

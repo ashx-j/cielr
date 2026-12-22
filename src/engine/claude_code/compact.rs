@@ -14,8 +14,9 @@ use std::mem;
 use super::record::{self, CompactionInfo, Logged, Remains};
 use super::turn::{Live, Turn};
 use super::wire::Compacted;
+use crate::engine::compaction::IMAGE_TOKENS;
 use crate::engine::log::log_failure;
-use crate::engine::{CompactionState, Event, Failure, Prompt, Sink, new_id};
+use crate::engine::{CompactionState, Event, Failure, Part, Prompt, Sink, new_id};
 use crate::limits::{
     CLAUDE_COMPACTION_NEAR_TOKENS, CLAUDE_COMPACTION_RESERVE_TOKENS, COMPACTION_CEILING_TOKENS,
 };
@@ -73,7 +74,7 @@ impl<S: Sink> Turn<'_, S> {
                 .min(COMPACTION_CEILING_TOKENS),
         };
         let used = self.thread.state.borrow().used;
-        used + 2 * prompt.estimate() + CLAUDE_COMPACTION_NEAR_TOKENS > ceiling
+        used + 2 * estimate(prompt) + CLAUDE_COMPACTION_NEAR_TOKENS > ceiling
     }
 
     pub fn compacting(&self, live: &mut Live) {
@@ -211,6 +212,15 @@ impl<S: Sink> Turn<'_, S> {
         self.wrote.set(true);
         Ok(())
     }
+}
+
+/// Tokens the prompt adds to a request, estimated as `compaction::estimate` does.
+fn estimate(prompt: &Prompt) -> u64 {
+    let parts = prompt.parts.iter().map(|part| match part {
+        Part::Text(text) => text.len() as u64 / 4,
+        Part::Image { .. } => IMAGE_TOKENS,
+    });
+    parts.sum()
 }
 
 /// The model's summary in the message Claude Code puts at the start of the new history.

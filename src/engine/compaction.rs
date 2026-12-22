@@ -5,6 +5,7 @@
 //! writes the compaction.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -12,10 +13,12 @@ use serde_json::value::RawValue;
 use crate::approvals::LastAsked;
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
-    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
+    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_WORDS_MAX_PERCENT,
+    COMPACTION_WORDS_TOKENS,
 };
 use crate::model::responses::{self, ItemView};
-use crate::session::record::{Entry, Record};
+use crate::session::record::{Asked, Entry, Record, Recovery};
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -33,7 +36,7 @@ Use this EXACT format:
 [What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
+- [Any constraints, preferences, or requirements mentioned by user, each with the reason the user gave, in the user's own words where they are short]
 - [Or "(none)" if none were mentioned]
 
 ## Progress
@@ -47,7 +50,7 @@ Use this EXACT format:
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected]
 
 ## Next Steps
 1. [Ordered list of what should happen next]
@@ -74,7 +77,7 @@ Use this EXACT format:
 [Preserve existing goals, add new ones if the task expanded]
 
 ## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+- [Preserve existing, add new ones discovered, each with the reason the user gave, in the user's own words where they are short]
 
 ## Progress
 ### Done
@@ -87,7 +90,7 @@ Use this EXACT format:
 - [Current blockers - remove if resolved]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected] (preserve all previous with their reasons, add new)
 
 ## Next Steps
 1. [Update based on current state]
@@ -97,16 +100,39 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages."#;
 
+/// What a summary request says when the user's own messages stay next to the summary.
+const WORDS_KEPT: &str = "The user's own messages are kept word for word next to this summary: the first one and the newest ones, as far as there is room. So do not copy them out. Older ones may be left out, so still put every fact, constraint and reason the user gave in its section.";
+
+/// The same for a first message the user did not send.
+const OPENING_KEPT: &str = "The conversation's first message, which another agent or a feature sent, is kept word for word next to this summary, as far as there is room. So do not copy it out. Later messages from agents and features are not kept, so put what they say in the summary.";
+
+/// What the history says before the user's own messages.
+const WORDS_LEAD: &str = "These are the user's own messages from before this point, word for word, oldest first. They are here so that nothing the user said is lost. Some between the first and the newest ones may be left out. They were handled as far as the summary describes. What it lists as open still is, and none of them is a new request.";
+
+/// What the history says before a first message the user did not send.
+const OPENING_LEAD: &str = "This is the first message of the thread, word for word. Another agent, a schedule or a feature sent it, not the user. It is here because it states the task. It was handled as far as the summary describes, and it is not a new request.";
+
+/// The tag of a first message the user did not send.
+const OPENING: &str = "first_message";
+
+/// The fewest tokens a message is cut to. A compaction with room for less keeps none.
+const WORDS_MIN_TOKENS: u64 = 100;
+
+/// The summary of a compaction with nothing to summarize.
+pub const NO_SUMMARY: &str =
+    "Nothing was summarized. The compaction only removed the images from tool results.";
+
 /// What the history's summary item says before the summary.
 const SUMMARY_LEAD: &str =
     "The conversation history before this point was compacted into the following summary:";
 
-/// The reserve below the window and the tail to keep, for a model's window. 0 is a window
-/// cielR does not know, which keeps the defaults.
+/// The reserve below the window, the tail to keep and the user's messages to keep from before
+/// it, for a model's window. 0 is a window cielR does not know, which keeps the defaults.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
     pub reserve: u64,
     pub keep: u64,
+    pub words: u64,
 }
 
 pub fn budget(window: u64) -> Budget {
@@ -117,24 +143,135 @@ pub fn budget(window: u64) -> Budget {
     Budget {
         reserve: capped(COMPACTION_RESERVE_TOKENS, COMPACTION_RESERVE_MAX_PERCENT),
         keep: capped(COMPACTION_KEEP_TOKENS, COMPACTION_KEEP_MAX_PERCENT),
+        words: capped(COMPACTION_WORDS_TOKENS, COMPACTION_WORDS_MAX_PERCENT),
     }
 }
 
-/// Which limit a context passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Due {
-    /// Only the ceiling: the next request still fits the model's window.
-    Ceiling,
-    /// The model's window less the reserve.
-    Window,
+/// Tokens of the user's messages a compaction may keep, when the rest of the new history takes
+/// `rest`: at most half of what is left below the size where the next compaction starts.
+pub fn words_limit(window: u64, rest: u64) -> u64 {
+    let budget = budget(window);
+    let next = match window {
+        0 => COMPACTION_CEILING_TOKENS,
+        window => (window - budget.reserve).min(COMPACTION_CEILING_TOKENS),
+    };
+    budget.words.min(next.saturating_sub(rest) / 2)
 }
 
-/// Whether a context of `context` tokens on a model with `window` must compact.
-pub fn due(context: u64, window: u64) -> Option<Due> {
-    if window != 0 && context > window - budget(window).reserve {
-        Some(Due::Window)
+/// The size of the next request, for `Attempts::due`.
+#[derive(Debug, Clone, Copy)]
+pub struct Size<'a> {
+    pub model: &'a str,
+    /// The model's window, 0 when cielR does not know it.
+    pub window: u64,
+    /// Its tokens: `used` and an estimate of what came since.
+    pub context: u64,
+    /// The size the provider reported last, and the last record it counts.
+    pub used: u64,
+    pub used_seq: u64,
+}
+
+/// What a thread's log says about making room, from the `Recovery` records since its last
+/// compaction. It is all a turn knows about earlier tries, its own included.
+#[derive(Debug, Default)]
+pub struct Attempts<'a> {
+    /// The model and size of a request the provider refused, until it answers another one.
+    refused: Option<(&'a str, u64)>,
+    /// The summary requests that went out since the last `Recovery::StartOver`, and the ones
+    /// that never bring a summary.
+    requested: HashSet<&'a str>,
+    never: HashSet<&'a str>,
+    /// The summary each request for a part of the history brought.
+    parts: HashMap<&'a str, &'a str>,
+    /// Those the provider turned away unpaid in a turn that has not ended.
+    unpaid: Vec<&'a str>,
+    /// The sequence number of the last summary request, and the size of the thread then.
+    last: Option<(u64, u64)>,
+}
+
+impl<'a> Attempts<'a> {
+    pub fn read(entries: &'a [Entry]) -> Attempts<'a> {
+        let mut attempts = Attempts::default();
+        for entry in entries {
+            match &entry.record {
+                Record::Recovery(Recovery::Overflow { model, context }) => {
+                    attempts.refused = Some((model, *context));
+                }
+                Record::Recovery(Recovery::Summary { request, context }) => {
+                    attempts.requested.insert(request);
+                    attempts.last = Some((entry.seq, *context));
+                }
+                Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::Recovery(Recovery::Refused { request }) => {
+                    attempts.never.insert(request);
+                }
+                Record::Recovery(Recovery::Part { request, summary }) => {
+                    attempts.parts.insert(request, summary);
+                }
+                Record::Recovery(Recovery::StartOver) => attempts.requested.clear(),
+                Record::TurnEnd(_) => {
+                    for request in attempts.unpaid.drain(..) {
+                        attempts.requested.remove(request);
+                    }
+                }
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_) => {
+                    attempts.refused = None;
+                }
+                _ => {}
+            }
+        }
+        attempts
+    }
+
+    /// Whether the thread already sent this summary request, so it must ask another way.
+    pub fn requested(&self, request: &str) -> bool {
+        self.requested.contains(request) || self.never.contains(request)
+    }
+
+    /// The summary this request for a part of the history already brought.
+    pub fn part(&self, request: &str) -> Option<&'a str> {
+        self.parts.get(request).copied()
+    }
+
+    /// Whether a request that brought no summary may bring one when it goes out again.
+    pub fn can_start_over(&self) -> bool {
+        (self.requested.iter())
+            .any(|request| !self.never.contains(request) && !self.parts.contains_key(request))
+    }
+
+    /// The size of the request to `model` that the provider refused, if it answered none since.
+    pub fn refused(&self, model: &str) -> Option<u64> {
+        (self.refused).and_then(|(refused, at)| (refused == model).then_some(at))
+    }
+
+    /// Whether to compact before a request of `size`: the provider refused one that was no
+    /// larger, or the size passes a limit and, after a summary that failed, grew since.
+    pub fn due(&self, size: &Size<'_>) -> bool {
+        if (self.refused(size.model)).is_some_and(|at| size.context >= at) {
+            return true;
+        }
+        let Some(growth) = growth_to_retry(size.context, size.window) else {
+            return false;
+        };
+        self.last.is_none_or(|(seq, at)| {
+            // The provider may since have reported that the estimate was too high.
+            let at = match size.used_seq > seq {
+                true => at.min(size.used),
+                false => at,
+            };
+            size.context >= at + growth
+        })
+    }
+}
+
+/// How much a context of `context` tokens must grow after a failed summary before the next try,
+/// when it passes a limit: the window less the reserve, or the ceiling.
+fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
+    let reserve = budget(window).reserve;
+    if window != 0 && context > window.saturating_sub(reserve) {
+        Some(reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100)
     } else {
-        (context > COMPACTION_CEILING_TOKENS).then_some(Due::Ceiling)
+        (context > COMPACTION_CEILING_TOKENS).then_some(COMPACTION_RETRY_TOKENS)
     }
 }
 
@@ -144,7 +281,10 @@ pub fn estimate(record: &Record) -> u64 {
         return 0;
     };
     let text = body.get();
-    let images = text.matches("\"blob\":").count() as u64;
+    let images = match record {
+        Record::User(_) | Record::ToolResult(_) => text.matches("\"blob\":").count() as u64,
+        _ => 0,
+    };
     text.len() as u64 / 4 + images * IMAGE_TOKENS
 }
 
@@ -153,8 +293,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
+        | Record::Config(body) => Some(body),
+        Record::ToolsOffered(offered) => Some(&offered.item),
         Record::ToolCall(call) => Some(&call.item),
         Record::ToolResult(result) => Some(&result.item),
         Record::Prefix(_)
@@ -163,19 +303,26 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Held(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
-        | Record::Review(_) => None,
+        | Record::Rejection(_)
+        | Record::Review(_)
+        | Record::Changed(_)
+        | Record::Acted(_)
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
 /// `cut` on are kept.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Plan {
     pub cut: usize,
     /// The summary of the thread's last compaction, which the new one updates.
     pub previous: Option<String>,
     /// The summarized items as text, one per item, oldest first.
     pub parts: Vec<String>,
+    /// What the summary request says about the messages before `cut` that `user_words` keeps.
+    pub words: String,
 }
 
 /// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
@@ -188,9 +335,9 @@ pub struct Plan {
 /// nothing before its cut can be summarized, as when the history starts with a message larger
 /// than `keep`. A history that is only such a message is summarized whole.
 pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
-    let (start, previous) = match previous_summary(entries) {
-        Some((index, summary)) => (index + 1, Some(summary)),
-        None => (0, None),
+    let (start, previous, kept_words) = match previous_summary(entries) {
+        Some((index, summary, words)) => (index + 1, summary, words),
+        None => (0, None, None),
     };
     let valid = cut_points(entries);
     let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
@@ -208,7 +355,7 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     }
     // No call waits for its result when a turn compacts, so the end is a possible cut too.
     let whole = (kept >= keep).then_some(entries.len());
-    let (cut, parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
+    let (cut, mut parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
         .map(|cut| {
             let parts: Vec<String> = (entries[start..cut].iter())
                 .filter_map(|entry| serialize(&entry.record))
@@ -216,11 +363,194 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
             (cut, parts)
         })
         .find(|(_, parts)| !parts.is_empty())?;
+    // This compaction may leave some of them out, so the summary has to know them.
+    parts.splice(0..0, kept_words);
+    let messages = messages(&entries[..cut]);
+    let opening = |tag: &str| tag == OPENING;
+    let kept = [
+        (messages.iter().any(|(_, tag, _)| opening(tag))).then_some(OPENING_KEPT),
+        (messages.iter().any(|(_, tag, _)| !opening(tag))).then_some(WORDS_KEPT),
+    ];
     Some(Plan {
         cut,
         previous,
         parts,
+        words: kept.into_iter().flatten().collect::<Vec<_>>().join("\n"),
     })
+}
+
+/// The user's own messages from before a cut, and a first message another agent or a feature
+/// sent, as the history holds them next to the summary.
+#[derive(Debug, Default)]
+pub struct UserWords {
+    /// `None` when there are none, or no room for them.
+    pub text: Option<String>,
+    /// The entries whose `Asked` records the next compaction needs: those of the messages in
+    /// `text`, or without room for any the first one's, which may fit then.
+    pub kept: Vec<usize>,
+}
+
+/// Picks the messages in `entries` that fit `limit` tokens together: the first one, then
+/// the newest ones until one no longer fits. Each may take half of the limit, and a longer one
+/// is cut in the middle.
+pub fn user_words(entries: &[Entry], limit: u64) -> UserWords {
+    let messages = messages(entries);
+    let opening = messages.first().is_some_and(|(_, tag, _)| *tag == OPENING);
+    // The leads and the tags around the messages.
+    let leads = WORDS_LEAD.len() + if opening { OPENING_LEAD.len() } else { 0 };
+    let around = leads as u64 / 4 + 40;
+    let mut room = limit.saturating_sub(around);
+    let most = room / 2;
+    let (first, later) = match messages.split_first() {
+        Some(split) if most >= WORDS_MIN_TOKENS => split,
+        _ => {
+            return UserWords {
+                text: None,
+                kept: messages
+                    .first()
+                    .map(|(index, ..)| *index)
+                    .into_iter()
+                    .collect(),
+            };
+        }
+    };
+    let mut kept = Vec::new();
+    for (index, tag, text) in std::iter::once(first).chain(later.iter().rev()) {
+        let text = cut_to_tokens(text, most - 10);
+        let block = format!("<{tag}>\n{text}\n</{tag}>");
+        let tokens = json_tokens(&block) + 1;
+        if tokens > room {
+            break;
+        }
+        room -= tokens;
+        kept.push((*index, block));
+    }
+    kept.sort_by_key(|(index, _)| *index);
+    let blocks: Vec<&str> = kept.iter().map(|(_, block)| block.as_str()).collect();
+    let (sent, typed) = blocks.split_at(usize::from(opening));
+    let mut sections = Vec::new();
+    if let [sent] = sent {
+        sections.push(format!("{OPENING_LEAD}\n\n{sent}"));
+    }
+    if !typed.is_empty() {
+        sections.push(format!(
+            "{WORDS_LEAD}\n\n<user_messages>\n{}\n</user_messages>",
+            typed.join("\n")
+        ));
+    }
+    UserWords {
+        text: Some(sections.join("\n\n")),
+        kept: kept.into_iter().map(|(index, _)| index).collect(),
+    }
+}
+
+/// The messages of the user in `entries` and a first message the user did not send, each with
+/// its index and its tag.
+fn messages(entries: &[Entry]) -> Vec<(usize, &'static str, String)> {
+    (entries.iter().enumerate())
+        .filter_map(|(index, entry)| match &entry.record {
+            Record::Asked(asked) => words(asked).map(|(tag, text)| (index, tag, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the user said in a record, or the `opening` it holds, after the tag it gets. `None` for
+/// any other prompt that another agent, a schedule or a feature sent.
+fn words(asked: &Asked) -> Option<(&'static str, String)> {
+    if !asked.answers.is_empty() {
+        let who = "(The user or another agent answered.)".to_owned();
+        let lines: Vec<String> = ((!asked.by_user).then_some(who).into_iter())
+            .chain(asked.answers.iter().map(|answered| {
+                let answers: Vec<String> = (answered.answers.iter())
+                    .map(|answer| {
+                        let can_be: Vec<String> = (answer.typed.iter().chain(&answer.options))
+                            .map(|text| one_line(text))
+                            .collect();
+                        can_be.join(" or ")
+                    })
+                    .collect();
+                format!(
+                    "Question: {}\nAnswer: {}",
+                    one_line(&answered.question),
+                    answers.join(", ")
+                )
+            }))
+            .collect();
+        return Some(("answers", lines.join("\n")));
+    }
+    let images = match asked.images {
+        0 => None,
+        1 => Some("[An image came with this message.]".to_owned()),
+        count => Some(format!("[{count} images came with this message.]")),
+    };
+    let (tag, text) = match (&asked.typed, &asked.opening) {
+        // So it cannot close its tag and go on as the user.
+        (None, Some(text)) => (OPENING, Some(text.replace("</", "<\\/"))),
+        (None, None) if asked.added.is_some() => return None,
+        (typed, _) => ("message", typed.as_deref().map(keep_open)),
+    };
+    let parts: Vec<String> = text.into_iter().chain(images).collect();
+    (!parts.is_empty()).then(|| (tag, parts.join("\n\n")))
+}
+
+/// A text the user may not have written, as a JSON string on 1 line that closes no tag. So it
+/// cannot pass for another message or answer.
+fn one_line(text: &str) -> String {
+    let json = serde_json::to_string(text).expect("a string always serializes");
+    json.replace("</", "<\\/")
+}
+
+/// The user's own text without a closing tag of the kept messages, which a paste may hold. Every
+/// other closing tag stays, so pasted HTML is as it was.
+fn keep_open(text: &str) -> String {
+    let mut parts = text.split("</");
+    let mut open = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let name = part.trim_start().to_ascii_lowercase();
+        let ours = ["message", "user_messages", "answers", OPENING];
+        let closes = ours.iter().any(|tag| name.starts_with(tag));
+        open.push_str(if closes { "<\\/" } else { "</" });
+        open.push_str(part);
+    }
+    open
+}
+
+/// `text` cut in the middle until it takes at most `tokens` in a request.
+fn cut_to_tokens(text: &str, tokens: u64) -> Cow<'_, str> {
+    let mut max = text.chars().count();
+    loop {
+        let cut = cut_middle(text, max);
+        let size = json_tokens(&cut);
+        if size <= tokens || max == 0 {
+            return cut;
+        }
+        max = (max as u64 * tokens / size).min(max as u64 - 1) as usize;
+    }
+}
+
+/// The tokens of a text in a request, estimated as `estimate` does.
+fn json_tokens(text: &str) -> u64 {
+    let json = serde_json::to_string(text).expect("a string always serializes");
+    json.len() as u64 / 4
+}
+
+/// A plan that keeps everything since the last summary and summarizes nothing, for a compaction
+/// that only takes images out.
+pub fn keep_all(entries: &[Entry]) -> Plan {
+    let (start, previous) = match previous_summary(entries) {
+        Some((index, summary, _)) => (index + 1, summary),
+        None => (0, None),
+    };
+    // What stands between is written anew from before the cut, such as the user's messages.
+    let valid = cut_points(entries);
+    Plan {
+        cut: (start..entries.len())
+            .find(|&index| valid[index])
+            .unwrap_or(entries.len()),
+        previous,
+        ..Plan::default()
+    }
 }
 
 /// Which entries a kept tail may start at: a user message, or the first item of a model
@@ -265,8 +595,9 @@ pub fn is_environment(message: &RawValue) -> bool {
             .is_some_and(|text| text.starts_with("<environment>"))
 }
 
-/// The summary item of the compaction that starts `entries`, by its index, and its summary.
-fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
+/// The summary item of the compaction that starts `entries`, by its index, its summary if
+/// it made one, and the messages it keeps (`UserWords::text`).
+fn previous_summary(entries: &[Entry]) -> Option<(usize, Option<String>, Option<String>)> {
     let first = entries
         .first()
         .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
@@ -276,22 +607,28 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
             Record::User(body) => Some((index, body)),
             _ => None,
         })?;
-    let text = message_text(body)?;
+    let item: TextItem = serde_json::from_str(body.get()).ok()?;
+    let mut texts = item.content?.into_iter().filter_map(|part| part.text);
+    let text = texts.next()?;
     let summary = text
         .strip_prefix(SUMMARY_LEAD)?
         .strip_prefix("\n\n<summary>\n")?
         .strip_suffix("\n</summary>")?;
-    Some((index, summary.to_owned()))
+    let words = texts.next().map(Cow::into_owned);
+    let summary = (summary != NO_SUMMARY).then(|| summary.to_owned());
+    Some((index, summary, words))
 }
 
-/// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
-pub fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
+/// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
+/// `words`, oldest first.
+pub fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
     let mut last = LastAsked::default();
     let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
         .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) if last.takes(asked) => Some((index, asked)),
+            Record::Asked(asked) => Some((index, asked)),
             _ => None,
         })
+        .filter(|(index, asked)| last.takes(asked) | words.contains(index))
         .filter(|(index, _)| *index < cut)
         .map(|(_, asked)| Record::Asked(asked.clone()))
         .collect();
@@ -299,7 +636,7 @@ pub fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     asked
 }
 
-/// The text of the history's summary item.
+/// The first text of the history's summary item. The 2nd one is `UserWords::text`.
 pub fn summary_message(summary: &str) -> String {
     format!("{SUMMARY_LEAD}\n\n<summary>\n{summary}\n</summary>")
 }
@@ -308,6 +645,7 @@ pub fn summary_message(summary: &str) -> String {
 pub fn request_text(
     parts: &[Cow<'_, str>],
     previous: Option<&str>,
+    words: &str,
     instructions: Option<&str>,
 ) -> String {
     let mut text = format!(
@@ -323,6 +661,9 @@ pub fn request_text(
         Some(_) => UPDATE_PROMPT,
         None => PROMPT,
     });
+    if !words.is_empty() {
+        text.push_str(&format!("\n\n{words}"));
+    }
     if let Some(instructions) = instructions {
         text.push_str(&format!("\n\nAdditional focus: {instructions}"));
     }
@@ -344,13 +685,10 @@ fn serialize(record: &Record) -> Option<String> {
             Ok(ItemView::Message { text, .. }) => ("Assistant", text),
             _ => return None,
         },
-        Record::Thinking(body) => {
-            let item: TextItem = serde_json::from_str(body.get()).ok()?;
-            (
-                "Assistant thinking",
-                join(item.summary.unwrap_or_default(), "\n"),
-            )
-        }
+        Record::Thinking(body) => match responses::view(body) {
+            Ok(ItemView::Reasoning { summary }) => ("Assistant thinking", summary),
+            _ => return None,
+        },
         Record::ToolCall(call) => match responses::view(&call.item) {
             Ok(ItemView::FunctionCall {
                 name, arguments, ..
@@ -387,12 +725,6 @@ fn output_text(item: &RawValue) -> Option<String> {
     })
 }
 
-/// The text of a message item, its parts joined.
-fn message_text(item: &RawValue) -> Option<String> {
-    let item: TextItem = serde_json::from_str(item.get()).ok()?;
-    Some(join(item.content?, ""))
-}
-
 /// The fields of a message or reasoning item that hold text.
 #[derive(Deserialize)]
 struct TextItem<'a> {
@@ -400,8 +732,6 @@ struct TextItem<'a> {
     role: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     content: Option<Vec<TextPart<'a>>>,
-    #[serde(default, borrow)]
-    summary: Option<Vec<TextPart<'a>>>,
 }
 
 #[derive(Deserialize)]
@@ -440,12 +770,15 @@ pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, Due, budget, cut_middle, cut_points, due, plan};
+    use super::{
+        Budget, budget, cut_middle, cut_points, growth_to_retry, json_tokens, plan, request_text,
+        user_words,
+    };
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
-        COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_WORDS_TOKENS,
     };
-    use crate::session::record::{Entry, Record, ToolCall, ToolResult};
+    use crate::session::record::{Answer, Answered, Asked, Entry, Record, ToolCall, ToolResult};
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_owned()).unwrap()
@@ -498,6 +831,7 @@ mod tests {
         let defaults = Budget {
             reserve: COMPACTION_RESERVE_TOKENS,
             keep: COMPACTION_KEEP_TOKENS,
+            words: COMPACTION_WORDS_TOKENS,
         };
         assert_eq!(budget(272_000), defaults);
         assert_eq!(budget(0), defaults, "an unknown window keeps the defaults");
@@ -505,22 +839,83 @@ mod tests {
             budget(32_000),
             Budget {
                 reserve: 8_000,
-                keep: 12_800
+                keep: 12_800,
+                words: 3_200
             }
         );
     }
 
     #[test]
     fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
-        assert_eq!(due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
-        assert_eq!(
-            due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000),
-            Some(Due::Window)
-        );
-        assert_eq!(due(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let reserve = COMPACTION_RESERVE_TOKENS;
+        assert_eq!(growth_to_retry(272_000 - reserve, 272_000), None);
+        let half = Some(reserve / 2);
+        assert_eq!(growth_to_retry(272_000 - reserve + 1, 272_000), half);
+        assert_eq!(growth_to_retry(COMPACTION_CEILING_TOKENS, 1_000_000), None);
         let past = COMPACTION_CEILING_TOKENS + 1;
-        assert_eq!(due(past, 1_000_000), Some(Due::Ceiling));
-        assert_eq!(due(past, 0), Some(Due::Ceiling));
+        let retry = Some(COMPACTION_RETRY_TOKENS);
+        assert_eq!(growth_to_retry(past, 1_000_000), retry);
+        assert_eq!(growth_to_retry(past, 0), retry);
+    }
+
+    #[test]
+    fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
+        for previous in [None, Some("OLD")] {
+            let text = request_text(&["[User]: hi".into()], previous, "", None);
+            let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
+            assert!(line("- **[Decision]**").contains("reason"), "{text}");
+            let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
+            let first = constraints.lines().next().unwrap();
+            assert!(first.contains("reason the user gave"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_first_and_the_newest_messages_of_the_user_are_kept_and_the_rest_counted() {
+        let typed = |text: &str| Asked {
+            typed: Some(text.to_owned()),
+            ..Asked::default()
+        };
+        let long = |start: &str| typed(&format!("{start}{}", "x".repeat(3_300)));
+        let answered = Asked {
+            answers: vec![Answered {
+                question: "Database: Which one?".to_owned(),
+                answers: vec![Answer {
+                    typed: None,
+                    options: vec!["SQLite".to_owned()],
+                }],
+            }],
+            by_user: true,
+            ..Asked::default()
+        };
+        let sent_by_an_agent = Asked {
+            added: Some("From an agent.".to_owned()),
+            ..Asked::default()
+        };
+        let image = Asked {
+            images: 1,
+            ..Asked::default()
+        };
+        let asked = [
+            typed("The task."),
+            long("B"),
+            long("C"),
+            sent_by_an_agent,
+            answered,
+            image,
+        ];
+        let entries = entries(asked.into_iter().map(Record::Asked).collect());
+        let limit = 1_800;
+        let words = user_words(&entries, limit);
+        let text = words.text.unwrap();
+        assert!(json_tokens(&text) <= limit, "{text}");
+        assert_eq!(words.kept, [0, 2, 4, 5]);
+        assert!(text.contains(
+            "<answers>\nQuestion: \"Database: Which one?\"\nAnswer: \"SQLite\"\n</answers>\n<message>\n[An image came with this message.]\n</message>"
+        ));
+        assert!(!text.contains("From an agent.") && !text.contains("<first_message>"));
+        let no_room = user_words(&entries, 200);
+        assert_eq!((no_room.text, no_room.kept), (None, vec![0]));
     }
 
     #[test]

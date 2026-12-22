@@ -3,8 +3,10 @@
 //! sign-in files cielR promises never to read: `~/.claude/.credentials.json`,
 //! `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and
 //! `$CODEX_HOME/auth.json`. The thread's own output folder is the one exception, so `read` can
-//! open a cut command's full output. The skill and command files a prompt loads are checked
-//! the same way, with cielR's own `skills` and `commands` folders as the exceptions.
+//! open a cut command's full output. The tools that only read may also open the output folders of
+//! the threads a fork came from, since the history it copied names files there. An output folder
+//! that a command replaced with a link is no exception. The skill and command files a prompt loads
+//! are checked the same way, with cielR's own `skills` and `commands` folders as the exceptions.
 //!
 //! The check compares real paths, with symlinks resolved, dangling ones too, so a `~/` path, a
 //! `../` path and a link into the folder all fail. On Windows it ignores case and the dots and
@@ -13,6 +15,7 @@
 //! cannot be confined this way. `cielr run --read-only` does not offer it.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::ToolContext;
@@ -34,9 +37,19 @@ pub struct Private {
 }
 
 impl Private {
-    /// The private paths of a file tool's call.
+    /// The private paths of a call that changes files.
     pub fn of(ctx: &ToolContext) -> Private {
-        Private::new(&private_paths(), std::slice::from_ref(&ctx.output_dir))
+        Private::beside_outputs(std::iter::once(&ctx.output_dir))
+    }
+
+    /// The private paths of a call that only reads.
+    pub fn of_reader(ctx: &ToolContext) -> Private {
+        Private::beside_outputs(std::iter::once(&ctx.output_dir).chain(&ctx.parent_output_dirs))
+    }
+
+    fn beside_outputs<'a>(folders: impl Iterator<Item = &'a PathBuf>) -> Private {
+        let own = folders.filter(|folder| !folder.is_symlink());
+        Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
     /// The private paths for the skill and command files a prompt loads.
@@ -49,7 +62,9 @@ impl Private {
 
     /// Resolves `paths` and `allowed` once, for every check of the call.
     fn new(paths: &[PathBuf], allowed: &[PathBuf]) -> Private {
-        let denied: Vec<PathBuf> = paths.iter().map(|path| real(path)).collect();
+        // A path that leads nowhere holds nothing to protect but itself.
+        let real = |path: &PathBuf| real(path).unwrap_or_else(|| path.clone());
+        let denied: Vec<PathBuf> = paths.iter().map(real).collect();
         let names = paths
             .iter()
             .chain(&denied)
@@ -59,14 +74,17 @@ impl Private {
         Private {
             denied,
             names,
-            allowed: allowed.iter().map(|path| real(path)).collect(),
+            allowed: allowed.iter().map(real).collect(),
         }
     }
 
-    /// Fails when `path` is a private path or lies inside one. `shown` is the path as the
-    /// model wrote it.
+    /// Fails when `path` is a private path or lies inside one, or leads nowhere. `shown` is the
+    /// path as the model wrote it.
     pub fn check(&self, path: &Path, shown: &str) -> Result<(), String> {
-        match self.denies(path) {
+        let Some(path) = real(path) else {
+            return Err(UNREACHABLE.to_owned());
+        };
+        match self.holds(&path) {
             true => Err(format!(
                 "Access denied: {shown} is cielR's or a sign-in's private data"
             )),
@@ -84,11 +102,15 @@ impl Private {
         self.names.iter().any(|private| same_name(private, name)) && self.denies(path)
     }
 
-    /// Whether `path` is a private path or lies inside one, outside the allowed folders.
+    /// Whether `path` is a private path or lies inside one, outside the allowed folders, or
+    /// leads nowhere.
     pub fn denies(&self, path: &Path) -> bool {
-        let path = real(path);
-        !self.allowed.iter().any(|allowed| inside(&path, allowed))
-            && self.denied.iter().any(|private| inside(&path, private))
+        real(path).is_none_or(|path| self.holds(&path))
+    }
+
+    fn holds(&self, real: &Path) -> bool {
+        !self.allowed.iter().any(|allowed| inside(real, allowed))
+            && self.denied.iter().any(|private| inside(real, private))
     }
 }
 
@@ -111,50 +133,94 @@ fn private_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// `path` with every symlink resolved. A path that does not exist yet is the real path of its
-/// deepest existing folder, followed by the missing rest with its `..` parts applied, which is
-/// where a write would create it. A dangling symlink resolves to where it points, followed
-/// for at most `limits::SYMLINK_HOPS` links.
-pub fn real(path: &Path) -> PathBuf {
-    resolve(path, limits::SYMLINK_HOPS)
-}
+/// Why a path `real` cannot follow fails.
+pub const UNREACHABLE: &str = if cfg!(windows) {
+    "The path is too long, goes through too many symlinks or names a file stream (`name:stream`), so the call did not run."
+} else {
+    "The path is too long or goes through too many symlinks, so the call did not run."
+};
 
-fn resolve(path: &Path, hops: usize) -> PathBuf {
-    let mut existing = path;
-    let mut missing = Vec::new();
-    let mut real = loop {
-        if let Ok(real) = existing.canonicalize() {
-            break real;
-        }
-        if hops > 0
-            && let Ok(target) = existing.read_link()
-        {
-            let target = match existing.parent() {
-                Some(parent) => parent.join(target),
-                None => target,
-            };
-            break resolve(&target, hops - 1);
-        }
-        let Some(parent) = existing.parent() else {
-            break existing.to_path_buf();
-        };
-        missing.extend(existing.components().next_back());
-        existing = parent;
+/// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
+/// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
+/// they are, since a write creates them. It walks the path once from front to back, with 1
+/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, and for an
+/// NTFS stream. On Windows the result starts with `\\?\`, and `approvals::path_text` drops that.
+pub fn real(path: &Path) -> Option<PathBuf> {
+    let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
+    // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
+    let path = std::path::absolute(path)
+        .ok()
+        .filter(|path| !too_long(path) && !names_stream(path))?;
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().to_owned()).collect()
     };
-    let mut missing = missing.into_iter().rev();
-    while let Some(part) = missing.next() {
-        match part {
-            // Back out of a missing folder, so what follows may exist and be a symlink.
-            Component::ParentDir => {
+    let mut rest = parts(&path);
+    let mut real = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            real.pop();
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        // `C:` alone names the drive's current folder, and its root is the next part.
+        let prefix = matches!(
+            Path::new(&part).components().next(),
+            Some(Component::Prefix(_))
+        );
+        real.push(part);
+        if prefix {
+            continue;
+        }
+        if too_long(&real) {
+            return None;
+        }
+        // Windows names a file in several ways, such as `PROGRA~1`, and this gives the one.
+        if cfg!(windows)
+            && let Ok(found) = real.canonicalize()
+        {
+            real = found;
+            continue;
+        }
+        match real.read_link() {
+            Ok(target) => {
+                links += 1;
+                if links > limits::SYMLINK_HOPS {
+                    return None;
+                }
                 real.pop();
-                real.extend(missing);
-                return resolve(&real, hops);
+                rest.extend(parts(&target));
             }
-            Component::Normal(name) => real.push(name),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Err(error) if cfg!(unix) && !is_no_link(&error) => return None,
+            Err(_) => {}
         }
     }
-    real
+    Some(real)
+}
+
+/// Whether a part of `path` names an NTFS stream, as in `a.txt:x` and `a.txt::$DATA`. No tool opens
+/// one: it is a second name for a file or holds data no folder listing shows.
+fn names_stream(path: &Path) -> bool {
+    let colon = |part: &OsStr| part.as_encoded_bytes().contains(&b':');
+    cfg!(windows)
+        && path
+            .components()
+            .any(|part| matches!(part, Component::Normal(name) if colon(name)))
+}
+
+/// Whether a failed `read_link` leaves no link to follow. Without permission to look, the tool
+/// cannot reach the file either.
+fn is_no_link(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidInput
+            | ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::PermissionDenied
+    )
 }
 
 /// Whether the resolved `path` is the resolved `folder` or lies inside it, as the OS matches
@@ -167,17 +233,32 @@ fn inside(path: &Path, folder: &Path) -> bool {
     }
 }
 
-/// Whether 2 file names name the same file, as the OS matches names.
-fn same_name(a: &OsStr, b: &OsStr) -> bool {
-    if cfg!(windows) {
-        windows_parts(Path::new(a)) == windows_parts(Path::new(b))
-    } else {
-        a == b
+/// Whether 2 absolute paths are the same, as the OS matches names. It does not follow symlinks.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    match cfg!(windows) {
+        true => windows_parts(a) == windows_parts(b),
+        false => a == b,
     }
 }
 
+/// What to compare a path from `real` by, since Windows ignores case and a file that does not
+/// exist yet has no spelling of its own. 2 files never share a key, unless their folder was set
+/// to tell names apart by case.
+pub fn file_key(real: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => real.to_string_lossy().to_lowercase().into(),
+        false => real.to_owned(),
+    }
+}
+
+/// Whether 2 file names name the same file, as the OS matches names.
+fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    same_path(Path::new(a), Path::new(b))
+}
+
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots
-/// and spaces Windows drops from the end of a name, and with a drive's admin share on any
+/// and spaces Windows drops from the end of a name or the stream after its `:` (`a.txt::$DATA`
+/// is `a.txt`), and with a drive's admin share on any
 /// host (`\\host\C$\`, `\\?\UNC\host\C$\`) read as the drive. It reads the path as text,
 /// so its tests run on every OS.
 fn windows_parts(path: &Path) -> Vec<String> {
@@ -197,7 +278,11 @@ fn windows_parts(path: &Path) -> Vec<String> {
     };
     let mut parts: Vec<String> = rest
         .split(['\\', '/'])
-        .map(|part| part.trim_end_matches(['.', ' ']).to_lowercase())
+        .map(|part| match part.split_once(':') {
+            Some((name, stream)) if !stream.is_empty() => name,
+            _ => part,
+        })
+        .map(|name| name.trim_end_matches(['.', ' ']).to_lowercase())
         .filter(|part| !part.is_empty())
         .collect();
     if unc && parts.len() >= 2 {
@@ -220,7 +305,7 @@ fn windows_parts(path: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::test_support::Scratch;
+    use crate::tools::test_support::{Scratch, link_folder};
 
     /// A private folder `cielr` holding `auth.json`, with its own output folder inside it.
     fn private(scratch: &Scratch) -> Private {
@@ -251,17 +336,72 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_symlink_after_a_missing_folder_and_back_is_followed() {
         let scratch = Scratch::new();
         let private = private(&scratch);
-        std::os::unix::fs::symlink("cielr", scratch.path("escape")).unwrap();
+        link_folder(&scratch.path("cielr"), &scratch.path("escape"));
         let sneaky = scratch.path("a/../b/../escape/new/x");
         assert_eq!(
-            real(&sneaky),
-            real(&scratch.path("cielr")).join("new").join("x")
+            real(&sneaky).unwrap(),
+            real(&scratch.path("cielr/new/x")).unwrap()
         );
         assert!(private.check(&sneaky, "x").is_err());
+    }
+
+    #[test]
+    fn an_output_folder_replaced_with_a_link_opens_no_private_file() {
+        let scratch = Scratch::new();
+        let codex = std::env::home_dir().unwrap().join(".codex");
+        let mut ctx = scratch.context();
+        ctx.parent_output_dirs = vec![scratch.path("parent.out")];
+        for folder in ["session.out", "parent.out"] {
+            link_folder(&codex, &scratch.path(folder));
+        }
+        assert!(Private::of(&ctx).denies(&scratch.path("session.out/auth.json")));
+        assert!(Private::of_reader(&ctx).denies(&scratch.path("parent.out/auth.json")));
+    }
+
+    #[test]
+    fn a_long_path_through_missing_folders_is_resolved_at_once_and_a_longer_one_is_refused() {
+        let scratch = Scratch::new();
+        let path = scratch.path(&"a/../".repeat(780));
+        let started = std::time::Instant::now();
+        assert_eq!(real(&path), real(&scratch.0));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Parts Windows does not collapse before it looks at the length, as it does with `a/..`.
+        let path = scratch.path(&"abcd/".repeat(limits::PATH_MAX_BYTES / 5));
+        assert_eq!(real(&path), None);
+        assert!(private(&scratch).check(&path, "x").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_too_deep_for_the_os_to_read_is_refused() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        let mut folder = real(&scratch.0).unwrap();
+        // A short link to each 1,000 bytes, so every system call gets a short path.
+        let mut short = folder.clone();
+        let mut step = 0;
+        while folder.as_os_str().len() < limits::PATH_MAX_BYTES - 1 {
+            let left = limits::PATH_MAX_BYTES - 1 - folder.as_os_str().len();
+            // A part takes its name and a slash, and nothing may leave room for only a slash.
+            let name = match left {
+                1..=201 => left - 1,
+                202 => 100,
+                _ => 200,
+            };
+            let name = "d".repeat(name);
+            std::fs::create_dir(short.join(&name)).unwrap();
+            let next = scratch.0.join(format!("s{step}"));
+            symlink(short.join(&name), &next).unwrap();
+            folder.push(&name);
+            short = next;
+            step += 1;
+        }
+        symlink(scratch.path("outside"), short.join("l")).unwrap();
+        assert_eq!(folder.join("l").as_os_str().len(), 4096);
+        assert_eq!(real(&short.join("l")), None);
     }
 
     #[test]
@@ -273,6 +413,8 @@ mod tests {
             r"\\?\C:\Users\Ash\.cielr. \auth.json",
             r"\\?\UNC\localhost\C$\Users\Ash\.cielr\auth.json",
             r"\\127.0.0.1\c$\Users\Ash\.cielr",
+            r"\\?\C:\Users\Ash\.cielr::$INDEX_ALLOCATION\auth.json",
+            r"\\?\C:\Users\Ash\.cielr::$DATA",
         ] {
             assert!(parts(path).starts_with(&home), "{path}");
         }

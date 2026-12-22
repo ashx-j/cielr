@@ -17,28 +17,35 @@ use std::path::Path;
 
 use ignore::overrides::OverrideBuilder;
 use regex::bytes::{Regex, RegexBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::{
     CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, walk, with_notices,
+    text_output, walk, with_notices, with_slashes,
 };
 use crate::limits::{
     GREP_DEFAULT_MATCHES, GREP_LINE_MAX_BYTES, GREP_MAX_CONTEXT_LINES, GREP_MAX_LINE_CHARS,
     TOOL_RESULT_MAX_BYTES,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Args {
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-    ignore_case: Option<bool>,
-    literal: Option<bool>,
-    context: Option<f64>,
-    limit: Option<f64>,
+    pub pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_case: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -47,7 +54,7 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
-    let private = Private::of(ctx);
+    let private = Private::of_reader(ctx);
     let cancel = cancel.clone();
     blocking(move || grep(&root, private, &args, &cancel)).await
 }
@@ -72,8 +79,12 @@ fn grep(
         .map_err(|e| e.to_string())?;
     let search = Search {
         regex,
-        context: count(args.context).unwrap_or(0).min(GREP_MAX_CONTEXT_LINES),
-        limit: count(args.limit).unwrap_or(GREP_DEFAULT_MATCHES).max(1),
+        context: count(args.context.as_ref())
+            .unwrap_or(0)
+            .min(GREP_MAX_CONTEXT_LINES),
+        limit: count(args.limit.as_ref())
+            .unwrap_or(GREP_DEFAULT_MATCHES)
+            .max(1),
     };
 
     let mut walker = walk(root, private, true);
@@ -84,7 +95,7 @@ fn grep(
             root.parent().unwrap_or(root)
         };
         let mut filter = OverrideBuilder::new(base);
-        filter.add(glob).map_err(|e| e.to_string())?;
+        filter.add(&with_slashes(glob)).map_err(|e| e.to_string())?;
         walker.overrides(filter.build().map_err(|e| e.to_string())?);
     }
 
@@ -306,6 +317,36 @@ mod tests {
 
     use crate::tools::CancelSignal;
     use crate::tools::test_support::{Scratch, call, run_test, text, write_file};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_glob_with_backslashes_matches() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            std::fs::create_dir(scratch.path("src")).unwrap();
+            write_file(&scratch.path("src/a.rs"), "here\n");
+            write_file(&scratch.path("b.rs"), "here\n");
+            let out = call(
+                "grep",
+                json!({"pattern": "here", "glob": r"src\*.rs"}),
+                &ctx,
+            )
+            .await;
+            assert_eq!(text(&out), "src/a.rs:1: here");
+            let out = call("find", json!({"pattern": r"src\*.rs"}), &ctx).await;
+            assert_eq!(text(&out), "src/a.rs");
+
+            std::fs::create_dir_all(scratch.path("app/[id]")).unwrap();
+            write_file(&scratch.path("app/[id]/page.tsx"), "here\n");
+            for glob in [r"app/\[id\]/*.tsx", r"app\\[id\]\*.tsx"] {
+                let out = call("grep", json!({"pattern": "here", "glob": glob}), &ctx).await;
+                assert_eq!(text(&out), "app/[id]/page.tsx:1: here", "{glob}");
+                let out = call("find", json!({"pattern": glob}), &ctx).await;
+                assert_eq!(text(&out), "app/[id]/page.tsx", "{glob}");
+            }
+        });
+    }
 
     #[test]
     fn grep_find_and_ls_skip_what_gitignore_skips() {

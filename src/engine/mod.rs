@@ -45,6 +45,7 @@ use std::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::acp::ErrorClass;
+use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
@@ -52,9 +53,9 @@ use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::{Asked, HeldBlock};
-use crate::tools::user::{Question, Todo};
-use crate::tools::{Tool, ToolOutput};
+use crate::session::record::{Asked, Header, HeldBlock};
+use crate::tools::user::{Question, Reply, Todo};
+use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -112,8 +113,8 @@ pub trait Thread {
     /// Sets the model from the next turn on.
     fn set_model(&self, model: &str);
 
-    /// Sets the thinking level from the next model request on. `None` for a model without
-    /// levels.
+    /// Sets the thinking level from the next model request on, or from the next turn on with a
+    /// model picked for it. `None` for a model without levels.
     fn set_effort(&self, effort: Option<&str>);
 
     /// Sets the mode from the next tool call on.
@@ -200,7 +201,8 @@ pub struct Prompt {
     /// The blocks the repeat check took out, with the index of their part.
     pub dropped: Vec<(usize, Dropped)>,
     /// What the user asked for in it (`approvals::asked`), logged with the message once it is
-    /// kept. The Auto reviewer reads nothing else of a prompt.
+    /// kept. The Auto reviewer reads nothing else of a prompt, and a compaction keeps the user's
+    /// words from it.
     pub asked: Option<Asked>,
 }
 
@@ -259,17 +261,6 @@ impl Prompt {
         );
         restored.append(&mut self.held);
         self.held = restored;
-    }
-
-    /// Tokens the prompt adds to a request, estimated as `compaction::estimate` does.
-    fn estimate(&self) -> u64 {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => text.len() as u64 / 4,
-                Part::Image { .. } => compaction::IMAGE_TOKENS,
-            })
-            .sum()
     }
 
     /// Bytes the prompt holds, for the steering queue's limit.
@@ -331,10 +322,13 @@ pub trait Sink {
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission;
 
-    /// Asks the user the questions of `ask_user` call `call_id` and waits for the answers: one
-    /// per question, or several where it takes several, and none for a question left blank.
-    /// `None` when the user declined or cancelled the form, or no user can see it.
-    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Vec<Vec<String>>> {
+    /// Completes once every message of the user's that arrived is in the turn's steering queue,
+    /// for the Auto review, which must not miss one that is still on its way.
+    async fn delivered(&self) {}
+
+    /// Asks the user the questions of `ask_user` call `call_id` and waits for the
+    /// answers. `None` when the user declined or cancelled the form, or no user can see it.
+    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Reply> {
         None
     }
 
@@ -343,14 +337,30 @@ pub trait Sink {
     fn window(&self) -> u64 {
         0
     }
+
+    /// The thinking levels the turn's model offers, or `None` when unknown. No request names
+    /// another one.
+    fn efforts(&self) -> Option<&[String]> {
+        None
+    }
 }
 
-/// The answer to `Sink::permission`.
+/// The answer to `Sink::permission`. A call that may not run fails with the text as its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Permission {
+    /// The mode or the reviewer lets the call run.
     Allow,
-    /// The call fails without running, with this text as its result.
+    /// An earlier `AllowAlways` lets the call run.
+    Covered,
+    /// The user allowed this one call. This and `AllowAlways` also accept the present content of
+    /// the files the review's `Verdict::Block` named, so the request has to name them.
+    AllowOnce,
+    /// The user allowed the call for the session, which ends an earlier rejection of it.
+    AllowAlways,
+    /// The user rejected the call. The thread remembers it.
     Reject(String),
+    /// The mode does not allow the call, or the user never got to answer.
+    Refuse(String),
     /// The user cancelled the turn: it is interrupted, as by `Thread::interrupt`.
     Cancel,
 }
@@ -447,14 +457,22 @@ pub struct ToolCall<'a> {
     pub call_id: &'a str,
     pub namespace: Option<&'a str>,
     pub name: &'a str,
-    /// The model's arguments, a JSON object as text.
-    pub arguments: &'a str,
+    /// The model's arguments as `tool` reads them.
+    pub input: &'a Input,
     /// `None` for an MCP tool, and for one the thread is not offered, whose call fails.
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,
     /// Where a `write` or `edit` lands. `Sink::permission` gets it, `Event::ToolCall` does not.
     pub target: Option<&'a Target>,
+    /// The user rejected the same call before in the session, so only they may let it run.
+    /// `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub rejected: bool,
+    /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
+    /// them, `Event::ToolCall` does not.
+    pub changed: &'a [NamedChange],
+    /// How many `write` and `edit` calls ran without an approval of that very call so far.
+    pub writes: usize,
 }
 
 /// How a turn ended, the contract's stop reasons.
@@ -471,7 +489,7 @@ pub enum Stop {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {
     pub class: ErrorClass,
-    /// One sentence.
+    /// One sentence, or a few when the user can do something about it.
     pub message: String,
     pub retryable: bool,
     /// ISO 8601, for `usage_limit` when the provider gave one.
@@ -523,16 +541,33 @@ impl From<session::Error> for Failure {
     }
 }
 
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
+    }
+}
+
 /// The result of a write whose path led elsewhere once it was approved.
 const MOVED: &str =
     "The path leads to another file than when this call was approved, so it did not run.";
 
 /// Where a `write` or `edit` of `location` in a thread of `cwd` lands as the file system is now.
-/// `None` for a call without a location, such as `bash`.
-async fn lands_in(location: Option<&Path>, cwd: &Path) -> Option<Target> {
-    let (path, cwd) = (location?.to_owned(), cwd.to_owned());
+/// `Ok(None)` for a call without a location, such as `bash`. Fails for a path that leads nowhere.
+async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>, String> {
+    let Some(path) = location.map(Path::to_owned) else {
+        return Ok(None);
+    };
+    let cwd = cwd.to_owned();
     let target = log::blocking(move || Ok(Target::of(&path, &cwd))).await;
-    target.ok()
+    match target.ok().flatten() {
+        None => Err(UNREACHABLE.to_owned()),
+        target => Ok(target),
+    }
 }
 
 /// A random UUID (version 4), for session and turn ids.

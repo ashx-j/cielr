@@ -16,7 +16,7 @@ use std::io;
 #[cfg(any(windows, test))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
@@ -240,7 +240,8 @@ pub struct Process {
     pub behind: bool,
     /// `idle` found a turn of its own.
     busy: bool,
-    /// `stop` saw it exit by itself, so its transcript is complete.
+    /// `stop` saw it exit by itself, so its transcript is complete. Its exit code is 1 after a turn
+    /// that was cancelled or refused.
     exited: bool,
     next_request: u32,
 }
@@ -323,12 +324,8 @@ impl Process {
         let mut account = None;
         loop {
             match self.next().await {
-                Output::Line(Line::ControlAnswer { error, answer }) if account.is_some() => {
-                    let settings = match error {
-                        None => answer.effective,
-                        Some(_) => EffectiveSettings::default(),
-                    };
-                    return (redirected(&settings).map_or(Ok(()), Err))
+                Output::Line(Line::ControlAnswer { answer, .. }) if account.is_some() => {
+                    return (redirected(answer.effective.as_ref()).map_or(Ok(()), Err))
                         .and_then(|()| check(&account.unwrap_or_default()))
                         .map_err(StartError::Failed);
                 }
@@ -417,23 +414,27 @@ impl Process {
         self.effort = Some(level.to_owned());
     }
 
-    /// Closes stdin, waits for Claude Code to exit, and kills its group when it does not in
-    /// time. `idle` then says whether it did something to the end.
+    /// Closes stdin, waits for Claude Code to exit, and ends its group, at once after the exit or
+    /// when none came in time. `idle` then says whether it did something to the end.
     pub async fn stop(&mut self) {
         // Replacing the sender drops the only strong one.
         self.outbox = mpsc::unbounded_channel().0;
-        let exit = async {
+        let _ = timeout(CLAUDE_CODE_EXIT_WAIT, self.child.exited()).await;
+        let status = self.end_group().await;
+        let rest = async {
             while let Output::Line(line) = self.output.recv().await.unwrap_or(Output::Exited) {
                 self.busy |= is_work(&line);
             }
-            self.child.wait().await
         };
-        let exit = timeout(CLAUDE_CODE_EXIT_WAIT, exit).await;
-        self.exited = matches!(&exit, Ok(Ok(status)) if status.success());
-        if exit.is_err() {
-            self.child.kill_group();
-            let _ = self.child.wait().await;
-        }
+        let read = timeout(CLAUDE_CODE_EXIT_WAIT, rest).await;
+        self.exited = read.is_ok() && status.is_ok_and(|status| status.code().is_some());
+    }
+
+    /// Kills what is left of the group and reaps Claude Code. It can leave a command of its own
+    /// behind, such as the `rg` that lists the thread's folder.
+    async fn end_group(&mut self) -> io::Result<ExitStatus> {
+        self.child.kill_group();
+        self.child.wait().await
     }
 
     /// Whether `stop` saw it exit by itself after its last turn.
@@ -450,7 +451,8 @@ impl Process {
     /// The end of stderr once the process has exited.
     async fn exit_reason(&mut self) -> String {
         let _ = timeout(CLAUDE_CODE_EXIT_WAIT, async {
-            let _ = self.child.wait().await;
+            let _ = self.child.exited().await;
+            let _ = self.end_group().await;
             let _ = (&mut self.pipes[1]).await;
         })
         .await;
@@ -469,8 +471,13 @@ fn is_work(line: &Line) -> bool {
 }
 
 /// The failure of a Claude Code whose settings still decide where a request goes or who pays for
-/// it. Those of the machine's administrator win over the ones cielR gives.
-fn redirected(settings: &EffectiveSettings) -> Option<Failure> {
+/// it. Those of the machine's administrator win over the ones cielR gives. `None` for `settings`
+/// when Claude Code did not say them.
+fn redirected(settings: Option<&EffectiveSettings>) -> Option<Failure> {
+    let Some(settings) = settings else {
+        let message = "Claude Code did not say which settings it runs with, so it may not run.";
+        return Some(unavailable(message.to_owned()));
+    };
     let given = |name: &&str| match settings.env.get(*name) {
         None | Some(serde_json::Value::Null) => false,
         #[cfg(test)]
@@ -481,7 +488,13 @@ fn redirected(settings: &EffectiveSettings) -> Option<Failure> {
         }
         Some(value) => value != "",
     };
-    let names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let mut names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let profiles = settings.env.get(PROFILES_ENV.0);
+    names.extend(
+        profiles
+            .filter(|folder| **folder != PROFILES_ENV.1)
+            .map(|_| PROFILES_ENV.0),
+    );
     (!names.is_empty()).then(|| {
         unavailable(format!(
             "The Claude Code settings an administrator put on this machine set {}, which would move this subscription's requests elsewhere.",

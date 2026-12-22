@@ -11,9 +11,19 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
 - The Claude route's tests run the real Claude Code against a fake server, at most 3 processes at once. They use `CIELR_CLAUDE_PATH`, else `~/.local/bin/claude`. `CIELR_SKIP_CLAUDE_TESTS=1` skips them on a machine without it.
+- `.github/workflows/ci.yml` runs these for every PR, on Linux and Windows, and builds both release binaries. While you work, run only the tests your change touches, push, and let CI run the rest. Read a failure with `gh run view <id> --log-failed`. `gh run download <id> -n cielr` (or `-n cielr.exe`) fetches the release binary of a run. CI has no accounts and measures nothing: live tests and `scripts/measure.sh` run on a server.
 - `scripts/measure.sh <pid>` prints the "Budgets" numbers of a running cielR.
 
 When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
+
+### Build on Windows
+
+`scripts/win-cargo` runs cargo from Git Bash on a Windows PC, for the same `x86_64-pc-windows-gnu` target as `cielr.exe`: `scripts/win-cargo test`, `scripts/win-cargo clippy --all-targets -- -D warnings`. It replaces zig with MinGW's gcc, because cargo on Windows cannot start the shell scripts in `.cargo/config.toml`. It runs below normal priority with at most 6 jobs, so run one at a time. It needs, per user and without an administrator:
+
+- rustup: `rustup-init.exe -y --no-modify-path --default-host x86_64-pc-windows-gnu --profile minimal --default-toolchain none`, then `~/.cargo/bin/rustup toolchain install` in this folder.
+- MinGW: the [WinLibs](https://github.com/brechtsanders/winlibs_mingw/releases) archive `winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z`, unpacked into `%LOCALAPPDATA%\winlibs` with `C:\Windows\System32\tar.exe -xf`. `MINGW` names another `mingw64` folder.
+
+The tests read the home folder and write to the temp folder. Set `USERPROFILE`, `TEMP` and `TMP` to scratch folders to keep yours out.
 
 ## Rules
 

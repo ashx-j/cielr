@@ -1,4 +1,5 @@
-//! OpenAI Responses API over HTTP with SSE (routes `chatgpt`, `openai`).
+//! OpenAI Responses API over HTTP with SSE (routes `chatgpt`, `openai`), and the client of every
+//! route. On route `anthropic` the client writes requests and reads streams with `anthropic`.
 //!
 //! How the engine uses it:
 //!
@@ -36,8 +37,9 @@ use serde_json::value::RawValue;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Credentials, ErrorClass, ModelError, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
@@ -47,29 +49,38 @@ use crate::limits::{
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
-/// The Responses endpoint `cielr acp` and `cielr run` send to. Test builds read it from
-/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches OpenAI. Fails
-/// only there, with a message that names the variable.
-pub fn url() -> Result<String, String> {
+/// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Test builds read it from
+/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches a
+/// provider. Fails only there, with a message that names the variable.
+pub fn url(api: Api) -> Result<String, String> {
     #[cfg(test)]
     {
+        let _ = api;
         let name = identity::TEST_RESPONSES_URL_ENV;
         std::env::var(name).map_err(|_| format!("{name} is not set"))
     }
     #[cfg(not(test))]
-    Ok(URL.to_owned())
+    Ok(api.url().to_owned())
 }
 
 /// Where a ChatGPT plan's usage is shown. Named in its usage-limit message, and the status
 /// document's `externalUsage` link.
 pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
-/// Error codes and types that mean the plan's limit is reached. Never retried.
-const USAGE_LIMIT_CODES: [&str; 4] = [
+/// Error codes and types that mean the plan's limit, or a key's credit or spend limit, is
+/// reached. Never retried.
+const USAGE_LIMIT_CODES: [&str; 11] = [
     "usage_limit_reached",
     "usage_not_included",
     "insufficient_quota",
     PLAN_LIMIT_CODE,
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "api_key_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "billing_error",
+    "enforced_spend_limit_reached",
 ];
 const PLAN_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
@@ -83,11 +94,18 @@ const UNAVAILABLE_CODES: [&str; 2] = [
     "subscription_sharing_user_unavailable",
 ];
 
-/// The code or type of a failure inside the stream that is retried like a 5xx.
-const SERVER_ERROR_CODE: &str = "server_error";
+/// The codes and types of a failure inside the stream that is retried like a 5xx.
+const SERVER_ERROR_CODES: [&str; 6] = [
+    "server_error",
+    "server_is_overloaded",
+    "service_unavailable_error",
+    "api_error",
+    "overloaded_error",
+    "timeout_error",
+];
 
-/// The code or type of a failure inside the stream that is retried like a plain 429.
-const RATE_LIMIT_CODE: &str = "rate_limit_exceeded";
+/// The codes and types of a failure inside the stream that is retried like a plain 429.
+const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
@@ -142,6 +160,8 @@ pub struct Prefix<'a> {
     pub system_prompt: &'a str,
     /// In a fixed order. Empty sends no `tools`.
     pub tools: &'a [Namespace<'a>],
+    /// Asks the provider not to store this request in its prompt cache (`Client::can_skip_cache`).
+    pub uncached: bool,
 }
 
 #[derive(Serialize)]
@@ -157,8 +177,16 @@ struct Head<'a> {
     reasoning: Option<Reasoning<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<CacheOptions>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [Namespace<'a>],
+}
+
+/// With mode `explicit` and no breakpoint in the input, OpenAI writes nothing to its cache.
+#[derive(Serialize)]
+struct CacheOptions {
+    mode: &'static str,
 }
 
 #[derive(Serialize)]
@@ -179,7 +207,12 @@ struct Reasoning<'a> {
 /// The engine encodes it once per thread and after each compaction, and reuses the bytes for
 /// every request, also after a resume. No `instructions` field is sent: newer models bill it
 /// uncached on every request.
-pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
+///
+/// Route `anthropic` has a front of its own (`anthropic::encode_prefix`).
+pub fn encode_prefix(api: Api, prefix: &Prefix<'_>) -> Vec<u8> {
+    if api == Api::Anthropic {
+        return anthropic::encode_prefix(prefix);
+    }
     let head = Head {
         model: prefix.model,
         store: false,
@@ -193,6 +226,7 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
             summary: "auto",
         }),
         prompt_cache_key: prefix.prompt_cache_key,
+        prompt_cache_options: prefix.uncached.then_some(CacheOptions { mode: "explicit" }),
         tools: prefix.tools,
     };
     let mut out = to_json(&head);
@@ -201,6 +235,25 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     out.extend_from_slice(&to_json(prefix.system_prompt));
     out.push(b'}');
     out
+}
+
+/// Whether requests on `model` are routed by `prompt_cache_key`: on GPT models before 5.6. From
+/// 5.6 on OpenAI routes by the prompt itself and takes `prompt_cache_options`. Any other name
+/// counts as newer.
+pub fn takes_cache_key(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let number = |text: &str| -> Option<u32> {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let Some(major) = number(version) else {
+        return false;
+    };
+    let rest = &version[major.to_string().len()..];
+    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
+    (major, minor) < (5, 6)
 }
 
 /// The item that changes the thinking level from where it is appended on. The engine appends
@@ -278,17 +331,17 @@ pub struct Request<'a> {
 }
 
 /// Serializes a value that cannot fail to serialize: no map in it has non-string keys.
-fn to_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+pub(super) fn to_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("the value has only string keys")
 }
 
-fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
+pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
     let json = String::from_utf8(to_json(value)).expect("serde_json writes UTF-8");
     RawValue::from_string(json).expect("serde_json writes valid JSON")
 }
 
 /// Why writing a body stopped early.
-enum Stop {
+pub(super) enum Stop {
     /// The connection stopped reading. `send` reports why.
     Closed,
     /// An image file could not be read. The request fails.
@@ -305,13 +358,13 @@ enum Piece {
 
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about
 /// `BODY_PIECE` bytes, so the body is never whole in memory.
-struct BodyWriter {
+pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
     buf: Vec<u8>,
 }
 
 impl BodyWriter {
-    async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
+    pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
             let take = (BODY_PIECE - self.buf.len().min(BODY_PIECE)).min(bytes.len());
             self.buf.extend_from_slice(&bytes[..take]);
@@ -323,7 +376,10 @@ impl BodyWriter {
         Ok(())
     }
 
-    async fn write_json<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+    pub(super) async fn write_json<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Stop> {
         serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
         if self.buf.len() >= BODY_PIECE {
             self.flush().await?;
@@ -367,39 +423,33 @@ impl BodyWriter {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces on a blocking thread, so a large image
-    /// never sits in memory whole.
-    async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
+    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
+    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
+    /// take it, so a slow upload holds no thread of the pool.
+    pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         self.flush().await?;
-        let tx = self.tx.clone();
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let fail = |error| Stop::Io(path.clone(), error);
-            let mut file = std::fs::File::open(&path).map_err(fail)?;
-            let mut piece = vec![0; IMAGE_PIECE];
-            loop {
-                let mut filled = 0;
-                while filled < IMAGE_PIECE {
-                    match file.read(&mut piece[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(fail(error)),
-                    }
-                }
-                if filled == 0 {
-                    return Ok(());
-                }
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece[..filled]);
-                tx.blocking_send(Piece::Data(encoded.into()))
-                    .map_err(|_| Stop::Closed)?;
-                if filled < IMAGE_PIECE {
-                    return Ok(());
-                }
+        let fail = |error| Stop::Io(path.to_owned(), error);
+        let from = path.to_owned();
+        let mut file = pooled(move || std::fs::File::open(from))
+            .await
+            .map_err(fail)?;
+        loop {
+            let read = pooled(move || {
+                let mut piece = Vec::with_capacity(IMAGE_PIECE);
+                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
+                Ok((file, encoded, piece.len() < IMAGE_PIECE))
+            });
+            let (rest, encoded, last) = read.await.map_err(fail)?;
+            file = rest;
+            if !encoded.is_empty() {
+                let piece = Piece::Data(encoded.into());
+                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
             }
-        })
-        .await
-        .unwrap_or_else(|join| Err(Stop::Io(PathBuf::new(), io::Error::other(join))))
+            if last {
+                return Ok(());
+            }
+        }
     }
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
@@ -442,17 +492,29 @@ impl BodyWriter {
     }
 }
 
-/// Writes the body of `request` into `tx`: the prefix, `,` and each item, then `]}`, then
-/// `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
-async fn write_body(tx: mpsc::Sender<Piece>, request: &Request<'_>) -> Result<(), Stop> {
+/// Runs file work on the blocking pool.
+async fn pooled<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|join| Err(io::Error::other(join)))
+}
+
+/// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
+/// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
+async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
     let mut writer = BodyWriter {
         tx,
         buf: Vec::with_capacity(BODY_PIECE),
     };
     writer.write(request.prefix).await?;
-    for item in request.items {
-        writer.write(b",").await?;
-        writer.write_item(item).await?;
+    if api == Api::Anthropic {
+        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
+    } else {
+        for item in request.items {
+            writer.write(b",").await?;
+            writer.write_item(item).await?;
+        }
     }
     writer.write(b"]}").await?;
     writer.flush().await?;
@@ -522,16 +584,20 @@ pub enum Status {
     Incomplete {
         reason: Option<String>,
     },
+    /// The model, or a filter over it, refused to go on.
+    Refused,
+    /// The provider paused a long answer. The next request, with these items sent back, has the
+    /// rest of it.
+    Paused,
+    /// The model wrote no call that fits its strict tool. Nothing of the answer counts.
+    Mismatched,
 }
 
 /// What the engine reads from a finished item, borrowed from its JSON.
 #[derive(Debug, PartialEq)]
 pub enum ItemView<'a> {
     /// Assistant text, its parts joined. A refusal's text counts as text, and sets `refused`.
-    Message {
-        text: String,
-        refused: bool,
-    },
+    Message { text: String, refused: bool },
     /// A tool call. Dispatch on `namespace` and `name`, and answer with the same `call_id`.
     FunctionCall {
         call_id: Cow<'a, str>,
@@ -540,12 +606,13 @@ pub enum ItemView<'a> {
         /// A JSON string, as the model wrote it.
         arguments: Cow<'a, str>,
     },
-    Reasoning,
+    /// The model's thinking. `summary` is empty when the provider gave none to read.
+    Reasoning { summary: String },
     /// Any other item, such as `web_search_call`. Kept and replayed, never acted on.
     Other,
 }
 
-/// Reads the parts of a finished item the engine acts on.
+/// Reads the parts of a finished item the engine acts on, whichever route's API it came from.
 pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
     #[derive(Deserialize)]
     struct Fields<'a> {
@@ -560,7 +627,9 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         #[serde(default, borrow)]
         arguments: Option<Cow<'a, str>>,
         #[serde(default, borrow)]
-        content: Vec<Part<'a>>,
+        content: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        summary: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     struct Part<'a> {
@@ -569,29 +638,46 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         #[serde(default, borrow)]
         refusal: Option<Cow<'a, str>>,
     }
-    let fields: Fields<'_> = serde_json::from_str(item.get()).map_err(|error| {
+    fn parts(list: Option<&RawValue>) -> serde_json::Result<Vec<Part<'_>>> {
+        list.map_or(Ok(Vec::new()), |list| serde_json::from_str(list.get()))
+    }
+    let malformed = |error: serde_json::Error| {
         internal(sentence(
             "A finished item is malformed",
             [error.to_string()],
             None,
         ))
-    })?;
+    };
+    let fields: Fields<'_> = serde_json::from_str(item.get()).map_err(malformed)?;
     Ok(match &*fields.kind {
-        "message" => ItemView::Message {
-            refused: fields.content.iter().any(|part| part.refusal.is_some()),
-            text: fields
-                .content
-                .iter()
-                .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
-                .collect(),
-        },
+        "message" => {
+            let content = parts(fields.content).map_err(malformed)?;
+            ItemView::Message {
+                refused: content.iter().any(|part| part.refusal.is_some()),
+                text: content
+                    .iter()
+                    .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
+                    .collect(),
+            }
+        }
         "function_call" => ItemView::FunctionCall {
             call_id: fields.call_id.unwrap_or_default(),
             namespace: fields.namespace,
             name: fields.name.unwrap_or_default(),
             arguments: fields.arguments.unwrap_or_default(),
         },
-        "reasoning" => ItemView::Reasoning,
+        "reasoning" => {
+            let summary = parts(fields.summary).map_err(malformed)?;
+            let texts: Vec<&str> = (summary.iter())
+                .filter_map(|part| part.text.as_deref())
+                .collect();
+            ItemView::Reasoning {
+                summary: texts.join("\n"),
+            }
+        }
+        "text" | "thinking" | "redacted_thinking" | "tool_use" => {
+            return anthropic::view(item).map_err(malformed);
+        }
         _ => ItemView::Other,
     })
 }
@@ -677,6 +763,8 @@ struct Stream {
     /// lines, which carry no event, do not move it.
     last_event: Option<Instant>,
     request_id: Option<String>,
+    /// The answer so far on route `anthropic`, whose events are of another kind.
+    message: Option<anthropic::Message>,
 }
 
 impl Stream {
@@ -685,14 +773,22 @@ impl Stream {
         &mut self,
         data: &str,
         on_event: &mut impl FnMut(StreamEvent<'_>),
-        login: &str,
+        remedy: &str,
     ) -> Result<Option<Finished>, Failure> {
-        let event: WireEvent<'_> = serde_json::from_str(data).map_err(|error| {
-            self.fatal(
-                "The provider sent a malformed event",
-                Some(error.to_string()),
-            )
-        })?;
+        if let Some(message) = &mut self.message {
+            let heard = message.handle(data, &mut self.items, on_event);
+            return match heard.map_err(|error| self.malformed_event(&error))? {
+                Heard::Nothing => Ok(None),
+                Heard::Output => {
+                    self.output = true;
+                    Ok(None)
+                }
+                Heard::Finished(finished) => Ok(Some(finished)),
+                Heard::Failed => Err(self.provider_failure(data, remedy)),
+            };
+        }
+        let event: WireEvent<'_> =
+            serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
         let delta = event.delta.as_deref().unwrap_or("");
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
@@ -731,7 +827,7 @@ impl Stream {
                 })?;
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
-                    return Err(self.provider_failure(raw, login));
+                    return Err(self.provider_failure(raw, remedy));
                 }
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
@@ -750,10 +846,10 @@ impl Stream {
             }
             "response.failed" => {
                 return Err(
-                    self.provider_failure(event.response.map_or("{}", RawValue::get), login)
+                    self.provider_failure(event.response.map_or("{}", RawValue::get), remedy)
                 );
             }
-            "error" => return Err(self.provider_failure(data, login)),
+            "error" => return Err(self.provider_failure(data, remedy)),
             _ => {}
         }
         Ok(None)
@@ -765,16 +861,19 @@ impl Stream {
     }
 
     /// A failure the provider reported inside the stream. Retried only before any output.
-    fn provider_failure(&self, json: &str, login: &str) -> Failure {
+    fn provider_failure(&self, json: &str, remedy: &str) -> Failure {
         let body = serde_json::from_str(json).unwrap_or(Value::Null);
-        let mut failure = classify(None, &body, None, self.request_id.as_deref(), login);
+        let mut failure = classify(None, &body, None, self.request_id.as_deref(), remedy);
         if self.output {
             failure.next = Next::Stop;
+        } else if matches!(failure.next, Next::Retry(_)) {
+            failure.next = Next::Resend;
         }
         failure
     }
 
-    /// The connection broke off or went silent. Retried only before any output.
+    /// The connection broke off or went silent after the provider had the request. Retried only
+    /// before any output.
     fn broken(&self, lead: &str, detail: Option<String>) -> Failure {
         Failure {
             error: ModelError::new(
@@ -785,9 +884,14 @@ impl Stream {
             next: if self.output {
                 Next::Stop
             } else {
-                Next::Retry(None)
+                Next::Resend
             },
         }
+    }
+
+    fn malformed_event(&self, error: &serde_json::Error) -> Failure {
+        let lead = "The provider sent a malformed event";
+        self.fatal(lead, Some(error.to_string()))
     }
 
     fn fatal(&self, lead: &str, detail: Option<String>) -> Failure {
@@ -806,6 +910,9 @@ impl Stream {
 enum Next {
     /// Retry after the backoff, or after the wait the provider asked for.
     Retry(Option<Duration>),
+    /// Retry after the backoff, though the provider may have worked on this attempt. At most
+    /// `Api::resends` times.
+    Resend,
     /// Refresh the token and retry, once per request. A second time it is `Stop`.
     Refresh,
     Stop,
@@ -848,11 +955,14 @@ pub(super) fn classify(
     body: &Value,
     retry_after: Option<Duration>,
     request_id: Option<&str>,
-    login: &str,
+    remedy: &str,
 ) -> Failure {
     let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
     let field = |key: &str| error.get(key).and_then(Value::as_str);
-    let (code, kind) = (field("code"), field("type"));
+    let details = error.get("details");
+    let detail_code = details.and_then(|details| details.get("error_code"));
+    let code = field("code").or_else(|| detail_code.and_then(Value::as_str));
+    let kind = field("type");
     let said = field("message")
         .or_else(|| body.get("detail").and_then(Value::as_str))
         .filter(|said| !said.trim().is_empty());
@@ -860,23 +970,26 @@ pub(super) fn classify(
         code.is_some_and(|c| list.contains(&c)) || kind.is_some_and(|k| list.contains(&k))
     };
     let resets_at = find_key(body, "resets_at", 4);
-    let sign_in = || format!("so run `{login}`");
 
-    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
+    let spent = said.is_some_and(anthropic::is_spend_limit);
+    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() || spent {
         let lead = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
             format!("The ChatGPT plan's usage limit is reached, see {USAGE_URL}")
         } else {
             "The usage limit is reached".to_owned()
         };
         (ErrorClass::UsageLimit, Next::Stop, lead)
-    } else if code == Some("context_length_exceeded") {
+    } else if code == Some("context_length_exceeded")
+        || kind == Some("request_too_large")
+        || said.is_some_and(anthropic::is_overflow)
+    {
         let lead = "The request does not fit the model's context window".to_owned();
         (ErrorClass::ContextOverflow, Next::Stop, lead)
     } else if status == Some(401) {
-        let lead = format!("The provider refused the sign-in, {}", sign_in());
+        let lead = format!("The provider refused the sign-in, so {remedy}");
         (ErrorClass::Auth, Next::Refresh, lead)
     } else if code.is_some_and(|c| c == NOT_ELIGIBLE_CODE || c.starts_with("chatpass_v2_")) {
-        let lead = format!("The provider refused access, {}", sign_in());
+        let lead = format!("The provider refused access, so {remedy}");
         (ErrorClass::Auth, Next::Stop, lead)
     } else if status == Some(403) {
         // Signing in again does not help here, such as a region the provider does not serve.
@@ -885,10 +998,10 @@ pub(super) fn classify(
     } else if named(&UNAVAILABLE_CODES) {
         let lead = "The provider is unavailable".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
-    } else if status == Some(429) || named(&[RATE_LIMIT_CODE]) {
+    } else if status == Some(429) || named(&RATE_LIMIT_CODES) {
         let lead = "The provider's rate limit was hit".to_owned();
         (ErrorClass::RateLimit, Next::Retry(retry_after), lead)
-    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&[SERVER_ERROR_CODE]) {
+    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&SERVER_ERROR_CODES) {
         let lead = "The provider failed".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else {
@@ -898,7 +1011,10 @@ pub(super) fn classify(
     let details = status
         .map(|status| format!("HTTP {status}"))
         .into_iter()
-        .chain(said.map(|said| format!("{:?}", cut(said, PROVIDER_WORDS_MAX_CHARS))));
+        .chain(said.map(|said| {
+            let said = without_keys(said);
+            format!("{:?}", cut(&said, PROVIDER_WORDS_MAX_CHARS))
+        }));
     Failure {
         error: ModelError {
             class,
@@ -911,6 +1027,26 @@ pub(super) fn classify(
         },
         next,
     }
+}
+
+/// `text` with each word that holds an API key replaced. A provider's message about a wrong key
+/// repeats parts of it.
+fn without_keys(text: &str) -> Cow<'_, str> {
+    // "task-based" and "risk-free" are no keys.
+    let holds_key = |word: &str| {
+        (word.match_indices("sk-"))
+            .any(|(at, _)| !word[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    if !holds_key(text) {
+        return text.into();
+    }
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| match holds_key(word) {
+            true => Cow::Owned(word.replace(word.trim_end(), "[key]")),
+            false => Cow::Borrowed(word),
+        })
+        .collect::<String>()
+        .into()
 }
 
 /// `text` cut to its first `max` characters, with `…` at the cut.
@@ -973,6 +1109,14 @@ fn before_stream(mut error: ModelError, reached: bool) -> ModelError {
     error
 }
 
+/// The id the provider gave a request, for its support.
+pub(super) fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let id = headers
+        .get("x-request-id")
+        .or_else(|| headers.get("request-id"))?;
+    id.to_str().ok().map(str::to_owned)
+}
+
 /// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most
 /// `RETRY_AFTER_MAX`. The cap applies to the number before it becomes a `Duration`, which a
 /// huge number would overflow.
@@ -1004,10 +1148,18 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 /// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
 /// request carries `User-Agent: cielr/<version>`.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
+    // No route answers with a redirect. A followed one would take another host's words as the
+    // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
+    http_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.
+pub fn http_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .pool_idle_timeout(None)
         .user_agent(format!("{}/{}", identity::NAME, identity::VERSION))
-        .build()
 }
 
 /// Deadlines and retry pacing of a `Client`. Each deadline belongs to one attempt; the client
@@ -1053,7 +1205,7 @@ impl Timing {
     }
 }
 
-/// Sends Responses requests. The engine makes one per thread, from the process's one
+/// Sends model requests. The engine makes one per thread, from the process's one
 /// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
     http: reqwest::Client,
@@ -1062,6 +1214,10 @@ pub struct Client<C> {
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
     refreshing: Mutex<()>,
     timing: Timing,
+    /// Sent with each request, so the provider routes a thread's requests to the machine that
+    /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
+    session: Option<String>,
+    api: Api,
 }
 
 /// How `Client::attempt` got no answer from `send`.
@@ -1085,7 +1241,35 @@ impl<C: Credentials> Client<C> {
             credentials,
             refreshing: Mutex::new(()),
             timing,
+            session: None,
+            api: Api::ChatGpt,
         }
+    }
+
+    /// Sends requests as the route of `api` takes them. Without it they are the plan route's.
+    pub fn on(mut self, api: Api) -> Self {
+        self.api = api;
+        self
+    }
+
+    /// `encode_prefix` for this client's route.
+    pub fn encode_prefix(&self, prefix: &Prefix<'_>) -> Vec<u8> {
+        encode_prefix(self.api, prefix)
+    }
+
+    /// Whether a request no later one starts with can stay out of the prompt cache, where a key
+    /// pays for each write. The plan route refuses the field.
+    pub fn can_skip_cache(&self, model: &str) -> bool {
+        match self.api {
+            Api::ChatGpt => false,
+            Api::OpenAi => !takes_cache_key(model),
+            Api::Anthropic => true,
+        }
+    }
+
+    pub fn for_session(mut self, id: &str) -> Self {
+        self.session = Some(id.to_owned());
+        self
     }
 
     /// Sends one model request and streams its answer. `on_event` hears each output event as
@@ -1093,7 +1277,8 @@ impl<C: Credentials> Client<C> {
     ///
     /// Before the first output event, a refused, reset or silent connection, a 429 without a
     /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
-    /// retried, up to `Timing::max_retries` times. A 401 refreshes the token once and retries.
+    /// retried, up to `Timing::max_retries` times, `Api::resends` of them after the provider had
+    /// the whole request. A 401 refreshes the token once and retries, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,
@@ -1105,7 +1290,8 @@ impl<C: Credentials> Client<C> {
             .token()
             .await
             .map_err(|error| before_stream(error, false))?;
-        let (mut retries, mut refreshed, mut reached) = (0, false, false);
+        let (mut retries, mut resends, mut reached) = (0, 0, false);
+        let mut renewable = self.credentials.renews();
         loop {
             let mut failure = match self.attempt(request, &token, &mut on_event).await {
                 Ok(finished) => return Ok(finished),
@@ -1114,8 +1300,8 @@ impl<C: Credentials> Client<C> {
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
             match failure.next {
-                Next::Refresh if !refreshed => {
-                    refreshed = true;
+                Next::Refresh if renewable => {
+                    renewable = false;
                     token = self
                         .refresh(&token)
                         .await
@@ -1124,6 +1310,13 @@ impl<C: Credentials> Client<C> {
                 Next::Retry(asked) if retries < self.timing.max_retries => {
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
+                }
+                Next::Resend
+                    if retries < self.timing.max_retries && resends < self.api.resends() =>
+                {
+                    sleep(self.timing.delay(retries, None)).await;
+                    retries += 1;
+                    resends += 1;
                 }
                 _ => return Err(failure.error),
             }
@@ -1182,8 +1375,8 @@ impl<C: Credentials> Client<C> {
             let mut got_event = false;
             while let Some(data) = decoder.next_event() {
                 got_event = true;
-                let login = self.credentials.login_command();
-                if let Some(finished) = stream.handle(&data, on_event, login)? {
+                let remedy = self.credentials.remedy();
+                if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     drain(response, self.timing.between_events);
                     return Ok(finished);
                 }
@@ -1204,26 +1397,27 @@ impl<C: Credentials> Client<C> {
     ) -> Result<(reqwest::Response, Stream), Failure> {
         // The body's writer and this attempt's connect and answer deadlines live only until the
         // answer arrives, so no timer of theirs fires while the stream runs.
+        let mut produced = false;
+        let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
-            let polled = Arc::new(AtomicBool::new(false));
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
             };
-            let mut send = pin!(
-                self.http
-                    .post(&self.url)
-                    .bearer_auth(token)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .header(reqwest::header::ACCEPT, "text/event-stream")
-                    .body(reqwest::Body::wrap(body))
-                    .send()
-            );
-            let mut produce = pin!(write_body(tx, request));
+            let mut post = (self.api)
+                .sign(self.http.post(&self.url), token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::ACCEPT, "text/event-stream");
+            if self.api == Api::Anthropic {
+                post = post.header("anthropic-beta", anthropic::BETAS);
+            } else if let Some(session) = &self.session {
+                post = post.header("session-id", session);
+            }
+            let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
+            let mut produce = pin!(write_body(tx, self.api, request));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
-            let mut produced = false;
             poll_fn(|cx| {
                 if !produced {
                     match produce.as_mut().poll(cx) {
@@ -1248,7 +1442,19 @@ impl<C: Credentials> Client<C> {
             .await
         };
 
-        let mut stream = Stream::default();
+        let mut stream = Stream {
+            message: (self.api == Api::Anthropic).then(anthropic::Message::default),
+            ..Stream::default()
+        };
+        // Without the whole request the provider did no work, so sending it again costs nothing.
+        let whole = produced && polled.load(Ordering::Relaxed);
+        let unanswered = |lead: &str, detail| {
+            let mut failure = Stream::default().broken(lead, detail);
+            if !whole {
+                failure.next = Next::Retry(None);
+            }
+            failure
+        };
         let mut response = match answer {
             Ok(response) => response,
             Err(NoAnswer::Body(path, error)) => {
@@ -1262,21 +1468,20 @@ impl<C: Credentials> Client<C> {
             }
             Err(NoAnswer::Http(error)) => {
                 let lead = "The connection to the provider failed";
-                return Err(stream.broken(lead, Some(error.to_string())));
+                return Err(unanswered(lead, Some(error.to_string())));
             }
             Err(NoAnswer::Deadline(what)) => {
-                return Err(stream.broken(&format!("The provider did not {what} in time"), None));
+                let lead = format!("The provider did not {what} in time");
+                return Err(unanswered(&lead, None));
             }
         };
-        stream.request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|id| id.to_str().ok())
-            .map(str::to_owned);
+        stream.request_id = request_id(response.headers());
 
         let status = response.status();
         if !status.is_success() {
             let asked = retry_after(response.headers());
+            let final_answer = (response.headers().get("x-should-retry"))
+                .is_some_and(|value| value.as_bytes() == b"false");
             let mut body = Vec::new();
             let read = async {
                 while body.len() < ERROR_BODY_MAX_BYTES {
@@ -1290,14 +1495,17 @@ impl<C: Credentials> Client<C> {
             let _ = timeout_at(first_event, read).await;
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let login = self.credentials.login_command();
-            return Err(classify(
+            let mut failure = classify(
                 Some(status.as_u16()),
                 &json,
                 asked,
                 stream.request_id.as_deref(),
-                login,
-            ));
+                self.credentials.remedy(),
+            );
+            if final_answer && matches!(failure.next, Next::Retry(_)) {
+                failure.next = Next::Stop;
+            }
+            return Err(failure);
         }
         Ok((response, stream))
     }
@@ -1378,17 +1586,21 @@ mod tests {
             description: "Read a file.",
             parameters: params(),
         }];
-        encode_prefix(&Prefix {
-            model: "gpt-6.2",
-            effort: Some("medium"),
-            prompt_cache_key: None,
-            system_prompt: "You are cielR.",
-            tools: &[Namespace {
-                name: "cielr",
-                description: "cielR's tools.",
-                tools: &tools,
-            }],
-        })
+        encode_prefix(
+            Api::ChatGpt,
+            &Prefix {
+                model: "gpt-6.2",
+                effort: Some("medium"),
+                prompt_cache_key: None,
+                system_prompt: "You are cielR.",
+                tools: &[Namespace {
+                    name: "cielr",
+                    description: "cielR's tools.",
+                    tools: &tools,
+                }],
+                uncached: false,
+            },
+        )
     }
 
     fn user(text: &str) -> InputItem {
@@ -1431,9 +1643,49 @@ mod tests {
             }
             body
         };
-        let (written, body) = join2(write_body(tx, request), collect).await;
+        let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
         assert!(written.is_ok(), "the body was written");
         body
+    }
+
+    #[test]
+    fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
+        let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
+        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let ran = runtime.block_on(async {
+            let mime = "image/png";
+            let content = vec![Content::Image {
+                path: path.clone(),
+                mime,
+            }];
+            let items = [InputItem::Message {
+                role: Role::User,
+                content,
+            }];
+            let request = Request {
+                prefix: b"{",
+                items: &items,
+            };
+            // Nobody reads the body until the other work ran.
+            let (tx, mut rx) = mpsc::channel(1);
+            let other = async {
+                while rx.len() < rx.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+                let work = tokio::task::spawn_blocking(|| ());
+                let ran = tokio::time::timeout(Duration::from_secs(2), work).await;
+                while rx.recv().await.is_some() {}
+                ran
+            };
+            join2(write_body(tx, Api::ChatGpt, &request), other).await.1
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(ran.is_ok(), "the image held the only blocking thread");
     }
 
     #[test]
@@ -1499,7 +1751,11 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             let finished = result.expect("the first answer finished");
             assert_eq!(finished.items[0].get(), reasoning);
-            assert_eq!(view(&finished.items[0]), Ok(ItemView::Reasoning));
+            let summary = "Plan é".to_owned();
+            assert_eq!(
+                view(&finished.items[0]),
+                Ok(ItemView::Reasoning { summary })
+            );
 
             let mut items = vec![user("hi")];
             items.extend(finished.items.into_iter().map(InputItem::Raw));
@@ -1733,6 +1989,79 @@ mod tests {
     }
 
     #[test]
+    fn a_key_pays_for_at_most_1_request_the_provider_may_have_worked_on() {
+        run(LIMIT, async {
+            // The answer began and broke off before any output, as while a model reasons.
+            let cut = || Reply::sse(&[CREATED]);
+            let server = FakeServer::start(vec![cut(), cut(), hello()]).await;
+            let client = client(server.url(), fast()).on(Api::OpenAi);
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            assert_eq!(result.expect_err("it fails").class, ErrorClass::Internal);
+            assert_eq!(server.seen().len(), 2);
+
+            // A refused request cost nothing, so it has the usual retries.
+            let busy = || Reply::status(503, &[], r#"{"error":{"code":"server_is_overloaded"}}"#);
+            let server = FakeServer::start(vec![busy(), busy(), busy(), hello()]).await;
+            let client = self::client(server.url(), fast()).on(Api::OpenAi);
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            result.expect("the last retry finished");
+        });
+    }
+
+    #[test]
+    fn a_key_resends_once_after_a_failure_inside_the_stream() {
+        run(LIMIT, async {
+            let failed = || {
+                Reply::sse(&[
+                    CREATED,
+                    r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"boom"}}}"#,
+                ])
+            };
+            for (api, requests) in [(Api::OpenAi, 2), (Api::ChatGpt, 4)] {
+                let server = FakeServer::start((0..5).map(|_| failed()).collect()).await;
+                let client = client(server.url(), fast()).on(api);
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert_eq!(result.expect_err("it fails").class, ErrorClass::Overloaded);
+                assert_eq!(server.seen().len(), requests);
+            }
+        });
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        run(LIMIT, async {
+            let other = FakeServer::start(vec![hello()]).await;
+            let to = Reply::status(302, &[("location", &other.url())], "{}");
+            let server = FakeServer::start(vec![to]).await;
+            let client = client(server.url(), fast());
+            assert!(send_text(&client, &[user("hi")]).await.0.is_err());
+            assert!(other.seen().is_empty());
+        });
+    }
+
+    #[test]
+    fn only_words_with_a_key_are_replaced() {
+        let said = "A risk-free task-based plan";
+        assert_eq!(without_keys(said), said);
+        assert_eq!(
+            without_keys("wrong \"sk-proj-a***b\". Go"),
+            "wrong [key] Go"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_says_not_to_retry_is_final() {
+        run(LIMIT, async {
+            let busy = Reply::status(503, &[("x-should-retry", "false")], "{}");
+            let server = FakeServer::start(vec![busy, hello()]).await;
+            let client = client(server.url(), fast());
+            let (result, _) = send_text(&client, &[user("hi")]).await;
+            assert_eq!(result.expect_err("it fails").class, ErrorClass::Overloaded);
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+
+    #[test]
     fn retries_stop_at_the_cap() {
         run(LIMIT, async {
             let failed = || Reply::status(503, &[], r#"{"detail":"busy"}"#);
@@ -1844,7 +2173,7 @@ mod tests {
 
     #[test]
     fn only_sign_in_codes_name_the_login_command() {
-        let login = "cielr login chatgpt";
+        let login = "run `cielr login chatgpt`";
         for (code, class, names_login) in [
             ("chatpass_v2_scope_not_authorized", ErrorClass::Auth, true),
             (NOT_ELIGIBLE_CODE, ErrorClass::Auth, true),
@@ -2253,17 +2582,21 @@ mod tests {
                 description: "Read a file.",
                 parameters: params(),
             }];
-            let prefix = encode_prefix(&Prefix {
-                model: "gpt-5.5",
-                effort: Some("medium"),
-                prompt_cache_key: Some("ses_1"),
-                system_prompt: "You are cielR.",
-                tools: &[Namespace {
-                    name: "cielr",
-                    description: "cielR's tools.",
-                    tools: &tools,
-                }],
-            });
+            let prefix = encode_prefix(
+                Api::ChatGpt,
+                &Prefix {
+                    model: "gpt-5.5",
+                    effort: Some("medium"),
+                    prompt_cache_key: Some("ses_1"),
+                    system_prompt: "You are cielR.",
+                    tools: &[Namespace {
+                        name: "cielr",
+                        description: "cielR's tools.",
+                        tools: &tools,
+                    }],
+                    uncached: false,
+                },
+            );
             let found = [Namespace {
                 name: "ciel",
                 description: "Ciel's tools.",

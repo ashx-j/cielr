@@ -6,7 +6,8 @@
 //!    schema the model sees. [`find`] looks a call's tool up by name.
 //! 2. [`Scheduler::run_in_order`] runs one model answer's calls: consecutive read-only calls at
 //!    once, every other call alone, results in the model's order.
-//! 3. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
+//! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
+//!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
 //!    [`CancelSignal::cancel`], which kills a running command's process group.
 //! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
 //!    plus the ACP `diff` and `rawOutput` for the tool card.
@@ -21,28 +22,36 @@ mod bash;
 mod edit;
 mod find;
 mod grep;
+mod input;
 mod ls;
 mod private;
 mod read;
 mod registry;
 mod saved;
+mod shell;
 mod truncate;
 pub mod user;
 mod write;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::de::DeserializeOwned;
+use serde_json::Number;
 use tokio::sync::watch;
 
+pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
 
-pub use bash::shell;
+#[cfg(windows)]
+pub use shell::remove_command_files;
+pub use shell::shell;
+
+pub use input::Input;
 
 pub use saved::cut_result;
 
-pub use private::{Private, real};
+pub use private::{Private, UNREACHABLE, file_key, real, same_path};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +92,9 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     /// Where `bash` writes each command's full output: `<session id>.out/`. Created if missing.
     pub output_dir: PathBuf,
+    /// The output folders of the threads this one was forked from, whose results name files there.
+    /// The file tools may read them.
+    pub parent_output_dirs: Vec<PathBuf>,
 }
 
 /// Tells a running call to stop. Cloned into each call of a turn; the engine calls
@@ -107,65 +119,45 @@ impl CancelSignal {
     }
 }
 
-/// Runs one call of `tool` with the model's `arguments` (a JSON object as text).
+/// Runs one call with `input`.
 ///
-/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails, including
-/// one with arguments that do not parse, returns a [`ToolOutput`] with `is_error` set and the
-/// reason as text. On `cancel` a read-only call stops at once, `bash` kills its process group,
-/// and `write` and `edit` finish the change they started. The tools that talk to the user run
-/// through [`user::run`] instead.
+/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
+/// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
+/// at once, `bash` kills its process group, and `write` and `edit` finish the change they
+/// started. The tools that talk to the user run through [`user::run`] instead.
 pub async fn run(
-    tool: &Tool,
+    input: Input,
     call_id: &str,
-    arguments: &str,
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> ToolOutput {
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
-    let result = async {
-        match tool.id {
-            ToolId::Bash => bash::run(parse(tool, arguments)?, call_id, ctx, cancel).await,
-            ToolId::Write => write::run(parse(tool, arguments)?, ctx).await,
-            ToolId::Edit => edit::run(parse(tool, arguments)?, ctx).await,
-            ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => {
-                Err(format!("{} runs through `user::run`", tool.name))
-            }
-            ToolId::Read | ToolId::Grep | ToolId::Find | ToolId::Ls => {
-                let search = async {
-                    match tool.id {
-                        ToolId::Read => read::run(parse(tool, arguments)?, ctx, cancel).await,
-                        ToolId::Grep => grep::run(parse(tool, arguments)?, ctx, cancel).await,
-                        ToolId::Find => find::run(parse(tool, arguments)?, ctx, cancel).await,
-                        _ => ls::run(parse(tool, arguments)?, ctx, cancel).await,
-                    }
-                };
-                tokio::select! {
-                    result = search => result,
-                    () = cancel.cancelled() => Err("Operation aborted".into()),
-                }
+    let read_only = matches!(
+        input,
+        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)
+    );
+    let work = async {
+        match input {
+            Input::Read(args) => read::run(args, ctx, cancel).await,
+            Input::Grep(args) => grep::run(args, ctx, cancel).await,
+            Input::Find(args) => find::run(args, ctx, cancel).await,
+            Input::Ls(args) => ls::run(args, ctx, cancel).await,
+            Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
+            Input::Write(args) => write::run(args, ctx).await,
+            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Invalid { error, .. } => Err(error),
+            Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
+                Err("This tool does not run here".into())
             }
         }
     };
-    result.await.unwrap_or_else(failure)
-}
-
-/// The absolute path a call works on, for the ACP tool call's `locations`: the file for `read`,
-/// `write` and `edit`, the folder searched for `grep`, `find` and `ls`, none for the others.
-pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
-    #[derive(serde::Deserialize)]
-    struct PathArg {
-        path: Option<String>,
-    }
-    let path = serde_json::from_str::<PathArg>(arguments).ok()?.path;
-    match tool.id {
-        ToolId::Bash | ToolId::AskUser | ToolId::TodoWrite | ToolId::ProposePlan => None,
-        ToolId::Read | ToolId::Write | ToolId::Edit => Some(resolve(cwd, &path?)),
-        ToolId::Grep | ToolId::Find | ToolId::Ls => {
-            Some(resolve(cwd, path.as_deref().unwrap_or(".")))
-        }
-    }
+    let result = tokio::select! {
+        result = work => result,
+        () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
+    };
+    result.unwrap_or_else(failure)
 }
 
 /// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
@@ -190,12 +182,9 @@ fn text_output(text: String) -> ToolOutput {
     }
 }
 
-fn parse<T: DeserializeOwned>(tool: &Tool, arguments: &str) -> Result<T, String> {
-    serde_json::from_str(arguments).map_err(|e| format!("Invalid arguments for {}: {e}", tool.name))
-}
-
 /// Resolves a path from the model against `cwd`, as lunR does: a leading `@` is dropped, `~`
-/// is the home folder, and Unicode spaces become plain spaces.
+/// is the home folder, and Unicode spaces become plain spaces. On Windows it takes a path as Git
+/// Bash prints it too.
 fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let path: String = path
         .strip_prefix('@')
@@ -210,11 +199,36 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
     if path == "~" {
         return home();
     }
-    if let Some(rest) = path.strip_prefix("~/") {
+    let in_home = path.strip_prefix("~/").or_else(|| {
+        let rest = path.strip_prefix(r"~\");
+        rest.filter(|_| cfg!(windows))
+    });
+    if let Some(rest) = in_home {
         return home().join(rest);
     }
+    let path = match from_git_bash(&path) {
+        Some(path) if cfg!(windows) => path,
+        _ => path.into(),
+    };
     // `components` drops `.` parts, so "." resolves to the cwd itself.
     cwd.join(path).components().collect()
+}
+
+/// `C:\x` for Git Bash's `/c/x`, and the temp folder for its `/tmp`. Windows would read `/c/x` as
+/// `C:\c\x`, so a `write` would make that folder.
+pub fn from_git_bash(path: &str) -> Option<PathBuf> {
+    let (first, rest) = match path.strip_prefix('/')?.split_once('/') {
+        Some((first, rest)) => (first, rest),
+        None => (&path[1..], ""),
+    };
+    match first.as_bytes() {
+        [drive] if drive.is_ascii_alphabetic() => {
+            let drive = drive.to_ascii_uppercase() as char;
+            Some(format!("{drive}:\\{rest}").into())
+        }
+        b"tmp" => Some(std::env::temp_dir().join(rest)),
+        _ => None,
+    }
 }
 
 /// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
@@ -238,6 +252,30 @@ fn relative(root: &Path, path: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
+/// A glob with `/` between folders. On Windows a model also writes `\`, which elsewhere escapes
+/// the next character.
+fn with_slashes(glob: &str) -> Cow<'_, str> {
+    match cfg!(windows) {
+        true => windows_glob_with_slashes(glob).into(),
+        false => glob.into(),
+    }
+}
+
+/// A `\` before a bracket stays the escape it is in `app/\[id\]/*.tsx`. Before a brace it is one
+/// only when the closing brace has one too, since `src\{a,b}\*.rs` names folders.
+fn windows_glob_with_slashes(glob: &str) -> String {
+    let braces = glob.contains(r"\}");
+    let next = glob.chars().skip(1).chain(std::iter::once(' '));
+    (glob.chars().zip(next))
+        .map(|pair| match pair {
+            ('\\', '[' | ']') => '\\',
+            ('\\', '{' | '}') if braces => '\\',
+            ('\\', _) => '/',
+            (other, _) => other,
+        })
+        .collect()
+}
+
 /// Ends a search tool's text with lunR's notice line, `[first. second]`, when there are notices.
 fn with_notices(mut text: String, notices: &[String]) -> String {
     if !notices.is_empty() {
@@ -249,13 +287,26 @@ fn with_notices(mut text: String, notices: &[String]) -> String {
 }
 
 /// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
-/// device such as `/dev/zero` or `/dev/stdin` could block a pool thread forever. A missing path
-/// passes, for the caller to report or create.
+/// device such as `/dev/zero` or `/dev/stdin` could block a pool thread forever, and Windows
+/// throws away what is written to `nul`. A missing path passes, for the caller to report or
+/// create.
 fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => Err(format!("Not a regular file: {shown}")),
-        _ => Ok(()),
+    let regular = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => !is_windows_device(path),
+    };
+    match regular {
+        true => Ok(()),
+        false => Err(format!("Not a regular file: {shown}")),
     }
+}
+
+/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
+/// folder, which `absolute` turns into `\\.\nul`.
+fn is_windows_device(path: &Path) -> bool {
+    cfg!(windows)
+        && std::path::absolute(path)
+            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
 /// Runs file work on tokio's blocking pool, off the reactor.
@@ -269,14 +320,71 @@ async fn blocking<T: Send + 'static>(
 
 /// A number argument the model may send as an integer or a float. Negative and fractional
 /// values are clamped to the whole number below, at least 0.
-fn count(value: Option<f64>) -> Option<usize> {
-    value.map(|v| {
+fn count(value: Option<&Number>) -> Option<usize> {
+    value.and_then(Number::as_f64).map(|v| {
         if v.is_finite() && v > 0.0 {
             v as usize
         } else {
             0
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_git_bash, windows_glob_with_slashes};
+
+    #[test]
+    fn a_backslash_in_a_windows_glob_is_a_slash_unless_it_escapes_a_bracket() {
+        for (glob, expected) in [
+            (r"src\**\*.rs", "src/**/*.rs"),
+            (r"app/\[id\]/*.tsx", r"app/\[id\]/*.tsx"),
+            (r"src\{a,b}\*.rs", "src/{a,b}/*.rs"),
+            (r"src/\{a\}\*.rs", r"src/\{a\}/*.rs"),
+        ] {
+            assert_eq!(windows_glob_with_slashes(glob), expected);
+        }
+    }
+
+    #[test]
+    fn git_bash_paths_become_windows_paths() {
+        let windows = |path| from_git_bash(path).map(|path| path.to_str().unwrap().to_owned());
+        assert_eq!(
+            windows("/c/Users/a.txt").as_deref(),
+            Some(r"C:\Users/a.txt")
+        );
+        assert_eq!(windows("/d").as_deref(), Some(r"D:\"));
+        assert_eq!(
+            from_git_bash("/tmp/x"),
+            Some(std::env::temp_dir().join("x"))
+        );
+        for other in ["c/x", "/code/x", "//c/x", "/", "/tmpx", "/é/x"] {
+            assert_eq!(windows(other), None, "{other}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_resolves_the_same_from_every_way_to_write_it() {
+        use std::path::{Path, PathBuf};
+
+        use super::resolve;
+        let cwd = Path::new(r"C:\work");
+        for path in [
+            "src/a.rs",
+            r"src\a.rs",
+            "/c/work/src/a.rs",
+            "C:/work/./src/a.rs",
+        ] {
+            assert_eq!(
+                resolve(cwd, path),
+                PathBuf::from(r"C:\work\src\a.rs"),
+                "{path}"
+            );
+        }
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(resolve(cwd, r"~\a"), home.join("a"));
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +424,7 @@ pub(crate) mod test_support {
             ToolContext {
                 cwd: self.0.clone(),
                 output_dir: self.0.join("session.out"),
+                parent_output_dirs: Vec::new(),
             }
         }
 
@@ -332,11 +441,9 @@ pub(crate) mod test_support {
 
     /// Runs the tool named `name` in `ctx` with `arguments`.
     pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let tool = super::find(name).unwrap();
         super::run(
-            tool,
+            super::Input::parse(super::find(name), &arguments.to_string()),
             "call_1",
-            &arguments.to_string(),
             ctx,
             &CancelSignal::default(),
         )
@@ -353,6 +460,60 @@ pub(crate) mod test_support {
 
     pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The process id the OS knows a shell's `$$` or `$!` by, as shell text.
+    pub fn os_pid(shell_pid: &str) -> String {
+        match cfg!(windows) {
+            true => format!("$(cat /proc/{shell_pid}/winpid)"),
+            false => shell_pid.to_owned(),
+        }
+    }
+
+    /// `path` as a shell command can name it without quotes.
+    pub fn in_shell(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', "/")
+    }
+
+    /// `path` as a JSON string holds it.
+    pub fn in_json(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', r"\\")
+    }
+
+    /// Makes `link` lead to the folder `target`. On Windows a junction, which any user may make.
+    pub fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            // `mklink` takes a `/` for a switch.
+            let [link, target] = [link, target].map(|path| path.components().collect::<PathBuf>());
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Whether `pid` is gone.
+    #[cfg(windows)]
+    pub fn dead(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: plain Win32 calls on a handle this function owns.
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                return true;
+            }
+            let ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+            CloseHandle(process);
+            ended
+        }
     }
 
     /// Whether `pid` is gone or a zombie waiting to be reaped.

@@ -1,4 +1,5 @@
-//! The user's own words in a text content block, for the Auto reviewer. Ciel puts its
+//! The user's own words in a text content block, for the Auto reviewer and for what a compaction
+//! keeps of them, when the client does not say them in `_meta.cielr.request`. Ciel puts its
 //! instructions, app context, handed-over history and attached context into the same blocks
 //! ("What the user typed" in `reference/contract.md`), and some of that is text from files,
 //! commands and web pages. The user's words lose something before a reviewer takes any of it

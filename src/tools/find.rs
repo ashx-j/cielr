@@ -7,20 +7,23 @@
 use std::path::Path;
 
 use globset::GlobBuilder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::{
     CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, walk, with_notices,
+    text_output, walk, with_notices, with_slashes,
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    pattern: String,
-    path: Option<String>,
-    limit: Option<f64>,
+    pub pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -29,7 +32,7 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
-    let private = Private::of(ctx);
+    let private = Private::of_reader(ctx);
     let cancel = cancel.clone();
     blocking(move || find(&root, private, &args, &cancel)).await
 }
@@ -44,18 +47,22 @@ fn find(
     if !root.exists() {
         return Err(format!("Path not found: {}", root.display()));
     }
-    let limit = count(args.limit).unwrap_or(FIND_DEFAULT_RESULTS).max(1);
-    let pattern = args.pattern.as_str();
+    let limit = count(args.limit.as_ref())
+        .unwrap_or(FIND_DEFAULT_RESULTS)
+        .max(1);
+    let pattern = with_slashes(&args.pattern);
     let whole_path = pattern.contains('/');
     let pattern = if whole_path
         && !(pattern.starts_with('/') || pattern.starts_with("**/") || pattern == "**")
     {
         format!("**/{pattern}")
     } else {
-        pattern.to_owned()
+        pattern.into_owned()
     };
     let glob = GlobBuilder::new(&pattern)
         .literal_separator(true)
+        // Off by default on Windows.
+        .backslash_escape(true)
         .case_insensitive(!pattern.chars().any(char::is_uppercase))
         .build()
         .map_err(|e| e.to_string())?

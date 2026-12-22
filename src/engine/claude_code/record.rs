@@ -9,15 +9,16 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
-use crate::approvals::Mode;
+use crate::approvals::{Mode, Rejections};
 use crate::engine::compaction::{asked_before, cut_middle};
-use crate::engine::log::LastUsed;
+use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{
     CLAUDE_CODE_RESUME_POINTS, CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS,
 };
 use crate::model::Usage;
+use crate::prompt::repeats::Latest;
 use crate::session::history::History;
 use crate::session::record::{
     Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, TurnEnd,
@@ -62,6 +63,10 @@ struct Config {
     /// The user knows that requests are billed as extra usage in this window of a plan limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_usage: Option<String>,
+    /// The session got the thread back in a shortened text, so it may lack any instruction block
+    /// held before this record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shortened: bool,
 }
 
 /// The settings and the Claude Code session a thread's log holds.
@@ -278,7 +283,9 @@ pub fn compaction(
         _ => None,
     };
     start.extend(entries[..cut].iter().rev().find_map(ended));
-    start.extend(asked_before(entries, cut));
+    start.extend(asked_before(entries, cut, &[]));
+    let rejections = Rejections::read(&entries[..cut]).into_records();
+    start.extend(rejections.into_iter().map(Record::Rejection));
     let still_there = |entry: &Entry| match &entry.record {
         Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
         Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) => None,
@@ -325,12 +332,17 @@ fn last_exchange(entries: &[Entry]) -> usize {
     }
 }
 
-/// The tokens in the context window after `history`'s last model request or compaction.
+/// The tokens in the context window after `history`'s last model request or compaction. 0 in a
+/// `turn_end` is a turn that ended before its first answer.
 pub fn used(history: &History) -> u64 {
-    match LastUsed::read(history).used {
-        0 => CompactionInfo::read(history).map_or(0, |info| info.used),
-        used => used,
-    }
+    let entries = history.entries().iter().rev();
+    let mut reported = entries.filter_map(|entry| match &entry.record {
+        Record::TurnEnd(end) => end.used,
+        _ => None,
+    });
+    let reported = reported.find(|used| *used > 0);
+    let compacted = || CompactionInfo::read(history).map(|info| info.used);
+    reported.or_else(compacted).unwrap_or(0)
 }
 
 /// The `config` record of a line to go back to. It goes to the log right after the records of what
@@ -363,11 +375,12 @@ struct Outcome<'a> {
     outcome: Cow<'a, str>,
 }
 
-/// A prompt as its `user` record. An image becomes a note: Claude Code has it.
+/// A prompt as its `user` record. An image becomes a note, which the model reads only when Claude
+/// Code lost the image (`recovered`).
 pub fn user(parts: &[Part]) -> Record {
     let texts = parts.iter().map(|part| match part {
         Part::Text(text) => text.as_str(),
-        Part::Image { .. } => "[an image]",
+        Part::Image { .. } => "[an image that was lost, ask for it again if you need it]",
     });
     let text = texts.collect::<Vec<_>>().join("\n").into();
     Record::User(raw(&Message { text }))
@@ -412,7 +425,7 @@ pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
 /// compaction, and the messages and calls logged since. With `since` it is what follows that many
 /// entries of the log. The oldest messages are left out past `CLAUDE_RECOVERED_MAX_BYTES`. `None`
 /// when there is nothing.
-pub fn recovered(history: &History, since: Option<usize>) -> Option<String> {
+pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
     let summary = match since {
         Some(_) => None,
         None => CompactionInfo::read(history).map(|info| info.summary),
@@ -431,7 +444,7 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<String> {
         format!("Summary of what came before them:\n{summary}\n\n")
     });
     let mut left = CLAUDE_RECOVERED_MAX_BYTES.saturating_sub(summary.len());
-    let mut cut = false;
+    let (mut cut, mut shortened) = (false, false);
     for entry in entries.iter().rev() {
         let message = |body: &RawValue| {
             serde_json::from_str::<Message>(body.get())
@@ -448,7 +461,9 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<String> {
             }
             _ => continue,
         };
-        let line = cut_middle(&line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS).into_owned();
+        let line = cut_middle(&line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS);
+        shortened |= matches!(line, Cow::Owned(_));
+        let line = line.into_owned();
         if line.len() > left {
             cut = true;
             break;
@@ -472,10 +487,41 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<String> {
             "The end of this thread was lost. These are the messages and tool calls after the history above"
         }
     };
-    Some(format!(
+    let text = format!(
         "<recovered_thread>\n{lost}, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{summary}{}\n</recovered_thread>",
         lines.join("\n\n")
-    ))
+    );
+    Some(Recovered {
+        text,
+        shortened: cut || shortened,
+    })
+}
+
+/// The end of the log as text for the model.
+pub struct Recovered {
+    pub text: String,
+    /// Messages were cut or left out, and instruction blocks may have been in them.
+    pub shortened: bool,
+}
+
+/// The `config` record that the prompt after it brings a shortened `Recovered`.
+pub fn shortened() -> Record {
+    Record::Config(raw(&Config {
+        shortened: true,
+        ..Config::default()
+    }))
+}
+
+/// The latest instruction block of each name that the Claude Code session holds.
+pub fn held(history: &History) -> Latest {
+    let entries = history.entries();
+    let is_mark = |entry: &Entry| match &entry.record {
+        Record::Config(body) => {
+            serde_json::from_str::<Config>(body.get()).is_ok_and(|config| config.shortened)
+        }
+        _ => false,
+    };
+    blocks_in(&entries[entries.iter().rposition(is_mark).unwrap_or(0)..])
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

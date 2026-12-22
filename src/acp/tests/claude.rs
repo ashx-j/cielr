@@ -165,14 +165,27 @@ impl Cielr {
         self.acp.lines_until(answers(id)).await
     }
 
-    /// Closes stdin and checks that cielR and its Claude Code processes are gone.
+    /// Closes stdin and checks that cielR is gone, with its Claude Code processes and all they
+    /// started.
     async fn end(self) {
-        let ids = self.processes();
+        let groups = self.processes();
         self.acp.end().await;
-        for id in ids {
+        for id in groups.into_iter().flat_map(group) {
             wait_until_gone(id).await;
         }
     }
+}
+
+/// The ids of the processes in the group that `leader` leads or led.
+fn group(leader: u32) -> Vec<u32> {
+    let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+        let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(") ")?;
+        let group: u32 = fields.split(' ').nth(2)?.parse().ok()?;
+        (group == leader).then_some(id)
+    });
+    ids.collect()
 }
 
 fn runs(process: u32) -> bool {
@@ -425,6 +438,53 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
         assert!((requests[0]["system"].to_string()).contains("Answer in Dutch."));
         assert_eq!(count(&requests[0], "Write a.txt."), 1);
         assert_eq!(count(&requests[1], "tool_result"), 1);
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let write = |id: &str, path: &str| {
+            let input = json!({"path": path, "content": "hello\n"});
+            call(&[(id, "write", input)])
+        };
+        let summary = say("<summary>\nNothing yet.\n</summary>");
+        let replies = vec![write("toolu_1", "a.txt"), say("Hm."), summary];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let prompt = prompt_request(1, &session, "Write a.txt.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        cielr
+            .acp
+            .send(&[permission_answer(&asked, "reject_once")])
+            .await;
+        cielr.acp.next_where(answers(1)).await;
+        let lines = cielr.turn(2, &session, "/compact").await;
+        assert!(lines.last().unwrap()["result"].is_object(), "{lines:#?}");
+        cielr.end().await;
+
+        server.script(vec![
+            write("toolu_2", "b.txt"),
+            write("toolu_3", "c.txt"),
+            write("toolu_4", "a.txt"),
+            say("Done."),
+        ]);
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(3, &session).await;
+        let prompt = prompt_request(4, &session, "Write all 3.");
+        cielr.acp.send(&[prompt]).await;
+        for call in ["toolu_2", "toolu_4"] {
+            let asked = cielr.acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["toolCallId"], call);
+            let allow = permission_answer(&asked, "allow_always");
+            cielr.acp.send(&[allow]).await;
+        }
+        cielr.acp.next_where(answers(4)).await;
+        assert!(scratch.work().join("a.txt").exists());
         cielr.end().await;
     });
 }
@@ -812,36 +872,6 @@ fn claude_code_killed_while_a_new_thread_starts_fails_the_prompt_and_the_next_on
         assert!(!kept(&answer));
         let lines = cielr.turn(2, &session, "Again.").await;
         assert_eq!(text(&lines), "Yes.");
-        cielr.end().await;
-    });
-}
-
-#[test]
-fn claude_code_killed_during_a_later_turn_keeps_the_history_for_the_next_prompt() {
-    with_claude(1, async |binary| {
-        let scratch = Scratch::new();
-        let replies = vec![say("Yes."), bash("sleep 60"), say("4711.")];
-        let server = FakeServer::start(replies).await;
-        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
-        let session = cielr.acp.new_session(&scratch).await;
-        cielr.acp.set_option(1, &session, "mode", "full").await;
-        cielr.turn(2, &session, "Remember 4711.").await;
-        let prompt = prompt_request(3, &session, "Sleep first.");
-        cielr.acp.send(&[prompt]).await;
-        let running = has_status("toolu_1", "in_progress");
-        let mut lines = cielr.acp.lines_until(running).await;
-        kill(cielr.process());
-        lines.extend(cielr.acp.lines_until(answers(3)).await);
-        let answer = lines.last().unwrap();
-        assert_eq!(answer["error"]["data"]["class"], "claude_unavailable");
-        assert!(kept(answer));
-        assert_eq!(statuses(&lines, "toolu_1").last(), Some(&"failed"));
-        turn_id(&lines);
-        let lines = cielr.turn(4, &session, "Which number?").await;
-        assert_eq!(text(&lines), "4711.");
-        let last = requests(&server).pop().unwrap();
-        assert_eq!(count(&last, "Remember 4711."), 1);
-        assert_eq!(count(&last, "Sleep first."), 1);
         cielr.end().await;
     });
 }

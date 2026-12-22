@@ -34,12 +34,13 @@ use std::rc::Rc;
 
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
-use crate::auth::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
+use crate::auth::route::SignIn;
 use crate::auth::store::Store;
 use crate::engine::claude_code::{self, ClaudeCode};
 use crate::engine::native::{self, Native};
 use crate::identity::{self, NAME};
 use crate::limits;
+use crate::model::Api;
 use crate::model::responses::{self, Timing, http_client};
 use crate::prompt::instructions::Homes;
 use crate::status::Route;
@@ -64,11 +65,15 @@ pub fn main(args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(route @ (Route::ChatGpt | Route::Claude)) = Route::parse(route) else {
-        eprintln!("{NAME} acp: route {route} is not built yet");
-        return ExitCode::FAILURE;
+    let served = match (Api::parse(route), Route::parse(route)) {
+        (Some(api), _) => serve(async |home, homes| serve_native(api, home, homes).await),
+        (None, Some(Route::Claude)) => serve(serve_claude),
+        _ => {
+            eprintln!("{NAME} acp: route {route} is not built yet");
+            return ExitCode::FAILURE;
+        }
     };
-    match serve(route) {
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{NAME} acp: {message}");
@@ -77,7 +82,8 @@ pub fn main(args: &[&str]) -> ExitCode {
     }
 }
 
-fn serve(route: Route) -> Result<(), String> {
+/// Runs `route` with cielR's folder, in the process's runtime.
+fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Result<(), String> {
     let home = identity::home().map_err(|error| error.to_string())?;
     let homes = Homes::detect().map_err(|error| error.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -86,39 +92,33 @@ fn serve(route: Route) -> Result<(), String> {
         .build()
         .map_err(|error| error.to_string())?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async {
-        match route {
-            Route::Claude => serve_claude(home, homes).await,
-            _ => serve_chatgpt(home, homes).await?,
-        }
-        Ok::<_, String>(())
-    })?;
+    local.block_on(&runtime, async { route(home, homes).await })?;
     // A blocking task can outlive the sessions, such as a token refresh that waits for another
     // process's lock, and dropping the runtime would wait for it.
     runtime.shutdown_timeout(limits::ACP_EXIT_WAIT);
     Ok(())
 }
 
-async fn serve_chatgpt(home: PathBuf, homes: Homes) -> Result<(), String> {
+async fn serve_native(api: Api, home: PathBuf, homes: Homes) -> Result<(), String> {
     let http = http_client().map_err(|error| error.to_string())?;
-    let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), Endpoints::of_build());
+    let sign_in = SignIn::of(api, Store::new(&home), http.clone());
     let config = native::Config {
         home: home.clone(),
         homes: homes.clone(),
-        route: Route::ChatGpt.id().to_owned(),
-        url: responses::url()?,
+        api,
+        url: responses::url(api)?,
         timing: Timing::default(),
     };
-    let signed_in = chatgpt.clone();
+    let threads = sign_in.clone();
     let engine = Native::new(config, http, move |registration| {
-        HeaderCredentials::of(&signed_in, registration)
+        threads.credentials(registration)
     });
-    let agent = Agent::new(engine, Some(chatgpt), home, homes, Route::ChatGpt);
+    let agent = Agent::new(engine, Some(sign_in), home, homes, api.route());
     Rc::new(agent).serve().await;
     Ok(())
 }
 
-async fn serve_claude(home: PathBuf, homes: Homes) {
+async fn serve_claude(home: PathBuf, homes: Homes) -> Result<(), String> {
     let engine = ClaudeCode::new(claude_code::Config {
         home: home.clone(),
         homes: homes.clone(),
@@ -126,4 +126,5 @@ async fn serve_claude(home: PathBuf, homes: Homes) {
     });
     let agent = Agent::new(engine, None, home, homes, Route::Claude);
     Rc::new(agent).serve().await;
+    Ok(())
 }

@@ -1,0 +1,2 @@
+# Linux and Windows build the same bytes: the fixtures, the prompts and the shell scripts need LF.
+* text=auto eol=lf

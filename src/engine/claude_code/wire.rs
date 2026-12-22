@@ -82,7 +82,7 @@ pub const NO_API_KEY: &str = "none";
 #[serde(default)]
 pub struct Answer {
     pub account: Option<Account>,
-    pub effective: EffectiveSettings,
+    pub effective: Option<EffectiveSettings>,
 }
 
 /// The settings Claude Code runs with, from all of its sources.

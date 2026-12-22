@@ -9,7 +9,7 @@
 //! and the process exits. Without such a refresh it is gone within 1 s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
 use crate::approvals::Mode;
-use crate::auth::chatgpt::ChatGpt;
+use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
@@ -44,9 +44,8 @@ use crate::status::Route;
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
     engine: E,
-    /// The sign-in new threads are registered under, on the route `chatgpt`. Claude Code keeps
-    /// its own.
-    chatgpt: Option<ChatGpt>,
+    /// `None` on the route `claude`, where Claude Code keeps the sign-in.
+    sign_in: Option<SignIn>,
     peer: Rc<Peer>,
     home: PathBuf,
     homes: Homes,
@@ -56,21 +55,21 @@ pub struct Agent<E: Engine> {
     compaction: Cell<bool>,
     /// The client offered the `session.notices` capability in `initialize`.
     notices: Cell<bool>,
-    /// The sessions `session/new` made that have had no prompt yet. A fork drops them.
-    unprompted: RefCell<HashSet<String>>,
+    /// The session the last `session/new` made, until it has a prompt. A fork drops it.
+    unprompted: RefCell<Option<String>>,
 }
 
 impl<E: Engine + 'static> Agent<E> {
     pub fn new(
         engine: E,
-        chatgpt: Option<ChatGpt>,
+        sign_in: Option<SignIn>,
         home: PathBuf,
         homes: Homes,
         route: Route,
     ) -> Agent<E> {
         Agent {
             engine,
-            chatgpt,
+            sign_in,
             peer: Rc::new(Peer::new(Out::start())),
             home,
             homes,
@@ -78,7 +77,7 @@ impl<E: Engine + 'static> Agent<E> {
             sessions: RefCell::new(HashMap::new()),
             compaction: Cell::new(false),
             notices: Cell::new(false),
-            unprompted: RefCell::new(HashSet::new()),
+            unprompted: RefCell::new(None),
         }
     }
 
@@ -104,8 +103,8 @@ impl<E: Engine + 'static> Agent<E> {
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
-        if let Some(chatgpt) = &self.chatgpt {
-            chatgpt.finish_refreshes().await;
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.finish_refreshes().await;
         }
         self.peer.finish(ACP_EXIT_WAIT);
     }
@@ -172,8 +171,9 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
-                    self.unprompted.borrow_mut().remove(session.id());
-                    spawn(session.prompt(id, prompt.prompt));
+                    self.no_longer_unprompted(session.id());
+                    let (content, sent) = prompt.into_parts();
+                    spawn(session.prompt(id, content, sent));
                 }
             }
             ClientRequest::SetConfigOption(set) => {
@@ -259,7 +259,7 @@ impl<E: Engine + 'static> Agent<E> {
             Ok(thread) => {
                 thread.set_mcp_servers(servers);
                 let session = self.open(thread, models, catalog);
-                self.unprompted.borrow_mut().insert(session.id().to_owned());
+                *self.unprompted.borrow_mut() = Some(session.id().to_owned());
                 self.answer_new(request, &session);
             }
             Err(failure) => self
@@ -268,9 +268,10 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    /// `session/fork`, which Ciel sends in place of the first prompt of a `session/new`. The
-    /// unprompted sessions are dropped first, whether the fork succeeds or not.
+    /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
+    /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
+        let replaced = self.unprompted.borrow().clone();
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
         let thread = NewThread {
             id: new_id(),
@@ -280,9 +281,10 @@ impl<E: Engine + 'static> Agent<E> {
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
         match self.engine.fork(&fork.session_id.0, turn, thread).await {
-            // Only a fork that worked replaces the unprompted session, which Ciel falls back to.
             Ok(thread) => {
-                self.drop_unprompted().await;
+                if let Some(id) = replaced {
+                    self.drop_unprompted(id).await;
+                }
                 thread.set_mcp_servers(http_servers(fork.mcp_servers));
                 let session = self.open(thread, models, catalog);
                 self.answer_new(request, &session);
@@ -303,17 +305,23 @@ impl<E: Engine + 'static> Agent<E> {
         session.send_commands();
     }
 
-    /// Closes the unprompted sessions of `session/new` and deletes their header-only logs.
-    async fn drop_unprompted(&self) {
-        let ids: Vec<String> = self.unprompted.borrow_mut().drain().collect();
-        for id in ids {
-            let session = self.sessions.borrow_mut().remove(&id);
-            if let Some(session) = session {
-                let _ = session.thread.close().await;
-            }
-            let home = self.home.clone();
-            blocking(move || prune::delete(&home, &id)).await.ok();
+    /// Closes session `id` and deletes its header-only log, unless it had a prompt meanwhile.
+    async fn drop_unprompted(&self, id: String) {
+        if !self.no_longer_unprompted(&id) {
+            return;
         }
+        let session = self.sessions.borrow_mut().remove(&id);
+        if let Some(session) = session {
+            let _ = session.thread.close().await;
+        }
+        let home = self.home.clone();
+        blocking(move || prune::delete(&home, &id)).await.ok();
+    }
+
+    /// Forgets that session `id` is the unprompted one. Returns whether it was.
+    fn no_longer_unprompted(&self, id: &str) -> bool {
+        let mut unprompted = self.unprompted.borrow_mut();
+        unprompted.take_if(|newest| newest == id).is_some()
     }
 
     async fn resume(
@@ -353,7 +361,7 @@ impl<E: Engine + 'static> Agent<E> {
     }
 
     async fn close(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
-        self.unprompted.borrow_mut().remove(id.0.as_ref());
+        self.no_longer_unprompted(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
             session.stop_turns().await;
@@ -369,8 +377,7 @@ impl<E: Engine + 'static> Agent<E> {
     /// The registration a new thread uses. A thread made while the route is signed out has none
     /// and fails its prompts with class `auth`.
     async fn registration(&self) -> Option<String> {
-        let id = self.chatgpt.as_ref()?.current_registration().await.ok()?;
-        Some(id.to_string())
+        self.sign_in.as_ref()?.registration().await.ok()?
     }
 
     /// The route's models and the catalog of a thread in `cwd`.

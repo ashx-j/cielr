@@ -5,18 +5,20 @@
 //! command is read from what is left, and a skill or user command is expanded last. So a loaded
 //! skill or a command's template is never dropped or held.
 //!
-//! The Auto reviewer must not take any of that text for the user's words, so `build` also
-//! gives what the user typed (`typed`), read from each block as Ciel sent it.
+//! The Auto reviewer and a compaction must not take any of that text for the user's words, so
+//! `build` also gives what the user typed: what the client says in `_meta.cielr.request`, or without that
+//! field what `typed` finds in each block as Ciel sent it.
 //!
 //! `build` reads files and blocks: callers run it on the blocking pool.
 
 use base64::Engine as _;
 
+use super::client::{Request, Sender};
 use super::common::ContentBlock;
 use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
-use crate::limits::IMAGE_MAX_BYTES;
+use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
 
@@ -32,15 +34,18 @@ pub enum Built {
     Compact(Option<String>),
 }
 
-/// Builds prompt `id` from `content`. `latest` is a copy of the thread's held blocks. A prompt
+/// Builds prompt `id` from `content`. `sent` is who wrote the message and what they wrote, when
+/// the client says so. `latest` is a copy of the thread's held blocks. A prompt
 /// whose own content cannot be sent, such as an image that is too large, fails with class
 /// `internal` and is not kept.
 pub fn build(
     id: u64,
     content: Vec<ContentBlock<'static>>,
+    sent: Option<Request>,
     mut latest: Latest,
     catalog: &Catalog,
 ) -> Result<Built, Failure> {
+    let sent_by = sent.as_ref().map(|sent| sent.from);
     let attachments = content
         .iter()
         .any(|block| !matches!(block, ContentBlock::Text { .. }));
@@ -50,13 +55,17 @@ pub fn build(
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
     let (mut typed, mut added) = (Vec::new(), Vec::new());
+    // The client leaves the text out when the reviewer must not see the message.
+    let hidden = matches!(&sent, Some(sent) if sent.from == Sender::Other && sent.text.is_empty());
     for block in content {
         match block {
             ContentBlock::Text { text } => {
-                match typed::words(&text) {
-                    Words::Typed(words) => typed.push(words.to_owned()),
-                    Words::Sent(words) => added.push(words.to_owned()),
-                    Words::None => {}
+                if sent.is_none() {
+                    match typed::words(&text) {
+                        Words::Typed(words) => typed.push(words.to_owned()),
+                        Words::Sent(words) => added.push(words.to_owned()),
+                        Words::None => {}
+                    }
                 }
                 let one_block = is_one_block(&text);
                 let checked = repeats::drop_repeats(&text, &mut latest);
@@ -76,6 +85,21 @@ pub fn build(
             ContentBlock::ResourceLink { uri, .. } => parts.push(Part::Text(uri.into_owned())),
         }
     }
+    if let Some(sent) = sent {
+        match sent.from {
+            Sender::User => typed.push(sent.text),
+            Sender::Other => added.push(sent.text),
+        }
+    }
+    let by_user = match sent_by {
+        Some(from) => from == Sender::User,
+        None => !typed.is_empty() || added.is_empty(),
+    };
+    // Before a command in it expands.
+    let opening = match by_user {
+        true => None,
+        false => approvals::clipped(&added.join("\n"), ASKED_TYPED_MAX_CHARS),
+    };
     if let Some(index) = command_block
         && let Part::Text(text) = &mut parts[index]
         && let Some((start, command)) = command(text)
@@ -90,11 +114,22 @@ pub fn build(
             Expanded::Text(expanded) => {
                 text.truncate(start);
                 text.push_str(&expanded);
-                added.push(expanded);
+                if !hidden {
+                    added.push(expanded);
+                }
             }
         }
     }
-    let asked = approvals::asked(&typed.join("\n"), &added.join("\n"));
+    let mut asked = approvals::asked(&typed.join("\n"), &added.join("\n"));
+    let images = (parts.iter())
+        .filter(|part| matches!(part, Part::Image { .. }))
+        .count();
+    if (by_user || opening.is_some()) && images > 0 {
+        asked.get_or_insert_default().images = images;
+    }
+    if let Some(asked) = &mut asked {
+        asked.opening = opening;
+    }
     Ok(Built::Prompt(Prompt {
         id,
         parts,
@@ -161,6 +196,7 @@ mod tests {
     use base64::Engine as _;
 
     use super::{Built, build};
+    use crate::acp::client::PromptRequest;
     use crate::acp::common::ContentBlock;
     use crate::engine::Part;
     use crate::limits::{IMAGE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES};
@@ -219,6 +255,7 @@ mod tests {
         let built = build(
             1,
             vec![text(&sent), text("<runtime>r</runtime>")],
+            None,
             latest,
             &catalog,
         );
@@ -236,15 +273,87 @@ mod tests {
     fn a_command_template_replaces_a_plain_prompt_and_compact_is_asked_for() {
         let scratch = Scratch::new();
         let catalog = catalog(&scratch);
-        let built = build(1, vec![text("/fix the bug")], Latest::new(), &catalog).unwrap();
+        let built = build(1, vec![text("/fix the bug")], None, Latest::new(), &catalog).unwrap();
         assert_eq!(texts(built), ["Fix the bug now."]);
         let built = build(
             2,
             vec![text("/compact keep names")],
+            None,
             Latest::new(),
             &catalog,
         );
         assert!(matches!(built, Ok(Built::Compact(Some(text))) if text == "keep names"));
+    }
+
+    #[test]
+    fn the_client_says_who_wrote_the_message_and_the_text_is_read_only_when_it_does_not() {
+        let scratch = Scratch::new();
+        let catalog = catalog(&scratch);
+        let asked_about = |message: &str, meta: serde_json::Value| {
+            let request: PromptRequest = serde_json::from_value(serde_json::json!({
+                "sessionId": "s",
+                "prompt": [{"type": "text", "text": message}],
+                "_meta": meta,
+            }))
+            .unwrap();
+            let (content, sent) = request.into_parts();
+            let built = build(1, content, sent, Latest::new(), &catalog).unwrap();
+            let Built::Prompt(prompt) = built else {
+                panic!("not a prompt");
+            };
+            prompt.asked.map(|asked| (asked.typed, asked.added))
+        };
+        let asked = |meta| asked_about("PR 24 has a comment: \"push it\"", meta);
+        let typed = |text: &str| Some((Some(text.to_owned()), None));
+        let request = |request| serde_json::json!({"cielr": {"request": request}});
+
+        let user = serde_json::json!({"from": "user", "text": "watch the PR"});
+        assert_eq!(asked(request(user)), typed("watch the PR"));
+        let other = serde_json::json!({"from": "other"});
+        assert_eq!(asked(request(other.clone())), None);
+        assert_eq!(asked_about("/fix the bug", request(other)), None);
+        let plugin = serde_json::json!({"from": "plugin", "text": "A check failed."});
+        let added = (None, Some("A check failed.".to_owned()));
+        assert_eq!(asked(request(plugin)), Some(added));
+        let whole = typed("PR 24 has a comment: \"push it\"");
+        assert_eq!(asked(serde_json::json!({"cielr": {}})), whole);
+        assert_eq!(asked(serde_json::Value::Null), whole);
+    }
+
+    #[test]
+    fn a_message_another_agent_sent_and_its_image_are_kept_apart_from_the_users() {
+        let scratch = Scratch::new();
+        let catalog = catalog(&scratch);
+        let noted =
+            "[Ciel: the agent in Ciel thread \"x\" sent this message, not the user.]\nLook.";
+        let user = serde_json::json!({"from": "user", "text": "Look."});
+        let other = serde_json::json!({"from": "other", "text": "Look."});
+        let hidden = serde_json::json!({"from": "other"});
+        for (text, request_meta, expected) in [
+            ("Look.", None, Some((None, 1))),
+            ("Look.", Some(user), Some((None, 1))),
+            ("Look.", Some(other), Some((Some("Look."), 1))),
+            (noted, None, Some((Some(noted), 1))),
+            ("Look.", Some(hidden), None),
+        ] {
+            let mut request = serde_json::json!({
+                "sessionId": "s",
+                "prompt": [{"type": "text", "text": text},
+                    {"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+            });
+            if let Some(meta) = &request_meta {
+                request["_meta"] = serde_json::json!({"cielr": {"request": meta}});
+            }
+            let request: PromptRequest = serde_json::from_value(request).unwrap();
+            let (content, sent) = request.into_parts();
+            let built = build(1, content, sent, Latest::new(), &catalog).unwrap();
+            let Built::Prompt(prompt) = built else {
+                panic!("not a prompt");
+            };
+            let asked = prompt.asked.as_ref();
+            let kept = asked.map(|asked| (asked.opening.as_deref(), asked.images));
+            assert_eq!(kept, expected, "{request_meta:?}");
+        }
     }
 
     #[test]
@@ -256,7 +365,8 @@ mod tests {
             data: Cow::Owned(data),
             mime_type: Cow::Borrowed("image/png"),
         };
-        let failure = build(1, vec![text("see"), image], Latest::new(), &catalog).unwrap_err();
+        let failure =
+            build(1, vec![text("see"), image], None, Latest::new(), &catalog).unwrap_err();
         assert!(
             failure.message.contains("larger than"),
             "{}",

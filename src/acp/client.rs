@@ -271,6 +271,42 @@ pub struct HttpHeader {
 pub struct PromptRequest {
     pub session_id: SessionId<'static>,
     pub prompt: Vec<ContentBlock<'static>>,
+    #[serde(rename = "_meta", default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    meta: Option<CielrMeta<Option<PromptMeta>>>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct PromptMeta {
+    request: Option<Request>,
+}
+
+/// `_meta.cielr.request` of a prompt: the message as its sender wrote it, before the client put
+/// anything around it. cielR believes it completely.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Request {
+    pub from: Sender,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "lowercase")]
+pub enum Sender {
+    User,
+    /// An agent, a schedule or the client itself: the prompt holds no words of the user.
+    #[serde(other)]
+    Other,
+}
+
+impl PromptRequest {
+    pub fn into_parts(self) -> (Vec<ContentBlock<'static>>, Option<Request>) {
+        let request = (self.meta.and_then(|meta| meta.cielr)).and_then(|cielr| cielr.request);
+        (self.prompt, request)
+    }
 }
 
 /// `session/set_config_option`.
@@ -321,9 +357,32 @@ pub enum ElicitationResponse {
         /// Answers by field name, `q1` to `q4`.
         #[serde(default)]
         content: BTreeMap<String, Answer>,
+        #[serde(rename = "_meta", default)]
+        #[cfg_attr(test, serde(skip_serializing_if = "serde_json::Value::is_null"))]
+        meta: serde_json::Value,
     },
     Decline,
     Cancel,
+}
+
+/// `_meta.cielr` of an accepted form.
+#[derive(Deserialize)]
+pub struct AnswerMeta {
+    answer: Answering,
+}
+
+#[derive(Deserialize)]
+struct Answering {
+    from: Sender,
+}
+
+impl AnswerMeta {
+    /// Whether the client says that the user gave the answers. A field cielR cannot read says
+    /// nothing: a response has no way to fail, and the answers still count for the model.
+    pub fn by_user(meta: serde_json::Value) -> bool {
+        serde_json::from_value::<CielrMeta<AnswerMeta>>(meta)
+            .is_ok_and(|meta| meta.cielr.answer.from == Sender::User)
+    }
 }
 
 /// The answer to one question: a choice's value or free text, or several values. Anything
@@ -348,7 +407,7 @@ mod tests {
             panic!("a stdio server is not Other");
         };
         assert_eq!(name, "files");
-        let no_url = r#"{"type": "http", "name": "t3-code", "headers": []}"#;
+        let no_url = r#"{"type": "http", "name": "ciel", "headers": []}"#;
         assert!(serde_json::from_str::<McpServer>(no_url).is_err());
     }
 }

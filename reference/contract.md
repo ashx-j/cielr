@@ -36,7 +36,7 @@ What a Ciel user gets on an cielR thread, and where the contract defines it.
 
 Not offered, with the reason:
 
-- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
+- **An OS sandbox.** cielR runs tools with the user's rights. Ciel says so where the user picks a mode. The file tools (`read`, `write`, `edit`, `grep`, `find`, `ls`) refuse cielR's own folder (except the thread's own command output, and for `read`, `grep`, `find` and `ls` also that of the threads a fork came from), `~/.claude/.credentials.json`, `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and `$CODEX_HOME/auth.json`, after resolving symlinks. `bash` is not confined.
 - **Native goals.** Ciel routes them to 2 hard-coded drivers (`apps/server/src/orchestration-v2/Orchestrator.ts:1705-1716`), and cielR has no goal feature.
 - **Idle compaction on return.** Only Ciel's Claude adapter has it, through a dialog of its own (`ClaudeAdapterV2.ts:13386`).
 - **Native subagents.** cielR delegates through Ciel's `delegate_task`, so a subagent is a Ciel thread with its own cielR process.
@@ -55,7 +55,7 @@ cielR is bundled with Ciel. The user installs nothing extra.
 
 ## Commands
 
-Every command except `--version` and `login` takes `--route <id>`.
+Every command except `--version`, `login` and `logout` takes `--route <id>`.
 
 | Command | Behavior |
 |---|---|
@@ -65,9 +65,10 @@ Every command except `--version` and `login` takes `--route <id>`.
 | `cielr status --json --route <id> --refresh` | Rebuilds the cache first. May start Claude Code and call the network, and may take seconds. Two refreshes at once do the work once. |
 | `cielr skills --json --route <id> --cwd <dir>` | Lists the skills and commands a thread in that folder would have. Reads files only. |
 | `cielr run --print --route <id> --model <id> [--effort <level>] [--read-only --cwd <dir>]` | Reads the prompt from stdin until it closes, at most 8 MiB. No MCP. The thread's log lives in a folder of the run's own under `<cielR home>/print/`, which the run deletes when it ends. Each start also deletes the folders of runs that were killed, so no `--print` thread can be resumed or listed. Without `--read-only` it makes one model request with no tools and a short system prompt with no instruction files. With it, the model may use the read-only tools in that folder. SIGTERM and SIGINT (Ctrl-C on Windows) stop the turn, and the run exits 1. A second signal exits 1 at once, without waiting for a token refresh. Prints only the final answer text on stdout and exits 0. On failure it prints one line on stderr and exits non-zero: 3 when the route or the thread's account is signed out (class `auth`), 2 for a wrong command line or an empty stdin, 1 for anything else. For titles, commit messages and PR descriptions, whose prompts reach 92,000 characters, and for review guides, which need to read the checkout. |
-| `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. |
+| `cielr login <route>` | Interactive sign-in in a terminal. Not called by Ciel. On a key route it asks for the key without showing it, or reads it from stdin when that is no terminal, and saves it unless the provider refuses it. A restricted OpenAI key needs the permission `api.model.read`. Without it the key is saved, but the route has no model list, so `acp` starts no thread. A key as an argument is a usage error. |
+| `cielr logout <route>` | Deletes the route's saved key. On the ChatGPT route it is `cielr login chatgpt --sign-out`. |
 
-**Who fills the cache.** `cielr login`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
+**Who fills the cache.** `cielr login`, `cielr logout`, `--refresh`, and each `cielr acp` process on the Claude route, which learns the models when it starts Claude Code. Nothing else.
 
 Status document:
 
@@ -106,13 +107,13 @@ Status document:
 - `state`:
   - `ready`.
   - `uninitialized`: no cache yet, or one that another cielR version built. Ciel calls `--refresh` once, and again at most every 5 minutes while the refresh fails and the state stays `uninitialized`.
-  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
+  - `signed_out`: the user must run `cielr login <route>`. `detail` says so. On a key route without a key it names the variable too. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
   - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
   - A route this cielR version has no code for yet is `unavailable` with a "not built yet" `detail`, from no cache. Its `--refresh` fails as below and writes nothing, so Ciel does not refresh it, and the first cielR version that serves the route reports `uninitialized`.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - `--refresh` that cannot learn the route's state, such as a model list it cannot reach or read, prints one line on stderr, prints nothing on stdout, exits 1, and keeps the cache it had. A refresh ends within 50 s, waits for another refresh included, so it fails before Ciel's 60 s limit. `cielr login` refreshes the cache of its route after it changes the saved accounts.
 - The cache is `<CIELR_HOME>/status/<route>.json`, mode 0600, and `status` reads only that file. A path that is not a regular file, or a file over 1 MiB, counts as no cache. `checkedAt` is left out while the state is `uninitialized`.
-- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list.
+- **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list, on the OpenAI key route the newest `sol` model, and on the Anthropic key route the newest `opus` model.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
 - `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
@@ -121,9 +122,11 @@ Status document:
 ## Environment
 
 - Ciel sets `CIEL_THREAD_ID` and `T3_ACP_MCP_*` on the cielR process. cielR passes them to every command its `bash` tool runs, so a script can reach its own thread. That is Ciel's intent for an ACP agent's shell (`packages/provider-acp/src/server/adapter.ts:1146-1158`). cielR does not pass them to Claude Code or to a model provider, and removes provider keys and sign-in tokens from every child's environment.
-- `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
+- **A command the agent runs can read the key all the same**, on every route: `bash` has the user's rights, so it can open `auth.json`, and on Linux the environment of the cielR process. What it prints goes to the model and into the session log. Use a separate project key with a spend limit for cielR.
+- `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes. Each goes before the key `cielr login` saved.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
+- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize
@@ -146,32 +149,35 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 
 ## ACP: config options
 
-`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`.
+`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.
 
 A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
 | `model` | `model` | The route's models, in the route's own order | At the next turn |
-| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request |
+| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request, on route `anthropic` at the next one with a new message from the user. With a model picked during the same turn, at the next turn |
 | `mode` | `mode` | `ask`, `auto`, `full`, `plan` | At the next tool call |
 
 - Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
 - A change during a turn is accepted and answered with its effective value.
+- `ultra` and `persistent` are Codex's own names, which OpenAI refuses. cielR never offers them. A client that sets one gets `max`, or the model's highest effort when it has no `max`. So does a thread whose log holds one.
 - A route may add options of its own, such as a service tier or fast mode, when a live check showed the provider accepts them. Ciel shows any select option an agent advertises (`packages/provider-acp/src/server/sessionConfig.ts:60-110`).
 
 ## ACP: sessions
 
 - A session id is a UUID. It stays the same across release and `session/resume`.
 - `session/resume` restores the thread without sending any history to the client.
-- **Activation fails for one reason only: `session_missing`**, when cielR has no readable thread for that id. Ciel answers any failed resume by starting a fresh session and handing the history over as text (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1794-1830`), and that is the right recovery for a missing thread and the wrong one for everything else. So `session/resume` and `session/fork` do no work that can fail for another reason: they do not take the session lock, do not check the sign-in, and do not wait for Claude Code. Those happen at the first `session/prompt`, whose failure keeps the thread.
+- **Activation fails for one reason only: `session_missing`**, when cielR has no readable thread of its route for that id. Ciel answers any failed resume by starting a fresh session and handing the history over as text (`apps/server/src/orchestration-v2/ProviderTurnStartService.ts:1794-1830`), and that is the right recovery for a missing thread and the wrong one for everything else. So `session/resume` and `session/fork` do no work that can fail for another reason: they do not take the session lock, do not check the sign-in, and do not wait for Claude Code. Those happen at the first `session/prompt`, whose failure keeps the thread.
 - **Turn ids.** Every `session/update` notification of a turn carries `_meta: {"cielr": {"turnId": "<id>"}}` on the notification's params, next to `sessionId` and `update`. A turn id is a UUID, unique across threads and forks. A turn keeps one id from its first update to its last, across steering prompts. The id names a point in the thread that a fork can start from. An update sent outside any turn, such as `available_commands_update` or an exit update that `session/close` causes, carries no turn id. The answer to each `session/prompt` names its turn too ("A turn").
 - `session/fork` follows Ciel's real flow: Ciel starts a **new** cielR process for the fork, calls `session/new` there, may set options, and then calls `session/fork` with the source's id (`ProviderTurnStartService.ts:1029-1046, 1484`, `adapter.ts:8655, 11238`). The source may be open in another cielR process at that moment. So:
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
   - Without `_meta`, the fork holds the source's history up to its last finished turn. With `_meta: {"cielr": {"turnId": "<id>"}}` on the request, it holds the history up to the end of that turn.
-  - The unprompted session from `session/new` is dropped.
+  - A fork that works drops the unprompted session that the last `session/new` before it made. Any other session stays, and so does that one when the fork fails.
   - The fork's `cwd` comes from the `session/fork` request and may differ from the source's.
   - The fork inherits no running command of the source.
+  - The fork inherits the rejected calls of the history it holds ("Rejected calls"), and no `allow_always`. A rejected file stays the file at its absolute path, also when the fork's `cwd` differs.
+  - The fork knows every file the source changed without a review ("Files changed without a review"), also in turns after the one it starts from, since the files stay as those turns left them.
   - If the fork fails, the source is unchanged.
   - A fork of a fork works, also from a turn the first fork inherited.
 - **On the Claude route a fork can start from any turn since the thread's last compaction.** Claude Code forgets message ids from before a compaction. A fork from an older turn fails with `session_missing`, and Ciel then falls back to its own handoff (`ProviderTurnStartService.ts:1498-1512`). The other routes can fork from any turn.
@@ -207,7 +213,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 
 The answer to `session/prompt` carries the stop reason, `usage` and `kept`. `usage` is summed over model requests: `totalTokens`, `inputTokens` (cached reads included), `cachedReadTokens`, `outputTokens` (thought tokens included) and `thoughtTokens`. Each answer counts only the requests since the previous answer of the same turn, or since the turn's start, because Ciel adds up the answers of a steered turn (`addAcpUsage`, `adapter.ts:359-379`). A compaction's summary request counts. The Auto reviewer's requests do not.
 
-**Kept prompts.** Every answer to `session/prompt` says whether the prompt's message is now in the model's history: `_meta: {"cielr": {"kept": <bool>}}` on a result, `"kept": <bool>` in the error's `data`. A message is kept once it is in the model's history. On the native routes that is when the model's answer to the request it went in began. cielR writes the message to the log when that answer ends, fails or is interrupted. On the Claude route it is when Claude Code accepted it, and it stays kept when the model request then fails or is cancelled. A prompt is not kept, and leaves no trace in the history, when it fails because of its own content (a context overflow the prompt itself causes, an image that is too large), or before the model got it (`claude_unavailable` at the start, `auth`, `session_busy`, a `usage_limit`, `rate_limit` or `overloaded` refusal before the model's answer began, a cancel before the model's answer began). A `/compact` prompt adds no message and is not kept. "Held" in "Ciel's instructions, once" means "in a kept message".
+**Kept prompts.** Every answer to `session/prompt` says whether the prompt's message is now in the model's history: `_meta: {"cielr": {"kept": <bool>}}` on a result, `"kept": <bool>` in the error's `data`. A message is kept once it is in the model's history. On the native routes that is when the model's answer to the request it went in began. cielR writes the message to the log when that answer ends, fails or is interrupted. On the Claude route it is when Claude Code accepted it, and it stays kept when the model request then fails or is cancelled. A prompt is not kept, and leaves no trace in the history, when it fails because of its own content (a context overflow the prompt itself causes, an image that is too large), or before the model got it (`claude_unavailable` at the start, `auth`, `session_busy`, a `usage_limit`, `rate_limit` or `overloaded` refusal before the model's answer began, a cancel before the model's answer began). On route `anthropic` it is also not kept when the model refuses it, because a later request with it would be refused too. A `/compact` prompt adds no message and is not kept. "Held" in "Ciel's instructions, once" means "in a kept message".
 
 **Turn end.** The last update of every turn is a `usage_update` whose `_meta.cielr` carries `"turnEnd": true`, and no other update carries it. A turn runs from its first update to its last: a prompt's turn with every steering prompt that joined it, or a wake turn. When the turn's last step was a model request, that request's `usage_update` carries the marker. Otherwise cielR sends one more `usage_update` with the same `used` and `size`. The marker comes before the answer to the turn's last open prompt. A prompt answered early by a steer needs no `usage_update` of its own. A prompt answered as a failure or a cancel before any update of its turn was sent sends none, unless an earlier answer named the turn. Ciel settles a wake run, which has no prompt answer, on the marker.
 
@@ -236,15 +242,16 @@ The answer to `session/prompt` carries the stop reason, `usage` and `kept`. `usa
 
 Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (`packages/provider-acp/src/server/clientPolicy.ts:187`), which is why `write` reports `edit`.
 
-- `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`.
+- `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`. cielR parses the arguments once, and the title, `rawInput`, the review and the run all use the result. So a field the tool does not know is in none of them. Arguments the tool cannot read, such as ones that are not a JSON object, fail the call before anyone is asked. The `rawInput` of such a call is what the model sent, as a string when it is not JSON.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
-- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 
 **Steering.** A second `session/prompt` during a turn is a steering message. cielR answers the running prompt with `end_turn` as soon as its message is kept, which is at once when it already is, and carries the turn on under the new prompt, leaving running tools alone. The new prompt is answered when the turn ends. Every prompt is answered exactly once. This is what Ciel's `steersWithPrompt` expects (`adapter.ts:620-626`).
 
-**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client.
+**Compaction on request.** A prompt whose trimmed text is `/compact`, or `/compact` followed by whitespace and instructions, with no attachments, asks for a compaction. Ciel reads the same pattern (`adapter.ts:1018-1021`). Ciel's own compact action sends bare `/compact` (`adapter.ts:10586-10592`). The form with instructions is for any client. On the native routes it also takes the images out of tool results, so it helps a thread whose requests fail because of one.
 
 **Other text that starts with `/` or `$`.** `/<name>` or `$<name>` where a skill or a user command has that name runs it. Anything else reaches the model as plain text. A user command's template, without its frontmatter, replaces the prompt's text, with every `$ARGUMENTS` replaced by the text after the name, or that text appended after `ARGUMENTS: ` when the template has no `$ARGUMENTS`. A skill's `SKILL.md`, without its frontmatter, replaces the name, in a `<skill name="<name>" path="<file>">` tag followed by the text after the name. When the template is empty, or filling it gives empty text, the prompt reaches the model as plain text. A user command wins over a skill of the same name. When 2 folders of `PLAN.md` phase 2 item 6 hold a skill or command of the same name, the earlier folder wins. A skill or command name holds only ASCII letters, digits, `.`, `_`, `:` and `-`. Other names, and the name `compact`, are left out, so `/compact` is always the built-in and `$compact` is plain text.
 
@@ -268,25 +275,54 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
 | `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. That holds too when the user allows such a call after switching to `plan` while its request was open. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
 
-**`allow_always`** lasts for the session. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
+**`allow_always`** lasts until the session is released. A resumed session and a fork start without any. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
 
 - In `auto` it covers only the same resolved path.
 - In `ask`, for a file inside the workspace with no hidden folder or dotfile in its path, it covers every such file. For any other file it covers only that resolved path.
 - After a mode change it covers what both modes give. So one given in `ask` covers only the file itself in `auto`, and one given in `auto` covers only the file itself in `ask`.
 
-**Rejected calls.** When a call the user rejected comes back in the session, cielR asks the user again in `ask` and `auto`, without a review, also when a wider `allow_always` covers it. The same call means the same command text for `bash` and the same resolved path for `write` and `edit`. An `allow_always` for the call itself ends this.
+For `bash` it covers the command with the files it names as they were when the user answered. It ends when a later `write` or `edit` changes such a file without the user's approval of that very call. A file that a command changes does not end it:
 
-**Where a file change lands.** The title of a `write` or `edit` request ends with ` (outside the project)` or ` (a hidden path)` when that is where the file is. When a symlink or `..` leads there, it is ` (resolves to <path>, outside the project)`. cielR resolves the path again once the call is approved. When it leads elsewhere by then, the call fails.
+- In `auto` every such change counts. The command goes to the reviewer, and runs without a question when the reviewer allows it.
+- In the other modes a change does not count when an `allow_always` covered the `write` or `edit`. So a user who allows edits and a test command for the session is not asked again while the agent edits and tests. A change made in `auto` or `full` counts, and the command asks the user.
+- A change that a review allowed counts as seen in every mode, also when the review was for another command, since the reviewer judges what the file holds and not only the command. So the `allow_always` covers the command again, in `ask` too.
+- The title of the request then has ` ("<path>" changed since you allowed this command)` after the call's title. A new `allow_always` covers this command again with the files as they are, and no other command. An `allow_once` lets it run this time.
+- A command names a file when the file's name is anywhere in its text, or when a word of it, or the end of a word after a `/`, leads to the file from the working directory, symlinks followed. A command that does neither, such as `make` for a `Makefile` or `sh a*.sh`, stays covered.
+
+**Rejected calls.** When a call the user rejected comes back in the session, cielR asks the user again in `ask` and `auto`, without a review, also when a wider `allow_always` covers it. The same call means the same command text for `bash` and the same resolved path for `write` and `edit`. For any other tool it means the same tool with the same arguments. Rejections are in the session log, so they last through a release and resume, a compaction and a fork. An `allow_always` for the call itself ends the rejection for good, also after a resume, where the call is then handled like a new one. An `allow_once` for it does not end the rejection, so the same call asks the user again, but the reviewer is no longer told that the user rejected it. A refusal by the mode is not a rejection, and neither is a permission request that the client answers with an error or in a form cielR cannot read. Such a call fails.
+
+**Where a file change lands.** The title of a `write` or `edit` request ends with ` (outside the project)` or ` (a hidden path)` when that is where the file is. When a symlink or `..` leads there, it is ` (resolves to <path>, outside the project)`. cielR resolves the path again once the call is approved. When it leads elsewhere by then, the call fails. A `write` or `edit` also fails, before anyone is asked, when its path is longer than 4,095 bytes or goes through more than 40 symlinks.
 
 **Auto.** Ciel's Auto mode "uses the provider's automatic review to approve routine actions and ask about others" (`docs/user/permission-modes.md`). On cielR:
 
 - These run without review: the read-only tools, `todo_write`, `ask_user`, `propose_plan`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
-- An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
-- A reviewer that fails, times out after 30 s or answers something cielR cannot read counts as "not approved".
+- An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. That counts from the moment cielR reads the `session/prompt`. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
+- The reviewer always sees the whole action. When its arguments, as indented JSON, are longer than 6,000 characters, cielR sends no review request and the call goes straight to the user, with the reason `The action is too long to review`.
+- **Files changed without a review.** A `write` or `edit` that ran without a review and without the user's approval of that very call counts, in every mode, also one an earlier `allow_always` covered. The review of the next command or MCP call shows the reviewer these files as they are on disk, and the reviewer judges them with the call. So a file with harmful code can make a harmless command go to the user. When a review allows the call, the files whose changes it showed completely count as seen.
+  - A file the command names is shown first and whole with its changes marked, else by its changed lines, else by a part of them that says how much is cut. The others are shown by their changed lines. Files that an earlier review saw come last, and only when the command names them. What does not fit in 40,000 characters, or cannot be read, is listed by path as not shown. A seen file that does not fit still counts as seen.
+  - The size of a file never sends a call to the user by itself. The reviewer decides: it blocks a command that itself runs or loads a file it does not see whole, when the missing part could matter. It judges a command that only reads, formats, stages or measures the file as usual, and a build or test of the project too.
+  - A `write` or `edit` that failed and left the file as it was does not count, and neither does a file that is gone.
+  - When one of the shown files changes while the review runs, the call goes to the user, with the reason `A file the agent changed was changed again during the review`.
+  - When a block is about files, because of what they hold or because they are not shown, the title says so before ` (not approved by the reviewer: <reason>)`: ` (an allow also accepts the present content of "<path>")`. These are the files the reviewer lists in `files`. An `allow_once` or `allow_always` then counts for these files too, so they do not make later commands go to the user. The other files stay unseen. A command that names an accepted file still shows it to the reviewer.
+  - A title names at most 3 files and then ` and <n> more`.
+  - A `write` the user or a review approved is not shown to later reviews. An approved `edit` shows only its own replacements, so the earlier changes of that file stay unseen.
+- A reviewer that fails, times out after 30 s, answers something cielR cannot read, or allows a call and gives a reason or files counts as "not approved".
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
 
-**What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words, so cielR reads what the user typed out of each text content block as Ciel sent it. Paths are in Ciel's repo.
+**What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words. On the native routes a compaction also keeps these words next to its summary, word for word up to a limit, so the thread does not forget what the user said. The client says what they are in `_meta` on the params of `session/prompt`:
+
+```json
+{"_meta": {"cielr": {"request": {"from": "user", "text": "Run the tests. Do not push anything."}}}}
+```
+
+- `from` is who wrote the message. `"user"` means a person typed it for this prompt. `"other"` means the prompt holds no words of the user, and is right for everything else: an agent, a schedule, a workflow, a plugin, a pull request watch, a continuation the client wrote. cielR reads any other string as `"other"`.
+- `text` is the message as its author wrote it, before the client put instructions, notes, history or attachments around it. Words the user typed into an attachment belong to it too, such as a review comment on a diff or a note on a screenshot: the client adds each on a line of its own, without the code or text it is attached to. A command stays as typed, such as `/fix the parser`. With `"user"`, the reviewer takes it for the user's words, which can authorize an action. With `"other"`, the reviewer sees it marked as sent by a feature, and it authorizes nothing. `text` may be left out. Leave it out when the message quotes outside content, such as a comment on a pull request, and the reviewer sees nothing of the message, also not the text a command in it expands to.
+- cielR believes the field completely and does not look at the content blocks for the user's words. `"user"` without `text` says the user sent only attachments.
+- The model gets the content blocks. The field decides what the reviewer sees, and what a compaction keeps. With `"user"` it keeps `text`, and a note when the prompt has images. With `"other"` it keeps only the thread's first message, since that states the task, marked as sent by an agent or a feature and not by the user. When `"other"` has no `text`, it keeps nothing of the message.
+- A `request` without `from`, or with a field of the wrong type, fails the prompt as invalid params. Without `request`, or with `null`, cielR falls back to the rules below.
+
+**Without `request`,** cielR reads what the user typed out of each text content block as Ciel sent it. A message the Ciel server wrote itself has no mark there, so cielR takes it for the user's. Paths are in Ciel's repo.
 
 - A block that starts with `<external_` (app context, `packages/provider-acp/src/server/adapter.ts:194`) or `<runtime_info>` (`packages/provider-core/src/server/runtimeInstructions.ts:38`) holds nothing the user typed.
 - In a block with a leading `<user_request>`, only the text up to the last `</user_request>` counts (`orchestrationInstructions.ts:113`).
@@ -301,7 +337,7 @@ What Ciel does with a request is Ciel's policy (`packages/provider-acp/src/serve
 
 ## ACP: questions
 
-The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a flag for several answers, a flag for free text, and 2 to 4 options. A free-text question has no options. cielR sends one `elicitation/create` with `mode: "form"`, the tool call's `toolCallId`, and one field per question in `requestedSchema`, named `q1` to `q4` in question order, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-245`). A field's `title` is the header and its `description` is the question, which is how Ciel shows them (`elicitationForm.ts:229-230`).
+The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a flag for several answers, a flag for free text, and 2 to 4 options. A free-text question has no options. A question with a blank label, or with the same label twice, fails the call: Ciel shows the values of such options instead, and cielR would not know what the user saw. cielR sends one `elicitation/create` with `mode: "form"`, the tool call's `toolCallId`, and one field per question in `requestedSchema`, named `q1` to `q4` in question order, in the shapes Ciel parses (`packages/provider-acp/src/server/elicitationForm.ts:81-245`). A field's `title` is the header and its `description` is the question, which is how Ciel shows them (`elicitationForm.ts:229-230`).
 
 | Question | Field |
 |---|---|
@@ -313,6 +349,17 @@ The model's `ask_user` tool takes 1 to 4 questions, each with a short header, a 
 - Choice fields, single and several answers, are listed in `required`. Free-text fields are not, because a required field with a blank answer makes Ciel answer the whole form `cancel` (`elicitationForm.ts:240-243, 265`, `adapter.ts:7866-7870`). Ciel still lets a several-answers field be answered with none.
 
 The answers become the tool's result, one `<header>: <answer>` line per question, with several answers joined by `, `. A declined or cancelled form reaches the model as "the user did not answer", and so does `ask_user` on a client without `elicitation.form`.
+
+**Who answered.** In a delegated thread another agent may answer a form, and the Auto reviewer must not take its words for the user's. The client says who gave the answers in `_meta` on the result of `elicitation/create`, next to `action` and `content`:
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"action": "accept", "content": {"q1": "no, do not push"}, "_meta": {"cielr": {"answer": {"from": "user"}}}}}
+```
+
+- `from` has the values it has on a prompt ("What the user typed"). `"user"` means a person gave every answer of the form in the client. `"other"` is right for everything else, such as an agent that answered for the user. cielR reads any other string as `"other"`.
+- With `"user"`, an answer can authorize an action, as far as the user plainly agreed to it. The model wrote the question and the options, and the reviewer is told so.
+- With `"other"`, without the field, or with one cielR cannot read, the reviewer sees the answer as one that the user or another agent gave. It authorizes nothing, but what it forbids still counts.
+- The field changes only what the reviewer sees, and how a compaction labels the answers it keeps with the user's messages. The model gets the answers either way. A declined or cancelled form needs no field.
 
 ## ACP: plans and todos
 
@@ -333,13 +380,13 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 
 ## ACP: errors
 
-A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<one sentence>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
+A failed request carries JSON-RPC error code `-32000` and the data `{"class": "<class>", "message": "<text>", "retryable": <bool>, "resetAt": "<ISO 8601 time, optional>"}`. `message` is one sentence, or a few when they say what failed after it and what the user can do. A failed `session/prompt` adds `"kept": <bool>` to the data, and `"turnId": "<id>"` when the prompt started or joined a turn ("A turn"). The one exception is a value an option does not offer, which is `-32602`.
 
 | Class | Meaning | Comes from |
 |---|---|---|
-| `session_missing` | cielR has no readable thread for the id, or the turn to fork from is gone. | `session/resume`, `session/fork` |
+| `session_missing` | cielR has no readable thread for the id, the thread belongs to another route, or the turn to fork from is gone. | `session/resume`, `session/fork` |
 | `session_busy` | Another cielR process holds the thread. cielR waited 3 s first. | `session/prompt` |
-| `usage_limit` | The plan's limit is reached. `resetAt` only when the provider gave one. | `session/prompt` |
+| `usage_limit` | The plan's limit, or the credit or spend limit of a key, is reached. `resetAt` only when the provider gave one. | `session/prompt` |
 | `auth` | The route is signed out, the sign-in was revoked, or the account this thread was made under is no longer signed in. The message names the `cielr login` command. | `session/prompt` |
 | `rate_limit`, `overloaded` | The provider refused after cielR's own retries. | `session/prompt` |
 | `context_overflow` | The request does not fit even after compaction. When the prompt itself is too large, the prompt is not kept. | `session/prompt` |
@@ -363,7 +410,7 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - cielR remembers which tools it offered a thread and keeps offering them after a resume. Ciel forgets its per-session list when it restarts, and it never refuses a call to an unlisted tool (`apps/server/src/mcp/McpHttpServer.ts:1318-1320`).
 - cielR holds no open stream to Ciel between calls, and lists tools after the first prompt arrived, never before answering an activation.
 - If the connection fails, cielR writes a warning on stderr and runs the turn without those tools.
-- A tool call whose connection drops after the call was sent is reported to the model as "outcome unknown" and is never sent again.
+- A tool call whose connection drops after the call was sent, or that the server answers with HTTP 5xx or a JSON-RPC error other than -32700, -32600, -32601 and -32602, is reported to the model as "outcome unknown" and is never sent again. So is a call that the user stops after it was sent. One stopped before that is reported as aborted.
 
 **The user's MCP servers.** cielR reads `~/.cielr/mcp.json` and `<cwd>/.cielr/mcp.json`, in the format of Claude Code's `.mcp.json`, with HTTP and stdio servers. Their tools are deferred the same way as Ciel's. A stdio server is started at the first call to one of its tools and stopped with the session.
 
@@ -383,6 +430,7 @@ The fixtures are for route `chatgpt`, where phase 2 records them: its model ids 
 - A second `initialize` in a file starts a new cielR process with the same `CIELR_HOME`. Both id counters start again. The earlier process stays alive until its stdin closes, and the lines after the `initialize` belong to the new one.
 - `"<any>"` as a whole value matches any value that nothing refers to again.
 - A named placeholder `"<kind:label>"` as a whole value, such as `"<session:src>"`, `"<turn:1>"`, `"<tool:build>"`, `"<task:build>"` or `"<compaction:auto>"`, binds to the value at its first occurrence in the file. Every later occurrence must equal the bound value, and 2 different labels of the same kind must have different values. Every session id, turn id, `toolCallId`, task id and compaction id that occurs more than once in a file is a named placeholder.
+- Paths are written with `/`. On Windows cielR's paths have `\`, and its replay reads those as `/`.
 - Inside a longer string, `<any>` matches any run of characters, and the whole string must match, anchored at both ends: `"<any>/README.md"` matches a path that ends in `/README.md`. `<text:label>` inside a string also matches any run of characters, and binds like a named placeholder.
 - Key sets must match exactly. A line has no keys beyond the fixture's, and `null` differs from a missing key.
 - Requests and notifications keep file order within each direction, and so does every line of cielR's. A response from the client may arrive anywhere after the request it answers, earlier or later than its place in the file, because Ciel answers cielR's requests from other fibers than the one that sends its own messages. In `background-wake`, a person may approve the permission request before typing the prompt that comes first in the file. Between the 2 directions the file shows one possible order.
@@ -417,5 +465,9 @@ The harness agent answers each entry of `reference/ciel-requests.md` here, with 
 **2026-12-04: order of Ciel's responses in the fixtures.** Done, in the wider form. cielR does not need the stricter order. Requests and notifications keep file order within each direction, and a response from Ciel may arrive anywhere after the request it answers ("Wire fixtures"). An answer to a permission request or a question that arrives after the `session/cancel` is ignored, because the cancel already settled it ("Cancel"). cielR's lines follow from the file's order of Ciel's lines, so a stub that moves a response still plays cielR's lines as written. A real cielR may then send other lines. In `cancel`, an `allow_once` after the `session/cancel` means the tool never starts.
 
 **2026-12-22: extra usage.** Not a request from Ciel. On the Claude route a turn can go past the plan's limit when the user's Claude account allows extra usage, and then it costs money on top of the plan. cielR says so with a `notice` ("A turn"), which Ciel already reads.
+
+**2026-12-22: the user's words on a prompt.** Not a request from Ciel, but Ciel needs to act on it. Every `session/prompt` should carry `_meta: {"cielr": {"request": {"from": "user" | "other", "text": "<the message>"}}}` ("What the user typed"). Without it, a message the Ciel server writes itself, such as a pull request update that quotes a stranger's comment, counts as typed by the user, and the Auto reviewer may take that comment for permission. cielR reads the field today and falls back to the shapes of Ciel's prompts when it is missing.
+
+**2026-12-22: who answered a form.** Not a request from Ciel, but Ciel needs to act on it. Every accepted `elicitation/create` should carry `_meta: {"cielr": {"answer": {"from": "user" | "other"}}}` on its result ("ACP: questions"). `DelegatedTaskQuestionReactor.ts` lets a parent agent answer its child's question, and that answer is `"other"`. Without the field no answer authorizes anything, so in Auto a call the user agreed to in a form may still ask them.
 
 **2026-12-01: recommended, the mode text in its own tag.** Ciel sends the mode text and its tool notes in one `<t3_code_instructions>` block (`orchestrationInstructions.ts:90-104`). A switch between Plan and Default changes that block, so cielR keeps all of it and the model reads the unchanged tool notes again. If Ciel put the mode text in a leading tagged block of its own, next to `<t3_code_instructions>` and not nested inside it, a switch would resend only the mode text: cielR compares top-level leading blocks only.

@@ -1,24 +1,29 @@
 //! The JSON bodies a native thread's log stores, and how a request is made from them.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io;
 use std::mem;
 use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use super::images::{LEFT_OUT, left_out};
 use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
-use crate::mcp::client::Tool as McpTool;
+use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
+use crate::model::Api;
+use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
+use crate::model::schema;
 use crate::session::Paths;
 use crate::session::history::{History, LogWriter};
-use crate::session::record::{self, Entry, Record, ToolResult};
+use crate::session::record::{self, Entry, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
@@ -44,19 +49,25 @@ pub(super) struct Lent<'l> {
 }
 
 impl<'l> Lent<'l> {
+    /// `takes` says whether the turn's model takes a thinking level.
     pub(super) fn new(
         log: &'l Mutex<Log>,
         paths: &Paths,
         pending: &[Pending],
+        takes: impl Fn(&str) -> bool,
     ) -> Result<Lent<'l>, Failure> {
         let blobs = paths.blobs();
         let mut guard = lock(log);
+        let left_out = left_out(guard.history.entries());
         let entries = guard.history.entries_mut();
         let (mut items, mut from) = (Vec::new(), Vec::new());
         for (index, entry) in entries.iter_mut().enumerate() {
-            let item = match request_body(&mut entry.record) {
+            let has_images = has_images(&entry.record);
+            let item = match request_body(&mut entry.record, &takes) {
                 None => continue,
-                Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
+                Some(body) if has_images => {
+                    blob_item(body, &blobs, &left_out).map(|item| (item, None))
+                }
                 Some(body) => Ok((
                     InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
                     Some(index),
@@ -78,9 +89,9 @@ impl<'l> Lent<'l> {
             let Record::User(body) = &pending.record else {
                 continue;
             };
-            let item = match has_blobs(body) {
+            let item = match has_images(&pending.record) {
                 false => InputItem::Raw(body.clone()),
-                true => match blob_item(body, &blobs) {
+                true => match blob_item(body, &blobs, &left_out) {
                     Ok(item) => item,
                     Err(failure) => {
                         give_back(entries, items, &from);
@@ -120,12 +131,17 @@ fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>
 }
 
 /// The body of a record that is a request item. `None` for a record the model never sees, and
-/// for a `config` record that is not a provider item, such as a model change.
-fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::Config(body) if !is_provider_item(body) => None,
-        record => item_body(record),
+/// for a `config` record but a change to a thinking level the model takes. The API refuses a request
+/// that holds any other level, so one from before a model change would block the thread.
+fn request_body<'r>(
+    record: &'r mut Record,
+    takes: &impl Fn(&str) -> bool,
+) -> Option<&'r mut Box<RawValue>> {
+    if let Record::Config(body) = record {
+        let config: ConfigBody = serde_json::from_str(body.get()).ok()?;
+        config.reasoning.filter(|to| takes(&to.effort))?;
     }
+    item_body(record)
 }
 
 /// The body of a record of a kind that can be a request item.
@@ -134,8 +150,8 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
+        | Record::Config(body) => Some(body),
+        Record::ToolsOffered(offered) => Some(&mut offered.item),
         Record::ToolCall(call) => Some(&mut call.item),
         Record::ToolResult(result) => Some(&mut result.item),
         Record::Prefix(_)
@@ -144,29 +160,34 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Held(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
-        | Record::Review(_) => None,
+        | Record::Rejection(_)
+        | Record::Review(_)
+        | Record::Changed(_)
+        | Record::Acted(_)
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 
-/// Whether a `config` body is an item for the provider, such as a `configuration_update`.
-fn is_provider_item(body: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Kind<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: Option<Cow<'a, str>>,
-    }
-    serde_json::from_str::<Kind>(body.get()).is_ok_and(|kind| kind.kind.is_some())
-}
-
-/// Whether a stored item names image files, and so needs `blob_item` before a request sends
-/// it. In JSON text, `"blob":` with its quotes unescaped can only be a key.
-fn has_blobs(body: &RawValue) -> bool {
+/// Whether a stored item names image files, and so needs `blob_item` before a request sends it.
+/// Only a message and a tool result can. In their JSON, `"blob":` with its quotes unescaped can
+/// only be the key of an image, while an MCP tool's schema may have a parameter of that name.
+pub(super) fn has_images(record: &Record) -> bool {
+    let body = match record {
+        Record::User(body) => body,
+        Record::ToolResult(result) => &result.item,
+        _ => return false,
+    };
     body.get().contains("\"blob\":")
 }
 
 /// A stored message or tool result with images, as a request item that reads each image from
-/// its file.
-fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
+/// its file, but those of `left_out`.
+fn blob_item(
+    body: &RawValue,
+    blobs: &Path,
+    left_out: &HashSet<String>,
+) -> Result<InputItem, Failure> {
     #[derive(Deserialize)]
     struct Stored<'a> {
         #[serde(default, borrow)]
@@ -189,6 +210,9 @@ fn blob_item(body: &RawValue, blobs: &Path) -> Result<InputItem, Failure> {
             .into_iter()
             .map(|part| match part {
                 PartBody::InputText { text } => Content::Text(text.into()),
+                PartBody::InputImage { blob, .. } if left_out.contains(&*blob) => {
+                    Content::Text(LEFT_OUT.into())
+                }
                 PartBody::InputImage { blob, mime } => {
                     match IMAGE_TYPES.into_iter().find(|known| *known == mime) {
                         Some(mime) => Content::Image {
@@ -259,8 +283,20 @@ struct StoredFunction<'a> {
     name: Cow<'a, str>,
     #[serde(borrow)]
     description: Cow<'a, str>,
-    #[serde(borrow)]
-    parameters: &'a RawValue,
+    #[serde(borrow, deserialize_with = "borrowed")]
+    parameters: Cow<'a, RawValue>,
+    /// An MCP tool that changes nothing. Never part of a request.
+    #[serde(
+        default,
+        rename = "readOnly",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    read_only: bool,
+}
+
+/// serde's own `Cow` always copies.
+fn borrowed<'de: 'a, 'a, D: Deserializer<'de>>(from: D) -> Result<Cow<'a, RawValue>, D::Error> {
+    <&RawValue>::deserialize(from).map(Cow::Borrowed)
 }
 
 /// A `config` record that is not a provider item: a model or mode change. Read back from a
@@ -433,7 +469,8 @@ pub(super) fn interrupted_result(call: &record::ToolCall) -> Box<RawValue> {
     )
 }
 
-/// The tools of `offers` that `picks` picks by namespace and name.
+/// The tools of `offers` that `picks` picks by namespace and name, with the schemas the API
+/// takes. The toolbox offers no tool without one.
 pub(super) fn stored_offers(
     offers: &Offers,
     picks: impl Fn(&str, &str) -> bool,
@@ -447,10 +484,14 @@ pub(super) fn stored_offers(
             }),
             tools: (namespace.tools.iter())
                 .filter(|tool| picks(&namespace.name, &tool.name))
-                .map(|tool| StoredFunction {
-                    name: Cow::Borrowed(&tool.name),
-                    description: Cow::Borrowed(tool.description.as_deref().unwrap_or_default()),
-                    parameters: &tool.input_schema,
+                .filter_map(|tool| {
+                    let parameters = schema::parameters(&tool.input_schema)?;
+                    Some(StoredFunction {
+                        name: Cow::Borrowed(&tool.name),
+                        description: Cow::Borrowed(tool.description.as_deref().unwrap_or_default()),
+                        parameters: Cow::Owned(parameters),
+                        read_only: tool.annotations.read_only_hint,
+                    })
                 })
                 .collect(),
         })
@@ -460,8 +501,16 @@ pub(super) fn stored_offers(
 
 /// The record that offers `tools` after the prefix, unless there are none.
 pub(super) fn tools_offered(tools: &[StoredNamespace]) -> Option<Record> {
-    let item = (!tools.is_empty()).then(|| with_namespaces(tools, responses::additional_tools));
-    item.map(Record::ToolsOffered)
+    let read_only = tools.iter().flat_map(|namespace| {
+        let tools = namespace.tools.iter().filter(|tool| tool.read_only);
+        tools.map(|tool| (namespace.name.to_string(), tool.name.to_string()))
+    });
+    (!tools.is_empty()).then(|| {
+        Record::ToolsOffered(ToolsOffered {
+            item: with_namespaces(tools, responses::additional_tools),
+            read_only: read_only.collect(),
+        })
+    })
 }
 
 /// The MCP tools the prefix of `history` offers.
@@ -483,11 +532,19 @@ pub(super) fn logged_offers(history: &History) -> Offers {
     }
     let mut offers = prefix_offers(history);
     for entry in history.entries() {
-        if let Record::ToolsOffered(body) = &entry.record
-            && let Ok(item) = serde_json::from_str::<Additional>(body.get())
-        {
-            put(&mut offers, item.tools);
+        let Record::ToolsOffered(offered) = &entry.record else {
+            continue;
+        };
+        let Ok(mut item) = serde_json::from_str::<Additional>(offered.item.get()) else {
+            continue;
+        };
+        for namespace in &mut item.tools {
+            for tool in &mut namespace.tools {
+                tool.read_only = (offered.read_only.iter())
+                    .any(|(owner, name)| *owner == namespace.name && *name == tool.name);
+            }
         }
+        put(&mut offers, item.tools);
     }
     offers
 }
@@ -498,8 +555,10 @@ fn put(offers: &mut Offers, stored: Vec<StoredNamespace>) {
             let tool = McpTool {
                 name: function.name.to_string(),
                 description: Some(function.description.to_string()),
-                input_schema: function.parameters.to_owned(),
-                annotations: Default::default(),
+                input_schema: function.parameters.clone().into_owned(),
+                annotations: Annotations {
+                    read_only_hint: function.read_only,
+                },
             };
             offers.put(&namespace.name, tool);
         }
@@ -514,7 +573,7 @@ fn with_namespaces<R>(tools: &[StoredNamespace], encode: impl FnOnce(&[Namespace
                 .map(|function| Function {
                     name: &function.name,
                     description: &function.description,
-                    parameters: function.parameters,
+                    parameters: &function.parameters,
                 })
                 .collect()
         })
@@ -546,7 +605,10 @@ pub(super) fn prefix_body(
         .map(|tool| StoredFunction {
             name: Cow::Borrowed(tool.name),
             description: Cow::Borrowed(tool.description),
-            parameters: serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+            parameters: Cow::Borrowed(
+                serde_json::from_str(tool.parameters).expect("tool schemas are JSON"),
+            ),
+            read_only: false,
         })
         .collect();
     let own = (!offered.is_empty()).then_some(StoredNamespace {
@@ -565,10 +627,16 @@ pub(super) fn prefix_body(
 
 /// Encodes the front of a turn's requests from the thread's `prefix` record and its current
 /// model. While the thread keeps its first model, the top-level thinking level stays the
-/// prefix's first one, so a level change keeps the cached front. Another model changes the
-/// front anyway, and sends the current level, which the new model may need. A model without
-/// levels sends none.
-pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
+/// prefix's first one, or missing if it has none, so a level change keeps the cached front. Another model changes the
+/// front anyway, and sends the current level, which the new model may need. So does a thread
+/// whose first level the model does not offer: `efforts` holds those it does, `None` when unknown.
+/// A model without levels sends none.
+pub(super) fn encode_front(
+    prefix: &RawValue,
+    want: &Settings,
+    efforts: Option<&[String]>,
+    api: Api,
+) -> Result<Front, Failure> {
     let body: PrefixBody = serde_json::from_str(prefix.get())
         .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
     let offered = body
@@ -578,38 +646,32 @@ pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, 
         .flat_map(|namespace| &namespace.tools)
         .filter_map(|function| tools::find(&function.name))
         .collect();
-    let bytes = with_namespaces(&body.tools, |tools| {
-        responses::encode_prefix(&responses::Prefix {
-            model: &want.model,
-            effort: match want.model == body.model {
-                true => want.effort.as_ref().and(body.effort.as_deref()),
-                false => want.effort.as_deref(),
-            },
-            prompt_cache_key: body
-                .prompt_cache_key
-                .as_deref()
-                .filter(|_| sends_cache_key(&want.model)),
-            system_prompt: &body.system_prompt,
-            tools,
+    let effort = want.effort.as_deref().and_then(|now| {
+        if want.model != body.model {
+            return Some(now);
+        }
+        let first = body.effort.as_deref()?;
+        Some(if takes_level(efforts, first) {
+            first
+        } else {
+            now
         })
     });
+    let bytes = with_namespaces(&body.tools, |tools| {
+        responses::encode_prefix(
+            api,
+            &responses::Prefix {
+                model: &want.model,
+                effort,
+                prompt_cache_key: body
+                    .prompt_cache_key
+                    .as_deref()
+                    .filter(|_| responses::takes_cache_key(&want.model)),
+                system_prompt: &body.system_prompt,
+                tools,
+                uncached: false,
+            },
+        )
+    });
     Ok(Front { bytes, offered })
-}
-
-/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
-/// on OpenAI routes by the prompt itself. Any other name sends none.
-fn sends_cache_key(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-") else {
-        return false;
-    };
-    let number = |text: &str| -> Option<u32> {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    let Some(major) = number(version) else {
-        return false;
-    };
-    let rest = &version[major.to_string().len()..];
-    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
-    (major, minor) < (5, 6)
 }
