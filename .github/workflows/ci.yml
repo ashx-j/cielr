@@ -31,8 +31,10 @@ jobs:
             run: cargo test
           - name: release for Linux
             run: cargo build --release --target x86_64-unknown-linux-musl
+            binary: cielr
           - name: release for Windows
             run: cargo build --release --target x86_64-pc-windows-gnu
+            binary: cielr.exe
     name: linux ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +53,12 @@ jobs:
           key: ${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ${{ matrix.run }}
+      - if: matrix.binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.binary }}
+          path: target/*/release/${{ matrix.binary }}
+          retention-days: 7
 
   windows:
     runs-on: windows-2025
@@ -73,6 +81,8 @@ jobs:
           echo "$MINGW_SHA256  $folder/mingw.7z" | sha256sum -c
           7z x -y -bso0 "-o$(cygpath -w "$folder")" "$(cygpath -w "$folder/mingw.7z")"
           echo "MINGW=$(cygpath -m "$folder")/mingw64" >> "$GITHUB_ENV"
+      # The default is C:\Users\RUNNER~1\..., and the tests compare it with resolved paths.
+      - run: echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV" && echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - run: |
           rustup set default-host x86_64-pc-windows-gnu
           rustup toolchain install
