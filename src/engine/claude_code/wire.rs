@@ -258,6 +258,8 @@ pub const UNCHECKED: &str = "Claude Code's safety check did not run for this cal
 /// Why a call is not approved whose arguments are not those in the model's answer, such as after
 /// a hook of the machine's administrator.
 pub const REWRITTEN: &str = "The arguments changed after Claude Code's safety check";
+/// Why a command is not approved that names a file whose changes the conversation no longer has.
+pub const SUMMARIZED: &str = "Claude Code's safety check no longer sees all of the agent's changes to a file this command names";
 /// Why a file change is not approved that a symlink leads elsewhere.
 pub const LED_ELSEWHERE: &str = "Claude Code's safety check did not see where this path leads";
 

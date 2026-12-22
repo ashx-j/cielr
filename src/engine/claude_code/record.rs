@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::mem;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -24,8 +25,8 @@ use crate::model::Usage;
 use crate::prompt::repeats::Latest;
 use crate::session::history::History;
 use crate::session::record::{
-    Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, ToolsOffered,
-    TurnEnd,
+    ChangeState, Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult,
+    ToolsOffered, TurnEnd,
 };
 
 /// The `prefix` record: the system prompt the thread runs with, and its tools.
@@ -623,6 +624,26 @@ pub struct Recovered {
     pub shortened: bool,
 }
 
+/// Whether the conversation lacks a change of the file at `path` that nobody approved since: a
+/// summary or a cut took the call out, or a thread this one was forked from made it later.
+pub fn changed_out_of_sight(history: &History, path: &Path) -> bool {
+    let (mut unseen, mut out_of_sight, mut in_turn) = (false, false, false);
+    for entry in history.entries() {
+        match &entry.record {
+            Record::ToolCall(_) => in_turn = true,
+            // The `changed` records a compaction or a fork carries over follow no call.
+            Record::TurnEnd(_) | Record::Compaction(_) => in_turn = false,
+            Record::Changed(changed) if changed.path == path => {
+                unseen = matches!(changed.state, ChangeState::Unseen { .. });
+                out_of_sight = unseen && (out_of_sight || !in_turn);
+            }
+            Record::Config(_) if is_shortened(entry) => out_of_sight = unseen,
+            _ => {}
+        }
+    }
+    out_of_sight
+}
+
 /// The `config` record that the session may lack the instruction blocks held so far.
 pub fn shortened() -> Record {
     Record::Config(raw(&Config {
@@ -634,13 +655,17 @@ pub fn shortened() -> Record {
 /// The latest instruction block of each name that the Claude Code session holds.
 pub fn held(history: &History) -> Latest {
     let entries = history.entries();
-    let is_mark = |entry: &Entry| match &entry.record {
+    blocks_in(&entries[entries.iter().rposition(is_shortened).unwrap_or(0)..])
+}
+
+/// Whether the entry is a `shortened`.
+fn is_shortened(entry: &Entry) -> bool {
+    match &entry.record {
         Record::Config(body) => {
             serde_json::from_str::<Config>(body.get()).is_ok_and(|config| config.shortened)
         }
         _ => false,
-    };
-    blocks_in(&entries[entries.iter().rposition(is_mark).unwrap_or(0)..])
+    }
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

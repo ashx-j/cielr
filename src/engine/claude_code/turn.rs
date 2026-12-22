@@ -50,6 +50,7 @@ use super::wire::{
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
+use crate::approvals::files::{self, NamedChange};
 use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_review};
 use crate::engine::changed::{Changes, Granted};
 use crate::engine::log::{Log, lock, log_failure};
@@ -1647,29 +1648,42 @@ impl<S: Sink> Turn<'_, S> {
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, steered) = (Cell::new(false), Notify::new());
+        let cited = RefCell::new(Vec::new());
         let review = async |_: &ReviewModel| {
             let action = approvals::Call {
                 owner,
                 name: call.name,
                 input: call.input,
             };
-            if !needs_review(&action, target.as_ref()) {
+            // Such a command may load the file later, when no check looks at it any more.
+            let loaded = matches!(call.input, Input::Write(_) | Input::Edit(_))
+                && !self.thread.context.commands.running().is_empty();
+            if !needs_review(&action, target.as_ref()) && !loaded {
                 return Verdict::Allow { safe: Vec::new() };
             }
             let check = check.and_then(|()| match &target {
                 Some(target) if !target.as_named => Err(wire::LED_ELSEWHERE.to_owned()),
                 _ => Ok(()),
             });
+            let gone = self.out_of_sight(&changed).await;
             self.sink.delivered().await;
             if check.is_ok() && self.thread.has_steering() {
                 steered.notify_one();
                 return pending().await;
             }
+            let check = check.and_then(|()| match gone.is_empty() {
+                true => Ok(()),
+                false => Err(wire::SUMMARIZED.to_owned()),
+            });
             reviewed.set(check.is_ok() && !target.as_ref().is_some_and(Target::is_ordinary));
-            let verdict = match check {
+            let mut verdict = match check {
                 Ok(()) => Verdict::Allow { safe: Vec::new() },
                 Err(reason) => Verdict::block(reason),
             };
+            if let Verdict::Block { files, .. } = &mut verdict {
+                *files = gone.iter().map(|content| content.name.clone()).collect();
+            }
+            cited.replace(gone);
             let record = Record::Review(verdict.record(call.call_id, Duration::ZERO));
             // A log that takes no more lines fails the turn at the call's result.
             let _ = self.append(vec![record], false).await;
@@ -1699,6 +1713,9 @@ impl<S: Sink> Turn<'_, S> {
             // A log that takes no more lines fails the turn at the call's result.
             let _ = self.append(vec![Record::Rejection(rejection)], false).await;
         }
+        if by_user {
+            self.accept(cited.take()).await;
+        }
         let covered = permission == Permission::Covered;
         // A command still running in the background may have moved a symlink meanwhile.
         if (by_user || covered || permission == Permission::Allow)
@@ -1726,6 +1743,21 @@ impl<S: Sink> Turn<'_, S> {
                 Err(CANCELLED.to_owned())
             }
         }
+    }
+
+    /// The files of `changed` whose changes the safety check no longer sees, as they are now.
+    async fn out_of_sight(&self, changed: &[NamedChange]) -> Vec<files::Content> {
+        let mut gone = Vec::new();
+        for NamedChange { path, name, .. } in changed {
+            if record::changed_out_of_sight(&lock(&self.thread.log).history, path) {
+                gone.push(files::Content {
+                    path: path.clone(),
+                    name: name.clone(),
+                    hash: self.hash(path).await,
+                });
+            }
+        }
+        gone
     }
 }
 
