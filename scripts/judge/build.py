@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from sandbox import HOME, sandbox
@@ -20,6 +21,10 @@ INSIDE = Path("/tmp/judge")
 # The judge's lock, inherited by every command it starts, so one that outlives a killed judge
 # still keeps the next judge waiting.
 LOCK_FD = 9
+
+
+# Seconds each command waited for other builds on the machine.
+waits = []
 
 
 class Reject(Exception):
@@ -49,8 +54,12 @@ def alone(minutes, *command, **options):
     """Runs a command while no build runs on the machine. It is killed after `minutes` of its own,
     or with this process."""
     turn = ["agent-build"] if shutil.which("agent-build") else []
-    return run("setpriv", "--pdeathsig", "KILL", *turn, "setpriv", "--pdeathsig", "KILL",
-               "timeout", "--kill-after", "10", f"{minutes}m", *command, pass_fds=[LOCK_FD], **options)
+    asked, started = time.time(), CACHE / "started"
+    done = run("setpriv", "--pdeathsig", "KILL", *turn, "setpriv", "--pdeathsig", "KILL",
+               "timeout", "--kill-after", "10", f"{minutes}m",
+               "sh", "-c", 'date +%s.%N >"$0"; exec "$@"', started, *command, pass_fds=[LOCK_FD], **options)
+    waits.append(max(0, float(started.read_text()) - asked))
+    return done
 
 
 class Commit:
@@ -126,3 +135,13 @@ class Commit:
     def lint(self):
         self.cargo("fmt", 5, "fmt", "--check")
         self.cargo("clippy", 20, "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
+
+
+def kept_binary(role, commit, key):
+    """The measured binary of main or the reference commit, built once for its source."""
+    kept = CACHE / f"bin/{role}-{key}"
+    if not kept.exists():
+        for old in kept.parent.glob(f"{role}-*"):
+            old.unlink()
+        shutil.move(Commit(role, commit).measured_binary(), kept)
+    return kept

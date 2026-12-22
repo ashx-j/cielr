@@ -30,6 +30,7 @@ import random
 import secrets
 import signal
 import sys
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -193,7 +194,7 @@ def records():
 
 def judge(target, climb):
     """Judges a checkout's HEAD or a ref of this repo, prints the verdict and returns it."""
-    base = git("rev-parse", "HEAD").strip()
+    began, base = time.time(), git("rev-parse", "HEAD").strip()
     git("fetch", "-q", "origin", "main")
     if base != git("rev-parse", "FETCH_HEAD").strip():
         raise NoVerdict("this checkout is not at origin/main. Run the judge from an up-to-date main")
@@ -206,6 +207,9 @@ def judge(target, climb):
     if build.run("git", "merge-base", "--is-ancestor", base, commit).returncode:
         raise NoVerdict(f"the candidate does not build on main's commit {base[:9]}. Rebase it first")
     repo, reference = diff.Repo(git), json.loads(REFERENCE.read_text())
+    if build.run("git", "cat-file", "-e", reference["commit"], stderr=build.subprocess.DEVNULL).returncode:
+        # A commit of a squashed pull request is on GitHub only.
+        git("fetch", "-q", "origin", reference["commit"])
     document = {"version": 2, "kind": "climb" if climb else "check", "commit": commit, "main": base,
                 "key": diff.source_key(repo, commit), "reasons": [], "review": [], "look": []}
     main_key = diff.source_key(repo, base)
@@ -225,9 +229,12 @@ def judge(target, climb):
     document["verdict"] = ("REJECT" if document["reasons"] else "PASS" if not climb
                            else "REVIEW" if document["review"] else "KEEP")
     # A verdict without a record could not be accepted later, so the record comes first.
+    document["minutes"] = round((time.time() - began) / 60, 1)
+    document["minutes_waited"] = round(sum(build.waits) / 60, 1)
     path = record({**document, "results": results})
     show(document, results, reference)
-    print(f"\nrecord: {path}")
+    print(f"\nIt took {document['minutes']} minutes, {document['minutes_waited']} of them waiting for other builds.")
+    print(f"record: {path}")
     return document["verdict"]
 
 
@@ -242,9 +249,9 @@ def go_through(document, repo, reference, climb, main_key):
 
     candidate = Commit("candidate", commit)
     measured = candidate.measured_binary()
-    main = own(lambda: Commit("main", base))
-    fixed = own(lambda: Commit("reference", reference["commit"]).measured_binary())
-    binaries = [own(main.measured_binary), measured, fixed]
+    fixed = reference["commit"]
+    binaries = [own(lambda: build.kept_binary("main", base, main_key)), measured,
+                own(lambda: build.kept_binary("reference", fixed, diff.source_key(repo, fixed)))]
     document["binary"] = hashlib.sha256(measured.read_bytes()).hexdigest()
     if climb:
         if measured.read_bytes() == binaries[0].read_bytes():
@@ -284,7 +291,7 @@ def go_through(document, repo, reference, climb, main_key):
     known = CACHE / f"tests/{main_key}"
     if not known.exists():
         known.parent.mkdir(exist_ok=True)
-        known.write_text(str(own(main.tests)))
+        known.write_text(str(own(Commit("main", base).tests)))
     document["tests"] = [int(known.read_text()), candidate.tests()]
     if document["tests"][1] < document["tests"][0]:
         raise Reject(f"{document['tests'][1]} tests passed, and {document['tests'][0]} on main")
@@ -300,6 +307,10 @@ def own(step):
         return step()
     except Reject as reason:
         raise NoVerdict(str(reason))
+
+
+def main_binary(commit):
+    return own(lambda: build.kept_binary("main", commit, diff.source_key(diff.Repo(git), commit)))
 
 
 def no_gain(gains, needs):
@@ -410,7 +421,7 @@ def looser(old, new):
 
 def set_reference(write):
     commit = git("rev-parse", "HEAD").strip()
-    binary = own(Commit("main", commit).measured_binary)
+    binary = main_binary(commit)
     batches = [measure([binary, binary]) for _ in range(NOISE_BATCHES)]
     print(f"\nrecord: {record({'version': 2, 'kind': 'noise', 'commit': commit, 'batches': batches})}")
     propose(noise(commit, batches), batches, write)
@@ -447,8 +458,7 @@ def main(arguments):
         case ["--noise"] | ["--noise", "--write"]:
             set_reference(write=len(arguments) == 2)
         case ["--budgets"]:
-            binary = own(Commit("main", git("rev-parse", "HEAD").strip()).measured_binary)
-            print_budgets(medians(measure([binary])[0]))
+            print_budgets(medians(measure([main_binary(git("rev-parse", "HEAD").strip())])[0]))
         case ["--check", target]:
             return judge(target, climb=False)
         case [target] if not target.startswith("--"):
