@@ -80,6 +80,7 @@ fn header(id: &str) -> Header {
         route: "chatgpt".to_owned(),
         registration: Some("reg-1".to_owned()),
         parent: None,
+        cache_session: None,
     }
 }
 

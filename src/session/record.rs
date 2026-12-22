@@ -37,6 +37,16 @@ pub struct Header {
     /// The session this one was forked from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The session whose prompt cache a fork reads: the first one in its line of forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_session: Option<String>,
+}
+
+impl Header {
+    /// The id the provider finds this thread's cached prompt by.
+    pub fn cache_session(&self) -> &str {
+        self.cache_session.as_deref().unwrap_or(&self.session_id)
+    }
 }
 
 /// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
