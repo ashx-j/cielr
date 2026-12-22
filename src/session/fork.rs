@@ -1,7 +1,7 @@
 //! `session/fork`: a new session's log copied from another's, up to a finished turn.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use super::history::{History, InterruptedResult, LogReader, write_new_log};
@@ -24,7 +24,8 @@ pub enum ForkCopy {
 /// mid-turn.
 ///
 /// The fork holds the source's lines up to the `turn_end` of `turn`, or of the source's last
-/// finished turn when `turn` is `None`, so a half-written turn never enters it. The source's
+/// finished turn when `turn` is `None`, so a half-written turn never enters it. Only the
+/// `changed` lines after it follow, since the files stay as the later turns left them. The source's
 /// images are hard-linked into the fork's folder, or copied where linking fails. Its shell
 /// output (`<id>.out/`) is not: the fork inherits no command.
 ///
@@ -46,8 +47,10 @@ pub fn fork(
     let (mut reader, _) = LogReader::open(&from)?;
     let header_line = Line::header(&header);
     let written = write_new_log(&to, &header_line, |file| {
-        let kept = copy_lines(&mut reader, file, turn, copy, &from)?;
+        let (kept, changed) = copy_lines(&mut reader, file, turn, copy, &from)?;
         file.set_len(header_line.0.len() as u64 + kept)?;
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&changed)?;
         // Before the log is renamed into place, so a fork's log never names a missing image.
         link_blobs(&from, &to)
     });
@@ -71,14 +74,14 @@ pub fn fork(
 }
 
 /// Appends the lines the fork copies to `file` and returns how many bytes of them it keeps:
-/// those up to the end of the turn it starts from.
+/// those up to the end of the turn it starts from. Then the `changed` lines after that turn.
 fn copy_lines(
     reader: &mut LogReader,
     file: &mut File,
     turn: Option<&str>,
     copy: ForkCopy,
     from: &Paths,
-) -> Result<u64, Error> {
+) -> Result<(u64, Vec<u8>), Error> {
     let mut out = BufWriter::new(file);
     let mut written = 0;
     let mut kept = None;
@@ -86,15 +89,19 @@ fn copy_lines(
     let mut compacted = false;
     // The named turn ended. Later lines are only checked for a compaction.
     let mut found = false;
+    let mut changed = Vec::new();
     while let Some(peek) = reader.next()? {
+        if copy == ForkCopy::History && peek.kind == Kind::Changed {
+            changed.extend_from_slice(reader.line());
+        }
         if found {
-            if peek.kind == Kind::Compaction {
+            if peek.kind == Kind::Compaction && copy == ForkCopy::TurnEnds {
                 compacted = true;
                 break;
             }
             continue;
         }
-        if copy == ForkCopy::TurnEnds && peek.kind == Kind::Other {
+        if copy == ForkCopy::TurnEnds && matches!(peek.kind, Kind::Other | Kind::Changed) {
             continue;
         }
         out.write_all(reader.line())?;
@@ -109,12 +116,10 @@ fn copy_lines(
                     kept = Some(written);
                     compacted = false;
                     found = turn.is_some();
-                    if found && copy == ForkCopy::History {
-                        break;
-                    }
+                    changed.clear();
                 }
             }
-            Kind::Other => {}
+            Kind::Changed | Kind::Other => {}
         }
     }
     out.flush()?;
@@ -134,7 +139,7 @@ fn copy_lines(
             log.display()
         )));
     }
-    Ok(kept.unwrap_or(0))
+    Ok((kept.unwrap_or(0), changed))
 }
 
 /// Hard-links every image of `from` into the folder of `to`, or copies it where the file
