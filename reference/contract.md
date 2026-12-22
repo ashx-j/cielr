@@ -146,18 +146,19 @@ Methods cielR implements: `initialize`, `session/new`, `session/resume`, `sessio
 
 ## ACP: config options
 
-`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`.
+`session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.
 
 A change the client asked for with `session/set_config_option` is answered in the response only. cielR sends `config_option_update` only for a change it makes itself, such as a route's model list that changed.
 
 | id | category | Choices | A change takes effect |
 |---|---|---|---|
 | `model` | `model` | The route's models, in the route's own order | At the next turn |
-| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request |
+| `reasoningEffort` | `thought_level` | The efforts of the current model | At the next model request. With a model picked during the same turn, at the next turn |
 | `mode` | `mode` | `ask`, `auto`, `full`, `plan` | At the next tool call |
 
 - Setting a value the option does not offer fails with JSON-RPC code `-32602`. Ciel treats that code on a model change as a clean refusal that keeps the session (`adapter.ts:355-356, 8396-8398`). Ciel checks the offered values itself first, so in practice this happens only for a custom model id the user configured, which Ciel passes through unchecked (`adapter.ts:8408-8423`).
 - A change during a turn is accepted and answered with its effective value.
+- `ultra` and `persistent` are Codex's own names, which OpenAI refuses. cielR never offers them. A client that sets one gets `max`, or the model's highest effort when it has no `max`. So does a thread whose log holds one.
 - A route may add options of its own, such as a service tier or fast mode, when a live check showed the provider accepts them. Ciel shows any select option an agent advertises (`packages/provider-acp/src/server/sessionConfig.ts:60-110`).
 
 ## ACP: sessions
@@ -169,7 +170,7 @@ A change the client asked for with `session/set_config_option` is answered in th
 - `session/fork` follows Ciel's real flow: Ciel starts a **new** cielR process for the fork, calls `session/new` there, may set options, and then calls `session/fork` with the source's id (`ProviderTurnStartService.ts:1029-1046, 1484`, `adapter.ts:8655, 11238`). The source may be open in another cielR process at that moment. So:
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
   - Without `_meta`, the fork holds the source's history up to its last finished turn. With `_meta: {"cielr": {"turnId": "<id>"}}` on the request, it holds the history up to the end of that turn.
-  - The unprompted session from `session/new` is dropped.
+  - A fork that works drops the unprompted session that the last `session/new` before it made. Any other session stays, and so does that one when the fork fails.
   - The fork's `cwd` comes from the `session/fork` request and may differ from the source's.
   - The fork inherits no running command of the source.
   - The fork inherits the rejected calls of the history it holds ("Rejected calls"), and no `allow_always`. A rejected file stays the file at its absolute path, also when the fork's `cwd` differs.

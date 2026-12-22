@@ -171,7 +171,7 @@ fn a_refresh_builds_a_ready_document() {
                 "label": "Name of gpt-6-astra",
                 "default": true,
                 "contextWindow": 272000,
-                "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
                 "images": true
             }])
         );

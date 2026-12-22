@@ -405,6 +405,7 @@ pub(super) struct Peek {
 pub(super) enum Kind {
     Compaction,
     TurnEnd,
+    Config,
     Other,
 }
 
@@ -431,6 +432,7 @@ impl<'de> Deserialize<'de> for Peek {
                 let kind = match kind {
                     "compaction" => Kind::Compaction,
                     "turn_end" => Kind::TurnEnd,
+                    "config" => Kind::Config,
                     _ => Kind::Other,
                 };
                 Ok(Peek { seq, kind })

@@ -68,6 +68,7 @@ use self::bodies::{
     tools_offered,
 };
 use self::compact::{Fit, Room};
+use super::compaction;
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
@@ -79,6 +80,7 @@ use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
 use crate::model::Credentials;
+use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
@@ -164,7 +166,8 @@ impl<C: Credentials> Native<C> {
         }
     }
 
-    fn open(&self, history: History, want: Settings) -> NativeThread<C> {
+    fn open(&self, history: History, mut want: Settings) -> NativeThread<C> {
+        want.effort = want.effort.as_deref().map(sent_level).map(str::to_owned);
         let header = history.header();
         let credentials = (self.shared.credentials)(header.registration.as_deref());
         let config = &self.shared.config;
@@ -291,14 +294,12 @@ impl<C: Credentials> Engine for Native<C> {
                 ForkCopy::History,
                 interrupted_result,
             )?;
-            let written = fork_records(&history, &from.cwd, mode, &homes).and_then(|records| {
+            let written = fork_records(&history, mode, &homes).and_then(|records| {
                 if records.is_empty() {
                     return Ok(());
                 }
                 let mut writer = history.lock()?;
-                for record in records {
-                    writer.append(&mut history, record)?;
-                }
+                writer.append_all(&mut history, records)?;
                 Ok(writer.sync()?)
             });
             match written {
@@ -379,16 +380,16 @@ impl Log {
         self.writer.as_mut().ok_or_else(not_locked)
     }
 
-    /// Appends `records` in order, then syncs when `sync` is set. Gives each `Asked` its place
-    /// in the thread.
-    fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
+    /// Appends all of `records` in order or, when that fails, none, then syncs when `sync` is
+    /// set. Gives each `Asked` its place in the thread.
+    fn append(&mut self, mut records: Vec<Record>, sync: bool) -> io::Result<()> {
         let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for mut record in records {
-            if let Record::Asked(asked) = &mut record {
+        for record in &mut records {
+            if let Record::Asked(asked) = record {
                 asked.order += self.order_base;
             }
-            writer.append(&mut self.history, record)?;
         }
+        writer.append_all(&mut self.history, records)?;
         if sync {
             writer.sync()?;
         }
@@ -415,16 +416,13 @@ struct State {
 
 impl State {
     /// The settings of the running turn's requests. A model picked during the turn waits for
-    /// the next one, and one without thinking levels leaves this turn's model its level.
+    /// the next one, and so does its thinking level, which this turn's model may not offer.
     fn turn_settings(&self) -> Settings {
-        let mut settings = self.want.clone();
-        if let Some(model) = &self.logged.model
-            && *model != settings.model
-        {
-            settings.model = model.clone();
-            settings.effort = settings.effort.or_else(|| self.logged.effort.clone());
+        let turn = self.turn.as_ref().expect("a running turn has its slot");
+        match turn.settings.model == self.want.model {
+            true => self.want.clone(),
+            false => turn.settings.clone(),
         }
-        settings
     }
 }
 
@@ -432,6 +430,8 @@ impl State {
 struct Running {
     /// The contract's turn id.
     id: String,
+    /// What the thread was set to when the turn started, with the level of its last request.
+    settings: Settings,
     cancel: CancelSignal,
     queue: VecDeque<Prompt>,
     queued_bytes: usize,
@@ -475,6 +475,14 @@ impl Logged {
             (want.effort.as_ref()).filter(|effort| self.effort.as_ref() != Some(effort))?;
         self.effort = Some(effort.clone());
         Some(Record::Config(responses::configuration_update(effort)))
+    }
+
+    /// The records of everything `want` changed, and marks it logged.
+    fn changes(&mut self, want: &Settings) -> Vec<Record> {
+        [self.config_record(want), self.effort_record(want)]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     fn read(history: &History) -> Logged {
@@ -541,7 +549,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want).ok());
+                .and_then(|prefix| encode_front(prefix, want, None).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -552,19 +560,18 @@ impl LastUsed {
 }
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
-/// in a cwd other than the source's, a prefix with the system prompt read there and the
-/// environment item. The rebuilt prefix starts from the source's current model and thinking
-/// level and the fork's own cache key, since the parent's cached front no longer matches.
+/// in a cwd other than the one that history is about, a prefix with the system prompt read there
+/// and the environment item. The rebuilt prefix starts from the source's current model and
+/// thinking level and the fork's own cache key, since the parent's cached front no longer matches.
 fn fork_records(
     history: &History,
-    source_cwd: &str,
     mode: Mode,
     homes: &Homes,
 ) -> Result<Vec<Record>, session::Error> {
     let logged = Logged::read(history);
     let mut records = Vec::new();
     let header = history.header();
-    if header.cwd != source_cwd
+    if environment_cwd(history).as_deref() != Some(&*header.cwd)
         && let Some(prefix) = history.prefix()
     {
         let mut body: PrefixBody = serde_json::from_str(prefix.get()).map_err(|error| {
@@ -595,17 +602,36 @@ fn fork_records(
     Ok(records)
 }
 
+/// The cwd the last environment item of `history` names, which is the one its prefix was made in.
+/// The source's own cwd may be another one: a fork's history starts with its parent's turns.
+fn environment_cwd(history: &History) -> Option<String> {
+    let item = (history.entries().iter().rev()).find_map(|entry| match &entry.record {
+        Record::User(body) if compaction::is_environment(body) => Some(body),
+        _ => None,
+    })?;
+    let message: StoredMessage = serde_json::from_str(item.get()).ok()?;
+    let Some(PartBody::InputText { text }) = message.content.first() else {
+        return None;
+    };
+    let cwd = text.lines().find_map(|line| line.strip_prefix("cwd: "));
+    cwd.map(str::to_owned)
+}
+
 /// The latest block of each name the `Held` records of `history` name.
 fn held_blocks(history: &History) -> Latest {
     let mut latest = Latest::new();
     for entry in history.entries() {
-        if let Record::Held(held) = &entry.record {
-            for block in &held.blocks {
-                latest.insert(block.name.clone(), block.hash.clone());
-            }
-        }
+        hold(&mut latest, &entry.record);
     }
     latest
+}
+
+/// Makes the blocks of a `Held` record the latest of their names.
+fn hold(latest: &mut Latest, record: &Record) {
+    if let Record::Held(held) = record {
+        let blocks = held.blocks.iter();
+        latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
+    }
 }
 
 impl<C: Credentials> NativeThread<C> {
@@ -688,6 +714,7 @@ impl<C: Credentials> NativeThread<C> {
                         let cancel = CancelSignal::default();
                         state.turn = Some(Running {
                             id: id.clone(),
+                            settings: state.want.clone(),
                             cancel: cancel.clone(),
                             queue: VecDeque::new(),
                             queued_bytes: 0,
@@ -795,7 +822,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     fn set_effort(&self, effort: Option<&str>) {
-        self.state.borrow_mut().want.effort = effort.map(str::to_owned);
+        self.state.borrow_mut().want.effort = effort.map(sent_level).map(str::to_owned);
     }
 
     fn set_mode(&self, mode: Mode) {
@@ -819,18 +846,12 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 if log.history.prefix().is_none() {
                     return Ok(None);
                 }
-                let records = |logged: &mut Logged| -> Vec<Record> {
-                    [logged.config_record(&want), logged.effort_record(&want)]
-                        .into_iter()
-                        .flatten()
-                        .collect()
-                };
                 let mut logged = Logged::read(&log.history);
-                let mut changes = records(&mut logged);
+                let mut changes = logged.changes(&want);
                 if !changes.is_empty() && log.writer.is_none() {
                     log.lock()?;
                     logged = Logged::read(&log.history);
-                    changes = records(&mut logged);
+                    changes = logged.changes(&want);
                 }
                 if !changes.is_empty() {
                     log.append(changes, true)?;
@@ -1133,12 +1154,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
     /// instruction files, unless the thread is offered no tools, and writes the prefix with the
-    /// MCP tools in `new`. Later it offers those after the history. A changed model is logged
-    /// here: it takes effect at the next turn. So is a changed mode, for a resume to restore.
+    /// MCP tools in `new`. Later it offers those after the history. Logs the settings the thread
+    /// had when the turn started, if they changed since the log's last ones.
     async fn front(&self, new: Offers) -> Result<Front, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
-        let want = thread.state.borrow().want.clone();
+        let want = {
+            let state = thread.state.borrow();
+            let turn = state.turn.as_ref().expect("a running turn has its slot");
+            turn.settings.clone()
+        };
         if has_prefix {
             self.offer(new).await?;
         } else {
@@ -1161,13 +1186,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
         }
-        let config = thread.state.borrow_mut().logged.config_record(&want);
-        if let Some(config) = config {
-            self.append(vec![config], false).await?;
-        }
+        let changes = thread.state.borrow_mut().logged.changes(&want);
+        self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        encode_front(prefix, &want)
+        encode_front(prefix, &want, self.sink.efforts())
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
@@ -1175,7 +1198,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn log_effort(&self) -> Result<(), Failure> {
         let item = {
             let state = &mut *self.thread.state.borrow_mut();
-            state.logged.effort_record(&state.want)
+            let settings = state.turn_settings();
+            let item = state.logged.effort_record(&settings);
+            let turn = state.turn.as_mut().expect("a running turn has its slot");
+            turn.settings = settings;
+            item
         };
         match item {
             Some(item) => self.append(vec![item], false).await,
@@ -1184,11 +1211,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
-    /// user asked for in it. A block the repeat check dropped goes back in when the thread no
-    /// longer holds it. Its images are written to the session's image folder now. An unsent
-    /// image file costs disk only.
+    /// user asked for in it. A block the repeat check dropped goes back in when the thread and the
+    /// input staged before it do not hold it as the latest of its name. Its images are written to
+    /// the session's image folder now. An unsent image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
-        prompt.restore(&self.thread.state.borrow().latest);
+        let mut latest = self.thread.latest();
+        for pending in &*self.pending.borrow() {
+            hold(&mut latest, &pending.record);
+        }
+        prompt.restore(&latest);
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
@@ -1232,12 +1263,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Puts back into each staged prompt the dropped blocks the thread no longer holds after a
     /// compaction, and holds them, as `stage` does.
     fn restore_staged(&self) -> Result<(), Failure> {
-        let latest = &self.thread.state.borrow().latest;
+        let mut latest = self.thread.latest();
         let pending = &mut *self.pending.borrow_mut();
         let mut index = 0;
         while index < pending.len() {
             let entry = &mut pending[index];
             index += 1;
+            hold(&mut latest, &entry.record);
             let Record::User(body) = &mut entry.record else {
                 continue;
             };
@@ -1250,7 +1282,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let restored =
                 restore(
                     &mut entry.dropped,
-                    latest,
+                    &latest,
                     &mut message.content,
                     |part| match part {
                         PartBody::InputText { text } => Some(text.to_mut()),
@@ -1353,7 +1385,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let output_began = Cell::new(false);
         let result = {
-            let lent = Lent::new(&self.thread.log, &self.thread.paths, &self.pending.borrow())?;
+            let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
+            let efforts = self.sink.efforts();
+            let takes = |level: &str| has_level && takes_level(efforts, level);
+            let (log, paths) = (&self.thread.log, &self.thread.paths);
+            let lent = Lent::new(log, paths, &self.pending.borrow(), takes)?;
             let request = Request {
                 prefix: front,
                 items: &lent.items,
