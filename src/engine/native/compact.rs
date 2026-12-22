@@ -12,7 +12,7 @@ use super::bodies::{
     ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
-use super::images::left_out;
+use super::images::{left_out, names};
 use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
@@ -102,7 +102,7 @@ struct CompactionInfo<'a> {
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// A failed request's error for the user. When the thread holds images from tool results and
+    /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
     /// later request too.
     pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
@@ -554,13 +554,15 @@ fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     asked
 }
 
+/// Whether requests send an image of a tool result.
 fn has_result_images(entries: &[Entry]) -> bool {
-    let mut results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
-    results.any(|entry| has_images(&entry.record))
+    let left_out = left_out(entries);
+    let results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
+    (results.flat_map(|entry| names(&entry.record))).any(|name| !left_out.contains(&name))
 }
 
 /// Where the results of the last round of tool calls start. The model may not have seen them yet.
-pub(super) fn last_round(entries: &[Entry]) -> usize {
+fn last_round(entries: &[Entry]) -> usize {
     let last_call = (entries.iter()).rposition(|e| matches!(e.record, Record::ToolCall(_)));
     last_call.map_or(0, |index| index + 1)
 }

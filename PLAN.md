@@ -112,7 +112,7 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 |---|---|---|
 | One ACP line | 32 MiB | The request fails with class `internal`. |
 | One image | 5 MiB | The prompt or tool result fails with a message. |
-| Images in one request of a thread, as base64 | 20 MiB | The oldest images become a line of text, down to 10 MiB, which costs one request without a cache hit. The last round's and the new prompt's images stay. |
+| Images in one request of a thread, as base64 | 20 MiB | The oldest images become a line of text, down to 10 MiB, which costs one request without a cache hit. Images the model has not seen yet and those of the running turn's prompts stay. |
 | One tool result in the history | 50 KB | Cut, with the file path of the full output. |
 | One command's output file | 50 MiB | cielR keeps reading the command's output and drops it, so the command can finish. |
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |

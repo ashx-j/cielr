@@ -11,7 +11,6 @@ use std::io;
 use serde::Deserialize;
 
 use super::bodies::{PartBody, has_images};
-use super::compact::last_round;
 use super::{Turn, lock, log_failure};
 use crate::engine::{Failure, Sink};
 use crate::limits::{HISTORY_IMAGES_KEEP_BYTES, HISTORY_IMAGES_MAX_BYTES};
@@ -19,8 +18,8 @@ use crate::model::Credentials;
 use crate::session::record::{Entry, Record};
 
 /// What a request holds in place of an image it leaves out.
-pub(super) const LEFT_OUT: &str =
-    "[An image was here. It is no longer sent, because the thread holds too many images.]";
+pub(super) const LEFT_OUT: &str = "[An image was here. It is no longer sent, because the thread holds \
+    too many images. If you need it, read its file again or take a new one.]";
 
 /// The image files `entries` leaves out of requests.
 pub(super) fn left_out(entries: &[Entry]) -> HashSet<String> {
@@ -32,7 +31,7 @@ pub(super) fn left_out(entries: &[Entry]) -> HashSet<String> {
 }
 
 /// The image files a record names, in order.
-fn names(record: &Record) -> Vec<String> {
+pub(super) fn names(record: &Record) -> Vec<String> {
     #[derive(Deserialize)]
     struct Stored<'a> {
         #[serde(borrow, alias = "output")]
@@ -57,22 +56,31 @@ fn names(record: &Record) -> Vec<String> {
 }
 
 /// The images to leave out besides those left out already, oldest first. `size` gives the bytes
-/// an image takes in a request, and `pending` is what the new input takes. The last round's
-/// images stay, since the model may not have seen them yet.
+/// an image takes in a request, and `pending` is what the new input takes. Images the model has
+/// not seen yet stay, and so do those of the running turn's prompts, which the turn is about.
 fn excess(entries: &[Entry], pending: u64, size: impl Fn(&str) -> u64) -> Vec<String> {
     let left_out = left_out(entries);
-    let last_round = last_round(entries);
+    let answered = entries.iter().rposition(|entry| {
+        matches!(
+            entry.record,
+            Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
+        )
+    });
+    let turn_end = (entries.iter()).rposition(|entry| matches!(entry.record, Record::TurnEnd(_)));
     let mut total = pending;
     let mut old = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
-        let new = index >= last_round && matches!(entry.record, Record::ToolResult(_));
+        let stays = match entry.record {
+            Record::ToolResult(_) => Some(index) > answered,
+            _ => Some(index) > turn_end,
+        };
         for name in names(&entry.record) {
             if left_out.contains(&name) {
                 continue;
             }
             let size = size(&name);
             total += size;
-            if !new {
+            if !stays {
                 old.push((name, size));
             }
         }

@@ -107,6 +107,7 @@ pub enum Record {
 ///   the user's words from nothing else,
 /// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
 ///   for the session there, in order, since a rejected call asks the user again,
+/// - one `ImagesLeftOut` with every image left out so far, if any,
 /// - an `Acted` for each call of the running turn before the tail, up to the
 ///   `limits::REVIEW_OTHER_ACTIONS` the Auto reviewer still sees,
 /// - the latest `Changed` of each file before the tail, in order, since a later command may run a
@@ -114,7 +115,6 @@ pub enum Record {
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
 ///   Its `Recovery` records go, since they are about the old history,
-/// - one `ImagesLeftOut` with every image left out so far,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and

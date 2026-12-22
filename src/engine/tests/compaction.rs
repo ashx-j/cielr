@@ -701,35 +701,64 @@ fn images_past_the_limit_stay_left_out_after_a_resume_a_fork_and_a_compaction() 
 }
 
 #[test]
-fn images_of_the_last_round_and_the_new_prompt_go_out_past_the_limit() {
+fn unseen_images_and_those_of_the_running_turns_prompt_go_out_past_the_limit() {
     let scratch = Scratch::new();
     write_png(&scratch, "a.png");
+    let png = fs::File::options().write(true).open(scratch.file("a.png"));
+    png.unwrap().set_len(5 * 1024 * 1024).unwrap();
     run(LIMIT, async {
+        let reads: Vec<String> = (0..4)
+            .map(|n| super::call(&format!("call_{n}"), "read", json!({"path": "a.png"})))
+            .collect();
         let server = FakeServer::start(vec![
             answer("Ok.", 100),
-            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            super::answer(&reads),
             answer("Seen.", 100),
-            answer("Both.", 100),
+            answer("Ok.", 100),
         ])
         .await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         let sink = Recorder::new(0);
-        assert_eq!(
-            turn_with(&thread, image_prompt("old"), &sink).await,
-            Ok(Stop::EndTurn)
-        );
+        for text in ["old", "mock", "next"] {
+            assert_eq!(
+                turn_with(&thread, image_prompt(text), &sink).await,
+                Ok(Stop::EndTurn)
+            );
+        }
+        let images = |index| {
+            let sent = text_of(&server, index);
+            (
+                sent.matches("input_image").count(),
+                sent.matches("no longer sent").count(),
+            )
+        };
+        // The mock and the 4 reads, then the last read and the new prompt's.
+        assert_eq!((images(2), images(3)), ((5, 1), (2, 5)));
+    });
+}
+
+#[test]
+fn a_refusal_names_compact_only_while_an_image_of_a_tool_result_goes_out() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            answer("Seen.", 100),
+            refused_image(),
+            refused_image(),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(0);
         assert_eq!(say(&thread, "look", &sink).await, Ok(Stop::EndTurn));
-        size_image(&scratch, thread.id(), "2.png", 21);
-        assert_eq!(
-            turn_with(&thread, image_prompt("new"), &sink).await,
-            Ok(Stop::EndTurn)
-        );
-        let sent = text_of(&server, 3);
-        assert_eq!(sent.matches("input_image").count(), 2);
-        let result = super::output_of(&input(&server, 3), "call_a")["output"].to_string();
-        assert!(result.contains("input_image"));
-        assert_eq!(sent.matches("no longer sent").count(), 1);
+        let refused = say(&thread, "sent", &sink).await.unwrap_err();
+        assert!(refused.message.contains("/compact"), "{refused:?}");
+        size_image(&scratch, thread.id(), "1.png", 21);
+        let refused = say(&thread, "left out", &sink).await.unwrap_err();
+        assert!(!refused.message.contains("/compact"), "{refused:?}");
     });
 }
 
