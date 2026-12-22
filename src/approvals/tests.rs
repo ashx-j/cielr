@@ -388,34 +388,29 @@ fn model(id: &str, efforts: Option<&[&str]>) -> ModelInfo {
 }
 
 #[test]
-fn the_review_model_is_the_setting_then_a_low_model_then_the_threads_own() {
-    let full: &[&str] = &["low", "medium", "high"];
+fn the_review_model_is_the_setting_then_a_tested_one_then_the_threads_own() {
+    let levels: &[&str] = &["low", "medium", "high"];
     let models = [
-        model("big", Some(full)),
-        model("unknown-levels", None),
-        model("small", Some(&["minimal", "low"])),
-        model("smaller", Some(&["low"])),
+        model("big", Some(levels)),
+        model("gpt-7-luna", Some(&["low"])),
+        model("gpt-6-luna", Some(levels)),
     ];
-    let chosen = review_model(None, &models, "big");
-    assert_eq!(chosen.id, "small");
-    assert_eq!(chosen.effort.as_deref(), Some("minimal"));
-
-    let chosen = review_model(Some("big"), &models, "smaller");
+    let chosen = |setting, models| {
+        let chosen = review_model(setting, models, "big");
+        (chosen.id, chosen.effort)
+    };
+    let low = Some("low".to_owned());
     assert_eq!(
-        (chosen.id.as_str(), chosen.effort.as_deref()),
-        ("big", Some("low"))
+        chosen(None, &models),
+        ("gpt-6-luna".to_owned(), low.clone())
     );
-
-    // Today's ChatGPT list: every model goes above low, so the thread's model reviews.
-    let chosen = review_model(None, &models[..2], "big");
     assert_eq!(
-        (chosen.id.as_str(), chosen.effort.as_deref()),
-        ("big", Some("low"))
+        chosen(Some("big"), &models),
+        ("big".to_owned(), low.clone())
     );
-
+    assert_eq!(chosen(None, &models[..2]), ("big".to_owned(), low));
     // A model the list does not hold gets no level.
-    let chosen = review_model(Some("elsewhere"), &models, "big");
-    assert_eq!(chosen.effort, None);
+    assert_eq!(chosen(Some("elsewhere"), &models).1, None);
 }
 
 const CREATED: &str =
