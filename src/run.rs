@@ -478,20 +478,27 @@ fn exit_at_second_signal() -> ! {
     std::process::exit(EXIT_FAILED.into());
 }
 
-/// The final answer of a `--print` turn: the text of its last model request. Text the model
-/// wrote before it called a tool is dropped when that request's usage arrives.
+/// The final answer of a `--print` turn: the text since its last call of a tool. Text the model
+/// wrote before it called one is dropped when that request's usage arrives. Claude Code asks for
+/// the rest of an answer that reached the output limit, so such a request's text stays.
 #[derive(Default)]
 struct Answer {
     text: String,
+    called: bool,
 }
 
 impl Answer {
     fn hear(&mut self, event: &Event<'_>) {
         match event {
             Event::Text(delta) => self.text.push_str(delta),
+            Event::TextLost { bytes } => {
+                let left = self.text.len().saturating_sub(*bytes);
+                self.text.truncate(left);
+            }
+            Event::ToolCall(_) => self.called = true,
             Event::Usage {
                 turn_end: false, ..
-            } => self.text.clear(),
+            } if std::mem::take(&mut self.called) => self.text.clear(),
             // Stdout is for the answer alone.
             Event::Notice { title, description } => {
                 eprintln!("{NAME} run: {title}. {description}");
@@ -584,6 +591,7 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::Text(_)
+        | Event::TextLost { .. }
         | Event::Thinking(_)
         | Event::Todos(_)
         | Event::PlanProposed { .. }

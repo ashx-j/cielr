@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -928,6 +928,19 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
     Ok(command)
 }
 
+/// Why this Claude Code is too old, if it is, before `claude auth` runs: an old one may not know the
+/// command. Blocks.
+pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command.arg("--version").stdin(Stdio::null());
+    let printed = command.into_std().output().ok()?;
+    match supported(Some(&String::from_utf8_lossy(&printed.stdout))) {
+        Err(StartError::Refused(_, failure)) => Some(failure.message),
+        _ => None,
+    }
+}
+
 /// The command of Claude Code's own `claude auth <action>`, for a terminal.
 pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
     let mut command = Command::new(executable(claude));
@@ -995,7 +1008,7 @@ fn environment(command: &mut Command, claude: &ClaudeEnv) {
 }
 
 /// Writes the queued lines to stdin, and closes it when the last sender is gone.
-async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write(mut stdin: proc::Stdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
     while let Some(line) = lines.recv().await {
         if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
             return;

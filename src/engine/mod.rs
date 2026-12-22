@@ -175,6 +175,13 @@ pub trait Thread {
     /// takes steering like any turn, and ends without a request when nothing is to tell.
     async fn wake(&self, sink: &impl Sink) -> Ended;
 
+    /// Stops a background command for the user (`_cielr/background_stop`) and waits until it is
+    /// gone. Its end starts no turn: the model hears of it with the running turn's next request
+    /// or with the next turn. Returns its exit unless a turn reported it, for the caller to
+    /// report before anything else. Fails with a text for the client when the thread has no such
+    /// command or its exit was reported before.
+    async fn stop_command(&self, task_id: &str) -> Result<Option<Exit>, String>;
+
     /// Stops the background commands and waits until they are gone. Returns the exits no turn
     /// reported yet, for `session/close`, which reports them outside any turn. `close` stops the
     /// commands too.
@@ -341,6 +348,10 @@ pub trait Sink {
     /// One event of the turn.
     fn event(&self, event: Event<'_>);
 
+    /// The turn's result, after its last event and before another turn can start, so that nothing
+    /// comes between a turn and its end. An engine may leave it out.
+    fn ended(&self, _result: Result<Stop, &Failure>) {}
+
     /// Whether `call` may run. The turn asks before every call of a tool that is neither
     /// read-only nor Ciel's, after its `Event::ToolCall` and before its `Event::ToolRunning`.
     /// An interrupt ends the wait as `Permission::Cancel`. `review` asks the Auto reviewer with
@@ -427,6 +438,11 @@ pub enum Event<'a> {
         turn_id: &'a str,
     },
     Text(&'a str),
+    /// The connection broke in the middle of a text, and the model is asked again. The last
+    /// `bytes` of the text so far are not part of the answer.
+    TextLost {
+        bytes: usize,
+    },
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
     /// session log and the model's answer to the request it went in began. On route `claude`,

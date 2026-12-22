@@ -212,6 +212,7 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         Event::TurnStarted { .. } => Seen::Started,
         Event::Text(text) => Seen::Text((*text).to_owned()),
         Event::Thinking(_)
+        | Event::TextLost { .. }
         | Event::Todos(_)
         | Event::PlanProposed { .. }
         | Event::Window { .. }

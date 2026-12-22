@@ -360,7 +360,7 @@ pub struct NativeThread<C> {
     /// Bound to the thread's own registration.
     client: Client<C>,
     paths: Paths,
-    context: ToolContext,
+    pub(super) context: ToolContext,
     /// Holds the tools the log says the thread was offered from the first turn on (`lock_log`).
     mcp: Toolbox,
     log: Arc<Mutex<Log>>,
@@ -666,6 +666,13 @@ impl<C: Credentials> NativeThread<C> {
         Ok(())
     }
 
+    /// Stops the background commands and logs their exits. A resume takes a command without a
+    /// logged exit for lost, and says so.
+    async fn end_commands(&self) {
+        self.context.commands.stop_all().await;
+        let _ = self.log_exits().await;
+    }
+
     /// Runs one turn of `work`: a prompt's, a wake's, or a compaction's, which takes no steering
     /// and waits for a running turn to end.
     async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
@@ -746,17 +753,19 @@ impl<C: Credentials> NativeThread<C> {
             Ok(())
         };
         let ended = turn.end().await;
+        let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
+        sink.ended(result.as_ref().copied());
         drop(running);
         // A model or mode change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
-            result: committed.and(stop).and_then(|stop| ended.map(|()| stop)),
+            result,
             turn_id: Some(turn.id),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn fail_next_sync(&self) {
+    pub fn fail_next_sync(&self) {
         let mut log = lock(&self.log);
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
     }
@@ -922,15 +931,26 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.run_turn(Work::Wake, sink).await
     }
 
-    async fn stop_commands(&self) -> Vec<Exit> {
-        self.context.commands.stop_all().await;
-        // A resume takes a command without a logged exit for lost, and says so.
+    async fn stop_command(&self, task_id: &str) -> Result<Option<Exit>, String> {
+        let commands = &self.context.commands;
+        commands.stop_for_user(task_id).await?;
+        if commands.waking().is_none() {
+            // Else a hold for this command would last until the next one ends.
+            self.wakes.release();
+        }
+        // A log that takes no more lines fails the next turn.
         let _ = self.log_exits().await;
+        Ok(commands.unshown_exit(task_id))
+    }
+
+    async fn stop_commands(&self) -> Vec<Exit> {
+        self.end_commands().await;
         self.context.commands.unshown()
     }
 
     async fn close(&self) -> Result<(), Failure> {
-        self.stop_commands().await;
+        // Takes no exit: a `stop_command` that waits for one reports it before it is answered.
+        self.end_commands().await;
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         let released = self
@@ -1101,10 +1121,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         thread.lock_log().await?;
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
-        if prompt.is_none() && (nothing || wake.is_none()) && self.close_if_no_steering() {
+        // The user stopped the command this wake was for after the wake was due.
+        let called_off = wake.is_some() && thread.context.commands.waking().is_none();
+        let silent = nothing || wake.is_none() || called_off;
+        if prompt.is_none() && silent && self.close_if_no_steering() {
             thread.context.commands.quiet();
             if !nothing {
-                if thread.wakes.used_up() {
+                if !called_off && thread.wakes.used_up() {
                     self.emit(Event::Text(&background::paused()));
                 }
                 // So the log has the end of a turn the user saw.

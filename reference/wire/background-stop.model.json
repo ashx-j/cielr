@@ -1,0 +1,65 @@
+{
+  "files": {
+    "bin/npm": "#!/bin/sh\nhold() {\n  [ -p \"../holds/$1\" ] && cat \"../holds/$1\" > /dev/null\n}\ncase \"$2\" in\n  build) hold build; printf '> demo@1.0.0 build\\n> tsc\\n' ;;\n  dev) printf '> demo@1.0.0 dev\\n> vite\\n\\n  ready in 300 ms\\n'; hold dev; sleep 300 ;;\n  watch) printf '> demo@1.0.0 watch\\n> tsc -w\\n'; hold watch; sleep 300 ;;\nesac\n",
+    "work/package.json": "{\n  \"name\": \"demo\",\n  \"scripts\": { \"build\": \"tsc\", \"dev\": \"vite\", \"watch\": \"tsc -w\" }\n}\n"
+  },
+  "fifos": [
+    "holds/dev"
+  ],
+  "release": {
+    "14": "holds/dev"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "npm run dev",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        30,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The dev server runs."
+      ],
+      "usage": [
+        9650,
+        9600,
+        20,
+        0
+      ]
+    },
+    {
+      "text": [
+        "Nothing. You stopped the dev server."
+      ],
+      "usage": [
+        9740,
+        9670,
+        20,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 2,
+      "has": [
+        "was stopped by the user. It was started as",
+        "What runs now?"
+      ],
+      "count": {
+        "<background_commands>": 1
+      }
+    }
+  ]
+}
