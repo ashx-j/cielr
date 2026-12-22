@@ -26,9 +26,9 @@ pub struct Args {
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Replace {
     #[serde(rename = "oldText")]
-    old_text: String,
+    pub old_text: String,
     #[serde(rename = "newText")]
-    new_text: String,
+    pub new_text: String,
 }
 
 /// Reads `edits` as a list, or as a JSON string holding the list, which some models send.

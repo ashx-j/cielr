@@ -91,6 +91,7 @@ dependencies = [
 name = "cielr"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64",
  "bytes",
  "form_urlencoded",
@@ -98,6 +99,7 @@ dependencies = [
  "http-body",
  "ignore",
  "libc",
+ "percent-encoding",
  "regex",
  "reqwest",
  "ring",

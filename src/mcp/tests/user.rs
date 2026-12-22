@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -94,13 +94,6 @@ async fn search(toolbox: &Toolbox) -> String {
 
 /// Lets the user answer what a search asks with `answer`, and returns how often it asked.
 async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
-    let call = Call {
-        call_id: "call_1",
-        namespace: SEARCH,
-        name: FIND_TOOLS,
-        arguments: "{}",
-        grant: None,
-    };
     let asked = Cell::new(0);
     let ask = async |_: &Question| {
         asked.set(asked.get() + 1);
@@ -110,7 +103,7 @@ async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
             answers: vec![vec![answer.to_owned()]],
         })
     };
-    toolbox.approve(&call, ask).await;
+    let _ = toolbox.approve(SEARCH, ask).await;
     asked.get()
 }
 
@@ -228,8 +221,12 @@ fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_start
         };
         let refused = covered(&old).await;
         assert!(refused.contains("changed its tool echo"), "{refused}");
-        assert_eq!(toolbox.grant("files", "echo").as_ref(), Some(&real));
-        assert_eq!(covered(&real).await, "ran echo");
+        let back = toolbox.grant("files", "echo").unwrap();
+        assert_ne!(back, real, "an ended allow stays ended");
+        assert!(covered(&real).await.contains("changed its tool echo"));
+        assert_eq!(covered(&back).await, "ran echo");
+        search(&toolbox).await;
+        assert_eq!(toolbox.grant("files", "echo"), Some(back));
         toolbox.close().await;
 
         let mut entry = stdio_entry(&place.starts());
@@ -281,6 +278,37 @@ fn an_allow_of_a_tool_ends_when_the_server_no_longer_lists_it() {
             "the next call asks"
         );
         toolbox.close().await;
+    });
+}
+
+#[test]
+fn an_allow_stays_ended_when_the_tool_comes_back_also_for_a_tool_of_an_earlier_session() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let listed = Arc::new(AtomicBool::new(true));
+        let lists = listed.clone();
+        let web = FakeMcp::start(move |seen| {
+            let tools = match lists.load(Ordering::SeqCst) {
+                true => r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#,
+                false => "[]",
+            };
+            standard(seen, "s1", tools)
+        })
+        .await;
+        place.user_file(json!({"web": {"type": "http", "url": web.url()}}));
+        let first = place.session().await;
+        search(&first).await;
+        let resumed = place.session().await;
+        let logged = first.with_offers(|offers| serde_json::to_string(offers).unwrap());
+        resumed.restore(serde_json::from_str(&logged).unwrap());
+        for toolbox in [&first, &resumed] {
+            let allowed = toolbox.grant("web", "echo").unwrap();
+            for lists in [false, true] {
+                listed.store(lists, Ordering::SeqCst);
+                search(toolbox).await;
+                assert_ne!(toolbox.grant("web", "echo").as_ref(), Some(&allowed));
+            }
+        }
     });
 }
 

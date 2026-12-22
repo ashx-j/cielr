@@ -122,7 +122,7 @@ pub enum Record {
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, so
 /// `info` holds the summary, and `start` what cielR's own records need: the `Prefix`, one
-/// `Config` with every setting, the last `TurnEnd` before the tail, the `Asked` records, and
+/// `Config` with every setting, one `ToolsOffered` with every offered MCP tool, the last `TurnEnd` before the tail, the `Asked` records, and
 /// the tail with one `Held` for its messages.
 ///
 /// In memory the records of `start` follow the compaction's entry as entries of their own, with
@@ -135,7 +135,8 @@ pub struct Compaction {
     pub start: Vec<Record>,
 }
 
-/// Offered MCP tools: the item that tells the model, and what else a resume needs of them.
+/// Offered MCP tools: the item that tells the model, and what else a resume needs of them. On the
+/// Claude route `item` is a `toolbox::Offers`, and Claude Code tells the model.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolsOffered {

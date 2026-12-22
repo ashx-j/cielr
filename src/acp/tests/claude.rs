@@ -25,6 +25,7 @@ use crate::prompt::instructions::without_verbatim_prefix;
 use crate::tools::test_support::os_pid;
 
 mod faults;
+mod mcp;
 mod processes;
 mod recovery;
 

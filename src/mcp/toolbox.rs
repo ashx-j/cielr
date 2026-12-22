@@ -108,6 +108,13 @@ impl Offers {
         }
     }
 
+    /// Adds the tools of `more` (`put`).
+    pub fn extend(&mut self, more: Offers) {
+        for (namespace, tool) in more.into_tools() {
+            self.put(&namespace, tool);
+        }
+    }
+
     fn into_tools(self) -> impl Iterator<Item = (String, Tool)> {
         self.0.into_iter().flat_map(|namespace| {
             let Namespace { name, tools } = namespace;
@@ -289,10 +296,7 @@ impl Toolbox {
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
     pub fn offer(&self, new: Offers) {
-        let mut offers = self.offers.borrow_mut();
-        for (namespace, tool) in new.into_tools() {
-            offers.put(&namespace, tool);
-        }
+        self.offers.borrow_mut().extend(new);
     }
 
     /// Reads every tool the thread is offered, with its latest definition.
@@ -326,16 +330,28 @@ impl Toolbox {
         Some(server.grant(offers.get(namespace, name)?))
     }
 
-    /// Asks the user, with `ask`, about each server of a project's file that `call` would start
-    /// or contact and they have not decided on. Call it before `call`, which uses none without
-    /// their approval.
-    pub async fn approve(&self, call: &Call<'_>, ask: impl AsyncFn(&Question) -> Option<Reply>) {
+    /// Asks the user, with `ask`, about each server of a project's file that a call of a tool of
+    /// `namespace` would start or contact and they have not decided on. Fails with the result of a
+    /// call that cannot run without their approval. `call` uses no server without it either.
+    ///
+    /// Call it before anything else decides on the call: the user may change the mode while the
+    /// form is open.
+    pub async fn approve(
+        &self,
+        namespace: &str,
+        ask: impl AsyncFn(&Question) -> Option<Reply>,
+    ) -> Result<(), String> {
         let user = self.user.borrow().clone();
         for server in user.iter() {
-            let used = [SEARCH, &server.namespace].contains(&call.namespace);
+            let used = [SEARCH, &server.namespace].contains(&namespace);
             if used && !server.allow(&ask).await {
-                return;
+                break;
             }
+        }
+        let server = user.iter().find(|server| server.namespace == namespace);
+        match server.and_then(UserServer::refusal) {
+            Some(refusal) => Err(refusal.to_string()),
+            None => Ok(()),
         }
     }
 

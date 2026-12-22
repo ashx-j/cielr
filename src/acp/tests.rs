@@ -736,7 +736,7 @@ fn auto_mode_checks_a_write_against_the_workspace_right_before_it_runs() {
             asked["params"]["toolCall"]["title"],
             format!(
                 "Write escape/x.rs (resolves to {}, outside the project) (not approved by the reviewer: It writes outside the project)",
-                landing.display()
+                json!(landing)
             )
         );
         acp.send(&[permission_answer(&asked, "reject_once")]).await;
