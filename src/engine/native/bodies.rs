@@ -664,28 +664,11 @@ pub(super) fn encode_front(
             prompt_cache_key: body
                 .prompt_cache_key
                 .as_deref()
-                .filter(|_| sends_cache_key(&want.model)),
+                .filter(|_| responses::takes_cache_key(&want.model)),
             system_prompt: &body.system_prompt,
             tools,
+            uncached: false,
         })
     });
     Ok(Front { bytes, offered })
-}
-
-/// Whether a request on `model` sends `prompt_cache_key`: on GPT models before 5.6. From 5.6
-/// on OpenAI routes by the prompt itself. Any other name sends none.
-fn sends_cache_key(model: &str) -> bool {
-    let Some(version) = model.strip_prefix("gpt-") else {
-        return false;
-    };
-    let number = |text: &str| -> Option<u32> {
-        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    };
-    let Some(major) = number(version) else {
-        return false;
-    };
-    let rest = &version[major.to_string().len()..];
-    let minor = rest.strip_prefix('.').and_then(number).unwrap_or(0);
-    (major, minor) < (5, 6)
 }

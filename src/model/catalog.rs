@@ -1,21 +1,26 @@
 //! A route's model list: what `cielr status` reports in `models`, and what the engine looks a
 //! model's effort levels, context window and image input up in (`status::Cache::model`).
 //!
-//! On the ChatGPT route, `fetch` reads `GET /v1/models` with the route's token ("Requests" in
-//! `reference/native-routes.md`). Only `cielr status --refresh` and `cielr login` call it, never
-//! an activation. The rows keep the server's order, only those whose `visibility` is `list`.
-//! A field a row lacks comes from `KNOWN`, and a model missing there has it left out. Codex's own
-//! names for levels (`LOCAL_LEVELS`) are never in a list.
+//! `fetch` reads `GET /v1/models` with the route's token (`reference/native-routes.md`). Only
+//! `cielr status --refresh` and `cielr login` call it, never an activation.
+//!
+//! - On the ChatGPT route the rows keep the server's order, only those whose `visibility` is
+//!   `list`. A field a row lacks comes from `KNOWN`, and a model missing there has it left out.
+//!   Codex's own names for levels (`LOCAL_LEVELS`) are never in it.
+//! - On the OpenAI key route a row is only an id, and the list holds every model of OpenAI, so
+//!   `parse_openai` picks the general GPT models by name.
+
+use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::responses::classify;
-use super::{Credentials, ErrorClass, ModelError};
+use super::{Api, Credentials, ErrorClass, ModelError};
 use crate::limits;
 
-/// The documented ChatGPT plan route's model list, read with the plan's token.
-pub const CHATGPT_MODELS_URL: &str = "https://api.openai.com/v1/models";
+/// OpenAI's model list. A plan's token and a key get answers of different shapes.
+pub const MODELS_URL: &str = "https://api.openai.com/v1/models";
 
 /// One model of a route, in the status document's shape ("Commands" in
 /// `reference/contract.md`). A field cielR does not know is `None` and left out of the JSON.
@@ -96,6 +101,10 @@ impl ModelInfo {
     }
 }
 
+/// The window cielR gives a GPT-6 model on a key. The model takes 1,050,000 tokens, but above this
+/// many of input the whole request costs twice as much, so a thread compacts before that.
+pub const OPENAI_STANDARD_PRICE_WINDOW: u64 = 272_000;
+
 /// The listed ChatGPT models, as the Codex catalog reported them to lunR (`packages/ai/src/
 /// providers/openai-codex.models.ts` at `4b03013b`). Fills only what a `/v1/models` row lacks.
 const KNOWN: [Known; 8] = [
@@ -132,21 +141,26 @@ const fn known(slug: &'static str, efforts: &'static [&'static str]) -> Known {
     }
 }
 
-/// Reads the ChatGPT route's model list from `url` with `credentials`' token. A 401 refreshes
-/// the token once and asks again. A failure keeps the provider's class: `auth` when the route
-/// is signed out or refused (the code says which), anything else for a list that could not be
-/// read.
+/// Reads the model list of `api`'s route from `url` with `credentials`' token. A 401 refreshes
+/// a token that renews once and asks again. A failure keeps the provider's class: `auth` when the
+/// route is signed out or refused (the code says which), anything else for a list that could not
+/// be read.
 pub async fn fetch(
     http: &reqwest::Client,
     url: &str,
     credentials: &impl Credentials,
+    api: Api,
 ) -> Result<Vec<ModelInfo>, ModelError> {
+    let parse = match api {
+        Api::ChatGpt => parse,
+        Api::OpenAi => parse_openai,
+    };
     let mut token = credentials.token().await?;
-    let mut refreshed = false;
+    let mut renewable = credentials.renews();
     loop {
-        match get(http, url, &token, credentials.login_command()).await {
-            Err((Some(401), _)) if !refreshed => {
-                refreshed = true;
+        match get(http, url, &token, credentials.remedy()).await {
+            Err((Some(401), _)) if renewable => {
+                renewable = false;
                 token = credentials.refresh(&token).await?;
             }
             Err((_, error)) => return Err(error),
@@ -161,7 +175,7 @@ async fn get(
     http: &reqwest::Client,
     url: &str,
     token: &str,
-    login: &str,
+    remedy: &str,
 ) -> Result<Value, (Option<u16>, ModelError)> {
     let request = async {
         let mut response = http
@@ -207,7 +221,7 @@ async fn get(
         if success {
             return Ok(json);
         }
-        let failure = classify(Some(status), &json, None, request_id.as_deref(), login);
+        let failure = classify(Some(status), &json, None, request_id.as_deref(), remedy);
         Err((Some(status), failure.error))
     };
     tokio::time::timeout(limits::MODELS_REQUEST_TIMEOUT, request)
@@ -218,7 +232,7 @@ async fn get(
         })
 }
 
-/// The listed models of a `/v1/models` answer, in the server's order, the first one the
+/// The listed models of the ChatGPT route's answer, in the server's order, the first one the
 /// default. Fails when the answer has no `models` array or lists no model.
 pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
     let rows = json["models"]
@@ -272,6 +286,56 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
+/// The general GPT models of the key route's answer, from GPT-6 on: `gpt-<version>-<tier>`, the
+/// newest first and each version's most capable first. An older model does not take a change of
+/// thinking level as an input item. Any other name is a snapshot, a special-purpose model or no
+/// chat model. The newest `sol`, OpenAI's everyday tier, is the default.
+fn parse_openai(json: &Value) -> Result<Vec<ModelInfo>, String> {
+    const TIERS: [&str; 4] = ["astra", "sol", "terra", "luna"];
+    let rows = (json["data"].as_array()).ok_or("OpenAI's model list has no `data` array")?;
+    let mut found: Vec<(u32, u32, usize, &str)> = (rows.iter())
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let (version, tier) = id.strip_prefix("gpt-")?.split_once('-')?;
+            let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+            let tier = TIERS.iter().position(|known| *known == tier)?;
+            Some((major.parse().ok()?, minor.parse().ok()?, tier, id))
+        })
+        .filter(|(major, ..)| *major >= 6)
+        .collect();
+    found.sort_by_key(|&(major, minor, tier, _)| (Reverse((major, minor)), tier));
+    found.dedup();
+    let default = found
+        .iter()
+        .position(|(_, _, tier, _)| TIERS[*tier] == "sol");
+    let models: Vec<ModelInfo> = (found.iter().enumerate())
+        .map(|(index, &(major, _, tier, id))| {
+            // What OpenAI's model pages say of every GPT-6 model. A later one is not guessed.
+            let known = (major == 6).then_some(());
+            let tier = TIERS[tier];
+            let version = id.trim_end_matches(tier).trim_end_matches('-');
+            ModelInfo {
+                id: id.to_owned(),
+                label: format!(
+                    "{} {}{}",
+                    version.to_uppercase(),
+                    tier[..1].to_uppercase(),
+                    &tier[1..]
+                ),
+                default: index == default.unwrap_or(0),
+                context_window: known.map(|()| OPENAI_STANDARD_PRICE_WINDOW),
+                efforts: known.map(|()| EFFORTS.iter().map(|&effort| effort.to_owned()).collect()),
+                default_effort: known.map(|()| "medium".to_owned()),
+                images: known.map(|()| true),
+            }
+        })
+        .collect();
+    if models.is_empty() {
+        return Err("OpenAI's model list has no GPT-6 or later model".to_owned());
+    }
+    Ok(models)
+}
+
 /// Class `internal`: the list could not be read. `cielr status --refresh` keeps the cache it had.
 fn internal(lead: &str, cause: Option<reqwest::Error>) -> ModelError {
     let message = match cause {
@@ -287,7 +351,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{ModelInfo, fetch, parse};
+    use super::{Api, ModelInfo, fetch, parse, parse_openai};
     use crate::model::responses::http_client;
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 
@@ -302,9 +366,14 @@ mod tests {
             ])
             .await;
             let credentials = FakeCredentials::new("old");
-            let models = fetch(&http_client().unwrap(), &server.url(), &credentials)
-                .await
-                .unwrap();
+            let models = fetch(
+                &http_client().unwrap(),
+                &server.url(),
+                &credentials,
+                Api::ChatGpt,
+            )
+            .await
+            .unwrap();
             assert_eq!(models[0].id, "gpt-6-luna");
             assert_eq!(credentials.refreshes(), 1);
             let seen = server.seen();
@@ -319,6 +388,42 @@ mod tests {
         assert!(parse(&json!({"models": []})).is_err());
         let hidden = json!({"models": [{"slug": "gpt-6-luna", "visibility": "hide"}]});
         assert!(parse(&hidden).is_err());
+    }
+
+    #[test]
+    fn a_key_offers_only_the_general_gpt_models_from_gpt_6_on() {
+        let ids = [
+            "gpt-6-luna",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol-2026-09-01",
+            "gpt-6.2-sol",
+            "gpt-7-terra",
+            "gpt-5.6-sol",
+            "gpt-6.2-cyber",
+            "gpt-image-2",
+            "text-embedding-3-large",
+        ];
+        let rows: Vec<_> = ids.iter().map(|id| json!({"id": id})).collect();
+        let models = parse_openai(&json!({"object": "list", "data": rows})).unwrap();
+        let shown: Vec<_> = (models.iter())
+            .map(|model| {
+                (
+                    &*model.id,
+                    &*model.label,
+                    model.default,
+                    model.context_window,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("gpt-7-terra", "GPT-7 Terra", false, None),
+                ("gpt-6.3-astra", "GPT-6.3 Astra", false, Some(272_000)),
+                ("gpt-6.2-sol", "GPT-6.2 Sol", true, Some(272_000)),
+                ("gpt-6-luna", "GPT-6 Luna", false, Some(272_000)),
+            ]
+        );
     }
 
     #[test]

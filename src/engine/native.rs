@@ -1,5 +1,5 @@
-//! The engine where cielR runs the model loop itself: route `chatgpt` over the Responses client,
-//! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
+//! The engine where cielR runs the model loop itself: routes `chatgpt` and `openai` over the
+//! Responses client. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
 //! How a thread's history becomes a request (`bodies`):
@@ -88,11 +88,11 @@ use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
-use crate::model::Credentials;
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
+use crate::model::{Api, Credentials};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
@@ -135,9 +135,9 @@ pub struct Config {
     pub home: PathBuf,
     /// Where the global instruction file is looked up.
     pub homes: Homes,
-    /// The route id written into each new thread's header, such as `chatgpt`.
-    pub route: String,
-    /// The Responses endpoint: `responses::URL` outside tests.
+    /// The route it serves. Each new thread's header names it.
+    pub api: Api,
+    /// The API's endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
 }
@@ -190,6 +190,7 @@ impl<C: Credentials> Native<C> {
             credentials,
             config.timing,
         )
+        .on(config.api)
         .for_session(header.cache_session());
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
@@ -240,7 +241,7 @@ impl<C: Credentials> Engine for Native<C> {
             version: LOG_VERSION,
             session_id: thread.id,
             cwd: thread.cwd,
-            route: self.shared.config.route.clone(),
+            route: self.shared.config.api.route().id().to_owned(),
             registration: thread.registration,
             parent: None,
             cache_session: None,
@@ -252,7 +253,12 @@ impl<C: Credentials> Engine for Native<C> {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history = blocking(move || History::load(&home, &id, interrupted_result)).await?;
+        let route = self.shared.config.api.route().id();
+        let history = blocking(move || {
+            of_route(&history::read_header(&home, &id)?, route, "resume")?;
+            History::load(&home, &id, interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let want = match logged.model.clone() {
             Some(model) => Settings {
@@ -275,7 +281,7 @@ impl<C: Credentials> Engine for Native<C> {
         let config = &self.shared.config;
         let (home, homes) = (config.home.clone(), config.homes.clone());
         let (route, source, turn) = (
-            config.route.clone(),
+            config.api.route().id().to_owned(),
             source.to_owned(),
             turn.map(str::to_owned),
         );
@@ -288,12 +294,7 @@ impl<C: Credentials> Engine for Native<C> {
         let mode = settings.mode;
         let history = blocking(move || {
             let from = history::read_header(&home, &source)?;
-            if from.route != route {
-                return Err(session::Error::Missing(format!(
-                    "session {source} is a thread of route {}, which a {route} process cannot fork",
-                    from.route
-                )));
-            }
+            of_route(&from, &route, "fork")?;
             let header = Header {
                 version: LOG_VERSION,
                 session_id: id.clone(),
@@ -348,6 +349,17 @@ impl<C: Credentials> Engine for Native<C> {
             None => settings,
         };
         Ok(self.open(history, want))
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
     }
 }
 

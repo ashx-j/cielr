@@ -3138,7 +3138,7 @@ impl Scratch {
                 current: Some(1),
                 registrations: vec![registration],
             }),
-            other: Map::new(),
+            ..AuthFile::default()
         };
         let store = Store::new(&self.home());
         store.lock().unwrap().write(&file).unwrap();

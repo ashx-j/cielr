@@ -23,7 +23,7 @@ use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
-use crate::model::{Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
@@ -35,6 +35,7 @@ mod background;
 mod compaction;
 mod mcp;
 mod recovery;
+mod requests;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -102,8 +103,8 @@ impl Credentials for Account {
         self.token().await
     }
 
-    fn login_command(&self) -> &str {
-        "cielr login chatgpt"
+    fn remedy(&self) -> &str {
+        "run `cielr login chatgpt`"
     }
 }
 
@@ -120,13 +121,17 @@ fn fast() -> Timing {
 /// An engine on `scratch` whose registrations are `accounts`. A thread with no registration
 /// uses `default`.
 fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Account> {
+    engine_as(scratch, url, accounts, Api::ChatGpt)
+}
+
+fn engine_as(scratch: &Scratch, url: String, accounts: Accounts, api: Api) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
             cielr: scratch.home(),
             user: None,
         },
-        route: "chatgpt".to_owned(),
+        api,
         url,
         timing: fast(),
     };
@@ -139,8 +144,13 @@ fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Acc
 }
 
 fn engine(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
+    engine_on(scratch, server.url(), Api::ChatGpt)
+}
+
+/// An engine of `api`'s route, signed in.
+fn engine_on(scratch: &Scratch, url: String, api: Api) -> Native<Account> {
     let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
-    engine_with(scratch, server.url(), Rc::new(RefCell::new(accounts)))
+    engine_as(scratch, url, Rc::new(RefCell::new(accounts)), api)
 }
 
 fn settings(effort: Option<&str>) -> Settings {
