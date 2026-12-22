@@ -13,7 +13,7 @@ use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
 };
-use crate::model::responses::{self, Function, ItemView, Namespace};
+use crate::model::responses::{self, ItemView};
 use crate::session::record::{Entry, Record};
 
 /// The estimate of one image, lunR's.
@@ -393,77 +393,6 @@ pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
         count - 2 * half,
         &text[byte(count - half)..]
     ))
-}
-
-/// Every tool the `tools_offered` records of `entries` offer, as one `additional_tools` item. A
-/// tool offered twice keeps its latest definition in its first place.
-pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Offered<'a> {
-        #[serde(borrow)]
-        tools: Vec<OfferedNamespace<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct OfferedNamespace<'a> {
-        #[serde(borrow)]
-        name: Cow<'a, str>,
-        #[serde(default, borrow)]
-        description: Cow<'a, str>,
-        #[serde(default, borrow)]
-        tools: Vec<OfferedFunction<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct OfferedFunction<'a> {
-        #[serde(borrow)]
-        name: Cow<'a, str>,
-        #[serde(default, borrow)]
-        description: Cow<'a, str>,
-        #[serde(borrow)]
-        parameters: &'a RawValue,
-    }
-    let mut merged: Vec<OfferedNamespace> = Vec::new();
-    for entry in entries {
-        let Record::ToolsOffered(body) = &entry.record else {
-            continue;
-        };
-        let Ok(offered) = serde_json::from_str::<Offered>(body.get()) else {
-            continue;
-        };
-        for namespace in offered.tools {
-            let Some(known) = merged.iter_mut().find(|n| n.name == namespace.name) else {
-                merged.push(namespace);
-                continue;
-            };
-            for function in namespace.tools {
-                match known.tools.iter_mut().find(|f| f.name == function.name) {
-                    Some(slot) => *slot = function,
-                    None => known.tools.push(function),
-                }
-            }
-        }
-    }
-    if merged.is_empty() {
-        return None;
-    }
-    let functions: Vec<Vec<Function>> = (merged.iter())
-        .map(|namespace| {
-            (namespace.tools.iter())
-                .map(|function| Function {
-                    name: &function.name,
-                    description: &function.description,
-                    parameters: function.parameters,
-                })
-                .collect()
-        })
-        .collect();
-    let namespaces: Vec<Namespace> = (merged.iter().zip(&functions))
-        .map(|(namespace, tools)| Namespace {
-            name: &namespace.name,
-            description: &namespace.description,
-            tools,
-        })
-        .collect();
-    Some(responses::additional_tools(&namespaces))
 }
 
 #[cfg(test)]

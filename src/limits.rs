@@ -40,7 +40,7 @@ pub const STEERING_QUEUE_MAX_BYTES: usize = 8 * MIB;
 /// Background commands per thread. The next call fails with a tool error.
 pub const BACKGROUND_COMMANDS_PER_THREAD: usize = 8;
 
-/// Read-only tools running at once. The rest wait.
+/// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
 /// Idle Claude Code processes kept warm on a machine.

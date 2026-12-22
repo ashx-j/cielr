@@ -156,8 +156,20 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
+/// How a call runs among the other calls of its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// After every call before it, and before any call after it.
+    Alone,
+    /// Next to other read-only calls, in one of the process's slots.
+    Read,
+    /// Next to other read-only calls, with no slot: it waits on a server, perhaps for as long as
+    /// another thread of this process works, which may need the slots itself.
+    Remote,
+}
+
 /// Runs the tool calls of one model answer. The engine keeps one per process, so at most
-/// `limits::READ_ONLY_TOOLS_AT_ONCE` read-only calls run at once across its threads.
+/// `limits::READ_ONLY_TOOLS_AT_ONCE` calls in `Lane::Read` run at once across its threads.
 pub struct Scheduler {
     read_only_slots: Semaphore,
 }
@@ -172,24 +184,27 @@ impl Default for Scheduler {
 
 impl Scheduler {
     /// Runs `calls` in the model's order and returns their outputs in that order. Each call is
-    /// `(read_only, future)`; a future does nothing until it is polled, so the caller builds
+    /// `(lane, future)`; a future does nothing until it is polled, so the caller builds
     /// them all up front. A run of consecutive read-only calls runs at once; any other call runs
     /// alone, after every call before it finished and before any call after it starts. So a
     /// write followed by a read of the same file runs in order.
-    pub async fn run_in_order<F: Future>(&self, calls: Vec<(bool, F)>) -> Vec<F::Output> {
+    pub async fn run_in_order<F: Future>(&self, calls: Vec<(Lane, F)>) -> Vec<F::Output> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut calls = calls.into_iter().peekable();
-        while let Some((read_only, call)) = calls.next() {
-            if !read_only {
+        while let Some((lane, call)) = calls.next() {
+            if lane == Lane::Alone {
                 outputs.push(call.await);
                 continue;
             }
-            let mut group = vec![call];
-            while let Some((_, call)) = calls.next_if(|(read_only, _)| *read_only) {
+            let mut group = vec![(lane, call)];
+            while let Some(call) = calls.next_if(|(lane, _)| *lane != Lane::Alone) {
                 group.push(call);
             }
-            let slotted = group.into_iter().map(|call| async {
-                let _slot = self.read_only_slots.acquire().await;
+            let slotted = group.into_iter().map(|(lane, call)| async move {
+                let _slot = match lane {
+                    Lane::Read => Some(self.read_only_slots.acquire().await),
+                    Lane::Alone | Lane::Remote => None,
+                };
                 call.await
             });
             outputs.extend(join_all(slotted).await);
@@ -237,10 +252,9 @@ mod tests {
         run_test(Duration::from_secs(5), async {
             // Each call finishes only once both are running at the same time.
             let barrier = Barrier::new(2);
-            let read_only = find("read").unwrap().read_only;
             let calls = (0..2)
                 .map(|_| {
-                    (read_only, async {
+                    (Lane::Read, async {
                         barrier.wait().await;
                         true
                     })
@@ -254,10 +268,9 @@ mod tests {
     fn a_write_then_a_read_of_the_same_file_run_in_order() {
         run_test(Duration::from_secs(5), async {
             let written = Cell::new(false);
-            let call = |name: &str, writes: bool| {
-                let read_only = find(name).unwrap().read_only;
+            let call = |lane: Lane, writes: bool| {
                 let written = &written;
-                (read_only, async move {
+                (lane, async move {
                     if writes {
                         // Yields to the scheduler, which must not start the read meanwhile.
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -267,9 +280,25 @@ mod tests {
                 })
             };
             let outputs = Scheduler::default()
-                .run_in_order(vec![call("write", true), call("read", false)])
+                .run_in_order(vec![call(Lane::Alone, true), call(Lane::Read, false)])
                 .await;
             assert_eq!(outputs, [true, true]);
+        });
+    }
+
+    #[test]
+    fn calls_that_wait_on_a_server_leave_the_slots_to_reads() {
+        run_test(Duration::from_secs(5), async {
+            // Every call waits for the last one, a read.
+            let calls = limits::READ_ONLY_TOOLS_AT_ONCE + 1;
+            let barrier = Barrier::new(calls);
+            let lane = |index| match index + 1 == calls {
+                true => Lane::Read,
+                false => Lane::Remote,
+            };
+            let runs = (0..calls).map(|index| (lane(index), barrier.wait()));
+            let ended = Scheduler::default().run_in_order(runs.collect()).await;
+            assert_eq!(ended.len(), calls);
         });
     }
 
@@ -280,7 +309,7 @@ mod tests {
             let calls = (0..12)
                 .map(|i| {
                     let (running, most) = (&running, &most);
-                    (true, async move {
+                    (Lane::Read, async move {
                         running.set(running.get() + 1);
                         most.set(most.get().max(running.get()));
                         tokio::time::sleep(Duration::from_millis(30)).await;

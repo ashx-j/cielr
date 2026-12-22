@@ -36,7 +36,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 
-pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
+pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
 

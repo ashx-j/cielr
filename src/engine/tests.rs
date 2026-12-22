@@ -31,6 +31,7 @@ use crate::tools::Content;
 use crate::tools::user::Question;
 
 mod compaction;
+mod mcp;
 
 const LIMIT: Duration = Duration::from_secs(20);
 

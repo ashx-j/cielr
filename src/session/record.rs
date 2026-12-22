@@ -56,7 +56,7 @@ pub enum Record {
     Compaction(Compaction),
     /// A change of model, effort or mode, and the provider item that announces it, if any.
     Config(Box<RawValue>),
-    /// Tools the thread was offered after its prefix, such as tools found by `tool_search`.
+    /// MCP tools the thread was offered after its prefix, such as tools found by `tool_search`.
     ToolsOffered(Box<RawValue>),
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
@@ -71,7 +71,7 @@ pub enum Record {
 ///
 /// `start` holds, in request order, every record the thread needs from before the cut:
 /// - the rebuilt `Prefix`, with the thread's model and thinking level at the compaction, and
-///   one `ToolsOffered` with every found tool the thread offered,
+///   one `ToolsOffered` with every offered MCP tool the old prefix did not have,
 /// - the summary, as a user message,
 /// - a new environment item,
 /// - a `Config` with the mode, unless it is `ask`,
