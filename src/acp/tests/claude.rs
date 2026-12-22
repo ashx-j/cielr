@@ -11,12 +11,15 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use super::*;
 use crate::identity::{
     CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, TEST_ANTHROPIC_URL_ENV, TEST_CLAUDE_WARM_ENV,
 };
+
+mod faults;
 
 const LIMIT: Duration = Duration::from_secs(90);
 const AT_ONCE: usize = 3;
@@ -161,7 +164,7 @@ impl Cielr {
         let ids = self.processes();
         self.acp.end().await;
         for id in ids {
-            assert!(!runs(id), "{id} outlived cielr");
+            wait_until_gone(id).await;
         }
     }
 }
@@ -170,21 +173,40 @@ fn runs(process: u32) -> bool {
     fs::exists(format!("/proc/{process}")).unwrap()
 }
 
+/// The kernel takes a moment to end a killed process.
+async fn wait_until_gone(process: u32) {
+    let started = Instant::now();
+    while runs(process) {
+        assert!(started.elapsed() < SOON, "{process} outlived cielr");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn kill(process: u32) {
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &process.to_string()])
+    signal("-KILL", process);
+}
+
+fn signal(name: &str, process: u32) {
+    let sent = std::process::Command::new("kill")
+        .args([name, &process.to_string()])
         .status();
-    assert!(killed.unwrap().success());
+    assert!(sent.unwrap().success());
 }
 
 // ---------------------------------------------------------------------------------------------
 // The fake model
 // ---------------------------------------------------------------------------------------------
 
+/// A message id no other answer has. Claude Code takes answers with the same id for one.
+fn message_id() -> String {
+    static LAST: AtomicUsize = AtomicUsize::new(0);
+    format!("msg_{}", LAST.fetch_add(1, Ordering::Relaxed))
+}
+
 /// A streamed answer with these content blocks. It pauses before its end for `pause`.
 fn answer(blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "id": message_id(), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [], "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1,
         "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})];
     for (index, block) in blocks.iter().enumerate() {
@@ -797,12 +819,16 @@ fn claude_code_killed_during_a_later_turn_keeps_the_history_for_the_next_prompt(
 fn a_thread_whose_transcript_is_gone_goes_on_with_its_logged_messages() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let replies = vec![bash("echo hi"), say("Noted."), say("4711."), say("Yes.")];
+        let replies = ["Noted.", "Long.", "4711.", "Yes."].map(say);
+        let replies = [bash("echo hi")].into_iter().chain(replies).collect();
         let server = FakeServer::start(replies).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
         cielr.turn(2, &session, "Remember 4711.").await;
+        // Alone over what the recovered text may hold.
+        let paste = "x".repeat(300 * 1024);
+        cielr.turn(6, &session, &paste).await;
         cielr.end().await;
         fs::remove_dir_all(scratch.dir.join("claude/projects")).unwrap();
 
@@ -813,8 +839,8 @@ fn a_thread_whose_transcript_is_gone_goes_on_with_its_logged_messages() {
         cielr.turn(5, &session, "Sure?").await;
         let requests = requests(&server);
         for logged in ["Remember 4711.", "Noted.", "echo hi", "Which number?"] {
-            assert_eq!(count(&requests[2], logged), 1, "{logged}");
             assert_eq!(count(&requests[3], logged), 1, "{logged}");
+            assert_eq!(count(&requests[4], logged), 1, "{logged}");
         }
         cielr.end().await;
     });

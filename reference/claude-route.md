@@ -63,6 +63,7 @@ claude -p
   --verbose  --include-partial-messages  --replay-user-messages
   --tools ToolSearch,WebSearch,WebFetch
   --setting-sources ""
+  --settings '{"env":{...},"permissions":{"deny":["Read"]},"crossSessionInbound":"refuse"}'
   --strict-mcp-config  --mcp-config '{"mcpServers":{"cielr":{"type":"sdk","name":"cielr"}}}'
   --permission-mode dontAsk  --allowedTools mcp__cielr,ToolSearch,WebSearch,WebFetch
   <session flags>
@@ -74,23 +75,28 @@ Session flags:
 |---|---|
 | A thread cielR has never started in Claude Code | `--session-id <new uuid>` |
 | A thread with a Claude Code session id on record | `--resume <that id>` |
+| A thread whose last turn did not settle (rule 4) | `--resume <that id> --resume-session-at <message uuid>` |
 | A fork with no Claude Code session of its own yet | `--resume <source's id> --fork-session --session-id <new uuid> --resume-session-at <message uuid>` |
 | `cielr run --print` | `--no-session-persistence`, and `--tools ""` with no MCP server. With `--read-only`, cielR's read-only tools are served and allowed. |
 
 - `--tools` leaves 3 of Claude Code's built-in tools on: its tool search, which loads Ciel's tools on demand, and web search and fetch, which run inside Claude Code. cielR sees their calls in the stream and shows them as tool cards. `--setting-sources ""` keeps the user's `CLAUDE.md`, settings, hooks and plugins out. `--strict-mcp-config` keeps the user's MCP servers out.
+- **`--settings` closes what `--setting-sources ""` leaves open.** Claude Code still reads `.claude.json` in its config folder, and the settings given here win over it.
+  - `env` sets every variable that decides where a request goes and who pays for it to an empty string, which Claude Code treats as unset. The list is `PROVIDER_ENV` in `engine/claude_code/process.rs`, taken from 2.1.322. Compare it with a new version's own lists.
+  - `permissions.deny: ["Read"]` stops Claude Code from reading a file that a prompt names as `@path` into the message by itself. `--disallowedTools Read` does not.
+  - `crossSessionInbound: "refuse"` stops other Claude sessions of the user from sending messages into the thread through a socket, which start a turn of their own.
 - `dontAsk` plus `--allowedTools` lets Claude Code call cielR's tools and its tool search without a prompt, and denies everything else. cielR does its own asking in modes `ask` and `plan`.
 - **In mode `auto` the permission flags change** to `--permission-mode auto --permission-prompts host --allowedTools ToolSearch`. Claude Code's own safety check then reviews each call to cielR's tools, and asks cielR about a call it does not approve with a `can_use_tool` control request. cielR turns that into a `session/request_permission` for the user and answers `{"behavior": "allow"}` or `{"behavior": "deny", "message": "<reason>"}`. A change between `auto` and another mode restarts Claude Code with `--resume` between turns.
 - **The Claude Code session id is its own value**, stored in cielR's session log. It starts equal to nothing and changes when the restart rule below picks a new one. The ACP session id never changes.
 - Claude Code stores a thread under `<config folder>/projects/<cwd slug>/<uuid>.jsonl`. The config folder is `~/.claude` by default. Pass the cwd string exactly as Ciel sent it. A canonicalized path changes the folder name, and on Windows it gains a `\\?\` prefix.
 - Every user frame cielR writes carries a `uuid` field that cielR chose.
-- Find `claude` from `CIELR_CLAUDE_PATH`, else on `PATH`. On Windows resolve it with `PATHEXT`, because an npm install provides `claude.cmd`.
+- Find `claude` from `CIELR_CLAUDE_PATH`, else on `PATH`. On Windows an npm install puts a `claude.cmd` there. cielR reads that script and starts the `claude.exe` it names, so no shell reads the arguments.
 - On Ash's server `claude` on `PATH` is a shell wrapper that moves Claude Code into a systemd scope with CPU and memory caps Ash set. Use it as found. The process keeps its pid, so cielR's stop and the parent-death signal still reach it. Ciel's own containment does not, which is fine because cielR stops it.
 - `CIELR_CLAUDE_CONFIG_DIR` is passed to Claude Code as `CLAUDE_CONFIG_DIR`. With none, Claude Code uses `~/.claude`, and an inherited `CLAUDE_CONFIG_DIR` does not reach it. An empty value counts as unset. Tests use it to run Claude Code against a scratch sign-in and scratch transcripts.
 - Read Claude Code's stdout with a line limit of 64 MiB. A line that echoes a prompt with images can exceed 13 MB.
 - Send Claude Code's stderr to a bounded buffer that is always drained. An undrained pipe blocks the child, and the last line holds the reason when it exits.
 - Spawn from the runtime's main thread. cielR sets the Linux parent-death signal so Claude Code dies if cielR crashes, and that signal fires when the spawning thread exits.
 
-Environment: port lunR's allowlist and conflict check from `packages/ai/src/api/claude-code-process.ts:3-96` (lunR master). The child gets only the allowlisted variables, so Ciel's `T3_ACP_MCP_*` values never reach it. cielR refuses the Claude route when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or a Bedrock, Vertex or Foundry switch would reach the child, because those move a subscription request elsewhere without telling the user. Add:
+Environment: port lunR's allowlist and conflict check from `packages/ai/src/api/claude-code-process.ts:3-96` (lunR master). The child gets only the allowlisted variables, so Ciel's `T3_ACP_MCP_*` values never reach it. cielR refuses the Claude route when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` or a Bedrock, Vertex or Foundry switch would reach the child, because those move a subscription request elsewhere without telling the user. The same variables stored in Claude Code's own configuration are emptied by `--settings` above. Add:
 
 | Variable | Value | Why |
 |---|---|---|
@@ -116,6 +122,14 @@ Besides user frames, cielR and Claude Code exchange `control_request` and `contr
 
 The answer lists the account's models. The system prompt travels here, so no prompt file exists.
 
+**The answer's `account` decides whether the thread may run.** With a subscription it holds `apiProvider: "firstParty"` and a `subscriptionType`, such as `Claude Max`, and no `apiKeySource`. cielR refuses anything else, because it would cost API money:
+
+- An `apiKeySource` means that Claude Code has an API key, for example one from a Console login, which no setting switches off. With a subscription's sign-in next to it Claude Code uses the subscription, but it moves to the key without a word once that sign-in is gone. The error has class `auth` and tells the user to run `claude auth logout`, which removes the key and the sign-in, and then `cielr login claude`.
+- A missing `subscriptionType` means that Claude Code is signed out, class `auth`.
+- Another `apiProvider` has class `claude_unavailable`.
+
+The `system` line with subtype `init` at the start of each of Claude Code's turns repeats `apiKeySource`, `none` with a subscription, before the turn's first request. On any other value cielR kills Claude Code.
+
 **Claude Code sends cielR MCP messages for the `cielr` server:**
 
 ```json
@@ -128,7 +142,7 @@ cielR answers each one:
 {"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"mcp_response":{"jsonrpc":"2.0","id":3,"result":{}}}}}
 ```
 
-Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `notifications/cancelled`. Answer an unknown method with an empty result.
+Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `notifications/cancelled`. Answer an unknown method with an empty result. Answer a request that lacks a needed field with `{"subtype":"error","request_id":"<id>","error":"<text>"}`: Claude Code turns that into a failed call, while an empty result leaves the call waiting.
 
 **The tool list cielR gives Claude Code:**
 
@@ -150,7 +164,7 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 - **Web search and fetch.** With tool search on, `WebSearch` and `WebFetch` are deferred like Ciel's tools: named to the model in a message and loaded when it asks.
 - **Parallel tools.** 2 calls of a tool with `readOnlyHint` start at the same moment. 2 calls of a tool without it run one after the other.
 - **Turns.** Each user frame starts a turn, and a turn ends with a `result` line. One process serves any number of turns.
-- **Echo.** With `--replay-user-messages`, Claude Code writes each user frame back as a `user` line with the frame's `uuid`. The echo comes when the model's answer to the frame begins, or when that request finally failed or was interrupted. In each case the frame is in the history, so the next request holds it, also after a 429 or a 401.
+- **Echo.** With `--replay-user-messages`, Claude Code writes each user frame back as a `user` line with the frame's `uuid`. The echo comes when the model's answer to the frame begins, or when that request finally failed or was interrupted. In each case the frame is in the history, so the next request holds it, also after a 429 or a 401. Claude Code writes the frame to its transcript before that, so a frame without an echo can be in the history of a resume too.
 - **Frame states.** A `command_lifecycle` line gives a frame's `command_uuid` and `state`: `queued`, `started`, then one of `completed` and `cancelled`, a few ms after the `result`. A frame dropped by `cancel_queued` gets `cancelled` and no `result`.
 - **Calls come early.** The `tools/call` message arrives when its content block ends, before the answer's `message_delta` and `message_stop`, so before its usage.
 - **Steering during a tool call.** The frame joins the running turn. Its echo arrives before the turn's single `result`.
@@ -166,9 +180,12 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
   - A thread killed while its first tool call was held resumes with its history. Claude Code fills in a result for the lost tool call.
   - A thread killed 150 ms into its first turn resumed in most runs, and in one run on 2026-12-22 `--resume` failed with "No conversation found". Whether the transcript is on disk that early is a race, which is why rule 4 tries and falls back.
   - A session id whose transcript exists cannot be started again with `--session-id`: Claude Code exits with "Session ID is already in use".
+  - Other lines reach the transcript up to 100 ms after Claude Code sent them. A kill within that time after a tool call lost the prompt and the call, although the prompt had its echo and the call ran.
+  - `--resume <id> --resume-session-at <uuid>` without a fork goes on in the same session from that `assistant` line. A later plain `--resume` follows the new branch. The uuid of the session's last answer changes nothing. An unknown one, or one from before the last compaction, exits with "No message found with message.uuid".
   - A process killed right after a `result` lost nothing from the transcript, so a stop never waits for it.
   - A fork killed in its first turn resumes by its own id. The fork flags with a fresh id also work, any number of times.
-- **A stream that breaks off.** Claude Code sends a `message_stop` with `abandoned_blocks` and no `message_delta`, then a `system` line with subtype `api_retry`, and asks the model again.
+- **A stream that breaks off.** Claude Code sends a `message_stop` with `abandoned_blocks` and no `message_delta`, then a `system` line with subtype `api_retry`, and asks the model again. The finished blocks of the broken answer stay in the history. The unfinished one does not.
+- **An answer without a stream.** When a stream ends without any event, Claude Code asks once more without streaming. That answer comes only as `assistant` lines, one per content block, all with the message's id and its usage, and with no `stream_event`. `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1` turns it into an error. cielR leaves it on and shows the lines, because the answer is real.
 - **Failures.** A failed turn ends in a `result` with `subtype: "success"`, `is_error: true`, `api_error_status`, Claude Code's text in `result`, and `terminal_reason`, which is `prompt_too_long` for a context overflow. Before it comes an `assistant` line whose `error` is `rate_limit`, `server_error`, `authentication_failed` or `invalid_request`. A `rate_limit_event` with status `rejected` names a plan limit when it has `rateLimitType` and `resetsAt`. Without them it is an ordinary 429.
 - **Long results.** Claude Code puts an MCP result over its own limit in a file and gives the model a 2 KB preview. The tool's `anthropic/maxResultSizeChars` and `MAX_MCP_OUTPUT_TOKENS` raise it, and both are needed.
 - **Models.** The `initialize` answer has `models`, each with `value` (an alias such as `opus`), `resolvedModel` (the full id), `displayName`, `description` and `supportedEffortLevels`. `default` and `opus` resolve to the same model. `fable` resolved to `claude-fable-5-1` on 2.1.306 and to `claude-fable-5-2` on 2.1.322.
@@ -185,20 +202,22 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 ## Rules that follow
 
 1. **Escape slashes.** Put a space in front of any prompt that starts with `/`, after cielR handled the forms the contract names: a compaction request, which goes to Claude Code as `/compact` plus its instructions, and a skill name, which cielR expands itself.
-2. **Finish a prompt by its echo.** Match each echo to its frame by `uuid`. A prompt is finished at the first `result` after its echo, or when an interrupt with `cancel_queued` dropped its frame. With Ciel's steering contract the running ACP prompt was already answered `end_turn` when a steer arrived, so only the newest prompt waits. The prompt is kept from its echo on. If Claude Code exits before the echo, the frame was never taken up.
+2. **Finish a prompt by its echo.** Match each echo to its frame by `uuid`. A prompt is finished at the first `result` after its echo, or when an interrupt with `cancel_queued` dropped its frame. With Ciel's steering contract the running ACP prompt was already answered `end_turn` when a steer arrived, so only the newest prompt waits. The prompt is kept from its echo on. A frame that reached its final state in `command_lifecycle` without a `result` ends the turn with an error. If Claude Code exits before the echo, the prompt is not kept, although the transcript may hold it: rule 4 takes it out again.
 3. **Own tool cancellation.** On `notifications/cancelled`, on an interrupt, and when the process exits, stop the matching commands and treat waiting approvals and questions as cancelled.
 4. **Restart by trying.** cielR's log holds the thread's current Claude Code session id, if any.
-   - With an id on record, start with `--resume <id>`.
-   - If Claude Code exits before it answers `initialize`, with "No conversation found", the transcript never reached the disk. Start again with the flags for a thread that has no Claude Code session yet, and record the new id. This costs one failed start of about 250 ms and happens only after a crash in a thread's first second.
+   - **The log marks an unsettled turn.** A `config` record says so before a turn's first frame, and another one says at the turn's end that Claude Code let go of every frame. The mark stays when Claude Code dies, when it does not answer an interrupt and is killed, and when cielR dies.
+   - With an id on record and no mark, start with `--resume <id>`.
+   - With the mark, the transcript ends at a point cielR does not know. Start with `--resume <id> --resume-session-at <uuid>`, the last `assistant` line of the last settled turn. The next frame begins with the messages and calls the log holds since that line. With no such line, start a fresh session as below.
+   - If Claude Code exits before it answers `initialize`, with "No conversation found" or "No message found", the transcript never reached the disk or lacks the line. Start again with the flags for a thread that has no Claude Code session yet, and record the new id. This costs one failed start of about 250 ms and happens only after a crash in a thread's first second.
    - Never reuse a session id with `--session-id`.
-   - When cielR starts a fresh Claude Code session for a thread whose log already holds user messages, the first frame begins with those messages and their tool calls, marked as recovered from cielR's log, so the model knows what already ran.
+   - When cielR starts a fresh Claude Code session for a thread whose log already holds user messages, the first frame begins with those messages and their tool calls, marked as recovered from cielR's log, so the model knows what already ran. A long message is shortened in the middle, so it does not push out the older ones.
 5. **Fork per Ciel's flow.** The fork runs in a new cielR process while the source may be live in another (see `reference/contract.md`). On `session/fork`:
    - Read the source's cielR log without its lock. Copy its turn-end records up to the requested turn into the fork's log, so the fork knows every turn it inherited. Take from them the source's Claude Code session id and the `assistant` uuid that ends the requested turn.
    - If that turn is older than the source's last compaction, fail with class `session_missing`.
    - Start Claude Code with the fork flags. The fork has a Claude Code session of its own only after its first turn finished. Until then every start uses the fork flags with a fresh id.
    - If Claude Code cannot find the source or the message when the fork's first prompt arrives, that prompt fails with class `session_missing`.
-6. **Remember each turn's end.** When a turn finishes, write to cielR's log the turn id from the contract, the `uuid` of the turn's last `assistant` line, and the current Claude Code session id. A turn with several tool rounds writes several `assistant` lines, and the last one is the fork point. A steer that Claude Code ran as a second turn of its own belongs to the same cielR turn. A compaction is its own record.
-7. **Recover from an exit.** If Claude Code exits during a turn, fail the prompt with class `claude_unavailable` and restart by rule 4 at the next prompt. Never resend the lost user frame by itself: a tool may already have run.
+6. **Remember each turn's end.** When a turn finishes, write to cielR's log the turn id from the contract, the `uuid` of the turn's last `assistant` line, and the current Claude Code session id. A turn that did not settle gets neither of the last two. A turn with several tool rounds writes several `assistant` lines, and the last one is the fork point. A steer that Claude Code ran as a second turn of its own belongs to the same cielR turn. A compaction is its own record.
+7. **Recover from an exit.** If Claude Code exits during a turn, fail the prompt with class `claude_unavailable` and restart by rule 4 at the next prompt. Do the same for a Claude Code that sent a call or an answer while no turn ran: it is in a turn cielR did not start. Never resend the lost user frame by itself: a tool may already have run.
 8. **Restart only for a model change**, between turns.
 9. **Report compactions.** A `status` line with `status: "compacting"` starts one: send `compaction_update` with `in_progress`. A `status` line with `compact_result` ends it: `success` becomes `completed`, anything else `failed`. `compact_boundary` alone, with no `compacting` line before it, counts as a finished compaction too. Do this for automatic compactions.
 10. **Start once and stay warm within the budget**, as "When the process runs" says.

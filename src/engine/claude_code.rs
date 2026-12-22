@@ -37,7 +37,7 @@ use tokio::sync::{MutexGuard, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use self::process::{Process, SessionFlags, Spec, StartError};
+use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
 use super::log::{LastUsed, Log, blocking, held_blocks, lock, log_failure, ordered};
@@ -358,22 +358,30 @@ impl Inner {
         Ok(prefix)
     }
 
-    /// Starts Claude Code with the thread's model, in its Claude Code session. A session whose
-    /// transcript Claude Code does not have is given up for a new one, because an id that was
-    /// started once may not start again.
+    /// Starts Claude Code with the thread's model, in its Claude Code session. When the last turn
+    /// did not settle, the session goes back to the last answer it surely has, and the next
+    /// prompt brings what the log holds since. A session whose transcript Claude Code does not
+    /// have is given up for a new one, because an id that was started once may not start again.
     async fn start(&self) -> Result<Process, Failure> {
         let prefix = self.prefix().await?;
         self.state.borrow_mut().resumed = false;
         loop {
             let spec = {
                 let state = self.state.borrow();
+                let logged = &state.logged;
                 Spec {
                     model: state.want.model.clone(),
                     effort: state.want.effort.clone(),
                     cwd: self.context.cwd.clone(),
-                    session: match &state.logged.claude_session {
-                        Some(id) => SessionFlags::Resume(id.clone()),
-                        None => SessionFlags::New(new_id()),
+                    session: match (&logged.claude_session, &logged.last_assistant) {
+                        (Some(session), _) if !logged.unsettled => {
+                            SessionFlags::Resume(session.clone())
+                        }
+                        (Some(session), Some(answer)) => SessionFlags::ResumeAt {
+                            session: session.clone(),
+                            answer: answer.clone(),
+                        },
+                        _ => SessionFlags::New(new_id()),
                     },
                     system_prompt: prefix.system_prompt.clone(),
                     tools: prefix.tools.clone(),
@@ -467,8 +475,15 @@ impl Inner {
         let mut slot: MutexGuard<'_, _> = self.process.lock().await;
         self.set_upkeep(None);
         let want = self.state.borrow().want.clone();
-        let fits = (slot.as_mut())
-            .is_some_and(|process| process.drain() && process.model == want.model && !moved);
+        let idle = slot.as_mut().map(Process::drain);
+        if idle == Some(Idle::Busy) {
+            // Dropping it kills it.
+            *slot = None;
+            self.state.borrow_mut().logged.unsettled = true;
+        }
+        let fits = slot.as_ref().is_some_and(|process| {
+            idle == Some(Idle::Ready) && process.model == want.model && !moved
+        });
         if !fits {
             if let Some(process) = slot.take() {
                 process.stop().await;
@@ -581,6 +596,7 @@ impl Thread for ClaudeThread {
             wake,
             sink,
             wrote: Cell::new(false),
+            settled: Cell::new(false),
             broken: RefCell::new(None),
         };
         turn.sink.event(Event::TurnStarted { turn_id: &turn.id });

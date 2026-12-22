@@ -45,6 +45,8 @@ pub enum Asked {
         rpc_id: String,
         answer: Reply,
     },
+    /// A `tools/call` without a field cielR needs.
+    Unreadable,
 }
 
 /// A call of one of the server's tools.
@@ -161,7 +163,7 @@ impl Message {
                         .arguments
                         .map_or("{}".to_owned(), |arguments| arguments.get().to_owned()),
                 }),
-                (id, _) => Asked::Answer(Reply::new(id, &empty)),
+                _ => Asked::Unreadable,
             },
             "notifications/cancelled" => match serde_json::from_str::<CancelParams>(params) {
                 Ok(cancel) => Asked::Cancelled {

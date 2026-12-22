@@ -11,6 +11,11 @@
 //! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
 //!   not started, then waits until it has let go of every frame. A Claude Code that does not
 //!   is killed.
+//! - **Unsettled turns.** Claude Code writes a frame to its transcript before the echo, and
+//!   some lines only 100 ms after it sent them. So after a turn whose end Claude Code did not
+//!   reach, the log is what happened, and the next start goes back to the last settled answer
+//!   (`Inner::start`). A `config` record before the first frame marks the turn, so this also
+//!   holds when cielR dies.
 
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
@@ -20,18 +25,19 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
 
+use serde_json::value::RawValue;
 use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
 
-use super::process::{Output, Process};
+use super::process::{self, Output, Process, SessionFlags};
 use super::wire::{
     self, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage, RateLimit,
-    ResultLine, StreamEvent, UserContent, UserLine,
+    ResultLine, StreamEvent, UserLine,
 };
 use super::{Inner, record};
 use crate::acp::ErrorClass;
 use crate::approvals::Verdict;
-use crate::engine::log::{lock, log_failure};
+use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
     Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
 };
@@ -88,6 +94,8 @@ pub(super) struct Turn<'t, S> {
     pub sink: &'t S,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     pub wrote: Cell<bool>,
+    /// Claude Code let go of every frame, and its session holds what the log does.
+    pub settled: Cell<bool>,
     /// A log write during a call failed. The turn ends with it.
     pub broken: RefCell<Option<Failure>>,
 }
@@ -102,6 +110,8 @@ struct Frame {
     unlogged: Option<Vec<Record>>,
     /// A `result` came after the echo, or Claude Code dropped the frame.
     done: bool,
+    /// Claude Code let go of it.
+    over: bool,
 }
 
 /// The model's answer while it streams.
@@ -109,7 +119,13 @@ struct Frame {
 struct Answer {
     usage: MessageUsage,
     stop_reason: Option<String>,
+    /// The text of the blocks Claude Code has in the history.
     text: String,
+    /// The text that streamed since.
+    streaming: String,
+    /// The message's id, when it came without a stream: Claude Code asked again without one
+    /// after a stream that broke.
+    whole: Option<String>,
     /// The call whose input streams: its id, name and input so far.
     call: Option<(String, String, String)>,
 }
@@ -135,6 +151,9 @@ enum CardState {
 struct Live {
     frames: Vec<Frame>,
     answer: Option<Answer>,
+    /// The ids of the last message that streamed, and of the last one that came without a stream.
+    streamed: String,
+    whole: String,
     /// The usage of the last finished answer, held until it is known whether it ends the turn.
     unsent_usage: Option<(Usage, u64)>,
     cards: Vec<Card>,
@@ -145,6 +164,8 @@ struct Live {
     error: Option<String>,
     /// The plan limit the provider refused for.
     limit: Option<RateLimit>,
+    /// Claude Code let go of a frame it never echoed, so its session may hold the prompt.
+    untold: bool,
     /// Set once the turn is on its way out.
     ending: Option<Ending>,
 }
@@ -201,10 +222,16 @@ impl<S: Sink> Turn<'_, S> {
         self.log_start(lease.process()).await?;
         let mut live = Live::default();
         let mut calls: Vec<Running<'_>> = Vec::new();
-        let recovered = match lease.process().empty {
-            true => record::recovered(&lock(&self.thread.log).history),
-            false => None,
+        let recovered = {
+            let process = lease.process();
+            let since = match &process.session {
+                SessionFlags::ResumeAt { answer, .. } => Some(answer.as_str()),
+                SessionFlags::New(_) | SessionFlags::Resume(_) => None,
+            };
+            let log = lock(&self.thread.log);
+            (process.behind).then(|| record::recovered(&log.history, since))
         };
+        let recovered = recovered.flatten();
         self.send(prompt, recovered.as_deref(), &mut live, lease.process());
         let mut alive = true;
         loop {
@@ -262,7 +289,12 @@ impl<S: Sink> Turn<'_, S> {
                 }
             }
         }
-        lease.clean = alive;
+        lease.clean = alive && !live.untold;
+        self.settled.set(lease.clean && !lease.process().behind);
+        let cut = match live.answer.take() {
+            Some(answer) => self.log_text(answer.text + &answer.streaming).await,
+            None => Ok(()),
+        };
         for card in &mut live.cards {
             if card.state != CardState::Done {
                 card.state = CardState::Done;
@@ -273,22 +305,24 @@ impl<S: Sink> Turn<'_, S> {
             }
         }
         self.report_usage(&mut live, false);
-        if let Some(uuid) = live.last_assistant.take() {
+        if let Some(uuid) = live.last_assistant.take().filter(|_| self.settled.get()) {
             self.thread.state.borrow_mut().logged.last_assistant = Some(uuid);
         }
         let ending = live
             .ending
             .expect("the loop ends once an ending is settled");
+        let result = ending.result.and_then(|stop| cut.map(|()| stop));
         match self.cancel.is_cancelled() {
-            true => ending.result.and(Ok(Stop::Cancelled)),
-            false => ending.result,
+            true => result.and(Ok(Stop::Cancelled)),
+            false => result,
         }
     }
 
     /// Logs what this start of the turn changed: the prefix at the thread's first prompt, the
-    /// settings, and the Claude Code session, which a restart after a crash needs on disk.
+    /// settings, and the Claude Code session, which a restart after a crash needs on disk. Then
+    /// marks the turn as unsettled.
     async fn log_start(&self, process: &Process) -> Result<(), Failure> {
-        let records = {
+        let (records, mark) = {
             let has_prefix = lock(&self.thread.log).history.prefix().is_some();
             let state = &mut *self.thread.state.borrow_mut();
             let prefix = state.prefix.as_ref().filter(|_| !has_prefix);
@@ -301,46 +335,66 @@ impl<S: Sink> Turn<'_, S> {
             if state.logged.claude_session.as_deref() != Some(session) {
                 records.push(state.logged.move_to(session));
             }
-            records
+            (records, state.logged.settle(false))
         };
         let sync = !records.is_empty();
-        self.append(records, sync).await
+        self.append(records, sync).await?;
+        self.log(vec![mark], false).await
     }
 
+    /// Writes records that are part of the turn.
     async fn append(&self, records: Vec<Record>, sync: bool) -> Result<(), Failure> {
         if records.is_empty() {
             return Ok(());
         }
-        self.thread
-            .with_log(move |log| log.append(records, sync))
-            .await
-            .map_err(log_failure)?;
+        self.log(records, sync).await?;
         self.wrote.set(true);
         Ok(())
     }
 
-    /// Writes the turn's `turn_end` record, when the turn wrote anything.
+    async fn log(&self, records: Vec<Record>, sync: bool) -> Result<(), Failure> {
+        let write = move |log: &mut Log| log.append(records, sync);
+        self.thread.with_log(write).await.map_err(log_failure)
+    }
+
+    /// Logs text of the model's.
+    async fn log_text(&self, text: String) -> Result<(), Failure> {
+        match text.is_empty() {
+            true => Ok(()),
+            false => self.append(vec![record::assistant(&text)], false).await,
+        }
+    }
+
+    /// Writes the turn's `turn_end` record when the turn wrote anything, and that it settled.
     pub async fn end(&self) -> Result<(), Failure> {
-        if !self.wrote.get() {
+        let settled = self.settled.get();
+        let mut records = Vec::new();
+        {
+            let state = &mut *self.thread.state.borrow_mut();
+            let logged = &mut state.logged;
+            if self.wrote.get() {
+                let answer = logged.last_assistant.clone().filter(|_| settled);
+                let claude = answer.zip(logged.claude_session.clone()).map(
+                    |(last_assistant_uuid, claude_session_id)| ClaudeTurn {
+                        last_assistant_uuid,
+                        claude_session_id,
+                    },
+                );
+                records.push(Record::TurnEnd(TurnEnd {
+                    turn_id: self.id.clone(),
+                    used: Some(state.used),
+                    used_seq: None,
+                    claude,
+                }));
+            }
+            if settled {
+                records.push(logged.settle(true));
+            }
+        }
+        if records.is_empty() {
             return Ok(());
         }
-        let end = {
-            let state = self.thread.state.borrow();
-            let logged = &state.logged;
-            let claude = (logged.last_assistant.clone())
-                .zip(logged.claude_session.clone())
-                .map(|(last_assistant_uuid, claude_session_id)| ClaudeTurn {
-                    last_assistant_uuid,
-                    claude_session_id,
-                });
-            Record::TurnEnd(TurnEnd {
-                turn_id: self.id.clone(),
-                used: Some(state.used),
-                used_seq: None,
-                claude,
-            })
-        };
-        self.append(vec![end], true).await
+        self.log(records, self.wrote.get()).await
     }
 
     /// Sends a prompt as a user frame, with `before` in front of it.
@@ -362,6 +416,7 @@ impl<S: Sink> Turn<'_, S> {
             bytes,
             unlogged: Some(records),
             done: false,
+            over: false,
         });
     }
 
@@ -405,42 +460,51 @@ impl<S: Sink> Turn<'_, S> {
                     }
                 }
             }
-            Line::Assistant(AssistantLine { uuid, error }) => match error {
-                Some(error) => live.error = Some(error),
-                None => live.last_assistant = Some(uuid),
-            },
+            Line::Init {
+                api_key: Some(source),
+            } => {
+                process.kill();
+                return Err(process::api_key_failure(&source));
+            }
+            Line::Assistant(line) => self.assistant(line, live).await?,
             Line::User(UserLine {
                 uuid: Some(uuid),
                 is_replay: true,
                 ..
             }) => {
-                process.empty = false;
+                process.behind = false;
                 self.echoed(&uuid, live).await?;
             }
-            Line::User(line) => self.results(line, live),
-            Line::Result(result) => self.result(result, live, calls, process),
-            Line::Lifecycle { frame, state } => {
-                let frame = live.frames.iter_mut().find(|known| known.uuid == frame);
-                if let (Some(frame), Lifecycle::Cancelled) = (frame, state) {
-                    frame.done = true;
-                }
+            Line::User(line) => {
+                self.answered_whole(live).await?;
+                self.results(line, live);
             }
+            Line::Result(result) => {
+                self.answered_whole(live).await?;
+                self.result(result, live, calls, process);
+            }
+            Line::Lifecycle { frame, state } => self.let_go(&frame, state, live)?,
             Line::RateLimit(limit) => {
                 let plan_limit = limit.status == "rejected" && limit.rate_limit_type.is_some();
                 live.limit = plan_limit.then_some(limit);
             }
-            Line::Call { request_id, call } if live.answer.is_some() => {
-                live.early.push((request_id, call));
+            Line::Call { request_id, call } => {
+                self.answered_whole(live).await?;
+                match live.answer {
+                    Some(_) => live.early.push((request_id, call)),
+                    None => calls.push(self.call(request_id, call, live)),
+                }
             }
-            Line::Call { request_id, call } => calls.push(self.call(request_id, call, live)),
             Line::CallCancelled { rpc_id } => {
                 if let Some(call) = calls.iter().find(|call| call.rpc_id == rpc_id) {
                     call.cancel.cancel();
                 }
                 live.early.retain(|(_, call)| call.rpc_id != rpc_id);
             }
-            Line::Mcp { .. }
+            Line::Init { api_key: None }
+            | Line::Mcp { .. }
             | Line::UnknownRequest { .. }
+            | Line::UnreadableRequest { .. }
             | Line::ControlAnswer { .. }
             | Line::Other => {}
         }
@@ -475,9 +539,102 @@ impl<S: Sink> Turn<'_, S> {
         Ok(())
     }
 
+    /// Claude Code let go of a frame, some time after the `result` of its turn. When it holds no
+    /// other and the `result` never came, the turn ends here.
+    fn let_go(&self, uuid: &str, state: Lifecycle, live: &mut Live) -> Result<(), Failure> {
+        let Some(frame) = live.frames.iter_mut().find(|frame| frame.uuid == uuid) else {
+            return Ok(());
+        };
+        frame.over = state != Lifecycle::Other;
+        frame.done |= state == Lifecycle::Cancelled;
+        let open = live.frames.iter().any(|frame| !frame.done);
+        if !open || live.frames.iter().any(|frame| !frame.over) {
+            return Ok(());
+        }
+        for frame in live.frames.iter_mut().filter(|frame| !frame.done) {
+            live.untold |= frame.unlogged.is_some();
+            frame.done = true;
+        }
+        Err(Failure::internal(
+            "Claude Code ended the turn without a result.",
+        ))
+    }
+
+    /// A finished block of the model's answer. One that did not stream is shown here.
+    async fn assistant(&self, line: AssistantLine, live: &mut Live) -> Result<(), Failure> {
+        let AssistantLine {
+            uuid,
+            message,
+            error,
+        } = line;
+        if error.is_some() {
+            live.error = error;
+            return Ok(());
+        }
+        live.last_assistant = Some(uuid);
+        if message.model == wire::SYNTHETIC {
+            return Ok(());
+        }
+        let whole = match &live.answer {
+            Some(answer) => answer.whole.is_some(),
+            None if live.streamed == message.id => return Ok(()),
+            None => true,
+        };
+        if whole && live.answer.as_ref().and_then(|a| a.whole.as_ref()) != Some(&message.id) {
+            self.answered_whole(live).await?;
+            self.report_usage(live, false);
+            // A message can go on after a call of its came in between. Its usage counts once.
+            let usage = match live.whole == message.id {
+                true => MessageUsage::default(),
+                false => message.usage,
+            };
+            live.whole.clone_from(&message.id);
+            live.answer = Some(Answer {
+                usage,
+                whole: Some(message.id),
+                ..Answer::default()
+            });
+        }
+        for block in message.content {
+            if whole {
+                match block.kind.as_str() {
+                    "text" => self.emit(Event::Text(&block.text)),
+                    "thinking" if !block.thinking.is_empty() => {
+                        self.emit(Event::Thinking(&block.thinking));
+                    }
+                    "tool_use" => {
+                        let input = block.input.as_deref().map_or("{}", RawValue::get);
+                        self.announce(&block.id, &block.name, input, live);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(answer) = &mut live.answer {
+                if block.kind == "tool_use" {
+                    answer.stop_reason = Some("tool_use".to_owned());
+                }
+                if block.kind == "text" {
+                    answer.text.push_str(&block.text);
+                    answer.streaming.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends an answer that came without a stream, which has no line of its own for that.
+    async fn answered_whole(&self, live: &mut Live) -> Result<(), Failure> {
+        match live.answer.take_if(|answer| answer.whole.is_some()) {
+            Some(answer) => self.answered(answer, live).await,
+            None => Ok(()),
+        }
+    }
+
     async fn stream(&self, event: StreamEvent, live: &mut Live) -> Result<(), Failure> {
         if let StreamEvent::MessageStart { message } = event {
+            self.answered_whole(live).await?;
             self.report_usage(live, false);
+            live.streamed = message.id;
             live.answer = Some(Answer {
                 usage: message.usage,
                 ..Answer::default()
@@ -493,7 +650,7 @@ impl<S: Sink> Turn<'_, S> {
             } => answer.call = Some((id, name, String::new())),
             StreamEvent::ContentBlockDelta { delta } => match delta {
                 Delta::Text { text } => {
-                    answer.text.push_str(&text);
+                    answer.streaming.push_str(&text);
                     self.emit(Event::Text(&text));
                 }
                 Delta::Thinking { thinking } if !thinking.is_empty() => {
@@ -517,8 +674,9 @@ impl<S: Sink> Turn<'_, S> {
             }
             StreamEvent::MessageStop { cut } => {
                 let answer = live.answer.take().expect("an answer streams");
-                if !cut {
-                    self.answered(answer, live).await?;
+                match cut {
+                    true => self.log_text(answer.text).await?,
+                    false => self.answered(answer, live).await?,
                 }
             }
             StreamEvent::MessageStart { .. }
@@ -541,11 +699,10 @@ impl<S: Sink> Turn<'_, S> {
                 .unwrap_or(0),
         };
         let used = usage.uncached_input + usage.cached_input + usage.output;
-        live.unsent_usage = Some((usage, used));
-        if !answer.text.is_empty() {
-            self.append(vec![record::assistant(&answer.text)], false)
-                .await?;
+        if used > 0 {
+            live.unsent_usage = Some((usage, used));
         }
+        self.log_text(answer.text + &answer.streaming).await?;
         if answer.stop_reason.as_deref() == Some("tool_use") {
             self.report_usage(live, false);
         }
@@ -611,10 +768,7 @@ impl<S: Sink> Turn<'_, S> {
     /// The results Claude Code wrote into the history: those of its own tools, and of a call
     /// it refused without asking cielR.
     fn results(&self, line: UserLine, live: &mut Live) {
-        let UserContent::Blocks(blocks) = line.message.content else {
-            return;
-        };
-        for block in blocks {
+        for block in line.blocks {
             let Some(card) = (block.tool_use_id.as_deref()).and_then(|id| live.card(id)) else {
                 continue;
             };

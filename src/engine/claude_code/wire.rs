@@ -14,6 +14,11 @@ use crate::mcp::sdk_server::{self, Reply};
 /// A line of Claude Code's stdout.
 #[derive(Debug)]
 pub enum Line {
+    /// The start of one of Claude Code's own turns. `api_key` names the API key it would use in
+    /// place of the subscription.
+    Init {
+        api_key: Option<String>,
+    },
     /// An event of the model's answer.
     Stream(StreamEvent),
     Assistant(AssistantLine),
@@ -45,11 +50,30 @@ pub enum Line {
     UnknownRequest {
         request_id: String,
     },
+    /// A control request without a field cielR needs. Claude Code waits for an answer to it.
+    UnreadableRequest {
+        request_id: String,
+    },
     /// The answer to a control request of cielR's.
     ControlAnswer {
         error: Option<String>,
+        /// Whom requests are billed to, in the answer to `initialize`.
+        account: Option<Account>,
     },
     Other,
+}
+
+/// How Claude Code signs its requests in.
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Account {
+    /// `firstParty` for Anthropic itself.
+    pub api_provider: Option<String>,
+    /// The plan, such as `Claude Max`. Absent when requests go out with something else than a
+    /// subscription's sign-in.
+    pub subscription_type: Option<String>,
+    /// Where an API key comes from, if Claude Code has one.
+    pub api_key_source: Option<String>,
 }
 
 /// The states of a user frame. `Completed` and `Cancelled` are final, and every frame Claude
@@ -94,6 +118,8 @@ pub enum StreamEvent {
 
 #[derive(Deserialize, Debug)]
 pub struct MessageStart {
+    #[serde(default)]
+    pub id: String,
     #[serde(default)]
     pub usage: MessageUsage,
 }
@@ -158,36 +184,51 @@ pub struct StopDelta {
     pub stop_reason: Option<String>,
 }
 
-/// A finished block of an assistant message, or Claude Code's own text about a failure.
+/// A finished block of an assistant message, which is in the history from here on, or Claude
+/// Code's own text about a failure.
 #[derive(Deserialize, Debug)]
 pub struct AssistantLine {
     pub uuid: String,
+    pub message: AssistantMessage,
     /// The kind of a failure, such as `authentication_failed`. Then the message is Claude
     /// Code's, not the model's.
     #[serde(default)]
     pub error: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct AssistantMessage {
+    pub id: String,
+    /// `SYNTHETIC` for a message Claude Code wrote.
+    pub model: String,
+    pub content: Vec<AssistantBlock>,
+    /// The same in each line of one message.
+    pub usage: MessageUsage,
+}
+
+/// The `model` of a message no model wrote.
+pub const SYNTHETIC: &str = "<synthetic>";
+
+/// A block of an assistant message, with the fields of its `type`.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct AssistantBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+    pub thinking: String,
+    pub id: String,
+    pub name: String,
+    pub input: Option<Box<RawValue>>,
+}
+
+#[derive(Debug)]
 pub struct UserLine {
-    #[serde(default)]
     pub uuid: Option<String>,
-    #[serde(default)]
     pub is_replay: bool,
-    pub message: UserMessage,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct UserMessage {
-    pub content: UserContent,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(untagged)]
-pub enum UserContent {
-    Blocks(Vec<UserBlock>),
-    Text(serde::de::IgnoredAny),
+    /// Empty when the content is a plain text.
+    pub blocks: Vec<UserBlock>,
 }
 
 /// A block of a user line. Only tool results are kept: an echoed image is megabytes long.
@@ -248,6 +289,19 @@ pub struct ResultLine {
     pub terminal_reason: Option<String>,
 }
 
+impl ResultLine {
+    fn failed(message: String) -> ResultLine {
+        ResultLine {
+            subtype: "unreadable".to_owned(),
+            is_error: true,
+            result: Some(message),
+            stop_reason: None,
+            api_error_status: None,
+            terminal_reason: None,
+        }
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimit {
@@ -276,6 +330,29 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         parent_tool_use_id: Option<Cow<'a, str>>,
     }
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct System<'a> {
+        #[serde(borrow)]
+        subtype: Cow<'a, str>,
+        #[serde(default)]
+        api_key_source: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct User<'a> {
+        #[serde(default)]
+        uuid: Option<String>,
+        #[serde(default)]
+        is_replay: bool,
+        #[serde(borrow)]
+        message: UserMessage<'a>,
+    }
+    #[derive(Deserialize)]
+    struct UserMessage<'a> {
+        #[serde(borrow)]
+        content: &'a RawValue,
+    }
+    #[derive(Deserialize)]
     struct Stream {
         event: StreamEvent,
         #[serde(default)]
@@ -291,9 +368,10 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         rate_limit_info: RateLimit,
     }
     #[derive(Deserialize)]
-    struct ControlRequest {
+    struct ControlRequest<'a> {
         request_id: String,
-        request: Request,
+        #[serde(borrow, default)]
+        request: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     struct Request {
@@ -308,6 +386,13 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
     struct Response {
         #[serde(default)]
         error: Option<String>,
+        #[serde(default)]
+        response: Option<Answer>,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        #[serde(default)]
+        account: Option<Account>,
     }
     let kind: Kind = serde_json::from_slice(line)?;
     if kind.parent_tool_use_id.is_some() {
@@ -324,8 +409,29 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
             })
         }
         "assistant" => Line::Assistant(serde_json::from_slice(line)?),
-        "user" => Line::User(serde_json::from_slice(line)?),
-        "result" => Line::Result(serde_json::from_slice(line)?),
+        "user" => {
+            let line: User = serde_json::from_slice(line)?;
+            Line::User(UserLine {
+                uuid: line.uuid,
+                is_replay: line.is_replay,
+                blocks: serde_json::from_str(line.message.content.get()).unwrap_or_default(),
+            })
+        }
+        // The turn waits for it, so an unreadable one ends the turn too.
+        "result" => Line::Result(serde_json::from_slice(line).unwrap_or_else(|error| {
+            ResultLine::failed(format!(
+                "Claude Code sent a result cielR cannot read: {error}."
+            ))
+        })),
+        "system" => {
+            let line: System = serde_json::from_slice(line)?;
+            match &*line.subtype {
+                "init" => Line::Init {
+                    api_key: line.api_key_source.filter(|source| source != "none"),
+                },
+                _ => Line::Other,
+            }
+        }
         "command_lifecycle" => {
             let line: CommandLifecycle = serde_json::from_slice(line)?;
             Line::Lifecycle {
@@ -341,18 +447,23 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
                 request_id,
                 request,
             } = serde_json::from_slice(line)?;
-            match request.message {
-                Some(message) => Line::Mcp {
+            let request = request.map_or("{}", RawValue::get);
+            match serde_json::from_str::<Request>(request) {
+                Ok(Request {
+                    message: Some(message),
+                }) => Line::Mcp {
                     request_id,
                     message,
                 },
-                None => Line::UnknownRequest { request_id },
+                Ok(Request { message: None }) => Line::UnknownRequest { request_id },
+                Err(_) => Line::UnreadableRequest { request_id },
             }
         }
         "control_response" => {
             let line: ControlResponse = serde_json::from_slice(line)?;
             Line::ControlAnswer {
                 error: line.response.error,
+                account: line.response.response.and_then(|answer| answer.account),
             }
         }
         _ => Line::Other,
@@ -416,6 +527,15 @@ pub fn mcp_answer(request_id: &str, reply: &Reply) -> Vec<u8> {
 /// An empty answer to a control request cielR does not know, as a line.
 pub fn empty_answer(request_id: &str) -> Vec<u8> {
     control_answer(request_id, &serde_json::json!({}))
+}
+
+/// Tells Claude Code that its control request `request_id` failed, as a line. A tool call
+/// becomes a failed one.
+pub fn failed_answer(request_id: &str, error: &str) -> Vec<u8> {
+    line(&serde_json::json!({
+        "type": "control_response",
+        "response": {"subtype": "error", "request_id": request_id, "error": error},
+    }))
 }
 
 fn control_answer(request_id: &str, response: &impl Serialize) -> Vec<u8> {

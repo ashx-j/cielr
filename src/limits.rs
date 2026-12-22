@@ -87,6 +87,10 @@ pub const CLAUDE_TOOL_RESULT_MAX_CHARS: usize = 2 * TOOL_RESULT_MAX_BYTES;
 /// Claude Code lost the thread's transcript. Past it the oldest are left out.
 pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
 
+/// Characters of one message or call among them. Past it the middle is left out, so one large
+/// message does not push out every older one.
+pub const CLAUDE_RECOVERED_MESSAGE_MAX_CHARS: usize = 20_000;
+
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 

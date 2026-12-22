@@ -8,9 +8,13 @@
 //!
 //! Dropping a `Process` kills its process group.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,7 +29,7 @@ use tokio::time::timeout;
 use super::wire::{self, Control, FlagSettings, Line};
 use crate::acp::ErrorClass;
 use crate::engine::Failure;
-use crate::identity::CLAUDE_PATH_ENV;
+use crate::identity::{CLAUDE_PATH_ENV, NAME};
 use crate::limits::{
     CLAUDE_CODE_EXIT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES, CLAUDE_CODE_START_TIMEOUT,
     CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_TOOL_RESULT_MAX_CHARS,
@@ -90,8 +94,51 @@ const CONFLICTING_ENV: [&str; 9] = [
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
+/// Variables that decide who gets a request and who pays for it. Claude Code also takes
+/// variables from the `env` of `.claude.json` in its config folder, so `settings` empties these,
+/// and an empty one counts as unset. From the lists in 2.1.322.
+const PROVIDER_ENV: [&str; 34] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_EXTRA_BODY",
+];
+
 /// Claude Code's own tools the thread keeps: its tool search, and web search and fetch.
 const BUILT_IN_TOOLS: &str = "ToolSearch,WebSearch,WebFetch";
+
+/// The answer to a request cielR cannot read. The model gets it as the result of a call.
+const UNREADABLE: &str = "cielR could not read this request.";
 
 /// Which Claude Code session a process runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,12 +147,16 @@ pub enum SessionFlags {
     New(String),
     /// `--resume`: the session with this id.
     Resume(String),
+    /// `--resume` and `--resume-session-at`: that session up to the `assistant` line with this
+    /// uuid. What followed it is gone from the thread.
+    ResumeAt { session: String, answer: String },
 }
 
 impl SessionFlags {
     pub fn id(&self) -> &str {
         match self {
             SessionFlags::New(id) | SessionFlags::Resume(id) => id,
+            SessionFlags::ResumeAt { session, .. } => session,
         }
     }
 }
@@ -125,7 +176,7 @@ pub struct Spec {
 /// Why a process did not start.
 #[derive(Debug)]
 pub enum StartError {
-    /// Claude Code has no transcript for the id of `SessionFlags::Resume`.
+    /// Claude Code has no transcript for the session, or none with the answer to go back to.
     NoTranscript,
     Failed(Failure),
 }
@@ -140,6 +191,16 @@ pub enum Output {
     TooLong,
 }
 
+/// What a process did while no turn ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Idle {
+    Ready,
+    /// It ran a turn no prompt of cielR's started, so the session holds messages the thread
+    /// does not.
+    Busy,
+    Exited,
+}
+
 /// See the module's comment.
 pub struct Process {
     child: Child,
@@ -152,8 +213,9 @@ pub struct Process {
     /// The thinking level Claude Code was last told.
     effort: Option<String>,
     pub session: SessionFlags,
-    /// Claude Code has taken no prompt into the session yet.
-    pub empty: bool,
+    /// The session lacks messages the log holds, and no prompt has brought them yet: all of
+    /// them after `SessionFlags::New`, those after the answer after `ResumeAt`.
+    pub behind: bool,
     next_request: u32,
 }
 
@@ -201,7 +263,7 @@ impl Process {
             pipes: [reader, tokio::spawn(keep_end(stderr, kept))],
             model: spec.model,
             effort: spec.effort,
-            empty: matches!(spec.session, SessionFlags::New(_)),
+            behind: !matches!(spec.session, SessionFlags::Resume(_)),
             session: spec.session,
             next_request: 0,
         };
@@ -222,8 +284,15 @@ impl Process {
     async fn initialized(&mut self) -> Result<(), StartError> {
         loop {
             match self.next().await {
-                Output::Line(Line::ControlAnswer { error: None }) => return Ok(()),
-                Output::Line(Line::ControlAnswer { error: Some(error) }) => {
+                Output::Line(Line::ControlAnswer {
+                    error: None,
+                    account,
+                }) => {
+                    return check(&account.unwrap_or_default()).map_err(StartError::Failed);
+                }
+                Output::Line(Line::ControlAnswer {
+                    error: Some(error), ..
+                }) => {
                     return Err(StartError::Failed(unavailable(format!(
                         "Claude Code refused to start: {error}."
                     ))));
@@ -231,9 +300,8 @@ impl Process {
                 Output::Line(_) => {}
                 Output::Exited | Output::TooLong => {
                     let reason = self.exit_reason().await;
-                    if matches!(self.session, SessionFlags::Resume(_))
-                        && reason.contains("No conversation found")
-                    {
+                    let gone = ["No conversation found", "No message found"];
+                    if gone.iter().any(|gone| reason.contains(gone)) {
                         return Err(StartError::NoTranscript);
                     }
                     return Err(StartError::Failed(exited(&reason)));
@@ -247,16 +315,24 @@ impl Process {
         self.output.recv().await.unwrap_or(Output::Exited)
     }
 
-    /// Drops the lines that came while no turn ran, and returns whether the process still runs.
-    pub fn drain(&mut self) -> bool {
+    /// Drops the lines that came while no turn ran, and says what the process did meanwhile.
+    pub fn drain(&mut self) -> Idle {
         loop {
             match self.output.try_recv() {
+                Ok(Output::Line(Line::Call { .. } | Line::Assistant(_) | Line::Stream(_))) => {
+                    return Idle::Busy;
+                }
                 Ok(Output::Line(_)) => {}
                 Ok(Output::Exited | Output::TooLong)
-                | Err(mpsc::error::TryRecvError::Disconnected) => return false,
-                Err(mpsc::error::TryRecvError::Empty) => return true,
+                | Err(mpsc::error::TryRecvError::Disconnected) => return Idle::Exited,
+                Err(mpsc::error::TryRecvError::Empty) => return Idle::Ready,
             }
         }
+    }
+
+    /// Kills Claude Code, whose end `next` then reports.
+    pub fn kill(&mut self) {
+        self.child.kill_group();
     }
 
     /// Queues a line for stdin.
@@ -317,6 +393,40 @@ impl Process {
     }
 }
 
+/// Refuses a sign-in that is not a Claude subscription's, whose requests cost API money.
+fn check(account: &wire::Account) -> Result<(), Failure> {
+    if let Some(source) = &account.api_key_source {
+        return Err(api_key_failure(source));
+    }
+    match (account.api_provider.as_deref(), &account.subscription_type) {
+        (Some("firstParty"), Some(_)) => Ok(()),
+        (Some("firstParty"), None) => Err(signed_out(format!(
+            "Claude Code is not signed in with a Claude subscription. Run `{NAME} login claude`."
+        ))),
+        (provider, _) => Err(unavailable(format!(
+            "Claude Code would send its requests to {} and not to your Claude subscription. Remove that setting from Claude Code's configuration.",
+            provider.unwrap_or("an unknown provider"),
+        ))),
+    }
+}
+
+/// The failure of a Claude Code that has an API key. It uses one also next to a subscription's
+/// sign-in, as soon as that is gone.
+pub fn api_key_failure(source: &str) -> Failure {
+    signed_out(format!(
+        "Claude Code has an API key ({source}), whose use Anthropic bills on top of your subscription. Run `claude auth logout`, then `{NAME} login claude`."
+    ))
+}
+
+fn signed_out(message: String) -> Failure {
+    Failure {
+        class: ErrorClass::Auth,
+        message,
+        retryable: false,
+        reset_at: None,
+    }
+}
+
 fn unavailable(message: String) -> Failure {
     Failure {
         class: ErrorClass::ClaudeUnavailable,
@@ -336,8 +446,81 @@ fn exited(reason: &str) -> Failure {
 
 /// The `claude` to run: `CIELR_CLAUDE_PATH`, else the one on `PATH`.
 fn executable() -> OsString {
-    let path = ClaudeEnv::from_process().claude_path;
-    path.map_or("claude".into(), OsString::from)
+    let named = ClaudeEnv::from_process().claude_path;
+    let named = named.map_or("claude".into(), OsString::from);
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(found) = on_windows(Path::new(&named), &path) {
+            return found.into();
+        }
+    }
+    named
+}
+
+/// The program Windows would run for `named`, which it looks up in `path` when it has no
+/// folder. An npm install puts a `claude.cmd` there. This finds the program that script starts,
+/// so no shell reads the arguments.
+#[cfg(any(windows, test))]
+fn on_windows(named: &Path, path: &OsStr) -> Option<PathBuf> {
+    let folders = match named.parent() {
+        Some(folder) if folder != Path::new("") => vec![folder.to_owned()],
+        _ => std::env::split_paths(path).collect(),
+    };
+    let name = named.file_name()?;
+    let extensions: &[&str] = match named.extension() {
+        Some(_) => &[""],
+        None => &[".exe", ".cmd"],
+    };
+    let files = folders.iter().flat_map(|folder| {
+        extensions.iter().map(|extension| {
+            let mut file = name.to_owned();
+            file.push(extension);
+            folder.join(file)
+        })
+    });
+    let file = files.into_iter().find(|file| file.is_file())?;
+    match file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+    {
+        true => behind_script(&file),
+        false => Some(file),
+    }
+}
+
+/// The `.exe` a `.cmd` of npm or pnpm starts, which it names from its own folder:
+/// `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*`.
+#[cfg(any(windows, test))]
+fn behind_script(script: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(script).ok()?;
+    let named = text.split('"').rev().find_map(|part| {
+        let rest = part.strip_prefix("%dp0%").or(part.strip_prefix("%~dp0"))?;
+        rest.to_ascii_lowercase().ends_with(".exe").then_some(rest)
+    })?;
+    let mut program = script.parent()?.to_owned();
+    program.extend(named.split('\\').filter(|part| !part.is_empty()));
+    program.is_file().then_some(program)
+}
+
+/// What `--settings` gives Claude Code, over the user's own configuration.
+fn settings() -> String {
+    #[allow(unused_mut)]
+    let mut env: HashMap<&str, String> = (PROVIDER_ENV.iter())
+        .map(|name| (*name, String::new()))
+        .collect();
+    #[cfg(test)]
+    if let Ok(url) = std::env::var(crate::identity::TEST_ANTHROPIC_URL_ENV) {
+        env.insert("ANTHROPIC_BASE_URL", url);
+    }
+    let settings = serde_json::json!({
+        "env": env,
+        // Claude Code reads each file a prompt names as `@path` into the message by itself.
+        "permissions": {"deny": ["Read"]},
+        // Other sessions of the user could start turns here that no client asked for.
+        "crossSessionInbound": "refuse",
+    });
+    settings.to_string()
 }
 
 /// The command line of `spec`, with the environment Claude Code gets.
@@ -357,6 +540,7 @@ fn command(spec: &Spec) -> Result<Command, Failure> {
         .arg("--replay-user-messages")
         .args(["--tools", BUILT_IN_TOOLS])
         .args(["--setting-sources", ""])
+        .args(["--settings", &settings()])
         .args(["--strict-mcp-config", "--mcp-config", &servers.to_string()])
         .args(["--permission-mode", "dontAsk"])
         .arg("--allowedTools")
@@ -364,6 +548,9 @@ fn command(spec: &Spec) -> Result<Command, Failure> {
     match &spec.session {
         SessionFlags::New(id) => command.args(["--session-id", id]),
         SessionFlags::Resume(id) => command.args(["--resume", id]),
+        SessionFlags::ResumeAt { session, answer } => {
+            command.args(["--resume", session, "--resume-session-at", answer])
+        }
     };
     environment(&mut command)?;
     command
@@ -419,9 +606,8 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
         // Labels the thread as cielR's. Ciel's session importer skips labelled threads.
         .env("CLAUDE_CODE_ENTRYPOINT", "cielr");
     #[cfg(test)]
-    if let Some(url) = std::env::var_os(crate::identity::TEST_ANTHROPIC_URL_ENV) {
+    if std::env::var_os(crate::identity::TEST_ANTHROPIC_URL_ENV).is_some() {
         command
-            .env("ANTHROPIC_BASE_URL", url)
             // Nothing but the fake server can be reached.
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("NO_PROXY", "127.0.0.1")
@@ -473,12 +659,14 @@ async fn read(
                     let _ = output.send(Output::Line(Line::CallCancelled { rpc_id }));
                     wire::mcp_answer(&request_id, &answer)
                 }
+                Asked::Unreadable => wire::failed_answer(&request_id, UNREADABLE),
                 Asked::Call(call) => {
                     let _ = output.send(Output::Line(Line::Call { request_id, call }));
                     continue;
                 }
             },
             Line::UnknownRequest { request_id } => wire::empty_answer(&request_id),
+            Line::UnreadableRequest { request_id } => wire::failed_answer(&request_id, UNREADABLE),
             line => {
                 if output.send(Output::Line(line)).is_err() {
                     return;
@@ -500,5 +688,30 @@ async fn keep_end(mut stderr: ChildStderr, kept: Arc<Mutex<VecDeque<u8>>>) {
         kept.extend(&buffer[..read]);
         let excess = kept.len().saturating_sub(CLAUDE_CODE_STDERR_MAX_BYTES);
         kept.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_runs_the_program_behind_an_npm_script() {
+        let scratch = std::env::temp_dir().join(format!("cielr-npm-{}", std::process::id()));
+        let bin = scratch.join("node_modules/@anthropic-ai/claude-code/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.exe"), "").unwrap();
+        // The script npm 11 writes.
+        let script = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        std::fs::write(scratch.join("claude.cmd"), script).unwrap();
+        let found = [
+            on_windows(Path::new("claude"), scratch.as_os_str()),
+            on_windows(&scratch.join("claude.cmd"), OsStr::new("")),
+        ];
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(
+            found,
+            [Some(bin.join("claude.exe")), Some(bin.join("claude.exe"))]
+        );
     }
 }

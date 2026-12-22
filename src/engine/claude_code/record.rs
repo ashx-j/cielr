@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::approvals::Mode;
+use crate::engine::compaction::cut_middle;
 use crate::engine::{Part, Settings};
 use crate::identity::DISPLAY_NAME;
-use crate::limits::CLAUDE_RECOVERED_MAX_BYTES;
+use crate::limits::{CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS};
 use crate::session::history::History;
-use crate::session::record::{INTERRUPTED, Record, ToolCall, ToolResult};
+use crate::session::record::{Entry, INTERRUPTED, Record, ToolCall, ToolResult, TurnEnd};
 
 /// The `prefix` record: what every start of Claude Code gives it.
 #[derive(Serialize, Deserialize, Clone)]
@@ -38,6 +39,9 @@ struct Config {
     /// The thread runs in this Claude Code session from here on.
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_session: Option<String>,
+    /// `true` before a turn's first frame, `false` once Claude Code let go of every frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsettled: Option<bool>,
 }
 
 /// The settings and the Claude Code session a thread's log holds.
@@ -48,9 +52,13 @@ pub struct Logged {
     pub effort: Option<String>,
     pub mode: Mode,
     pub claude_session: Option<String>,
-    /// The uuid of the last `assistant` line of the thread's last finished turn, in that
-    /// session.
+    /// The uuid of the last `assistant` line of the thread's last settled turn that has one, in
+    /// that session.
     pub last_assistant: Option<String>,
+    /// Claude Code or cielR stopped in the middle of the last turn. The transcript then ends
+    /// anywhere: it can hold a prompt cielR never saw taken up, and lack the last messages and
+    /// calls the log holds.
+    pub unsettled: bool,
 }
 
 impl Logged {
@@ -67,6 +75,7 @@ impl Logged {
                         logged.claude_session = config.claude_session;
                         logged.last_assistant = None;
                     }
+                    logged.unsettled = config.unsettled.unwrap_or(logged.unsettled);
                 }
                 Record::TurnEnd(end) => {
                     if let Some(claude) = &end.claude {
@@ -85,7 +94,7 @@ impl Logged {
             model: (self.model.as_ref() != Some(&want.model)).then(|| want.model.clone()),
             effort: want.effort.clone().filter(|_| self.effort != want.effort),
             mode: (self.mode != want.mode).then_some(want.mode),
-            claude_session: None,
+            ..Config::default()
         };
         if config.model.is_none() && config.effort.is_none() && config.mode.is_none() {
             return None;
@@ -102,6 +111,16 @@ impl Logged {
         self.last_assistant = None;
         Record::Config(raw(&Config {
             claude_session: Some(session.to_owned()),
+            ..Config::default()
+        }))
+    }
+
+    /// The `config` record that a turn starts, or that Claude Code let go of all its frames, and
+    /// marks it logged.
+    pub fn settle(&mut self, settled: bool) -> Record {
+        self.unsettled = !settled;
+        Record::Config(raw(&Config {
+            unsettled: Some(!settled),
             ..Config::default()
         }))
     }
@@ -173,13 +192,12 @@ pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
     })
 }
 
-/// The thread's logged messages and calls as text for a fresh Claude Code session, the newest
-/// `CLAUDE_RECOVERED_MAX_BYTES` of them. `None` for a thread whose log holds no message.
-pub fn recovered(history: &History) -> Option<String> {
+/// The logged messages and calls as text for a Claude Code session that lacks them: all of
+/// them, or with `since` those after the assistant line of that uuid. The oldest are left out
+/// past `CLAUDE_RECOVERED_MAX_BYTES`. `None` when there are none.
+pub fn recovered(history: &History, since: Option<&str>) -> Option<String> {
     let entries = history.entries();
-    if !(entries.iter()).any(|entry| matches!(entry.record, Record::User(_))) {
-        return None;
-    }
+    let entries = &entries[since.map_or(0, |uuid| after_answer(entries, uuid))..];
     let outcome = |call: &ToolCall| {
         let result = entries.iter().find_map(|entry| match &entry.record {
             Record::ToolResult(result) if result.call_id == call.call_id => Some(result),
@@ -207,6 +225,7 @@ pub fn recovered(history: &History) -> Option<String> {
             }
             _ => continue,
         };
+        let line = cut_middle(&line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS).into_owned();
         if line.len() > left {
             cut = true;
             break;
@@ -214,15 +233,44 @@ pub fn recovered(history: &History) -> Option<String> {
         left -= line.len();
         lines.push(line);
     }
+    if lines.is_empty() {
+        return None;
+    }
     lines.reverse();
     let note = match cut {
         true => " Older ones are left out.",
         false => "",
     };
+    let lost = match since {
+        None => {
+            "The history of this thread was lost. These are its earlier messages and tool calls"
+        }
+        Some(_) => {
+            "The end of this thread was lost. These are the messages and tool calls after your last answer above"
+        }
+    };
     Some(format!(
-        "<recovered_thread>\nThe history of this thread was lost. These are its earlier messages and tool calls, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{}\n</recovered_thread>",
+        "<recovered_thread>\n{lost}, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{}\n</recovered_thread>",
         lines.join("\n\n")
     ))
+}
+
+/// The index of the first entry after the answer whose last `assistant` line has this uuid.
+fn after_answer(entries: &[Entry], uuid: &str) -> usize {
+    let ends_in = |entry: &Entry| {
+        matches!(&entry.record, Record::TurnEnd(TurnEnd { claude: Some(claude), .. })
+            if claude.last_assistant_uuid == uuid)
+    };
+    let of_model = |entry: &Entry| {
+        matches!(
+            entry.record,
+            Record::Assistant(_) | Record::ToolCall(_) | Record::ToolResult(_)
+        )
+    };
+    // The first turn end with it is the answer's own. Messages may have come after the answer.
+    let end = entries.iter().position(ends_in).unwrap_or(0);
+    let answer = entries[..end].iter().rposition(of_model);
+    answer.map_or(end, |index| index + 1)
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
