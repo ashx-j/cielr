@@ -675,6 +675,33 @@ fn a_damaged_file_is_reported_by_place_not_content() {
     assert!(error.contains("line 1"), "{error}");
 }
 
+/// Windows refuses a rename while a program has either file open without sharing its deletion.
+#[cfg(windows)]
+#[test]
+fn a_rename_waits_until_another_program_closed_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let home = TempHome::new();
+    std::fs::create_dir_all(&home.0).unwrap();
+    let (from, to) = (home.0.join("from"), home.0.join("to"));
+    for held in [&from, &to] {
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        let open = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(held)
+            .unwrap();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(open);
+        });
+        super::store::rename_retrying(&from, &to).unwrap();
+        closes.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_existing_folder_and_a_leftover_temp_file_become_private() {

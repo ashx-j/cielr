@@ -10,6 +10,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -80,6 +82,10 @@ pub enum Record {
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
+    /// The agent is about to change a file without a review, or a review saw its changes.
+    Changed(Changed),
+    /// What the Auto reviewer sees of a call that did not run, or that a compaction cut away.
+    Acted(Acted),
     /// A request that did not fit, or a summary request.
     Recovery(Recovery),
     /// Image files that requests leave out from here on, by the names the items hold.
@@ -101,6 +107,10 @@ pub enum Record {
 ///   the user's words from nothing else,
 /// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
 ///   for the session there, in order, since a rejected call asks the user again,
+/// - an `Acted` for each call of the running turn before the tail, up to the
+///   `limits::REVIEW_OTHER_ACTIONS` the Auto reviewer still sees,
+/// - the latest `Changed` of each file before the tail, in order, since a later command may run a
+///   file no review saw,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
 ///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
 ///   Its `Recovery` records go, since they are about the old history,
@@ -265,6 +275,80 @@ pub struct Rejection {
     pub allowed_once: bool,
 }
 
+/// A call as the Auto reviewer sees it among the turn's other actions.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Acted {
+    pub call_id: String,
+    pub name: String,
+    /// The arguments the tool read, cut to `limits::REVIEW_OTHER_ACTION_MAX_CHARS`.
+    pub arguments: String,
+    /// The user or the mode refused the call, so it did not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
+}
+
+/// What the Auto reviewer knows of a file that the agent changed with `write` or `edit`. The
+/// latest one about a path counts. A file without one was changed by nobody, or with an approval.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Changed {
+    /// The file, symlinks followed.
+    #[serde(serialize_with = "as_text")]
+    pub path: PathBuf,
+    pub state: ChangeState,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeState {
+    /// Holds changes no review saw. Written before the first of them, so a crash loses none.
+    Unseen {
+        /// The lines it had before them. `None` when all of it counts as changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Lines>,
+    },
+    /// A review allowed the changes, or the user did when a request named the file.
+    Seen,
+    /// Holds no unseen change, since the call that was about to make the first one failed.
+    Unchanged,
+}
+
+/// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of
+/// their little-endian bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines(pub Box<[u64]>);
+
+impl Lines {
+    pub fn of(text: &str) -> Lines {
+        Lines(text.lines().map(line_hash).collect())
+    }
+}
+
+/// Cut from SHA-256, so the agent cannot write a line that passes for one the file had.
+fn line_hash(line: &str) -> u64 {
+    let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+    let (first, _) = digest.as_ref().split_first_chunk().expect("32 bytes");
+    u64::from_le_bytes(*first)
+}
+
+impl Serialize for Lines {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|line| line.to_le_bytes()).collect();
+        serializer.serialize_str(&BASE64.encode(bytes))
+    }
+}
+
+impl<'de> Deserialize<'de> for Lines {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Lines, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = BASE64.decode(text).map_err(de::Error::custom)?;
+        let (lines, _) = bytes.as_chunks();
+        Ok(Lines(
+            lines.iter().map(|line| u64::from_le_bytes(*line)).collect(),
+        ))
+    }
+}
+
 /// What a later call must match for the user's answer to an earlier one to count.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -384,6 +468,8 @@ impl Record {
             | Record::Asked(_)
             | Record::Rejection(_)
             | Record::Review(_)
+            | Record::Changed(_)
+            | Record::Acted(_)
             | Record::Recovery(_)
             | Record::ImagesLeftOut(_) => {}
         }
@@ -409,6 +495,8 @@ pub(super) struct Peek {
 pub(super) enum Kind {
     Compaction,
     TurnEnd,
+    Config,
+    Changed,
     Other,
 }
 
@@ -435,6 +523,8 @@ impl<'de> Deserialize<'de> for Peek {
                 let kind = match kind {
                     "compaction" => Kind::Compaction,
                     "turn_end" => Kind::TurnEnd,
+                    "config" => Kind::Config,
+                    "changed" => Kind::Changed,
                     _ => Kind::Other,
                 };
                 Ok(Peek { seq, kind })

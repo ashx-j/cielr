@@ -28,18 +28,10 @@ impl Models {
     }
 
     /// Makes sure `id` is offered, for a thread whose model the list does not hold, such as one
-    /// made before the list changed. Only its id is known.
+    /// made before the list changed.
     pub fn include(&mut self, id: &str) {
         if !id.is_empty() && self.get(id).is_none() {
-            self.0.push(ModelInfo {
-                id: id.to_owned(),
-                label: id.to_owned(),
-                default: false,
-                context_window: None,
-                efforts: None,
-                default_effort: None,
-                images: None,
-            });
+            self.0.push(ModelInfo::unlisted(id));
         }
     }
 }
@@ -47,6 +39,16 @@ impl Models {
 /// The thinking levels `model` offers, empty for a model without levels.
 pub fn efforts(model: &ModelInfo) -> &[String] {
     model.efforts.as_deref().unwrap_or_default()
+}
+
+/// The thinking level a thread that had `effort` goes on with on `model`: the same one while the
+/// model offers it. For `max` its highest level, for any other the one a thread starts with.
+pub fn kept_effort<'m>(model: &'m ModelInfo, effort: &'m str) -> Option<&'m str> {
+    match efforts(model) {
+        offered if offered.iter().any(|offered| offered == effort) => Some(effort),
+        offered if effort == "max" => offered.last().map(String::as_str),
+        _ => first_effort(model),
+    }
 }
 
 /// The thinking level a thread starts with on `model`: its default, else its first.

@@ -13,9 +13,10 @@ use super::bodies::{
     prefix_offers, stored_offers, tools_offered,
 };
 use super::images::left_out;
+use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode, Rejections};
+use crate::approvals::{LastAsked, Mode, Rejections, files};
 use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
@@ -274,10 +275,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes the `compaction` record: the
-    /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
-    /// the MCP tools offered since, the summary, a new environment item, the mode, and the kept
-    /// tail without the images `kept` takes out. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes
+    /// the `compaction` record: the rebuilt prefix with the instruction files read again and the
+    /// MCP tools the old one had, the MCP tools offered since, the summary, a new environment
+    /// item, the mode, and the kept tail without the images `kept` takes out. `None` when the user
+    /// interrupted. Adds the summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -355,6 +357,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     names.sort();
                     start.push(Record::ImagesLeftOut(names));
                 }
+                start.extend(acted_before(entries, cut));
+                let changed = files::latest(&entries[..cut]).into_iter().cloned();
+                start.extend(changed.map(Record::Changed));
                 let last_round = match all_images {
                     true => entries.len(),
                     false => last_round(entries),
@@ -522,7 +527,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn refront(&self, state: &State) -> Result<Front, Failure> {
         let log = lock(&self.thread.log);
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        encode_front(prefix, &state.turn_settings())
+        encode_front(prefix, &state.turn_settings(), self.sink.efforts())
     }
 }
 
