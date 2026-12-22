@@ -65,11 +65,10 @@ const NOT_RUN: &str = "The call did not run.";
 const BEHIND: &str =
     "Claude Code no longer has all of this thread. Send a message first, then compact it.";
 
-/// Claude Code's advice after 3 compactions that each left too little room, and cielR's in its
-/// place: `/clear` does nothing here.
-const CLEAR: &str = "Try reading in smaller chunks, or use /clear to start fresh.";
-const INSTEAD_OF_CLEAR: &str =
-    "Ask for smaller parts of large files and shorter command output, or go on in a new thread.";
+/// The `terminal_reason` of a turn Claude Code ends after 3 compactions that each left too little
+/// room, and cielR's text for it. Claude Code's own recommends `/clear`, which does nothing here.
+const REFILLED: &str = "rapid_refill_breaker";
+const FULL_AGAIN: &str = "The context was full again right after each of 3 compactions. Ask for smaller parts of large files and shorter command output, or go on in a new thread.";
 
 /// Why a call in mode `auto` goes to the user.
 const NO_REVIEWER: &str = "cielR has no reviewer on this route yet";
@@ -1213,13 +1212,14 @@ fn resolve(own: Option<&str>, arguments: &str) -> (Option<&'static Tool>, Input)
 /// The failure a `result` line reports, in the contract's classes.
 fn failed(result: ResultLine, live: &Live) -> Failure {
     let status = result.api_error_status;
-    let text = result.result.map_or_else(
-        || {
-            let reason = result.terminal_reason.as_deref().unwrap_or(&result.subtype);
+    let text = match (result.terminal_reason.as_deref(), result.result) {
+        (Some(REFILLED), _) => FULL_AGAIN.to_owned(),
+        (_, Some(text)) => text,
+        (reason, None) => {
+            let reason = reason.unwrap_or(&result.subtype);
             format!("Claude Code's turn failed ({reason}).")
-        },
-        |text| text.replace(CLEAR, INSTEAD_OF_CLEAR),
-    );
+        }
+    };
     let refused = matches!(status, None | Some(429));
     let class = if live.error.as_deref() == Some(SIGNED_OUT) {
         ErrorClass::Auth

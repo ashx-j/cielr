@@ -268,7 +268,9 @@ fn compact_on_request_passes_its_instructions_to_the_summary() {
         let summaries: Vec<&Value> = requests.iter().filter(|r| asks_for_summary(r)).collect();
         assert_eq!(summaries.len(), 2);
         assert_eq!(count(summaries[0], "the word ochre."), 1);
-        assert_eq!(count(summaries[1], "Additional Instructions"), 0);
+        // The first one's stay in the history, so only the request's own message counts.
+        let last = summaries[1]["messages"].as_array().unwrap().last();
+        assert!(!last.unwrap().to_string().contains("ochre"));
         assert_eq!(count(&requests[3], SUMMARY), 1);
         assert_eq!(count(&requests[3], "First prompt."), 0);
         cielr.end().await;
