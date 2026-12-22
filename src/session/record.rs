@@ -115,10 +115,6 @@ pub struct Compaction {
     /// The engine's own JSON about the compaction, such as its id and what started it.
     pub info: Box<RawValue>,
     pub start: Vec<Record>,
-    /// The user's messages this and earlier compactions left behind, whose `Asked` records are
-    /// in no `start` any more.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub left_out: usize,
 }
 
 /// Offered MCP tools: the item that tells the model, and what else a resume needs of them.

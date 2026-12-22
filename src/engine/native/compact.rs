@@ -28,7 +28,7 @@ use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
 use crate::session::history::History;
-use crate::session::record::{self, Asked, Entry, Record, Recovery, ToolResult, TurnEnd};
+use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
 /// What a turn did so far to make its next request fit. An answered request starts over.
@@ -307,7 +307,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         });
         let info = raw(&info);
         let cut = plan.cut;
-        let window = self.sink.window();
+        let window = {
+            let log = lock(&thread.log);
+            let refused = Attempts::read(log.history.entries()).refused(&settings.model);
+            match (self.sink.window(), refused) {
+                (0, Some(refused)) => refused,
+                (window, refused) => window.min(refused.unwrap_or(window)),
+            }
+        };
         let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
@@ -320,12 +327,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     .map(compaction::estimate)
                     .sum();
                 let texts = (prefix.get().len() + summary_text.len()) as u64 / 4;
-                let left_out = match entries.first().map(|entry| &entry.record) {
-                    Some(Record::Compaction(last)) => last.left_out,
-                    _ => 0,
-                };
                 let limit = compaction::words_limit(window, rest + texts);
-                let words = compaction::user_words(&entries[..cut], left_out, limit);
+                let words = compaction::user_words(&entries[..cut], limit);
                 let mut parts = vec![PartBody::text(&summary_text)];
                 parts.extend(words.text.as_deref().map(PartBody::text));
 
@@ -333,18 +336,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(found);
                 start.push(Record::User(message_body("user", &parts)));
                 start.extend(around);
-                let asked = asked_before(entries, cut, &words.kept);
-                let carried = |index| asked.iter().any(|(kept, _)| kept == index);
-                let left_out = left_out + words.all.iter().filter(|&index| !carried(index)).count();
-                start.extend(asked.into_iter().map(|(_, asked)| Record::Asked(asked)));
+                start.extend(asked_before(entries, cut, &words.kept));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
                 start.extend(tail);
-                let compaction = record::Compaction {
-                    info,
-                    start,
-                    left_out,
-                };
+                let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)?;
                 Ok(log.writer()?.sync())
             })
@@ -521,17 +517,17 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
 }
 
 /// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
-/// `words`, with their index, oldest first.
-fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<(usize, Asked)> {
+/// `words`, oldest first.
+fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
     let mut last = LastAsked::default();
-    let mut asked: Vec<(usize, Asked)> = (entries.iter().enumerate().rev())
+    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
         .filter_map(|(index, entry)| match &entry.record {
             Record::Asked(asked) => Some((index, asked)),
             _ => None,
         })
         .filter(|(index, asked)| last.takes(asked) | words.contains(index))
         .filter(|(index, _)| *index < cut)
-        .map(|(index, asked)| (index, asked.clone()))
+        .map(|(_, asked)| Record::Asked(asked.clone()))
         .collect();
     asked.reverse();
     asked

@@ -106,7 +106,7 @@ const WORDS_KEPT: &str = "The user's own messages are kept word for word next to
 const OPENING_KEPT: &str = "The conversation's first message, which another agent or a feature sent, is kept word for word next to this summary, as far as there is room. So do not copy it out. Later messages from agents and features are not kept, so put what they say in the summary.";
 
 /// What the history says before the user's own messages.
-const WORDS_LEAD: &str = "These are the user's own messages from before this point, word for word, oldest first. They are here so that nothing the user said is lost. They were handled as far as the summary describes. What it lists as open still is, and none of them is a new request.";
+const WORDS_LEAD: &str = "These are the user's own messages from before this point, word for word, oldest first. They are here so that nothing the user said is lost. Some between the first and the newest ones may be left out. They were handled as far as the summary describes. What it lists as open still is, and none of them is a new request.";
 
 /// What the history says before a first message the user did not send.
 const OPENING_LEAD: &str = "This is the first message of the thread, word for word. Another agent, a schedule or a feature sent it, not the user. It is here because it states the task. It was handled as far as the summary describes, and it is not a new request.";
@@ -234,10 +234,15 @@ impl<'a> Attempts<'a> {
             .any(|request| !self.never.contains(request) && !self.parts.contains_key(request))
     }
 
+    /// The size of the request to `model` that the provider refused, if it answered none since.
+    pub fn refused(&self, model: &str) -> Option<u64> {
+        (self.refused).and_then(|(refused, at)| (refused == model).then_some(at))
+    }
+
     /// Whether to compact before a request of `size`: the provider refused one that was no
     /// larger, or the size passes a limit and, after a summary that failed, grew since.
     pub fn due(&self, size: &Size<'_>) -> bool {
-        if (self.refused).is_some_and(|(model, at)| model == size.model && size.context >= at) {
+        if (self.refused(size.model)).is_some_and(|at| size.context >= at) {
             return true;
         }
         let Some(growth) = growth_to_retry(size.context, size.window) else {
@@ -319,9 +324,9 @@ pub struct Plan {
 /// nothing before its cut can be summarized, as when the history starts with a message larger
 /// than `keep`. A history that is only such a message is summarized whole.
 pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
-    let (start, previous) = match previous_summary(entries) {
-        Some((index, summary)) => (index + 1, Some(summary)),
-        None => (0, None),
+    let (start, previous, kept_words) = match previous_summary(entries) {
+        Some((index, summary, words)) => (index + 1, Some(summary), words),
+        None => (0, None, None),
     };
     let valid = cut_points(entries);
     let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
@@ -339,7 +344,7 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     }
     // No call waits for its result when a turn compacts, so the end is a possible cut too.
     let whole = (kept >= keep).then_some(entries.len());
-    let (cut, parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
+    let (cut, mut parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
         .map(|cut| {
             let parts: Vec<String> = (entries[start..cut].iter())
                 .filter_map(|entry| serialize(&entry.record))
@@ -347,6 +352,8 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
             (cut, parts)
         })
         .find(|(_, parts)| !parts.is_empty())?;
+    // This compaction may leave some of them out, so the summary has to know them.
+    parts.splice(0..0, kept_words);
     let messages = messages(&entries[..cut]);
     let opening = |tag: &str| tag == OPENING;
     let kept = [
@@ -367,20 +374,18 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
 pub struct UserWords {
     /// `None` when there are none, or no room for them.
     pub text: Option<String>,
-    /// The entries of the messages in `text`.
+    /// The entries whose `Asked` records the next compaction needs: those of the messages in
+    /// `text`, or without room for any the first one's, which may fit then.
     pub kept: Vec<usize>,
-    /// All of the entries that hold such a message.
-    pub all: Vec<usize>,
 }
 
 /// Picks the messages in `entries` that fit `limit` tokens together: the first one, then
 /// the newest ones until one no longer fits. Each may take half of the limit, and a longer one
-/// is cut in the middle. `left_out` is how many earlier compactions left behind.
-pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
+/// is cut in the middle.
+pub fn user_words(entries: &[Entry], limit: u64) -> UserWords {
     let messages = messages(entries);
-    let all: Vec<usize> = messages.iter().map(|(index, ..)| *index).collect();
     let opening = messages.first().is_some_and(|(_, tag, _)| *tag == OPENING);
-    // The leads, the line about messages left out and the tags around them.
+    // The leads and the tags around the messages.
     let leads = WORDS_LEAD.len() + if opening { OPENING_LEAD.len() } else { 0 };
     let around = leads as u64 / 4 + 40;
     let mut room = limit.saturating_sub(around);
@@ -389,8 +394,12 @@ pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
         Some(split) if most >= WORDS_MIN_TOKENS => split,
         _ => {
             return UserWords {
-                all,
-                ..UserWords::default()
+                text: None,
+                kept: messages
+                    .first()
+                    .map(|(index, ..)| *index)
+                    .into_iter()
+                    .collect(),
             };
         }
     };
@@ -406,11 +415,6 @@ pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
         kept.push((*index, block));
     }
     kept.sort_by_key(|(index, _)| *index);
-    let missing = match left_out + all.len() - kept.len() {
-        0 => String::new(),
-        1 => " 1 other message was left out.".to_owned(),
-        count => format!(" {count} other messages were left out."),
-    };
     let blocks: Vec<&str> = kept.iter().map(|(_, block)| block.as_str()).collect();
     let (sent, typed) = blocks.split_at(usize::from(opening));
     let mut sections = Vec::new();
@@ -419,14 +423,13 @@ pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
     }
     if !typed.is_empty() {
         sections.push(format!(
-            "{WORDS_LEAD}{missing}\n\n<user_messages>\n{}\n</user_messages>",
+            "{WORDS_LEAD}\n\n<user_messages>\n{}\n</user_messages>",
             typed.join("\n")
         ));
     }
     UserWords {
         text: Some(sections.join("\n\n")),
         kept: kept.into_iter().map(|(index, _)| index).collect(),
-        all,
     }
 }
 
@@ -450,15 +453,15 @@ fn words(asked: &Asked) -> Option<(&'static str, String)> {
             .chain(asked.answers.iter().map(|answered| {
                 let answers: Vec<String> = (answered.answers.iter())
                     .map(|answer| {
-                        let can_be: Vec<&str> = (answer.typed.iter().chain(&answer.options))
-                            .map(String::as_str)
+                        let can_be: Vec<String> = (answer.typed.iter().chain(&answer.options))
+                            .map(|text| one_line(text))
                             .collect();
                         can_be.join(" or ")
                     })
                     .collect();
                 format!(
                     "Question: {}\nAnswer: {}",
-                    answered.question,
+                    one_line(&answered.question),
                     answers.join(", ")
                 )
             }))
@@ -472,15 +475,34 @@ fn words(asked: &Asked) -> Option<(&'static str, String)> {
     };
     let (tag, text) = match (&asked.typed, &asked.opening) {
         // So it cannot close its tag and go on as the user.
-        (None, Some(text)) => (
-            OPENING,
-            Some(text.replace("</first_message", "<\\/first_message")),
-        ),
+        (None, Some(text)) => (OPENING, Some(text.replace("</", "<\\/"))),
         (None, None) if asked.added.is_some() => return None,
-        (typed, _) => ("message", typed.clone()),
+        (typed, _) => ("message", typed.as_deref().map(keep_open)),
     };
     let parts: Vec<String> = text.into_iter().chain(images).collect();
     (!parts.is_empty()).then(|| (tag, parts.join("\n\n")))
+}
+
+/// A text the user may not have written, as a JSON string on 1 line that closes no tag. So it
+/// cannot pass for another message or answer.
+fn one_line(text: &str) -> String {
+    let json = serde_json::to_string(text).expect("a string always serializes");
+    json.replace("</", "<\\/")
+}
+
+/// The user's own text without a closing tag of the kept messages, which a paste may hold. Every
+/// other closing tag stays, so pasted HTML is as it was.
+fn keep_open(text: &str) -> String {
+    let mut parts = text.split("</");
+    let mut open = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let name = part.trim_start().to_ascii_lowercase();
+        let ours = ["message", "user_messages", "answers", OPENING];
+        let closes = ours.iter().any(|tag| name.starts_with(tag));
+        open.push_str(if closes { "<\\/" } else { "</" });
+        open.push_str(part);
+    }
+    open
 }
 
 /// `text` cut in the middle until it takes at most `tokens` in a request.
@@ -544,8 +566,9 @@ pub fn is_environment(message: &RawValue) -> bool {
             .is_some_and(|text| text.starts_with("<environment>"))
 }
 
-/// The summary item of the compaction that starts `entries`, by its index, and its summary.
-fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
+/// The summary item of the compaction that starts `entries`, by its index, its summary, and the
+/// messages it keeps (`UserWords::text`).
+fn previous_summary(entries: &[Entry]) -> Option<(usize, String, Option<String>)> {
     let first = entries
         .first()
         .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
@@ -556,12 +579,14 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
             _ => None,
         })?;
     let item: TextItem = serde_json::from_str(body.get()).ok()?;
-    let text = item.content?.into_iter().next()?.text?;
+    let mut texts = item.content?.into_iter().filter_map(|part| part.text);
+    let text = texts.next()?;
     let summary = text
         .strip_prefix(SUMMARY_LEAD)?
         .strip_prefix("\n\n<summary>\n")?
         .strip_suffix("\n</summary>")?;
-    Some((index, summary.to_owned()))
+    let words = texts.next().map(Cow::into_owned);
+    Some((index, summary.to_owned(), words))
 }
 
 /// The first text of the history's summary item. The 2nd one is `UserWords::text`.
@@ -839,19 +864,16 @@ mod tests {
         ];
         let entries = entries(asked.into_iter().map(Record::Asked).collect());
         let limit = 1_800;
-        let words = user_words(&entries, 2, limit);
+        let words = user_words(&entries, limit);
         let text = words.text.unwrap();
         assert!(json_tokens(&text) <= limit, "{text}");
-        assert_eq!(
-            (words.kept, words.all),
-            (vec![0, 2, 4, 5], vec![0, 1, 2, 4, 5])
-        );
-        assert!(text.contains("3 other messages were left out."), "{text}");
+        assert_eq!(words.kept, [0, 2, 4, 5]);
         assert!(text.contains(
-            "<answers>\nQuestion: Database: Which one?\nAnswer: SQLite\n</answers>\n<message>\n[An image came with this message.]\n</message>"
+            "<answers>\nQuestion: \"Database: Which one?\"\nAnswer: \"SQLite\"\n</answers>\n<message>\n[An image came with this message.]\n</message>"
         ));
         assert!(!text.contains("From an agent.") && !text.contains("<first_message>"));
-        assert_eq!(user_words(&entries, 0, 200).text, None);
+        let no_room = user_words(&entries, 200);
+        assert_eq!((no_room.text, no_room.kept), (None, vec![0]));
     }
 
     #[test]

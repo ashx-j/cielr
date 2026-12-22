@@ -288,7 +288,7 @@ pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
 
 /// Characters of a text the user typed that its `Asked` record holds. A longer one keeps its
 /// start and end. Above what a compaction shows of 1 message, so its own cut takes this one out.
-pub const ASKED_TYPED_MAX_CHARS: usize = 40_000;
+pub const ASKED_TYPED_MAX_CHARS: usize = 25_000;
 
 /// The turn's other actions the Auto reviewer sees: the latest ones before the pending one, then
 /// the next ones after it.
