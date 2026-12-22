@@ -157,7 +157,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         match (self.compact(reason, None).await?, refusal) {
             (Compacted::Done(front), _) => Ok(Room::Again(Some(front))),
             (Compacted::Cancelled, _) => Ok(Room::Cancelled),
-            (Compacted::Failed(_), Some(refusal)) => Err(refusal),
+            (Compacted::Failed(failure), Some(refusal)) => Err(Failure {
+                message: format!(
+                    "{}. Compacting the thread failed too: {}",
+                    refusal.message.trim_end_matches('.'),
+                    failure.message
+                ),
+                ..refusal
+            }),
             (Compacted::Failed(_), None) => Ok(Room::Again(None)),
         }
     }
@@ -217,6 +224,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             }
         };
+        let completed = matches!(state, CompactionState::Completed { .. });
+        // Parts that earlier tries paid for can make a summary without a request.
+        if completed && !requests.sent.replace(true) {
+            let state = CompactionState::InProgress;
+            self.emit(Event::Compaction { id: &id, state });
+        }
         if requests.sent.get() {
             self.emit(Event::Compaction { id: &id, state });
         }
@@ -339,7 +352,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The summary of `plan`'s items, in one request on the turn's model with no tools. A request
     /// that overflows, or that the thread already sent, is asked for in smaller parts: its older
     /// half first, and the newer half updates that summary. An item alone is shortened by half,
-    /// down to `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. `None` when the user interrupted.
+    /// down to `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. When all of that was sent before, it starts
+    /// over once with the requests that got no answer. `None` when the user interrupted.
     async fn summarize(
         &self,
         plan: &Plan,
@@ -358,15 +372,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let context = self.context();
         let mut previous = plan.previous.clone();
         // Each with the most characters its items may have. The next one to summarize is the last.
-        let mut chunks = vec![(&plan.parts[..], usize::MAX)];
+        let whole = (&plan.parts[..], usize::MAX);
+        let mut chunks = vec![whole];
+        let mut started_over = false;
         while let Some((chunk, max)) = chunks.pop() {
             let parts: Vec<Cow<str>> = (chunk.iter())
                 .map(|part| compaction::cut_middle(part, max))
                 .collect();
             let text = compaction::request_text(&parts, previous.as_deref(), info.instructions);
             let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
-            let sent_before =
-                Attempts::read(lock(&self.thread.log).history.entries()).requested(&request);
+            let (sent_before, part) = {
+                let log = lock(&self.thread.log);
+                let attempts = Attempts::read(log.history.entries());
+                let part = attempts.part(&request).map(str::to_owned);
+                (attempts.requested(&request), part)
+            };
+            if part.is_some() {
+                previous = part;
+                continue;
+            }
             let overflow = if sent_before {
                 None
             } else {
@@ -401,10 +425,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     Ok(finished) => {
                         let usage = requests.usage.get().unwrap_or_default();
                         requests.usage.set(Some(add(usage, finished.usage)));
-                        previous = Some(answer_text(&finished)?);
+                        let summary = match answer_text(&finished) {
+                            Ok(summary) => summary,
+                            Err(failure) => {
+                                self.recovery(Recovery::Refused { request }).await?;
+                                return Err(failure);
+                            }
+                        };
+                        if !chunks.is_empty() {
+                            let summary = summary.clone();
+                            self.recovery(Recovery::Part { request, summary }).await?;
+                        }
+                        previous = Some(summary);
                         continue;
                     }
-                    Err(error) if error.class == ErrorClass::ContextOverflow => Some(error),
+                    Err(error) if error.class == ErrorClass::ContextOverflow => {
+                        self.recovery(Recovery::Refused { request }).await?;
+                        Some(error)
+                    }
                     Err(error) => {
                         if unpaid(&error, output_began.get()) {
                             self.recovery(Recovery::Unpaid { request }).await?;
@@ -420,6 +458,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             let sent = max.min(chunk[0].chars().count());
             if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
+                let can_start_over =
+                    Attempts::read(lock(&self.thread.log).history.entries()).can_start_over();
+                if overflow.is_none() && can_start_over && !started_over {
+                    self.recovery(Recovery::StartOver).await?;
+                    started_over = true;
+                    previous = plan.previous.clone();
+                    chunks = vec![whole];
+                    continue;
+                }
                 return Err(overflow.map_or_else(already_asked, Failure::from));
             }
             chunks.push((chunk, (sent / 2).max(COMPACTION_SUMMARY_ITEM_MIN_CHARS)));
@@ -567,8 +614,8 @@ fn add(a: Usage, b: Usage) -> Usage {
     }
 }
 
-/// Whether a failed request cost nothing: the provider got no request, or turned it away before
-/// it wrote anything because of the account or its own load.
+/// Whether a failed request cost nothing and may work later as it is: the provider got no
+/// request, or turned it away before it wrote anything because of the account or its own load.
 fn unpaid(error: &ModelError, output_began: bool) -> bool {
     let turned_away = matches!(
         error.class,
