@@ -186,6 +186,41 @@ fn auto_asks_about_a_write_whose_path_leads_elsewhere() {
 }
 
 #[test]
+fn a_later_result_does_not_approve_a_flagged_call() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let events = |check| {
+            let calls = [("toolu_1", BASH, echo("a.txt"), Some(check))];
+            match checked(&calls, Duration::ZERO) {
+                Reply::Sse(parts) => parts,
+                _ => unreachable!(),
+            }
+        };
+        let (mut parts, approved) = (events(Err("[Data Loss]")), events(Ok(())));
+        let Some(Part::Bytes(end)) = parts.last_mut() else {
+            unreachable!()
+        };
+        let stop = String::from_utf8_lossy(end).find("event: message_stop");
+        end.truncate(stop.unwrap());
+        parts.extend(approved.into_iter().next_back());
+        let server = FakeServer::start(vec![Reply::Sse(parts), say("Done.")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        cielr
+            .acp
+            .send(&[prompt_request(2, &session, "Make a.txt.")])
+            .await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert!(title(&asked).ends_with("(not approved by the reviewer: Data Loss)"));
+        let reject = permission_answer(&asked, "reject_once");
+        cielr.acp.send(&[reject]).await;
+        cielr.acp.next_where(answers(2)).await;
+        cielr.end().await;
+    });
+}
+
+#[test]
 fn a_call_the_check_approved_without_a_newer_message_does_not_run() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
@@ -316,6 +351,8 @@ fn results_of_the_check_in_another_shape_approve_nothing() {
     assert!(approves(json!([{"type": "other"}, approved])));
     let unknown = safeguard(json!({"type": "available", "tool_uses": {
         "toolu_1": {"type": "evaluated", "outcome": "fine"}}}));
+    let failed = safeguard(json!({"type": "available", "tool_uses": {
+        "toolu_1": {"type": "error", "outcome": "not_flagged"}}}));
     for results in [
         Value::Null,
         json!("not_flagged"),
@@ -323,6 +360,7 @@ fn results_of_the_check_in_another_shape_approve_nothing() {
         json!([approved, approved]),
         json!([safeguard(json!({"type": "unavailable", "reason": "error"}))]),
         json!([unknown]),
+        json!([failed]),
     ] {
         assert!(!approves(results.clone()), "{results}");
     }

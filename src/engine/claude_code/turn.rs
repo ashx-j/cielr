@@ -895,7 +895,13 @@ impl<S: Sink> Turn<'_, S> {
             }
             StreamEvent::MessageDelta { delta, usage } => {
                 answer.usage.update(usage);
-                live.checks.extend(delta.checks());
+                for (id, check) in delta.checks() {
+                    // What was not approved once stays so.
+                    let known = live.checks.entry(id).or_insert(Ok(()));
+                    if known.is_ok() {
+                        *known = check;
+                    }
+                }
                 answer.stop_reason = delta.stop_reason.or(answer.stop_reason.take());
             }
             StreamEvent::MessageStop { cut } => {

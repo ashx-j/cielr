@@ -286,6 +286,7 @@ Claude Code's auto mode has a safety check that runs at Anthropic. The model req
 - For `WebFetch`, which Claude Code runs itself, the hook's answer waits for the same verdict, and for the user when it is needed.
 - An allow rule for cielR's tools (`--allowedTools mcp__cielr`) would do without the hook, but Claude Code sends its rules to the check, which could take one for the user's approval.
 
+- Each result has a `type`: `evaluated`, `skipped` or `unavailable`. Only `evaluated` has an outcome, so cielR takes nothing else for an approval. An approval also never replaces an earlier result of the same call.
 **Checked with a real sign-in** on 2.1.322 with Haiku 5.5, in 15 requests, the last 2 through cielR:
 
 - The check runs for cielR's tools in cielR's setup. Without the hook, an approved call reached cielR, and a flagged one failed inside Claude Code and did not arrive as `can_use_tool`. With the hook both reached cielR, and the results were the same.

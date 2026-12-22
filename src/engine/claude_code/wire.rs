@@ -276,6 +276,7 @@ impl StopDelta {
         }
         #[derive(Deserialize)]
         struct ToolUse {
+            r#type: String,
             #[serde(default)]
             outcome: Option<String>,
             #[serde(default)]
@@ -293,17 +294,18 @@ impl StopDelta {
         let Status::Available { tool_uses } = only.status else {
             return HashMap::new();
         };
-        let check = |tool_use: ToolUse| match tool_use.outcome.as_deref() {
-            Some("not_flagged") => Ok(()),
-            Some("flagged") => {
-                let reason = tool_use.explanation.unwrap_or_default();
-                Err(match reason.trim().trim_matches(['[', ']']) {
-                    "" => "Claude Code's safety check gave no reason".to_owned(),
-                    reason => reason.to_owned(),
-                })
-            }
-            _ => Err(UNCHECKED.to_owned()),
-        };
+        let check =
+            |tool_use: ToolUse| match (tool_use.r#type.as_str(), tool_use.outcome.as_deref()) {
+                ("evaluated", Some("not_flagged")) => Ok(()),
+                ("evaluated", Some("flagged")) => {
+                    let reason = tool_use.explanation.unwrap_or_default();
+                    Err(match reason.trim().trim_matches(['[', ']']) {
+                        "" => "Claude Code's safety check gave no reason".to_owned(),
+                        reason => reason.to_owned(),
+                    })
+                }
+                _ => Err(UNCHECKED.to_owned()),
+            };
         (tool_uses.into_iter())
             .map(|(id, tool_use)| (id, check(tool_use)))
             .collect()
