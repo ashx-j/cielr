@@ -14,14 +14,6 @@ fn credentials(server: &FakeServer) -> Vec<(Option<String>, Option<String>)> {
         .collect()
 }
 
-async fn wait_for_requests(server: &FakeServer, count: usize) {
-    let started = Instant::now();
-    while requests(server).len() < count {
-        assert!(started.elapsed() < SOON, "no request {count}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Who pays
 // ---------------------------------------------------------------------------------------------

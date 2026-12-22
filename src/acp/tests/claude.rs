@@ -9,6 +9,8 @@
 //! At most `AT_ONCE` Claude Code processes run at a time. Tests find them as the children of
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
+mod compaction;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,8 +124,10 @@ impl Cielr {
         if let Some(warm) = warm {
             command.env(TEST_CLAUDE_WARM_ENV, warm.as_millis().to_string());
         }
+        let mut acp = Acp::launch(scratch, "claude", command).await;
+        acp.compactions = true;
         Cielr {
-            acp: Acp::launch(scratch, "claude", command).await,
+            acp,
             binary: binary.to_owned(),
         }
     }
@@ -223,10 +227,15 @@ fn message_id() -> String {
 
 /// A streamed answer with these content blocks. It pauses before its end for `pause`.
 fn answer(blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
+    answer_at(100, blocks, stop_reason, pause)
+}
+
+/// `answer` to a request that read `cached` tokens from the cache.
+fn answer_at(cached: u64, blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {
         "id": message_id(), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [], "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1,
-        "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})];
+        "cache_read_input_tokens": cached, "cache_creation_input_tokens": 5}}})];
     for (index, block) in blocks.iter().enumerate() {
         let (start, delta) = match block["type"].as_str() {
             Some("text") => (
@@ -269,10 +278,15 @@ fn say_slowly(text: &str, pause: Duration) -> Reply {
 
 /// An answer that calls cielR's tools: each call's id, tool and input.
 fn call(calls: &[(&str, &str, Value)]) -> Reply {
+    call_at(100, calls)
+}
+
+fn call_at(cached: u64, calls: &[(&str, &str, Value)]) -> Reply {
     let calls = calls.iter().map(|(id, tool, input)| {
         json!({"type": "tool_use", "id": id, "name": format!("mcp__cielr__{tool}"), "input": input})
     });
-    answer(&calls.collect::<Vec<_>>(), "tool_use", Duration::ZERO)
+    let calls: Vec<Value> = calls.collect();
+    answer_at(cached, &calls, "tool_use", Duration::ZERO)
 }
 
 /// A call of `bash` with id `toolu_1`.
@@ -292,6 +306,15 @@ fn requests(server: &FakeServer) -> Vec<Value> {
     seen.filter(|seen| seen.method == "POST" && seen.path.starts_with("/v1/messages"))
         .map(|seen| serde_json::from_slice(&seen.body).unwrap())
         .collect()
+}
+
+/// Waits until the server got `count` model requests.
+async fn wait_for_requests(server: &FakeServer, count: usize) {
+    let started = Instant::now();
+    while requests(server).len() < count {
+        assert!(started.elapsed() < SOON, "no request {count}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// How often the messages of a model request hold `text`.
@@ -423,14 +446,16 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
 }
 
 #[test]
-fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
+fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
         let write = |id: &str, path: &str| {
             let input = json!({"path": path, "content": "hello\n"});
             call(&[(id, "write", input)])
         };
-        let server = FakeServer::start(vec![write("toolu_1", "a.txt"), say("Hm.")]).await;
+        let summary = say("<summary>\nNothing yet.\n</summary>");
+        let replies = vec![write("toolu_1", "a.txt"), say("Hm."), summary];
+        let server = FakeServer::start(replies).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "Write a.txt.");
@@ -441,6 +466,8 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             .send(&[permission_answer(&asked, "reject_once")])
             .await;
         cielr.acp.next_where(answers(1)).await;
+        let lines = cielr.turn(2, &session, "/compact").await;
+        assert!(lines.last().unwrap()["result"].is_object(), "{lines:#?}");
         cielr.end().await;
 
         server.script(vec![
@@ -450,8 +477,8 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             say("Done."),
         ]);
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
-        cielr.acp.resume(2, &session).await;
-        let prompt = prompt_request(3, &session, "Write all 3.");
+        cielr.acp.resume(3, &session).await;
+        let prompt = prompt_request(4, &session, "Write all 3.");
         cielr.acp.send(&[prompt]).await;
         for call in ["toolu_2", "toolu_4"] {
             let asked = cielr.acp.next_where(asks_permission).await;
@@ -459,7 +486,7 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             let allow = permission_answer(&asked, "allow_always");
             cielr.acp.send(&[allow]).await;
         }
-        cielr.acp.next_where(answers(3)).await;
+        cielr.acp.next_where(answers(4)).await;
         assert!(scratch.work().join("a.txt").exists());
         cielr.end().await;
     });
@@ -484,10 +511,16 @@ fn two_read_only_calls_overlap() {
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "List both.");
         cielr.acp.send(&[prompt]).await;
-        for call in ["toolu_a", "toolu_b"] {
-            let started = has_status(call, "in_progress");
-            cielr.acp.next_where(started).await;
-        }
+        let started = std::cell::Cell::new(0);
+        let both_run = |line: &Value| {
+            let calls = ["toolu_a", "toolu_b"];
+            let starts = calls
+                .iter()
+                .any(|call| has_status(call, "in_progress")(line));
+            started.set(started.get() + u32::from(starts));
+            started.get() == 2
+        };
+        cielr.acp.next_where(both_run).await;
         scratch.release("work/b/.ignore").await;
         let done = has_status("toolu_b", "completed");
         cielr.acp.next_where(done).await;

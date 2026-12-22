@@ -3387,6 +3387,8 @@ struct Acp {
     stdout: Lines<BufReader<ChildStdout>>,
     /// `initialize` says the client shows forms.
     forms: bool,
+    /// The client takes `compaction_update`.
+    compactions: bool,
 }
 
 impl Acp {
@@ -3439,6 +3441,7 @@ impl Acp {
             stdin,
             stdout,
             forms: true,
+            compactions: false,
         }
     }
 
@@ -3534,10 +3537,13 @@ impl Acp {
     }
 
     async fn initialize(&mut self) {
-        let capabilities = match self.forms {
-            true => json!({"elicitation": {"form": {}}, "session": {"notices": {}}}),
-            false => json!({}),
-        };
+        let mut capabilities = json!({});
+        if self.forms {
+            capabilities = json!({"elicitation": {"form": {}}, "session": {"notices": {}}});
+        }
+        if self.compactions {
+            capabilities["session"]["compaction"] = json!({});
+        }
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",
             "params": {"protocolVersion": 1, "clientCapabilities": capabilities}}),

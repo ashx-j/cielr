@@ -16,7 +16,7 @@ use super::images::{left_out, names};
 use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode, Rejections, files};
+use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
@@ -382,7 +382,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(found);
                 start.push(Record::User(message_body("user", &parts)));
                 start.extend(around);
-                start.extend(asked_before(entries, cut, &words.kept));
+                start.extend(compaction::asked_before(entries, cut, &words.kept));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
                 start.extend(background::carried(entries, cut));
@@ -503,7 +503,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 match result {
                     Ok(finished) => {
                         let usage = requests.usage.get().unwrap_or_default();
-                        requests.usage.set(Some(add(usage, finished.usage)));
+                        requests.usage.set(Some(usage + finished.usage));
                         let summary = match answer_text(&finished) {
                             Ok(summary) => summary,
                             Err(failure) => {
@@ -572,23 +572,6 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
     let items = history.entries().iter();
     let items: u64 = items.map(|entry| compaction::estimate(&entry.record)).sum();
     front.bytes.len() as u64 / 4 + items
-}
-
-/// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
-/// `words`, oldest first.
-fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
-    let mut last = LastAsked::default();
-    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
-        .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) => Some((index, asked)),
-            _ => None,
-        })
-        .filter(|(index, asked)| last.takes(asked) | words.contains(index))
-        .filter(|(index, _)| *index < cut)
-        .map(|(_, asked)| Record::Asked(asked.clone()))
-        .collect();
-    asked.reverse();
-    asked
 }
 
 /// Whether requests send an image of a tool result.
@@ -709,15 +692,6 @@ fn answer_text(finished: &Finished) -> Result<String, Failure> {
     match text.trim().is_empty() {
         true => Err(Failure::internal("The summary request returned no text.")),
         false => Ok(text),
-    }
-}
-
-fn add(a: Usage, b: Usage) -> Usage {
-    Usage {
-        uncached_input: a.uncached_input + b.uncached_input,
-        cached_input: a.cached_input + b.cached_input,
-        output: a.output + b.output,
-        reasoning: a.reasoning + b.reasoning,
     }
 }
 

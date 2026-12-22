@@ -485,6 +485,14 @@ pub const COMPACTION_WORDS_MAX_PERCENT: u64 = 10;
 /// window does not make every later request 3 times larger.
 pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
 
+/// How far below the window it is given Claude Code compacts, on every model whose answers may
+/// be 20,000 tokens or longer.
+pub const CLAUDE_COMPACTION_RESERVE_TOKENS: u64 = 33_000;
+
+/// A prompt that brings a Claude thread this close to a compaction is sent with every
+/// instruction block it came with. Claude Code decides by an estimate of its own.
+pub const CLAUDE_COMPACTION_NEAR_TOKENS: u64 = 50_000;
+
 /// Tokens the context grows after a failed summary before a thread past only the ceiling tries
 /// one again.
 pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
