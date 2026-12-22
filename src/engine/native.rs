@@ -666,6 +666,13 @@ impl<C: Credentials> NativeThread<C> {
         Ok(())
     }
 
+    /// Stops the background commands and logs their exits. A resume takes a command without a
+    /// logged exit for lost, and says so.
+    async fn end_commands(&self) {
+        self.context.commands.stop_all().await;
+        let _ = self.log_exits().await;
+    }
+
     /// Runs one turn of `work`: a prompt's, a wake's, or a compaction's, which takes no steering
     /// and waits for a running turn to end.
     async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
@@ -937,14 +944,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn stop_commands(&self) -> Vec<Exit> {
-        self.context.commands.stop_all().await;
-        // A resume takes a command without a logged exit for lost, and says so.
-        let _ = self.log_exits().await;
+        self.end_commands().await;
         self.context.commands.unshown()
     }
 
     async fn close(&self) -> Result<(), Failure> {
-        self.stop_commands().await;
+        // Takes no exit: a `stop_command` that waits for one reports it before it is answered.
+        self.end_commands().await;
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         let released = self
