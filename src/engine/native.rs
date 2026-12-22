@@ -371,6 +371,8 @@ impl Log {
             return Ok(());
         }
         self.writer = Some(self.history.lock()?);
+        #[cfg(windows)]
+        crate::tools::remove_command_files(&self.history.paths().out());
         let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some(asked.order),
             _ => None,

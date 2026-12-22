@@ -49,6 +49,7 @@ use crate::model::responses::{
     self, Client, Content, InputItem, ItemView, Prefix, Request, Role, Status,
 };
 use crate::model::{Credentials, ModelError};
+use crate::prompt::instructions::without_verbatim_prefix;
 use crate::session::record::{
     Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
@@ -112,7 +113,7 @@ const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan i
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
         match (call.target, call.input) {
-            (Some(target), _) => Subject::File(target.path.clone()),
+            (Some(target), _) => Subject::File(tools::file_key(&target.path)),
             (None, Input::Bash(args)) => Subject::Command(args.command.clone()),
             (None, input) => {
                 let namespace = call.namespace.unwrap_or_default();
@@ -276,9 +277,20 @@ pub fn needs_review(call: &Call<'_>, target: Option<&Target>) -> bool {
     }
 }
 
-/// Where a `write` or `edit` lands, symlinks followed.
+/// A path from `tools::real` as a person or a model reads it. On Windows that is without the
+/// `\\?\` which every such path has.
+pub fn path_text(path: &Path) -> String {
+    let path = match cfg!(windows) {
+        true => without_verbatim_prefix(path.to_owned()),
+        false => path.to_owned(),
+    };
+    path.to_string_lossy().into_owned()
+}
+
+/// Where a `write` or `edit` lands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
+    /// From `tools::real`.
     pub path: PathBuf,
     pub place: Place,
 }
@@ -543,7 +555,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
         let lines: Vec<String> = (input.rejections.iter())
             .map(|subject| {
                 let (what, text) = match subject {
-                    Subject::File(path) => ("change the file", path.to_string_lossy()),
+                    Subject::File(path) => ("change the file", path_text(path).into()),
                     Subject::Command(command) => ("run", Cow::Borrowed(command.as_str())),
                     Subject::Other(call) => ("call", Cow::Borrowed(call.as_str())),
                 };
@@ -566,7 +578,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
     if let Some(target) = input.target
         && let Some(warning) = target.place.warning()
     {
-        let path = json_string(&target.path.to_string_lossy());
+        let path = json_string(&path_text(&target.path));
         pending.push_str(&format!(
             "\n\nWith symlinks followed, it changes {path}, which is {warning}."
         ));

@@ -158,8 +158,8 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a write of `auth.json` or of a status cache retries its rename while Windows
-/// refuses it because another process has the file open.
+/// How long a write of `auth.json`, a status cache or a new session log retries its rename while
+/// Windows refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
