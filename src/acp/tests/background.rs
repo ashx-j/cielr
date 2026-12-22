@@ -630,3 +630,29 @@ fn a_stop_names_its_command_to_the_reviewer_and_the_user() {
         acp.end().await;
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn a_sigterm_kills_a_background_command_and_its_children() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let command = "sleep 300 & echo $! > child; echo $$ > shell; wait";
+        let replies = vec![
+            calls_reply(0, json!([background(command)])),
+            text_reply("It runs."),
+        ];
+        let (_server, mut acp, session) = session(&scratch, &[], replies).await;
+        acp.prompt(3, &session, "Start it.").await;
+        let [shell, child] = ["shell", "child"].map(|name| scratch.work().join(name));
+        let pids = [read_pid(&shell).await, read_pid(&child).await];
+        let pid = acp.child.id().unwrap() as libc::pid_t;
+        // SAFETY: `kill` takes no pointers.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let ended = Instant::now();
+        assert!(acp.child.wait().await.unwrap().success());
+        while !pids.into_iter().all(dead) {
+            assert!(ended.elapsed() < Duration::from_secs(1), "one is left");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+}

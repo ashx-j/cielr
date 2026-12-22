@@ -4,7 +4,7 @@
 //! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
+//! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
 //! session is closed, which kills its background commands, a token refresh still running is
 //! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
 //! within 1 s.
@@ -81,10 +81,19 @@ impl Agent {
         }
     }
 
-    /// Serves stdin until it closes, then ends every session.
+    /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = read_lines(ACP_LINE_MAX_BYTES);
-        while let Some(batch) = lines.recv().await {
+        let terminated = terminated();
+        tokio::pin!(terminated);
+        loop {
+            let batch = tokio::select! {
+                batch = lines.recv() => batch,
+                () = &mut terminated => None,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
             for line in batch {
                 match line {
                     Line::Text(line) => self.dispatch(&line),
@@ -405,6 +414,22 @@ impl Agent {
         spawn(session.clone().wake_turns());
         session
     }
+}
+
+/// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
+#[cfg(unix)]
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut signal) => drop(signal.recv().await),
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Windows has no SIGTERM, and there a command's job ends with cielR.
+#[cfg(windows)]
+async fn terminated() {
+    std::future::pending().await
 }
 
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.

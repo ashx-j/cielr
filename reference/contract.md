@@ -381,7 +381,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 - The notice is a user message in `<background_commands>` that says it is from cielR and not from the user. Each line of command output in it is marked with `| `. It is no request of the user: the Auto reviewer does not see it, and a wake's calls are judged by what the user asked before.
 - The exit is written to the thread's log before the notice is sent. After a crash, a notice that may not have reached the model is sent again, marked as possibly repeated.
 - A resumed thread starts no wake. Its first prompt tells the model of every command of the earlier process it was not told of: how it ended, that the close stopped it, or that it was lost because cielR was killed, when a process it started may still run on Linux ("Child processes" in `PLAN.md`). A fork hears the same way that the commands of its source do not run in it.
-- A cancel leaves background commands running. `bash_stop`, `session/close` and the end of the process stop them, with everything in their process group.
+- A cancel leaves background commands running. `bash_stop`, `session/close` and the end of the process stop them, with everything in their process group. On Linux a SIGTERM ends `cielr acp` like a closed stdin.
 - A wake can follow a cancel, so Ciel's cielR flavor must accept a wake turn's updates after a cancel. Ciel's runtime drops assistant text and thinking after a cancel it drained, until the next prompt (`AcpSessionRuntime.ts:1872-1878, 2594-2596, 2658, 2881`). See "Answers to Ciel".
 
 ## ACP: errors

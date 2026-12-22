@@ -154,7 +154,7 @@ src/
 **Child processes** go through `proc.rs`: Claude Code, shell commands, background commands, stdio MCP servers.
 
 - On Linux each child starts in its own process group with the parent-death signal set, and is stopped by killing the group. The signal reaches only the direct child, and only while the thread that spawned it lives, so children are spawned from the main thread.
-- If cielR itself is killed with SIGKILL, grandchildren can survive. Under Ciel they do not, because Ciel contains cielR's process tree (`CIEL-PLAN.md` keeps and checks that). Standalone, or on a Linux without systemd, cielR promises only that direct children die. The rest of a command lives on until it ends or prints, since nobody reads its pipe anymore. Preventing that takes a small helper process per command that holds a pipe to cielR and kills the group when the pipe closes.
+- A SIGTERM ends `cielr acp` like a closed stdin, so it stops every command. If cielR itself is killed with SIGKILL, grandchildren can survive. Under Ciel they do not, because Ciel contains cielR's process tree (`CIEL-PLAN.md` keeps and checks that). Standalone, or on a Linux without systemd, cielR promises only that direct children die. The rest of a command lives on until it ends or prints, since nobody reads its pipe anymore. Preventing that takes a small helper process per command that holds a pipe to cielR and kills the group when the pipe closes.
 - On Windows each child is created suspended, assigned to a kill-on-close job object, then resumed.
 - A command that daemonizes out of its group is outside every guarantee, and the bash tool's description says so.
 
