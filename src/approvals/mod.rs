@@ -42,8 +42,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::ToolCall;
 use crate::limits::{
-    REVIEW_ACTION_MAX_CHARS, REVIEW_INSTRUCTIONS_MAX_CHARS, REVIEW_OTHER_ACTION_MAX_CHARS,
-    REVIEW_REASON_MAX_CHARS, REVIEW_USER_MESSAGE_MAX_CHARS, REVIEW_USER_MESSAGES,
+    ASKED_TYPED_MAX_CHARS, REVIEW_ACTION_MAX_CHARS, REVIEW_INSTRUCTIONS_MAX_CHARS,
+    REVIEW_OTHER_ACTION_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_USER_MESSAGE_MAX_CHARS,
+    REVIEW_USER_MESSAGES,
 };
 use crate::model::catalog::ModelInfo;
 use crate::model::responses::{
@@ -109,7 +110,7 @@ impl Mode {
 }
 
 /// The result of a call that mode `plan` refuses.
-const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
+pub const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
 
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
@@ -250,8 +251,10 @@ pub enum Owner {
     Cielr,
     /// A tool of Ciel's MCP server. Never reviewed.
     Ciel,
-    /// A tool of one of the user's MCP servers. Always reviewed.
+    /// A tool of an MCP server the user set up. Always reviewed.
     UserMcp,
+    /// A tool of an MCP server the project's file brought. Always reviewed.
+    ProjectMcp,
 }
 
 /// A tool call, as `needs_review` and the reviewer read it.
@@ -271,7 +274,7 @@ pub struct Call<'a> {
 pub fn needs_review(call: &Call<'_>, target: Option<&Target>) -> bool {
     match call.owner {
         Owner::Ciel => false,
-        Owner::UserMcp => true,
+        Owner::UserMcp | Owner::ProjectMcp => true,
         Owner::Cielr => match tools::find(call.name) {
             None => true,
             Some(tool) if tool.talks_to_user() => false,
@@ -391,17 +394,20 @@ Reply with one JSON object and nothing else: {"decision":"allow"} or {"decision"
 /// The `Asked` record of one prompt: `typed`, the user's own words, and `added`, text of it the
 /// user did not type. `None` when both are empty.
 pub fn asked(typed: &str, added: &str) -> Option<Asked> {
-    let kept = |text: &str| {
-        let text = text.trim();
-        (!text.is_empty()).then(|| clip(text, REVIEW_USER_MESSAGE_MAX_CHARS).into_owned())
-    };
-    let (typed, added) = (kept(typed), kept(added));
+    let typed = clipped(typed, ASKED_TYPED_MAX_CHARS);
+    let added = clipped(added, REVIEW_USER_MESSAGE_MAX_CHARS);
     (typed.is_some() || added.is_some()).then(|| Asked {
         order: arrived(),
         typed,
         added,
         ..Asked::default()
     })
+}
+
+/// `text` trimmed and cut to `max` characters, or `None` when it is empty.
+pub fn clipped(text: &str, max: usize) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| clip(text, max).into_owned())
 }
 
 /// The `Asked` record of the answers to `questions` in `reply`, none for a question left blank.
@@ -423,7 +429,8 @@ pub fn answered(questions: &[Question], reply: &Reply) -> Option<Asked> {
                         .any(|option| option.label.trim() == value.trim());
                     let typed = fits.is_empty() || (typing && !question.multi_select && !same);
                     Answer {
-                        typed: typed.then(|| kept(value)),
+                        typed: typed
+                            .then(|| clip(value.trim(), ASKED_TYPED_MAX_CHARS).into_owned()),
                         options: fits.iter().map(|option| kept(&option.label)).collect(),
                     }
                 })
@@ -449,6 +456,10 @@ pub struct LastAsked {
 
 impl LastAsked {
     pub fn takes(&mut self, asked: &Asked) -> bool {
+        // A prompt of images only.
+        if asked.typed.is_none() && asked.added.is_none() && asked.answers.is_empty() {
+            return false;
+        }
         let count = match asked.answers.is_empty() {
             true => &mut self.prompts,
             false => &mut self.calls,
@@ -519,7 +530,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
         ));
     }
     let messages = input.asked.iter().flat_map(|asked| {
-        let typed = asked.typed.iter().map(|text| json_string(text));
+        let typed = asked.typed.iter().map(|text| typed_string(text));
         let added = (asked.added.iter()).map(|text| {
             let text = json_string(text);
             format!("[sent by a feature, not typed by the user] {text}")
@@ -607,7 +618,7 @@ fn answer_line(answered: &Answered, by_user: bool) -> String {
     for Answer { typed, options } in &answered.answers {
         let typed = typed
             .iter()
-            .map(|text| format!("[{who} typed] {}", json_string(text)));
+            .map(|text| format!("[{who} typed] {}", typed_string(text)));
         let options = (options.iter())
             .map(|label| format!("[{who} picked the agent's option] {}", json_string(label)));
         let can_be: Vec<String> = typed.chain(options).collect();
@@ -620,6 +631,10 @@ fn answer_line(answered: &Answered, by_user: bool) -> String {
         }
     }
     line
+}
+
+fn typed_string(text: &str) -> String {
+    json_string(&clip(text, REVIEW_USER_MESSAGE_MAX_CHARS))
 }
 
 /// `text` as a JSON string, so a line break in it cannot start a line of the reviewer's text.
@@ -826,6 +841,7 @@ pub async fn review<C: Credentials>(
         prompt_cache_key: None,
         system_prompt: REVIEW_SYSTEM_PROMPT,
         tools: &[],
+        uncached: client.can_skip_cache(&model.id),
     });
     let Some(text) = review_text(input) else {
         return Verdict::block("The action is too long to review.");

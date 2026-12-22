@@ -36,10 +36,6 @@ use crate::tools;
 /// What takes the place of an image a compaction takes out of a tool result.
 const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
 
-/// The summary of a compaction with nothing to summarize.
-const NO_SUMMARY: &str =
-    "Nothing was summarized. The compaction only removed the images from tool results.";
-
 /// What a turn did so far to make its next request fit. An answered request starts over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fit {
@@ -159,7 +155,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 };
                 let size = Size {
                     model: &model,
-                    window: self.sink.window(),
+                    window: self.window(),
                     context,
                     used,
                     used_seq,
@@ -193,6 +189,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// The model's context window, or the route's own limit when the model's is unknown.
+    fn window(&self) -> u64 {
+        match self.sink.window() {
+            0 => self.thread.shared.config.api.unknown_window(),
+            window => window,
+        }
+    }
+
     /// The tokens of the next request: the last request's reported usage and the estimate of the
     /// records written and staged since.
     fn context(&self) -> u64 {
@@ -218,7 +222,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         reason: &str,
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
-        let keep = compaction::budget(self.sink.window()).keep;
+        let keep = compaction::budget(self.window()).keep;
         let plan = {
             let log = lock(&self.thread.log);
             let entries = log.history.entries();
@@ -277,9 +281,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes
     /// the `compaction` record: the rebuilt prefix with the instruction files read again and the
-    /// MCP tools the old one had, the MCP tools offered since, the summary, a new environment
-    /// item, the mode, and the kept tail without the images `kept` takes out. `None` when the user
-    /// interrupted. Adds the summary requests' usage to `usage`.
+    /// MCP tools the old one had, the MCP tools offered since, the summary with the user's own
+    /// messages, a new environment item, the mode, and the kept tail without the images `kept`
+    /// takes out. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -296,7 +300,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let (mode, tools) = (settings.mode, settings.tools);
         let summary = match plan.parts.is_empty() {
-            true => Some((plan.previous.clone()).unwrap_or_else(|| NO_SUMMARY.to_owned())),
+            true => {
+                Some((plan.previous.clone()).unwrap_or_else(|| compaction::NO_SUMMARY.to_owned()))
+            }
             false => (self.summarize(&plan, &settings, &info, requests).await)
                 .map_err(Unreplaced::NoSummary)?,
         };
@@ -328,7 +334,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             })
         };
         let summary_text = compaction::summary_message(&summary);
-        let summary_item = message_body("user", &[PartBody::text(&summary_text)]);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
         let mode_record = (mode != Mode::default()).then(|| {
             Record::Config(raw(&ConfigBody {
@@ -340,15 +345,40 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
+        let window = {
+            let log = lock(&thread.log);
+            let refused = Attempts::read(log.history.entries()).refused(&settings.model);
+            match (self.sink.window(), refused) {
+                (0, Some(refused)) => refused,
+                (window, refused) => window.min(refused.unwrap_or(window)),
+            }
+        };
         let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
+                let last_round = match all_images {
+                    true => entries.len(),
+                    false => last_round(entries),
+                };
+                let tail: Vec<Record> = (entries.iter().enumerate().skip(cut))
+                    .filter_map(|(index, entry)| kept(&entry.record, index >= last_round))
+                    .collect();
+                let mut around = vec![Record::User(environment_item)];
+                around.extend(mode_record);
+                let rest: u64 = (found.iter().chain(&around).chain(&tail))
+                    .map(compaction::estimate)
+                    .sum();
+                let texts = (prefix.get().len() + summary_text.len()) as u64 / 4;
+                let limit = compaction::words_limit(window, rest + texts);
+                let words = compaction::user_words(&entries[..cut], limit);
+                let mut parts = vec![PartBody::text(&summary_text)];
+                parts.extend(words.text.as_deref().map(PartBody::text));
+
                 let mut start = vec![Record::Prefix(prefix)];
                 start.extend(found);
-                start.push(Record::User(summary_item));
-                start.push(Record::User(environment_item));
-                start.extend(mode_record);
-                start.extend(asked_before(entries, cut));
+                start.push(Record::User(message_body("user", &parts)));
+                start.extend(around);
+                start.extend(asked_before(entries, cut, &words.kept));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
                 let left_out = left_out(entries);
@@ -360,14 +390,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(acted_before(entries, cut));
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
-                let last_round = match all_images {
-                    true => entries.len(),
-                    false => last_round(entries),
-                };
-                let tail = entries.iter().enumerate().skip(cut);
-                start.extend(
-                    tail.filter_map(|(index, entry)| kept(&entry.record, index >= last_round)),
-                );
+                start.extend(tail);
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)?;
                 Ok(log.writer()?.sync())
@@ -413,6 +436,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             prompt_cache_key: None,
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
+            uncached: self.thread.client.can_skip_cache(&settings.model),
         });
         let context = self.context();
         let mut previous = plan.previous.clone();
@@ -424,7 +448,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let parts: Vec<Cow<str>> = (chunk.iter())
                 .map(|part| compaction::cut_middle(part, max))
                 .collect();
-            let text = compaction::request_text(&parts, previous.as_deref(), info.instructions);
+            let text = compaction::request_text(
+                &parts,
+                previous.as_deref(),
+                &plan.words,
+                info.instructions,
+            );
             let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
             let (sent_before, part) = {
                 let log = lock(&self.thread.log);
@@ -539,14 +568,16 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
     front.bytes.len() as u64 / 4 + items
 }
 
-/// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
-fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
+/// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
+/// `words`, oldest first.
+fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
     let mut last = LastAsked::default();
     let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
         .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) if last.takes(asked) => Some((index, asked)),
+            Record::Asked(asked) => Some((index, asked)),
             _ => None,
         })
+        .filter(|(index, asked)| last.takes(asked) | words.contains(index))
         .filter(|(index, _)| *index < cut)
         .map(|(_, asked)| Record::Asked(asked.clone()))
         .collect();

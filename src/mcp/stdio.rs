@@ -6,26 +6,30 @@
 //!
 //! - its `Stdio` lets go of it (`stop`, or a drop),
 //! - the child exits or closes its stdout,
-//! - a line, or what the child wrote since its last answer, grows past `MCP_ANSWER_MAX_BYTES`.
+//! - a line, what the child wrote since its last answer, or what it has not read yet, grows
+//!   past `MCP_ANSWER_MAX_BYTES`.
 //!
 //! Lines that are no JSON-RPC are skipped: servers print logs there. The child's stderr goes
 //! nowhere, since it may hold what the entry's variables do.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio as Pipe;
 use std::rc::Rc;
 
 use bytes::Bytes;
+use reqwest::Url;
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
+use super::blocking;
 use super::client::{Failure, Incoming, Kind, RpcError, answer_to_server, cancelled, incoming};
 use super::secrets::Secrets;
 use crate::limits::{MCP_ANSWER_MAX_BYTES, MCP_STOP_WAIT};
@@ -34,15 +38,62 @@ use crate::proc;
 /// Messages that wait for the task to take them.
 const QUEUE: usize = 16;
 
-/// Bytes the child has not read yet, past which the task takes no more messages.
-const UNREAD_MAX_BYTES: usize = 1024 * 1024;
-
 /// How a stdio server is started. Its variables come on top of cielR's own (`is_withheld`).
 pub struct ServerCommand {
-    pub program: String,
+    /// An absolute path, or a bare name to look up on `PATH`.
+    pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// The folder it starts in.
     pub cwd: PathBuf,
+    /// The thread's folder, which it gets when it asks for its roots.
+    pub project: PathBuf,
+}
+
+/// The folders of the `PATH` in `env`, or else of cielR's own. An empty or relative one means
+/// another folder in each project, so it is left out. On Unix the system's folders stand in for
+/// a `PATH` with none left, since a shell takes an empty one for the folder it starts in.
+fn path(env: &[(String, String)]) -> Vec<PathBuf> {
+    let is_path = |name: &str| match cfg!(windows) {
+        true => name.eq_ignore_ascii_case("PATH"),
+        false => name == "PATH",
+    };
+    let set = env.iter().rfind(|(name, _)| is_path(name));
+    let path = match set {
+        Some((_, path)) => path.into(),
+        None => std::env::var_os("PATH").unwrap_or_default(),
+    };
+    let mut folders: Vec<PathBuf> = (std::env::split_paths(&path))
+        .filter(|folder| folder.is_absolute())
+        .collect();
+    if cfg!(unix) && folders.is_empty() {
+        folders.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    }
+    folders
+}
+
+/// The program `name` in the first of `folders` that has it. Left to the system, the lookup would
+/// also try the folder the server starts in, or cielR's. Blocks on the file system.
+fn look_up(name: &Path, folders: &[PathBuf]) -> Option<PathBuf> {
+    folders.iter().find_map(|folder| {
+        let file = folder.join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runs =
+                |file: std::fs::Metadata| file.is_file() && file.permissions().mode() & 0o111 != 0;
+            file.metadata().is_ok_and(runs).then_some(file)
+        }
+        #[cfg(windows)]
+        {
+            let mut with_exe = file.clone().into_os_string();
+            with_exe.push(".exe");
+            let named = name.extension().is_some().then_some(file);
+            // Not `is_file`, which fails for the aliases of apps from the Microsoft Store.
+            (named.into_iter().chain([with_exe.into()]))
+                .find(|file| file.symlink_metadata().is_ok_and(|file| !file.is_dir()))
+        }
+    })
 }
 
 /// Whether an MCP server never gets cielR's variable `name`: provider keys and sign-in tokens,
@@ -93,14 +144,30 @@ impl Stdio {
         self.process.take().map(|process| process.task)
     }
 
-    fn start(&self) -> Result<(), Failure> {
+    async fn start(&self) -> Result<(), Failure> {
         let ServerCommand {
             program,
             args,
             env,
             cwd,
+            project,
         } = &self.command;
+        let refused = |why: String| Failure::Refused(format!("could not be started: {why}"));
+        let folders = path(env);
+        let path = std::env::join_paths(&folders).map_err(|error| refused(error.to_string()))?;
+        let found = match program.is_absolute() {
+            true => Some(program.clone()),
+            false => {
+                let name = program.clone();
+                blocking(move || look_up(&name, &folders)).await
+            }
+        };
+        // The model reads this, and the command may hold the value of a variable.
+        let program = found.ok_or_else(|| refused("no folder of PATH has its command".into()))?;
         let mut command = Command::new(program);
+        // Else `cmd` runs a repository's `npx.cmd` or `node.exe` before the one on PATH.
+        #[cfg(windows)]
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
         let withheld = std::env::vars_os()
             .map(|(name, _)| name)
             .filter(|name| name.to_str().is_some_and(is_withheld));
@@ -110,14 +177,17 @@ impl Stdio {
         command
             .args(args)
             .envs(env.iter().map(|(name, value)| (name, value)))
+            .env("PATH", path)
             .current_dir(cwd)
             .stdin(Pipe::piped())
             .stdout(Pipe::piped())
             .stderr(Pipe::null());
-        let child = proc::spawn(command)
-            .map_err(|error| Failure::Refused(format!("could not be started: {error}")))?;
+        let child = proc::spawn(command).map_err(|error| refused(error.to_string()))?;
+        let roots: Vec<_> = (Url::from_file_path(project).into_iter())
+            .map(|uri| json!({"uri": uri.as_str()}))
+            .collect();
         let (queue, messages) = mpsc::channel(QUEUE);
-        let task = tokio::spawn(serve(child, messages));
+        let task = tokio::spawn(serve(child, messages, json!({"roots": roots})));
         self.process.replace(Some(Process { queue, task }));
         Ok(())
     }
@@ -134,7 +204,7 @@ impl Stdio {
         if kind != Kind::Initialize {
             return self.exchange(body, id, kind, deadline).await;
         }
-        self.start()?;
+        self.start().await?;
         (self.exchange(body, id, kind, deadline).await).map_err(|failure| match failure {
             Failure::NotSent(why) | Failure::Unknown(why) => {
                 Failure::Refused(format!("did not start: {why}"))
@@ -219,16 +289,16 @@ impl Drop for Cancel<'_> {
 
 /// Runs the child until one of the module comment's reasons, then stops it: its stdin closes,
 /// and what is left after `MCP_STOP_WAIT` is killed.
-async fn serve(mut child: proc::Child, messages: mpsc::Receiver<Outgoing>) {
-    talk(&mut child, messages).await;
+async fn serve(mut child: proc::Child, messages: mpsc::Receiver<Outgoing>, roots: Value) {
+    talk(&mut child, messages, &roots).await;
     let _ = timeout(MCP_STOP_WAIT, child.exited()).await;
     child.kill_group();
     let _ = child.wait().await;
 }
 
 /// Passes messages both ways. When it returns, the child's pipes are closed and every request
-/// that still waits has failed.
-async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>) {
+/// that still waits has failed. `roots` answers the server's `roots/list`.
+async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>, roots: &Value) {
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return;
     };
@@ -242,13 +312,16 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>) {
     let mut last_read = None;
     loop {
         tokio::select! {
-            message = messages.recv(), if last_read.is_none() && unread.len() < UNREAD_MAX_BYTES => {
+            message = messages.recv(), if last_read.is_none() => {
                 let Some(Outgoing { line, answer }) = message else {
                     return;
                 };
                 unread.extend(line);
                 waiting.retain(|_, answer: &mut oneshot::Sender<Answer>| !answer.is_closed());
                 waiting.extend(answer);
+                if unread.len() > MCP_ANSWER_MAX_BYTES {
+                    return;
+                }
             }
             written = stdin.write(&unread), if !unread.is_empty() => match written {
                 Ok(written) if written > 0 => drop(unread.drain(..written)),
@@ -267,7 +340,11 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>) {
                         true
                     }
                     Incoming::Request { id, method } => {
-                        unread.extend(line(answer_to_server(id, &method).to_string().as_bytes()));
+                        let answer = match &*method {
+                            "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": roots}),
+                            method => answer_to_server(id, method),
+                        };
+                        unread.extend(line(answer.to_string().as_bytes()));
                         false
                     }
                     Incoming::Other => false,

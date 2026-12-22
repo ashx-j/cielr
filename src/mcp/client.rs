@@ -63,7 +63,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
@@ -71,9 +71,9 @@ use super::secrets::Secrets;
 use super::stdio::{ServerCommand, Stdio};
 use crate::identity;
 use crate::limits::{
-    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_CALL_TIMEOUT, MCP_ERROR_MAX_CHARS,
-    MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT, MCP_REQUEST_TIMEOUT,
-    MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
+    ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_ANSWERS_AT_ONCE, MCP_CALL_TIMEOUT,
+    MCP_ERROR_MAX_CHARS, MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT,
+    MCP_REQUEST_TIMEOUT, MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
 };
 use crate::model::responses::http_builder;
 use crate::model::sse::SseDecoder;
@@ -302,6 +302,7 @@ impl Client {
             session_id: RefCell::new(None),
             protocol_version: Cell::new(None),
             secrets: secrets.clone(),
+            answers: Arc::new(Semaphore::new(MCP_ANSWERS_AT_ONCE)),
         });
         Ok(Self::new(name, transport, secrets, timing))
     }
@@ -507,7 +508,7 @@ impl Client {
         #[serde(rename_all = "camelCase")]
         struct Params {
             protocol_version: &'static str,
-            capabilities: Empty,
+            capabilities: serde_json::Value,
             client_info: Info,
         }
         #[derive(Serialize)]
@@ -524,7 +525,7 @@ impl Client {
         self.transport.forget_session();
         let params = Params {
             protocol_version: PROTOCOL_VERSION,
-            capabilities: Empty {},
+            capabilities: self.transport.capabilities(),
             client_info: Info {
                 name: identity::NAME,
                 version: identity::VERSION,
@@ -639,7 +640,7 @@ impl Client {
     }
 }
 
-/// `{}`, for params and capabilities with nothing in them.
+/// `{}`, for params with nothing in them.
 #[derive(Serialize)]
 struct Empty {}
 
@@ -712,6 +713,15 @@ impl Transport {
         }
     }
 
+    /// What cielR tells a server it can answer. A child may ask for its roots, the thread's folder.
+    /// A server elsewhere has no use for that path.
+    fn capabilities(&self) -> serde_json::Value {
+        match self {
+            Self::Http(_) => json!({}),
+            Self::Stdio(_) => json!({"roots": {}}),
+        }
+    }
+
     /// Whether a session that was ready can still take a request: not once its child ended.
     fn keeps_session(&self) -> bool {
         match self {
@@ -759,6 +769,8 @@ struct Http {
     session_id: RefCell<Option<HeaderValue>>,
     protocol_version: Cell<Option<&'static str>>,
     secrets: Rc<Secrets>,
+    /// Permits to answer the server's own requests.
+    answers: Arc<Semaphore>,
 }
 
 impl Drop for Http {
@@ -834,9 +846,13 @@ impl Http {
     }
 
     /// Posts `message` without waiting for its answer, for messages whose answer changes
-    /// nothing: `notifications/cancelled` and answers to the server's requests. Does nothing
-    /// outside a Tokio runtime, as when the runtime shuts down.
-    fn post_in_background(&self, message: &serde_json::Value) {
+    /// nothing: `notifications/cancelled` and answers to the server's requests, which hold a
+    /// `permit`. Does nothing outside a Tokio runtime, as when the runtime shuts down.
+    fn post_in_background(
+        &self,
+        message: &serde_json::Value,
+        permit: Option<OwnedSemaphorePermit>,
+    ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -847,6 +863,7 @@ impl Http {
             .body(body);
         runtime.spawn(async move {
             let _ = request.send().await;
+            drop(permit);
         });
     }
 
@@ -945,7 +962,9 @@ impl Http {
                         return answer.map_err(|error| error.failure(&self.secrets));
                     }
                     Incoming::Request { id, method } => {
-                        self.post_in_background(&answer_to_server(id, &method));
+                        if let Ok(permit) = self.answers.clone().try_acquire_owned() {
+                            self.post_in_background(&answer_to_server(id, &method), Some(permit));
+                        }
                     }
                     Incoming::Answer(..) | Incoming::Other => {}
                 }
@@ -957,8 +976,8 @@ impl Http {
     }
 }
 
-/// The answer to the server's own request, as Ciel's ACP bridge gives it. cielR declares no
-/// capabilities, so a server has nothing else to ask of it.
+/// The answer to the server's own request, as Ciel's ACP bridge gives it. Only a child is told of
+/// a capability, its roots, which `stdio` answers.
 pub(super) fn answer_to_server(id: serde_json::Value, method: &str) -> serde_json::Value {
     if method == "ping" {
         return json!({"jsonrpc": "2.0", "id": id, "result": {}});
@@ -992,7 +1011,7 @@ impl Drop for Cancel<'_> {
             sent.set(true);
         }
         if self.armed && asked {
-            self.http.post_in_background(&cancelled(self.id));
+            self.http.post_in_background(&cancelled(self.id), None);
         }
     }
 }

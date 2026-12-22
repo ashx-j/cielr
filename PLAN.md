@@ -120,8 +120,10 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
 | The user's MCP servers in a thread | 32 | The rest are left out with a warning. |
 | Tools 1 `find_tools` call adds | 10 | The result names the other matches. |
-| What a stdio MCP server writes between 2 answers | 16 MiB | cielR stops it, and its calls fail. |
+| What a stdio MCP server writes between 2 answers, or leaves unread | 16 MiB | cielR stops it, and its calls fail. |
 | Start and tool list of a user's MCP server | 60 s | Its call or search fails. |
+| The form about a project's MCP server | 2,000 characters | The server is left out with a warning. |
+| Answers to an HTTP MCP server's own requests at once | 8 | Further requests get no answer. |
 | Warm Claude Code processes per machine | 2 | A further one stops 5 s after its turn. |
 | Session data on disk | 30 days since last use | Pruned, see "Session log". |
 

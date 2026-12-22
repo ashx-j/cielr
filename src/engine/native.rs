@@ -1,5 +1,5 @@
-//! The engine where cielR runs the model loop itself: route `chatgpt` over the Responses client,
-//! and in phase 5 route `openai` on the same code. "The loop" and "Request and stream rules for
+//! The engine where cielR runs the model loop itself: routes `chatgpt` and `openai` over the
+//! Responses client. "The loop" and "Request and stream rules for
 //! every Responses route" in `reference/native-routes.md` are its specification.
 //!
 //! How a thread's history becomes a request (`bodies`):
@@ -76,16 +76,16 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
+use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Rejections, ReviewModel, Target, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
-use crate::model::Credentials;
 use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
+use crate::model::{Api, Credentials};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
@@ -127,9 +127,9 @@ pub struct Config {
     pub home: PathBuf,
     /// Where the global instruction file is looked up.
     pub homes: Homes,
-    /// The route id written into each new thread's header, such as `chatgpt`.
-    pub route: String,
-    /// The Responses endpoint: `responses::URL` outside tests.
+    /// The route it serves. Each new thread's header names it.
+    pub api: Api,
+    /// The API's endpoint: `responses::URL` outside tests.
     pub url: String,
     pub timing: Timing,
 }
@@ -182,6 +182,7 @@ impl<C: Credentials> Native<C> {
             credentials,
             config.timing,
         )
+        .on(config.api)
         .for_session(header.cache_session());
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
@@ -229,7 +230,7 @@ impl<C: Credentials> Engine for Native<C> {
             version: LOG_VERSION,
             session_id: thread.id,
             cwd: thread.cwd,
-            route: self.shared.config.route.clone(),
+            route: self.shared.config.api.route().id().to_owned(),
             registration: thread.registration,
             parent: None,
             cache_session: None,
@@ -241,7 +242,12 @@ impl<C: Credentials> Engine for Native<C> {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history = blocking(move || History::load(&home, &id, interrupted_result)).await?;
+        let route = self.shared.config.api.route().id();
+        let history = blocking(move || {
+            of_route(&history::read_header(&home, &id)?, route, "resume")?;
+            History::load(&home, &id, interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let want = match logged.model.clone() {
             Some(model) => Settings {
@@ -264,7 +270,7 @@ impl<C: Credentials> Engine for Native<C> {
         let config = &self.shared.config;
         let (home, homes) = (config.home.clone(), config.homes.clone());
         let (route, source, turn) = (
-            config.route.clone(),
+            config.api.route().id().to_owned(),
             source.to_owned(),
             turn.map(str::to_owned),
         );
@@ -277,12 +283,7 @@ impl<C: Credentials> Engine for Native<C> {
         let mode = settings.mode;
         let history = blocking(move || {
             let from = history::read_header(&home, &source)?;
-            if from.route != route {
-                return Err(session::Error::Missing(format!(
-                    "session {source} is a thread of route {}, which a {route} process cannot fork",
-                    from.route
-                )));
-            }
+            of_route(&from, &route, "fork")?;
             let header = Header {
                 version: LOG_VERSION,
                 session_id: id.clone(),
@@ -337,6 +338,17 @@ impl<C: Credentials> Engine for Native<C> {
             None => settings,
         };
         Ok(self.open(history, want))
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
     }
 }
 
@@ -1241,7 +1253,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Adds a prompt to the next request's new input, followed by its held blocks and what the
     /// user asked for in it. A block the repeat check dropped goes back in when the thread and the
     /// input staged before it do not hold it as the latest of its name. Its images are written to
-    /// the session's image folder now. An unsent image file costs disk only.
+    /// the session's image folder now. An unsent image file costs disk only. Of the
+    /// messages other agents sent only the thread's first keeps its `Asked::opening`.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let mut latest = self.thread.latest();
         for pending in &*self.pending.borrow() {
@@ -1251,7 +1264,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
-        let asked = prompt.asked.take();
+        let mut asked = prompt.asked.take();
+        let is_message = |record: &Record| matches!(record, Record::User(_));
+        let started = (self.pending.borrow().iter()).any(|pending| is_message(&pending.record))
+            || (lock(&self.thread.log).history.entries().iter())
+                .any(|entry| is_message(&entry.record));
+        if let (true, Some(asked)) = (started, &mut asked) {
+            asked.opening = None;
+        }
         let body = self
             .thread
             .with_log(move |log| {
@@ -1733,6 +1753,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // A cancel leaves the servers unapproved, and the call below aborts.
         self.uninterrupted(self.thread.mcp.approve(&request, ask))
             .await;
+        // The user may have switched while the form was open.
+        let plan = self.thread.state.borrow().want.mode == Mode::Plan;
+        if plan && request.namespace != toolbox::CIEL {
+            return error_output(PLAN_REFUSAL.to_owned());
+        }
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
@@ -1754,7 +1779,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let free = match found.owner {
                     Owner::Ciel => true,
                     Owner::Cielr => self.thread.state.borrow().want.mode != Mode::Plan,
-                    Owner::UserMcp => false,
+                    Owner::UserMcp | Owner::ProjectMcp => false,
                 };
                 (found.owner, free, None)
             }

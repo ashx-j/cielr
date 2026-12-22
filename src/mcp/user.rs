@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
@@ -59,11 +60,14 @@ pub struct UserServer {
     client: Client,
     folders: Folders,
     key: String,
+    list: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
     /// The hash of each tool's definition as last listed. Of a tool of an earlier session, as the
     /// thread was offered it, until there is a list.
     definitions: RefCell<HashMap<String, String>>,
+    /// Held while the user is asked, since calls that run at once would each ask.
+    asking: Mutex<()>,
 }
 
 /// The servers of `folders`' 2 files. Starts and sends nothing.
@@ -79,6 +83,7 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
             namespace,
             target,
             key,
+            list,
             question,
         } = entry;
         let client = match target {
@@ -99,12 +104,14 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
             client,
             folders: folders.clone(),
             key,
+            list,
             allowed: Cell::new(match question {
                 Some(_) => Allowed::Unasked,
                 None => Allowed::Yes,
             }),
             question,
             definitions: RefCell::default(),
+            asking: Mutex::default(),
         })
     });
     servers.collect()
@@ -126,12 +133,18 @@ pub fn find_tools(servers: &[UserServer]) -> Tool {
 }
 
 impl UserServer {
+    /// Whether a project's file brought it, and not the user's own.
+    pub fn is_projects(&self) -> bool {
+        self.question.is_some()
+    }
+
     /// Makes sure the user approved the server, with `ask` when they have not been asked. False
     /// when they closed the form without an answer, so the caller asks nothing more now.
     pub async fn allow(&self, ask: &impl AsyncFn(&Question) -> Option<Reply>) -> bool {
         let Some(question) = &self.question else {
             return true;
         };
+        let _asking = self.asking.lock().await;
         if self.allowed.get() != Allowed::Unasked {
             return true;
         }
@@ -255,8 +268,9 @@ impl UserServer {
         }
         let stopped = self.client.is_stopped_child();
         if stopped {
-            let (home, key) = (self.folders.home.clone(), self.key.clone());
-            if let Some(tools) = blocking(move || config::listed(&home, &key)).await {
+            let home = self.folders.home.clone();
+            let (list, key) = (self.list.clone(), self.key.clone());
+            if let Some(tools) = blocking(move || config::listed(&home, &list, &key)).await {
                 self.keep_definitions(&tools);
                 return Ok(tools);
             }
@@ -289,12 +303,15 @@ impl UserServer {
             usable
         });
         self.keep_definitions(&tools);
-        if !starts {
+        // An empty list would never be asked for again: a server no tool of which is known never
+        // starts, also once the user signed in to it.
+        if !starts || tools.is_empty() {
             return Ok(tools);
         }
-        let (home, key) = (self.folders.home.clone(), self.key.clone());
+        let home = self.folders.home.clone();
+        let (list, key) = (self.list.clone(), self.key.clone());
         Ok(blocking(move || {
-            config::keep_list(&home, &key, &tools);
+            config::keep_list(&home, &list, &key, &tools);
             tools
         })
         .await)
@@ -346,7 +363,7 @@ pub async fn search(servers: &[UserServer], arguments: &RawValue) -> (ToolOutput
         .map(|(server, tool)| (score(&words, server, tool), *server, tool.clone()))
         .filter(|(score, ..)| *score > 0)
         .collect();
-    // Stable, so equal ones keep their server's order.
+    // Stable, so equal ones keep their server's order, the user's own first.
     matches.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
     let named = |names: &mut dyn Iterator<Item = String>, count: usize| {
         let mut text = (names.take(MCP_SEARCH_MAX_NAMES))
