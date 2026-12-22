@@ -917,6 +917,7 @@ impl<S: Sink> Turn<'_, S> {
             changed: &[],
             stops: None,
             writes: 0,
+            grant: None,
         }));
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
@@ -1062,6 +1063,7 @@ impl<S: Sink> Turn<'_, S> {
                     changed: &[],
                     stops: None,
                     writes: 0,
+                    grant: None,
                 };
                 self.run_tool(tool, &asked, &cancel).await
             }
