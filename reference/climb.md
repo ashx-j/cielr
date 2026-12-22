@@ -19,10 +19,11 @@ A feature is not a climb attempt. Run `scripts/judge.sh --check <checkout or ref
 
 `scripts/judge/reference.json` names a commit, how much each number may grow against it, and what a gain needs. The judge measures that commit in every run.
 
-- A feature that costs memory or CPU on purpose, a longer tool list, or a new scenario needs a new reference. So do a few merged features together, because main's allowance is about 2% more memory in total. The judge then says that main itself grew past the reference and gives no verdict.
-- `scripts/judge.sh --noise` measures main against itself for about an hour and prints where the new limits would be looser. With `--write` it replaces the file. Only do that when Ash accepts what it prints.
+- A feature that costs memory or CPU on purpose or has a longer tool list needs a new reference. So do a few merged features together, because main may grow by 1.6% in total memory. The judge then says that main itself grew past the reference and gives no verdict.
+- `scripts/judge.sh --move` measures main against the reference commit in about 10 minutes and prints which limits would be looser with main as the reference. With `--write` it replaces the file. Only do that when Ash accepts what it prints.
+- `scripts/judge.sh --noise` also measures main against itself for about an hour to find the allowances anew. Use it in place of `--move` after a change to the scenarios, to how they are measured, or to the machine.
 - A feature that changes what a thread or a request holds can break a scenario, and `--check` then rejects it for that. Change `scripts/judge/` in the same pull request, and run the judge from that branch's own checkout with `--budgets` to see the scenarios pass.
-- To add a scenario, add a line to `SCENARIOS` in `scripts/judge/run.py`, then make a new reference.
+- To add a scenario, add a line to `SCENARIOS` in `scripts/judge/run.py`, then run `--noise --write`.
 
 ## Look for this by hand
 

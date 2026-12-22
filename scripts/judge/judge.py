@@ -216,10 +216,7 @@ def judge(target, climb):
     commit = git("rev-parse", f"{target}^{{commit}}").strip()
     if build.run("git", "merge-base", "--is-ancestor", base, commit).returncode:
         raise NoVerdict(f"the candidate does not build on main's commit {base[:9]}. Rebase it first")
-    repo, reference = diff.Repo(git), json.loads(REFERENCE.read_text())
-    if build.run("git", "cat-file", "-e", reference["commit"], stderr=build.subprocess.DEVNULL).returncode:
-        # A commit of a squashed pull request is on GitHub only.
-        git("fetch", "-q", "origin", reference["commit"])
+    repo, reference = diff.Repo(git), read_reference()
     document = {"version": 2, "kind": "climb" if climb else "check", "commit": commit, "main": base,
                 "key": diff.source_key(repo, commit), "reasons": [], "review": [], "look": []}
     main_key = diff.source_key(repo, base)
@@ -229,7 +226,7 @@ def judge(target, climb):
                 raise NoVerdict(f"this source was judged before: {earlier['verdict']}, see {path}. "
                                 "Only delete that record when something outside the source broke the run")
             if earlier["key"] == main_key and earlier["verdict"] in ("KEEP", "REVIEW") \
-                    and path.name not in reference["accepted"]:
+                    and path.name not in reference["accepted"] and main_key != diff.source_key(repo, reference["commit"]):
                 raise NoVerdict(f"main holds a kept gain that reference.json does not. Run judge.sh --accept {path}")
     try:
         go_through(document, repo, reference, climb, main_key)
@@ -258,9 +255,8 @@ def go_through(document, repo, reference, climb, main_key):
 
     candidate = Commit("candidate", commit)
     measured = candidate.measured_binary()
-    fixed = reference["commit"]
     binaries = [own(lambda: build.kept_binary("main", base, main_key)), measured,
-                own(lambda: build.kept_binary("reference", fixed, diff.source_key(repo, fixed)))]
+                kept_reference(reference["commit"])]
     document["binary"] = hashlib.sha256(measured.read_bytes()).hexdigest()
     if climb:
         if measured.read_bytes() == binaries[0].read_bytes():
@@ -317,6 +313,10 @@ def own(step):
         raise NoVerdict(str(reason))
 
 
+def kept_reference(commit):
+    return own(lambda: build.kept_binary("reference", commit, diff.source_key(diff.Repo(git), commit)))
+
+
 def main_binary(commit):
     return own(lambda: build.kept_binary("main", commit, diff.source_key(diff.Repo(git), commit)))
 
@@ -363,6 +363,18 @@ def record(document):
 # ---- The reference -------------------------------------------------------------------------
 
 
+def read_reference():
+    reference = json.loads(REFERENCE.read_text())
+    if build.run("git", "cat-file", "-e", reference["commit"], stderr=build.subprocess.DEVNULL).returncode:
+        # A commit of a squashed pull request is on GitHub only.
+        git("fetch", "-q", "origin", reference["commit"])
+    return reference
+
+
+def today():
+    return f"{datetime.now(timezone.utc):%Y-%m-%d}"
+
+
 def accept(path):
     """Holds later candidates to a gain that is on main now."""
     path, reference = Path(path), json.loads(REFERENCE.read_text())
@@ -405,12 +417,25 @@ def noise(commit, batches):
                  else max(SLACK, 100 * PAGES_MIB / numbers[name]) if name.endswith("_mib") else SLACK))
         allowed[name] = round(max(slack, DEVIATIONS * deviation), 2)
     return {
-        "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * len(batches),
+        "commit": commit, "date": today(), "rounds": ROUNDS * len(batches),
         "needs": {name: round(max(floor, NEED_DEVIATIONS * deviations[name]), 2) for name, floor in NEED_FLOOR.items()},
         "allowed": allowed, "held": {}, "accepted": [],
         "noise": {name: round(value, 2) for name, value in deviations.items()},
         "numbers": {name: round(value, 3) for name, value in numbers.items()},
     }
+
+
+def move(write):
+    """Makes this checkout's commit the reference and keeps the noise that was found, which hardly
+    changes with the code. For a main that grew with features."""
+    old, commit = read_reference(), git("rev-parse", "HEAD").strip()
+    results = measure([main_binary(commit), kept_reference(old["commit"])])
+    check_names(results, old)
+    now, start = map(medians, results)
+    print_budgets(now)
+    replace({**old, "numbers": start},
+            {**old, "commit": commit, "date": today(), "held": {}, "accepted": [],
+             "numbers": {name: round(now[name], 3) for name in old["numbers"]}}, write)
 
 
 def looser(old, new):
@@ -444,14 +469,16 @@ def propose(new, batches, write):
         gains, earned = gained([main, same], new)
         over = list(limits([main, same, main], new, climb=True))
         print(f"  {'gain' if earned and not over else 'no gain'}, memory {gains['memory']:+.2f}%, CPU {gains['cpu_ms']:+.2f}%", *over, sep="\n    - ")
-    old = json.loads(REFERENCE.read_text()) if REFERENCE.exists() else {}
-    if "held" in old:
-        print("\nLooser than reference.json is now:", *sorted(looser(old, new)) or ["nothing"], sep="\n  - ")
+    replace(json.loads(REFERENCE.read_text()), new, write)
+
+
+def replace(old, new, write):
+    print("\nLooser than reference.json is now:", *sorted(looser(old, new)) or ["nothing"], sep="\n  - ")
     if write:
         REFERENCE.write_text(json.dumps(new, indent=2) + "\n")
         print(f"\nWrote {REFERENCE}.")
     else:
-        print("\nreference.json is unchanged. --noise --write replaces it.")
+        print("\nreference.json is unchanged. With --write it is replaced.")
 
 
 # ---- Command line --------------------------------------------------------------------------
@@ -466,6 +493,8 @@ def main(arguments):
             accept(path)
         case ["--noise"] | ["--noise", "--write"]:
             set_reference(write=len(arguments) == 2)
+        case ["--move"] | ["--move", "--write"]:
+            move(write=len(arguments) == 2)
         case ["--budgets"]:
             print_budgets(medians(measure([main_binary(git("rev-parse", "HEAD").strip())])[0]))
         case ["--check", target]:

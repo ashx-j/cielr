@@ -6,9 +6,10 @@
 #   scripts/judge.sh <checkout or ref>           judges a climb attempt
 #   scripts/judge.sh --check <checkout or ref>   judges a feature: only the limits and the tests
 #   scripts/judge.sh --accept <record>           after a merge, holds later changes to its gain
+#   scripts/judge.sh --move [--write]            measures this checkout against the reference, and
+#                                                with --write makes it the new reference
 #   scripts/judge.sh --budgets                   prints this checkout against PLAN.md's budgets
-#   scripts/judge.sh --noise [--write]           measures this checkout against itself, and with
-#                                                --write makes it the new reference
+#   scripts/judge.sh --noise [--write]           as --move, and measures all allowances anew
 #
 # Exits 0 for KEEP or PASS, 1 for REJECT, 2 for no verdict and 3 for REVIEW.
 set -euo pipefail
