@@ -1869,6 +1869,48 @@ fn a_file_the_user_accepted_after_a_block_does_not_block_later_commands() {
 }
 
 #[test]
+fn an_allow_does_not_accept_a_file_that_changed_while_the_request_was_open() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The third file does not fit, so the review only lists it by its path.
+        let big = "0123456789\n".repeat(1660);
+        let names = ["listed", "same", "b.sh", "a.sh"];
+        let block = json!({"decision": "block", "reason": "Bad.", "files": names});
+        let mut calls = vec![write_text("listed", "true\n"), write_text("same", "true\n")];
+        calls.extend(["b.json", "c.json"].map(|name| write_text(name, &big)));
+        calls.extend(["a.sh", "b.sh"].map(|name| write_text(name, "true\n")));
+        calls.push(bash("true"));
+        let replies = vec![
+            calls_reply(0, json!(calls)),
+            verdict_reply(block),
+            calls_reply(1, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        for name in ["work/listed", "work/a.sh"] {
+            scratch.write(name, "touch ran\n");
+        }
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let first = review_text(&server, 1);
+        assert!(first.contains("- \"listed\" [not shown"), "{first}");
+        let second = review_text(&server, 3);
+        let (unseen, accepted) = second.split_once("or the user accepted:\n").unwrap();
+        for name in ["listed", "a.sh"] {
+            assert!(unseen.contains(&format!("- \"{name}\" ")), "{second}");
+        }
+        assert!(
+            accepted.starts_with("- \"same\"\n- \"b.sh\"\n\n"),
+            "{second}"
+        );
+    });
+}
+
+#[test]
 fn a_file_changed_while_its_review_ran_goes_to_the_user() {
     let scratch = Scratch::new();
     run(LIMIT, async {

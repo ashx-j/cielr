@@ -85,7 +85,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             {
                 verdict = Verdict::block(CHANGED_MEANWHILE);
             }
-            let cited = files.cited(&verdict);
+            let mut cited = files.cited(&verdict);
+            // `accept` compares it, also for a file that was only listed by its path.
+            for content in cited.iter_mut().filter(|content| content.hash.is_none()) {
+                content.hash = self.hash(&content.path).await;
+            }
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
             self.sink.delivered().await;
@@ -168,9 +172,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user.
+    /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user,
+    /// except the ones a process changed while the request was open.
     pub(super) async fn accept(&self, cited: Vec<Content>) {
-        let records = cited.into_iter().map(Content::into_seen).collect();
+        let mut records = Vec::new();
+        for content in cited {
+            if self.hash(&content.path).await == content.hash {
+                records.push(content.into_seen());
+            }
+        }
         // Without these lines cielR asks once more.
         let _ = self.append(records, false).await;
     }
@@ -210,6 +220,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<String>), Failure> {
         let (path, context) = (path.to_owned(), self.thread.context.clone());
         blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
+    }
+
+    /// The hash of the file at `path`. `None` when it cannot be read.
+    async fn hash(&self, path: &Path) -> Option<String> {
+        self.content(path).await.ok().and_then(|(_, hash)| hash)
     }
 
     async fn log_change(&self, path: &Path, state: ChangeState) -> Result<(), Failure> {
