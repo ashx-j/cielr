@@ -7,6 +7,7 @@
 //! - `refresh` rebuilds the cache, under a lock file, so 2 refreshes at once do the work once,
 //!   and within `STATUS_REFRESH_DEADLINE`, so it ends before Ciel's 60 s limit. Each route's
 //!   builder fills it: `chatgpt::build` reads the sign-in and the model list.
+//!   `key::build` does the same for a key route.
 //! - A route with no builder yet (`unbuilt`) is `unavailable` without a cache, and a refresh of
 //!   it fails and writes nothing. Phase 3 adds the Claude route's builder to `build` and takes
 //!   the route out of `unbuilt`.
@@ -28,14 +29,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::chatgpt::Endpoints;
+use crate::auth::key::KeyRoute;
 use crate::auth::store::rename_retrying;
 use crate::identity::{self, NAME};
 use crate::limits;
-use crate::model::catalog::{CHATGPT_MODELS_URL, ModelInfo};
+use crate::model::catalog::{MODELS_URL, ModelInfo};
 use crate::model::responses::iso_8601;
 use crate::session::{private_dir, private_file, sync_dir};
 
 mod chatgpt;
+mod key;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -216,6 +219,7 @@ impl Built {
 #[derive(Clone, Debug)]
 pub struct Sources {
     pub chatgpt_models: String,
+    pub openai_models: String,
     /// OpenAI's sign-in server, for a token refresh.
     pub oauth: Endpoints,
 }
@@ -223,8 +227,17 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            chatgpt_models: CHATGPT_MODELS_URL.to_owned(),
+            chatgpt_models: MODELS_URL.to_owned(),
+            openai_models: MODELS_URL.to_owned(),
             oauth: Endpoints::default(),
+        }
+    }
+}
+
+impl Sources {
+    pub fn key_models(&self, route: KeyRoute) -> &str {
+        match route {
+            KeyRoute::OpenAi => &self.openai_models,
         }
     }
 }
@@ -402,8 +415,9 @@ fn refresh_by(
 async fn build(home: &Path, route: Route, sources: &Sources) -> Result<Built, String> {
     match route {
         Route::ChatGpt => chatgpt::build(home, sources).await,
+        Route::OpenAi => key::build(home, KeyRoute::OpenAi, sources).await,
         // `refresh` stops at `unbuilt` before it gets here.
-        Route::Claude | Route::Anthropic | Route::OpenAi => Err(unbuilt(route).unwrap_or_default()),
+        Route::Claude | Route::Anthropic => Err(unbuilt(route).unwrap_or_default()),
     }
 }
 
@@ -411,10 +425,9 @@ async fn build(home: &Path, route: Route, sources: &Sources) -> Result<Built, St
 /// Such a route is `unavailable` without a cache, so Ciel never refreshes it.
 fn unbuilt(route: Route) -> Option<String> {
     let what = match route {
-        Route::ChatGpt => return None,
+        Route::ChatGpt | Route::OpenAi => return None,
         Route::Claude => "Claude route",
         Route::Anthropic => "Anthropic API key route",
-        Route::OpenAi => "OpenAI API key route",
     };
     Some(format!(
         "{}'s {what} is not built yet.",
