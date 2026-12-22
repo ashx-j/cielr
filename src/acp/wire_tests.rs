@@ -39,14 +39,13 @@ const CIEL_FIRST_ID: i64 = 1 << 30;
 /// Keys of Ciel's `initialize` that cielR ignores on purpose: the version 2 fields and the
 /// capabilities it does not act on. They are removed from the fixture's line before it is
 /// compared with what the types write back.
-const IGNORED_INITIALIZE_KEYS: [&str; 7] = [
+const IGNORED_INITIALIZE_KEYS: [&str; 6] = [
     "/params/protocolVersion",
     "/params/info",
     "/params/capabilities",
     "/params/clientInfo",
     "/params/clientCapabilities/fs",
     "/params/clientCapabilities/terminal",
-    "/params/clientCapabilities/session/notices",
 ];
 
 /// One fixture line.

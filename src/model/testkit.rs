@@ -167,6 +167,13 @@ struct Shared {
 
 type Answer = Box<dyn FnMut(&Seen) -> Reply + Send>;
 
+/// Answers with `replies` in order, then says that they ran out.
+fn scripted(replies: Vec<Reply>) -> Answer {
+    let mut replies = VecDeque::from(replies);
+    let ran_out = || Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+    Box::new(move |_| replies.pop_front().unwrap_or_else(ran_out))
+}
+
 /// The scripted server. It runs on the test's runtime until the runtime ends.
 pub struct FakeServer {
     addr: SocketAddr,
@@ -181,10 +188,7 @@ impl FakeServer {
 
     /// Listens on `addr`, for a test that needs the port known before the server exists.
     pub async fn start_on(addr: SocketAddr, replies: Vec<Reply>) -> Self {
-        let mut replies = VecDeque::from(replies);
-        let ran_out = || Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
-        let answer = move |_: &Seen| replies.pop_front().unwrap_or_else(ran_out);
-        Self::listen(addr, Box::new(answer)).await
+        Self::listen(addr, scripted(replies)).await
     }
 
     /// Listens on a free local port and answers each request with what `answer` makes of it.
@@ -216,6 +220,16 @@ impl FakeServer {
     /// The Responses URL on this server.
     pub fn url(&self) -> String {
         format!("http://{}/v1/responses", self.addr)
+    }
+
+    /// The server's own address, for a client that adds the path itself.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Replaces the replies not sent yet.
+    pub fn script(&self, replies: Vec<Reply>) {
+        self.shared.lock().expect("no test panicked").answer = scripted(replies);
     }
 
     /// Every request read so far, in order.
