@@ -10,9 +10,8 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
-- `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR better. It takes 20 to 35 minutes and calls `agent-build` itself.
+- `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR use less memory or CPU, and with `--check` whether a feature stays within the limits. It calls `agent-build` itself. Read `reference/climb.md` first.
 - `scripts/judge.sh --budgets` prints the "Budgets" numbers of this checkout's commit, and `python3 scripts/judge/tree.py <pid>` the memory of a running cielR.
-- `scripts/judge.sh --noise` rewrites `scripts/judge/reference.json`. Run it only when Ash accepts new limits or the machine changed.
 
 When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
 
@@ -30,4 +29,5 @@ When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
 - `reference/ciel-requests.md`: read at the start of every phase.
 - `reference/claude-route.md`: read when working on `engine/claude_code.rs` or `mcp/sdk_server.rs`.
 - `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
+- `reference/climb.md`: read before you improve cielR's memory or CPU, or review such a change.
 - `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.

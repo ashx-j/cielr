@@ -14,6 +14,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CACHE = HOME / ".cache/cielr-judge"
 LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
+# Where every commit finds its own folder inside the sandbox. A binary holds the paths it was
+# built from, so main and a candidate that only adds a comment give the same bytes this way.
+INSIDE = Path("/tmp/judge")
 # The judge's lock, inherited by every command it starts, so one that outlives a killed judge
 # still keeps the next judge waiting.
 LOCK_FD = 9
@@ -73,15 +76,16 @@ class Commit:
         log.parent.mkdir(exist_ok=True)
         zig = (HOME / ".local/bin/zig").resolve()
         inside = sandbox(
-            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent], writable=[self.folder], network=network,
+            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent], writable={self.folder: INSIDE}, network=network,
             env={"PATH": f"{HOME}/.cargo/bin:/usr/bin:/bin", "RUSTUP_HOME": HOME / ".rustup", "ZIG": zig,
-                 "CARGO_HOME": self.folder / "cargo", "CARGO_TARGET_DIR": self.target,
-                 "ZIG_GLOBAL_CACHE_DIR": self.folder / "zig", "CIELR_HOME": self.folder / "no-home",
+                 "CARGO_HOME": INSIDE / "cargo", "CARGO_TARGET_DIR": INSIDE / "target",
+                 "ZIG_GLOBAL_CACHE_DIR": INSIDE / "zig", "CIELR_HOME": INSIDE / "no-home",
                  "CARGO_TERM_COLOR": "never", **({} if network else {"CARGO_NET_OFFLINE": "true"})})
         # The lock stays outside the sandbox.
-        command = ["bash", "-c", f'exec {LOCK_FD}>&-; exec "$@"', "judge", *inside, "cargo", *arguments]
+        command = ["bash", "-c", f'exec {LOCK_FD}>&-; exec "$@"', "judge", *inside, "--chdir", INSIDE / "tree",
+                   "cargo", *arguments]
         with open(log, "w") as out:
-            done = alone(minutes, *command, cwd=self.tree, stdout=out, stderr=subprocess.STDOUT)
+            done = alone(minutes, *command, stdout=out, stderr=subprocess.STDOUT)
         printed = log.read_text(errors="replace")
         if done.returncode:
             why = f"took more than {minutes} minutes" if done.returncode in (124, 137) else "failed"

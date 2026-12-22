@@ -48,6 +48,8 @@ ROUNDS, NOISE_BATCHES = 5, 6
 # An allowance is this many standard deviations of what a measurement finds for a number when
 # nothing changed, and at least the slack: percent, or for a `hidden_` number its own unit.
 DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK, HIDDEN_SLACK = 4, 1, 5, 15, {"hidden_mib": 0.5, "hidden_cpu_ms": 5}
+# And for memory at least 8 pages, which come and go with how threads happen to interleave.
+PAGES_MIB = 0.03125
 # What a gain needs, by the same measure. Lower, because 2 measurements must both find it: when
 # nothing changed they do for 1 candidate in about 13,000.
 NEED_DEVIATIONS, NEED_FLOOR = 2.5, {"memory": 0.5, "cpu_ms": 2}
@@ -201,6 +203,8 @@ def judge(target, climb):
         git("fetch", "-q", Path(target).resolve(), "HEAD")
         target = "FETCH_HEAD"
     commit = git("rev-parse", f"{target}^{{commit}}").strip()
+    if build.run("git", "merge-base", "--is-ancestor", base, commit).returncode:
+        raise NoVerdict(f"the candidate does not build on main's commit {base[:9]}. Rebase it first")
     repo, reference = diff.Repo(git), json.loads(REFERENCE.read_text())
     document = {"version": 2, "kind": "climb" if climb else "check", "commit": commit, "main": base,
                 "key": diff.source_key(repo, commit), "reasons": [], "review": [], "look": []}
@@ -208,7 +212,8 @@ def judge(target, climb):
     if climb:
         for path, earlier in records():
             if earlier["key"] == document["key"]:
-                raise NoVerdict(f"this source was judged before: {earlier['verdict']}, see {path}")
+                raise NoVerdict(f"this source was judged before: {earlier['verdict']}, see {path}. "
+                                "Only delete that record when something outside the source broke the run")
             if earlier["key"] == main_key and earlier["verdict"] in ("KEEP", "REVIEW") \
                     and path.name not in reference["accepted"]:
                 raise NoVerdict(f"main holds a kept gain that reference.json does not. Run judge.sh --accept {path}")
@@ -228,8 +233,6 @@ def judge(target, climb):
 
 def go_through(document, repo, reference, climb, main_key):
     base, commit = document["main"], document["commit"]
-    if build.run("git", "merge-base", "--is-ancestor", base, commit).returncode:
-        raise Reject(f"it does not build on main's commit {base[:9]}. Rebase it first")
     document["look"] = list(diff.for_the_reader(repo, base, commit))
     document["review"] = list(diff.for_review(repo, base, commit))
     if other := list(diff.feature_changes(repo, base, commit)):
@@ -310,10 +313,11 @@ def show(document, results, reference):
         for name, gain in document["gains"].items():
             print(f"  {name}: {medians(results[0])[name]:.1f} -> {medians(results[1])[name]:.1f}, {gain:.2f}% saved, "
                   f"needs {reference['needs'][name]}%")
-    for title, lines in ("", document["reasons"]), ("for the reviewer, before a merge", document["review"]), \
+    for title, lines in ("why", document["reasons"]), ("for the reviewer, before a merge", document["review"]), \
             ("look at these lines", document["look"]):
         if lines:
-            print(f"  {title}:" * bool(title), *lines[:25], *[f"and {len(lines) - 25} more"] * (len(lines) > 25), sep="\n  - ")
+            shown = [*lines[:25], *[f"and {len(lines) - 25} more, in the record"] * (len(lines) > 25)]
+            print(f"  {title}:", *shown, sep="\n  - ")
     if results and results[1]["hold"]:
         print_budgets(*map(medians, results[:2]))
     if document["verdict"] in ("KEEP", "REVIEW"):
@@ -377,7 +381,8 @@ def noise(commit, batches):
     deviations = {name: spread(name, batches) for name in numbers if not name.startswith("slowest.")}
     allowed = {}
     for name, deviation in deviations.items():
-        slack = HIDDEN_SLACK.get(name) or (CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms") else SLACK)
+        slack = (HIDDEN_SLACK.get(name) or (CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms")
+                 else max(SLACK, 100 * PAGES_MIB / numbers[name]) if name.endswith("_mib") else SLACK))
         allowed[name] = round(max(slack, DEVIATIONS * deviation), 2)
     return {
         "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * len(batches),
