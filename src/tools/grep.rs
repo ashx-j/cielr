@@ -17,7 +17,8 @@ use std::path::Path;
 
 use ignore::overrides::OverrideBuilder;
 use regex::bytes::{Regex, RegexBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::{
@@ -29,16 +30,22 @@ use crate::limits::{
     TOOL_RESULT_MAX_BYTES,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Args {
-    pattern: String,
-    path: Option<String>,
-    glob: Option<String>,
-    ignore_case: Option<bool>,
-    literal: Option<bool>,
-    context: Option<f64>,
-    limit: Option<f64>,
+    pub pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_case: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -72,8 +79,12 @@ fn grep(
         .map_err(|e| e.to_string())?;
     let search = Search {
         regex,
-        context: count(args.context).unwrap_or(0).min(GREP_MAX_CONTEXT_LINES),
-        limit: count(args.limit).unwrap_or(GREP_DEFAULT_MATCHES).max(1),
+        context: count(args.context.as_ref())
+            .unwrap_or(0)
+            .min(GREP_MAX_CONTEXT_LINES),
+        limit: count(args.limit.as_ref())
+            .unwrap_or(GREP_DEFAULT_MATCHES)
+            .max(1),
     };
 
     let mut walker = walk(root, private, true);

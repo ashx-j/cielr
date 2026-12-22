@@ -19,7 +19,7 @@ use super::{
     Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -1005,6 +1005,68 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
             assert!(!scratch.file("ran").exists());
         });
     }
+}
+
+/// A sink in mode `auto` with a message on its way, which reaches the thread the second time a
+/// review waits for messages, so after the verdict on the first review.
+struct SteerAfterVerdict<'t> {
+    thread: &'t NativeThread<Account>,
+    waits: Cell<u32>,
+}
+
+impl Sink for SteerAfterVerdict<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        match review(&model).await {
+            Verdict::Allow => Permission::Allow,
+            Verdict::Block { reason } => Permission::Reject(reason),
+        }
+    }
+
+    async fn delivered(&self) {
+        self.waits.set(self.waits.get() + 1);
+        if self.waits.get() == 2 {
+            let message = Prompt {
+                asked: approvals::asked("Do not touch it.", ""),
+                ..prompt(2, "Do not touch it.")
+            };
+            self.thread.steer(message).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer(r#"{"decision":"block","reason":"The user said no."}"#, ""),
+            text_answer("Stopped", "."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = SteerAfterVerdict {
+            thread: &thread,
+            waits: Cell::new(0),
+        };
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!scratch.file("ran").exists());
+        let review = String::from_utf8(server.seen()[2].body.clone()).unwrap();
+        assert!(review.contains("Do not touch it."), "{review}");
+    });
 }
 
 /// A sink that points the link `docs` out of the project before it allows a call, as a command

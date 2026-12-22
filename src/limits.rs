@@ -107,9 +107,12 @@ pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
 /// deletes it. A younger one may belong to a run between creating the file and locking it.
 pub const PRINT_ORPHAN_LOCK_AGE: Duration = Duration::from_secs(60 * 60);
 
-/// Symlinks the file tools' deny check follows through dangling links before it stops, as
-/// Linux stops opening a path after 40.
+/// Symlinks cielR follows to find where a path lands. A path with more is refused, as Linux
+/// does after 40.
 pub const SYMLINK_HOPS: usize = 40;
+
+/// Bytes of a path a file tool takes, and of the path it leads to: Linux's own limit.
+pub const PATH_MAX_BYTES: usize = 4096;
 
 /// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
@@ -254,11 +257,15 @@ pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
 /// the next ones after it.
 pub const REVIEW_OTHER_ACTIONS: usize = 20;
 
-/// Characters of one other action the Auto reviewer sees. A longer one keeps its start and end.
+/// The session's latest rejected calls the Auto reviewer sees.
+pub const REVIEW_REJECTIONS: usize = 10;
+
+/// Characters of one other or rejected action the Auto reviewer sees. A longer one keeps its
+/// start and end.
 pub const REVIEW_OTHER_ACTION_MAX_CHARS: usize = 500;
 
-/// Characters of the pending action the Auto reviewer sees, its `path`, `command` or `url`
-/// first. A longer one keeps its start and end.
+/// Characters of the pending action the Auto reviewer sees. A longer one goes to the user
+/// without a review.
 pub const REVIEW_ACTION_MAX_CHARS: usize = 6000;
 
 /// Characters of the project's instruction files the Auto reviewer sees. Longer text keeps its

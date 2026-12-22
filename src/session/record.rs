@@ -7,10 +7,11 @@
 //! too.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -63,6 +64,8 @@ pub enum Record {
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records.
     Asked(Asked),
+    /// The user rejected a call, or allowed that call for the session later.
+    Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
 }
@@ -80,6 +83,8 @@ pub enum Record {
 ///   still sees them,
 /// - the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records, as they are, since the
 ///   Auto reviewer reads the user's words from nothing else,
+/// - a `Rejection` for each rejected call the user has not allowed since, in order, since a
+///   rejected call asks the user again for the rest of the session,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -174,6 +179,33 @@ pub struct Asked {
     pub added: Option<String>,
 }
 
+/// What the user answered about one call, for later calls that match `subject`. The latest one
+/// about a subject counts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub subject: Subject,
+    /// The user allowed the call for the session, which ends its rejection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+}
+
+/// What a later call must match for the user's answer to an earlier one to count.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// The file a `write` or `edit` lands in, symlinks followed.
+    File(#[serde(serialize_with = "as_text")] PathBuf),
+    /// The command text of a `bash` call.
+    Command(String),
+    /// Any other call, as its tool's name and its arguments.
+    Other(String),
+}
+
+/// A log line is UTF-8, so a path that is not loses the bytes that are not.
+fn as_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
@@ -249,6 +281,7 @@ impl Record {
             | Record::Held(_)
             | Record::BackgroundExit(_)
             | Record::Asked(_)
+            | Record::Rejection(_)
             | Record::Review(_) => {}
         }
     }

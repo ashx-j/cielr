@@ -29,7 +29,7 @@ use super::agent::{
     SessionUpdate, StopReason, TurnMark,
 };
 use super::cards;
-use super::client::{PermissionOutcome, RequestPermissionResponse};
+use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
 use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
 use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
@@ -60,12 +60,47 @@ pub struct Session<T> {
     next_prompt: Cell<u64>,
     /// Held by a prompt from its arrival until it reached the engine.
     delivery: tokio::sync::Mutex<()>,
+    /// The prompts that arrived and did not reach the engine yet.
+    arrivals: Rc<Arrivals>,
     /// The turn a new prompt steers into.
     current: RefCell<Option<Rc<View>>>,
     /// Every turn that has not finished, for a cancel.
     live: RefCell<Vec<Rc<View>>>,
     /// Signalled when the last live turn finished.
     idle: Notify,
+}
+
+/// Counts the prompts on their way to the engine.
+#[derive(Default)]
+struct Arrivals {
+    count: Cell<usize>,
+    changed: Notify,
+}
+
+impl Arrivals {
+    /// Completes once no prompt is on its way.
+    async fn delivered(&self) {
+        while self.count.get() > 0 {
+            self.changed.notified().await;
+        }
+    }
+}
+
+/// One prompt on its way, until it is dropped.
+struct Arrival(Rc<Arrivals>);
+
+impl Arrival {
+    fn new(arrivals: &Rc<Arrivals>) -> Arrival {
+        arrivals.count.set(arrivals.count.get() + 1);
+        Arrival(arrivals.clone())
+    }
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        self.0.count.set(self.0.count.get() - 1);
+        self.0.changed.notify_waiters();
+    }
 }
 
 /// The ACP side of one engine turn.
@@ -197,6 +232,7 @@ impl<T: Thread + 'static> Session<T> {
             cancels: Cell::new(0),
             next_prompt: Cell::new(1),
             delivery: tokio::sync::Mutex::new(()),
+            arrivals: Rc::default(),
             current: RefCell::new(None),
             live: RefCell::new(Vec::new()),
             idle: Notify::new(),
@@ -315,25 +351,29 @@ impl<T: Thread + 'static> Session<T> {
         self: Rc<Self>,
         request: RequestId,
         content: Vec<ContentBlock<'static>>,
+        sent: Option<Request>,
     ) -> impl Future<Output = ()> {
         let cancels = self.cancels.get();
-        self.deliver(request, content, cancels)
+        let arrival = Arrival::new(&self.arrivals);
+        self.deliver(request, content, sent, cancels, arrival)
     }
 
     /// Delivers a prompt to the engine once the prompts before it are delivered. `cancels` is
-    /// the count of cancels when it arrived.
+    /// the count of cancels when it arrived. `arrival` counts it until the engine has it.
     async fn deliver(
         self: Rc<Self>,
         request: RequestId,
         content: Vec<ContentBlock<'static>>,
+        sent: Option<Request>,
         cancels: u64,
+        arrival: Arrival,
     ) {
         let _delivery = self.delivery.lock().await;
         let id = self.next_prompt.get();
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
         let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, latest, &catalog))
+            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
                 .await
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         if self.cancels.get() != cancels {
@@ -372,6 +412,7 @@ impl<T: Thread + 'static> Session<T> {
         *self.current.borrow_mut() = Some(view.clone());
         self.live.borrow_mut().push(view.clone());
         tokio::task::spawn_local(self.clone().run_turn(view.clone(), prompt));
+        drop(arrival);
         view.wait_started().await;
     }
 
@@ -556,7 +597,7 @@ impl<T: Thread + 'static> Session<T> {
         }
         let settled = |mode| match self.answers.borrow().decide(mode, call) {
             Decision::Allow => Some(Permission::Allow),
-            Decision::Refuse(reason) => Some(Permission::Reject(reason.to_owned())),
+            Decision::Refuse(reason) => Some(Permission::Refuse(reason.to_owned())),
             Decision::Ask => None,
         };
         let mut mode = self.mode.get();
@@ -564,7 +605,7 @@ impl<T: Thread + 'static> Session<T> {
             return permission;
         }
         let mut unapproved = None;
-        if mode == Mode::Auto && !self.answers.borrow().was_rejected(call) {
+        if mode == Mode::Auto && !call.rejected {
             let thread_model = self.thread.settings().model;
             let model = approvals::review_model(None, &self.models.0, &thread_model);
             let verdict = review(&model).await;
@@ -621,26 +662,20 @@ impl<T: Thread + 'static> Session<T> {
             && *option_id != PermissionOptionKind::RejectOnce
             && let Decision::Refuse(reason) = self.answers.borrow().decide(self.mode.get(), call)
         {
-            return Permission::Reject(reason.to_owned());
+            return Permission::Refuse(reason.to_owned());
         }
         match outcome {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
                 PermissionOptionKind::AllowAlways => {
                     self.answers.borrow_mut().allow_always(mode, call);
-                    Permission::Allow
+                    Permission::AllowAlways
                 }
-                PermissionOptionKind::RejectOnce => {
-                    self.answers.borrow_mut().reject(call);
-                    Permission::Reject(rejected)
-                }
+                PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
             },
             Some(PermissionOutcome::Cancelled) => Permission::Cancel,
             // An error answer, or one cielR cannot read, refuses the call.
-            None => {
-                self.answers.borrow_mut().reject(call);
-                Permission::Reject(rejected)
-            }
+            None => Permission::Reject(rejected),
         }
     }
 
@@ -770,7 +805,40 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.permission(self.view, call, review).await
     }
 
+    async fn delivered(&self) {
+        self.session.arrivals.delivered().await;
+    }
+
     async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Option<String>>> {
         self.session.ask(self.view, call_id, questions).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use tokio::sync::oneshot;
+
+    use super::{Arrival, Arrivals};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_is_awaited_until_the_last_that_arrived_is_delivered() {
+        let arrivals = Rc::new(Arrivals::default());
+        let [first, second] = [Arrival::new(&arrivals), Arrival::new(&arrivals)];
+        let (sender, mut delivered) = oneshot::channel();
+        let wait = async {
+            arrivals.delivered().await;
+            sender.send(()).unwrap();
+        };
+        let deliver = async {
+            for arrival in [first, second] {
+                tokio::task::yield_now().await;
+                assert!(delivered.try_recv().is_err());
+                drop(arrival);
+            }
+        };
+        tokio::join!(wait, deliver);
+        assert!(delivered.try_recv().is_ok());
     }
 }

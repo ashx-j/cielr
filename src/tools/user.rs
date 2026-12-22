@@ -2,9 +2,9 @@
 //! questions" and "ACP: plans and todos" in `reference/contract.md`). They reach the user
 //! through the turn's `Sink`, so the engine runs them with [`run`] rather than `tools::run`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::{CancelSignal, Tool, ToolId, ToolOutput, failure, parse, text_output};
+use super::{CancelSignal, Input, ToolOutput, failure, text_output};
 use crate::approvals::Mode;
 use crate::engine::{Event, Sink};
 use crate::limits::{ASK_USER_MAX_OPTIONS, ASK_USER_MAX_QUESTIONS, ASK_USER_MIN_OPTIONS};
@@ -17,7 +17,7 @@ const TODOS_UPDATED: &str = "Todo list updated.";
 const PLAN_SHOWN: &str = "The plan is shown to the user. They answer in their next message.";
 
 /// One question of an `ask_user` call. A question without options takes free text only.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Question {
     pub question: String,
@@ -38,20 +38,20 @@ impl Question {
 }
 
 /// One option of a question: what the user sees, and what the answer holds.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Choice {
     pub label: String,
     pub value: String,
 }
 
 /// One item of the todo list, which `todo_write` replaces as a whole.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Todo {
     pub content: String,
     pub status: TodoStatus,
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
@@ -59,19 +59,19 @@ pub enum TodoStatus {
     Completed,
 }
 
-#[derive(Deserialize)]
-struct AskArgs {
-    questions: Vec<Question>,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct AskArgs {
+    pub questions: Vec<Question>,
 }
 
-#[derive(Deserialize)]
-struct TodoArgs {
-    todos: Vec<Todo>,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct TodoArgs {
+    pub todos: Vec<Todo>,
 }
 
-#[derive(Deserialize)]
-struct PlanArgs {
-    plan: String,
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct PlanArgs {
+    pub plan: String,
 }
 
 /// Runs one call of a tool that talks to the user, in the thread's `mode`. `ask_user` waits
@@ -79,34 +79,30 @@ struct PlanArgs {
 /// `propose_plan` that does not fail ends the turn: the engine sends no further request, unless
 /// a steering message waits as the call ends.
 pub async fn run(
-    tool: &Tool,
     call_id: &str,
-    arguments: &str,
+    input: &Input,
     mode: Mode,
     sink: &impl Sink,
     cancel: &CancelSignal,
 ) -> ToolOutput {
     let result = async {
-        match tool.id {
-            ToolId::AskUser => {
-                let AskArgs { questions } = parse(tool, arguments)?;
-                check(&questions)?;
+        match input {
+            Input::AskUser(AskArgs { questions }) => {
+                check(questions)?;
                 let answers = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
-                    answers = sink.ask(call_id, &questions) => answers,
+                    answers = sink.ask(call_id, questions) => answers,
                 };
                 // Answers read in the same batch as a cancel resolve before the cancel is seen.
                 let answers = answers.filter(|_| !cancel.is_cancelled());
-                Ok(text_output(answer_text(&questions, answers.as_deref())))
+                Ok(text_output(answer_text(questions, answers.as_deref())))
             }
-            ToolId::TodoWrite => {
-                let TodoArgs { todos } = parse(tool, arguments)?;
-                sink.event(Event::Todos(&todos));
+            Input::TodoWrite(TodoArgs { todos }) => {
+                sink.event(Event::Todos(todos));
                 Ok(text_output(TODOS_UPDATED.to_owned()))
             }
-            ToolId::ProposePlan => {
-                let PlanArgs { plan } = parse(tool, arguments)?;
+            Input::ProposePlan(PlanArgs { plan }) => {
                 if mode != Mode::Plan {
                     return Err(
                         "propose_plan works only in Plan mode. Carry on with the task.".into(),
@@ -115,10 +111,10 @@ pub async fn run(
                 if plan.trim().is_empty() {
                     return Err("The plan is empty.".into());
                 }
-                sink.event(Event::PlanProposed { plan: &plan });
+                sink.event(Event::PlanProposed { plan });
                 Ok(text_output(PLAN_SHOWN.to_owned()))
             }
-            _ => Err(format!("{} does not talk to the user", tool.name)),
+            _ => Err("This tool does not talk to the user".into()),
         }
     };
     result.await.unwrap_or_else(failure)

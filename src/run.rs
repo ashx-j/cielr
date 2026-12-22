@@ -485,12 +485,9 @@ impl Printer {
 fn line_of(event: &Event<'_>) -> Option<String> {
     Some(match event {
         Event::TurnStarted { turn_id } => format!("turn {turn_id}"),
-        Event::ToolCall(call) => format!(
-            "call {} {} {}",
-            call.call_id,
-            call.name,
-            compact(call.arguments)
-        ),
+        Event::ToolCall(call) => {
+            format!("call {} {} {}", call.call_id, call.name, call.input.json())
+        }
         Event::ToolRunning { call_id } => format!("running {call_id}"),
         Event::ToolDone { call_id, output } => {
             let text: String = output
@@ -524,14 +521,6 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         | Event::Todos(_)
         | Event::PlanProposed { .. } => return None,
     })
-}
-
-/// A call's arguments as JSON on one line. Arguments that are not JSON become a JSON string.
-fn compact(arguments: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(arguments) {
-        Ok(value) => value.to_string(),
-        Err(_) => serde_json::Value::from(arguments).to_string(),
-    }
 }
 
 fn stop_name(stop: Stop) -> &'static str {
