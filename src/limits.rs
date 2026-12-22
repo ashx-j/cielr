@@ -160,6 +160,9 @@ pub const REVOKE_ATTEMPTS: u32 = 3;
 /// How long `cielr login chatgpt` waits for the browser's callback or a pasted address.
 pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 
+/// The longest API key `cielr login` takes. The providers' keys are under 200 bytes.
+pub const API_KEY_MAX_BYTES: usize = KIB;
+
 /// How long a write of `auth.json`, a status cache or a new session log retries its rename while
 /// Windows refuses it because another process has the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
@@ -191,6 +194,19 @@ pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
+
+/// Retries of one model request on a key route after the provider had all of it and may have
+/// worked on it, such as after a silent stream. They count towards `MODEL_RETRIES`. Also how often
+/// in a row an answer is asked for again whose call does not fit its strict tool.
+pub const MODEL_PAID_RESENDS: u32 = 1;
+
+/// The output of one answer on route `anthropic`, thinking included, which each request has to
+/// name. Every model there takes it. Past it the turn ends with `max_tokens`.
+pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
+
+/// Pauses in a row, on route `anthropic`, after which the model goes on with its answer. Each
+/// costs a request. Past them the turn fails.
+pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
@@ -284,9 +300,13 @@ pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
 /// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;
 
-/// Characters of a prompt's typed text, and of its other text, that the session log keeps for
-/// the Auto reviewer. A longer one keeps its start and end.
+/// Characters of a prompt's typed text, and of its other text, that the Auto reviewer sees. A
+/// longer one keeps its start and end.
 pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
+
+/// Characters of a text the user typed that its `Asked` record holds. A longer one keeps its
+/// start and end. Above what a compaction shows of 1 message, so its own cut takes this one out.
+pub const ASKED_TYPED_MAX_CHARS: usize = 25_000;
 
 /// The turn's other actions the Auto reviewer sees: the latest ones before the pending one, then
 /// the next ones after it.
@@ -352,6 +372,13 @@ pub const COMPACTION_KEEP_TOKENS: u64 = 20_000;
 
 /// The largest share of a small context window, in percent, that a compaction keeps.
 pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
+
+/// Tokens of the user's own messages that a compaction keeps word for word next to the summary.
+/// At most `COMPACTION_WORDS_MAX_PERCENT` of the window, and half of the room the rest leaves.
+pub const COMPACTION_WORDS_TOKENS: u64 = 10_000;
+
+/// The largest share of a small context window, in percent, that these messages take.
+pub const COMPACTION_WORDS_MAX_PERCENT: u64 = 10;
 
 /// The context past which a thread compacts whatever its model's window, so a 1,000,000 token
 /// window does not make every later request 3 times larger.

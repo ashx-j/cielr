@@ -99,12 +99,13 @@ pub enum Record {
 /// `start` holds, in request order, every record the thread needs from before the cut:
 /// - the rebuilt `Prefix`, with the thread's model and thinking level at the compaction, and
 ///   one `ToolsOffered` with every offered MCP tool the old prefix did not have,
-/// - the summary, as a user message,
+/// - the summary and the user's own messages from before the tail, as 1 user message,
 /// - a new environment item,
 /// - a `Config` with the mode, unless it is `ask`,
 /// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
 ///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
-///   the user's words from nothing else,
+///   the user's words from nothing else. Those of the user's messages next to the summary too,
+///   since the next compaction takes them from there,
 /// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
 ///   for the session there, in order, since a rejected call asks the user again,
 /// - one `ImagesLeftOut` with every image left out so far, if any,
@@ -209,9 +210,10 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-/// The part of a prompt the Auto reviewer reads, or the answers to an `ask_user` call,
-/// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
-/// the model reads it, with text the user did not type, so the reviewer never reads that.
+/// What the user said in a prompt, or the answers to an `ask_user` call. The Auto reviewer reads
+/// it, and a compaction keeps the user's words from it. The `User` record holds the prompt as the
+/// model reads it, with text the user did not type. What the user typed is cut to
+/// `limits::ASKED_TYPED_MAX_CHARS`, every other text to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
     /// Its place among what the client sent, from `arrived` until the log gives it a place after
@@ -226,12 +228,23 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
+    /// The thread's first message when another agent, a schedule or a feature sent it, cut to
+    /// `limits::ASKED_TYPED_MAX_CHARS`. Only a compaction reads it. It is not the user's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+    /// How many images came with a prompt of the user or with `opening`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub images: usize,
     /// The client said that the user gave `answers`. Without it another agent may have.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_user: bool,
     /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answered>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// The number of the next message the client sent to this process, counted from 1.

@@ -10,6 +10,7 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
+- `.github/workflows/ci.yml` runs these for every PR, on Linux and Windows, and builds both release binaries. While you work, run only the tests your change touches, push, and let CI run the rest. Read a failure with `gh run view <id> --log-failed`. `gh run download <id> -n cielr` (or `-n cielr.exe`) fetches the release binary of a run. CI has no accounts and measures nothing: live tests and `scripts/judge.sh` run on a server.
 - `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR use less memory or CPU, and with `--check` whether a feature stays within the limits. It calls `agent-build` itself. Read `reference/climb.md` first.
 - `scripts/judge.sh --budgets` prints the "Budgets" numbers of this checkout's commit, and `python3 scripts/judge/tree.py <pid>` the memory of a running cielR.
 

@@ -9,7 +9,7 @@ from collections import Counter
 # The only file that may know a cargo feature. The judge measures a build with it.
 FEATURE_FILE = "src/endpoints.rs"
 # What decides how cielR is built, tested or judged.
-BUILD_PATHS = [".cargo/", "scripts/", "build.rs", "rust-toolchain"]
+BUILD_PATHS = [".cargo/", ".github/", "scripts/", "build.rs", "rust-toolchain"]
 # Files of tests only, and what tests read.
 TEST_FILE = re.compile(r"^tests/|^reference/wire/|/testdata/|(^|[/_])(tests|testkit|wire_match)\.rs$")
 # Ways to look smaller or faster without being it. Each new one is shown to the reviewer.

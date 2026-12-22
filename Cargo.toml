@@ -6,8 +6,8 @@ rust-version = "1.99.1"
 publish = false
 
 [features]
-# For scripts/judge.sh only: reads the Responses endpoint from CIELR_TEST_RESPONSES_URL and
-# reaches no OpenAI server. It would send a real token to that address, so
+# For scripts/judge.sh only: reads the model endpoint from CIELR_TEST_RESPONSES_URL and
+# reaches no provider. It would send a real token to that address, so
 # scripts/release.sh refuses a binary built with it.
 fake-endpoint = []
 
@@ -34,10 +34,7 @@ tokio = { version = "=1.54.1", features = ["net"] }
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_Console"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 lto = true

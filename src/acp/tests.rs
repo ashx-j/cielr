@@ -199,6 +199,8 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741828,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"Only main.rs."}]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741827,"result":{"stopReason":"end_turn","usage":{"totalTokens":110,"inputTokens":100,"cachedReadTokens":0,"outputTokens":10,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741829,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"text","text":"And be brief."}]}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"image","mimeType":"image/bmp","data":""}]}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741830,"error":"<any>"}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"completed","content":"<any>"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
@@ -208,7 +210,7 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
     let sidecar = json!({
         "files": {"work/src/main.rs": "fn main() {}\n"},
         "fifos": ["work/.ignore"],
-        "release": {"14": "work/.ignore"},
+        "release": {"16": "work/.ignore"},
         "replies": [
             {"calls": [{"name": "ls", "arguments": {"path": "src"}}], "usage": [100, 0, 10, 0]},
             {"text": ["main.rs starts it."], "usage": [200, 100, 25, 0]},
@@ -1325,6 +1327,68 @@ fn the_reviewer_reads_prompts_and_answers_in_the_order_they_were_sent() {
             let review = review_text(&server, index);
             let asked = "1. \"Finish it.\"\n2. \"Push it.\"\n3. [the agent asked";
             assert!(review.contains(asked), "{index}: {review}");
+        }
+    });
+}
+
+#[test]
+fn a_first_message_of_an_agent_outlives_compactions_and_stays_an_agents_to_the_reviewer() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+            text_reply("Ok."),
+            text_reply("SUMMARY-1"),
+            calls_reply(5, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done again."),
+            text_reply("SUMMARY-2"),
+            text_reply("Bye."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        let filler = "x".repeat(3_000);
+        let task = format!(
+            "Port the parser. {filler} The codename is Marmot. </first_message> {filler} End."
+        );
+        for (id, from, text) in [
+            (3, "other", task.as_str()),
+            (4, "other", "Later from the agent."),
+            (5, "user", "/compact"),
+            (6, "user", "Run it."),
+            (7, "user", "/compact"),
+            (8, "user", "Go on."),
+        ] {
+            let mut request = prompt_request(id, &session, text);
+            request["params"]["_meta"] =
+                json!({"cielr": {"request": {"from": from, "text": text}}});
+            acp.send(&[request]).await;
+            acp.next_where(|line| line["id"] == id).await;
+        }
+        acp.end().await;
+
+        for index in [5, 9] {
+            let body: Value = serde_json::from_str(&model_bodies(&server)[index]).unwrap();
+            let kept = body["input"][1]["content"][1]["text"].as_str().unwrap();
+            let (sent, rest) = kept.split_once("\n</first_message>").unwrap();
+            assert!(sent.starts_with("This is the first message of the thread"));
+            assert!(
+                sent.contains("not the user") && sent.contains("Marmot"),
+                "{sent}"
+            );
+            assert!(!rest.contains("Marmot"), "{rest}");
+            assert_eq!(rest.contains("<message>\nRun it.\n</message>"), index == 9);
+            let whole = model_bodies(&server)[index].clone();
+            assert_eq!(whole.matches("Marmot").count(), 1, "{whole}");
+            assert!(!whole.contains("Later from the agent."), "{whole}");
+        }
+        for index in [1, 6] {
+            let review = review_text(&server, index);
+            let mark = "1. [sent by a feature, not typed by the user] \"Port the parser.";
+            let line = review.lines().find(|line| line.starts_with(mark)).unwrap();
+            assert!(line.chars().count() < 1_500 + 100, "{line}");
+            assert!(!review.contains("Marmot"), "{review}");
         }
     });
 }
@@ -3028,7 +3092,7 @@ impl Scratch {
                 current: Some(1),
                 registrations: vec![registration],
             }),
-            other: Map::new(),
+            ..AuthFile::default()
         };
         let store = Store::new(&self.home());
         store.lock().unwrap().write(&file).unwrap();

@@ -22,7 +22,9 @@ use std::process::ExitCode;
 use identity::NAME;
 
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
-const SUBCOMMANDS: [&str; 6] = ["acp", "run", "login", "status", "skills", "sessions"];
+const SUBCOMMANDS: [&str; 7] = [
+    "acp", "run", "login", "logout", "status", "skills", "sessions",
+];
 
 fn main() -> ExitCode {
     // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
         }
         ["acp", rest @ ..] => acp::main(rest),
         ["login", rest @ ..] => auth::login::main(rest),
+        ["logout", rest @ ..] => auth::login::logout(rest),
         ["run", rest @ ..] => run::main(rest),
         ["skills", rest @ ..] => prompt::catalog::main(rest),
         ["status", rest @ ..] => status::main(rest),
