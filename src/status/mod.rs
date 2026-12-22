@@ -33,7 +33,7 @@ use crate::auth::key::KeyRoute;
 use crate::auth::store::rename_retrying;
 use crate::identity::{self, NAME};
 use crate::limits;
-use crate::model::catalog::{MODELS_URL, ModelInfo};
+use crate::model::catalog::{ANTHROPIC_MODELS_URL, MODELS_URL, ModelInfo};
 use crate::model::responses::iso_8601;
 use crate::session::{private_dir, private_file, sync_dir};
 
@@ -220,6 +220,7 @@ impl Built {
 pub struct Sources {
     pub chatgpt_models: String,
     pub openai_models: String,
+    pub anthropic_models: String,
     /// OpenAI's sign-in server, for a token refresh.
     pub oauth: Endpoints,
 }
@@ -229,6 +230,7 @@ impl Default for Sources {
         Self {
             chatgpt_models: MODELS_URL.to_owned(),
             openai_models: MODELS_URL.to_owned(),
+            anthropic_models: ANTHROPIC_MODELS_URL.to_owned(),
             oauth: Endpoints::default(),
         }
     }
@@ -238,6 +240,7 @@ impl Sources {
     pub fn key_models(&self, route: KeyRoute) -> &str {
         match route {
             KeyRoute::OpenAi => &self.openai_models,
+            KeyRoute::Anthropic => &self.anthropic_models,
         }
     }
 }
@@ -416,23 +419,21 @@ async fn build(home: &Path, route: Route, sources: &Sources) -> Result<Built, St
     match route {
         Route::ChatGpt => chatgpt::build(home, sources).await,
         Route::OpenAi => key::build(home, KeyRoute::OpenAi, sources).await,
+        Route::Anthropic => key::build(home, KeyRoute::Anthropic, sources).await,
         // `refresh` stops at `unbuilt` before it gets here.
-        Route::Claude | Route::Anthropic => Err(unbuilt(route).unwrap_or_default()),
+        Route::Claude => Err(unbuilt(route).unwrap_or_default()),
     }
 }
 
 /// The `detail` of a route this cielR has no builder for yet, or `None` when `build` has one.
 /// Such a route is `unavailable` without a cache, so Ciel never refreshes it.
 fn unbuilt(route: Route) -> Option<String> {
-    let what = match route {
-        Route::ChatGpt | Route::OpenAi => return None,
-        Route::Claude => "Claude route",
-        Route::Anthropic => "Anthropic API key route",
-    };
-    Some(format!(
-        "{}'s {what} is not built yet.",
-        identity::DISPLAY_NAME
-    ))
+    (route == Route::Claude).then(|| {
+        format!(
+            "{}'s Claude route is not built yet.",
+            identity::DISPLAY_NAME
+        )
+    })
 }
 
 /// The document of `route` from `cache` as JSON text. No cache gives `uninitialized`, and a

@@ -835,7 +835,7 @@ pub async fn review<C: Credentials>(
     input: &ReviewInput<'_>,
     limit: Duration,
 ) -> Verdict {
-    let prefix = responses::encode_prefix(&Prefix {
+    let prefix = client.encode_prefix(&Prefix {
         model: &model.id,
         effort: model.effort.as_deref(),
         prompt_cache_key: None,

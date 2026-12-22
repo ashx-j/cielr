@@ -38,7 +38,7 @@ enum Action {
 pub fn main(args: &[&str]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]\n       {NAME} login openai"
+            "usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]\n       {NAME} login <openai|anthropic>"
         );
         ExitCode::from(2)
     };
@@ -63,8 +63,8 @@ pub fn main(args: &[&str]) -> ExitCode {
                 Ok(())
             })
         }
-        [route @ ("claude" | "anthropic"), ..] => {
-            eprintln!("{NAME} login {route}: not implemented yet");
+        ["claude", ..] => {
+            eprintln!("{NAME} login claude: not implemented yet");
             return ExitCode::FAILURE;
         }
         _ => return usage(),
@@ -83,7 +83,7 @@ pub fn logout(args: &[&str]) -> ExitCode {
             Ok(())
         }),
         _ => {
-            eprintln!("usage: {NAME} logout <chatgpt|openai>");
+            eprintln!("usage: {NAME} logout <chatgpt|openai|anthropic>");
             return ExitCode::from(2);
         }
     };
