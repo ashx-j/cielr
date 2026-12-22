@@ -667,7 +667,7 @@ fn a_stop_names_its_command_to_the_reviewer_and_the_user() {
         acp.send(&[prompt_request(4, &session, "Go on.")]).await;
         let asked = acp.next_where(asks_permission).await;
         let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
-        let expected = "Stop background command sleep 300 (not approved by the reviewer: ";
+        let expected = r#"Stop background command "sleep 300" (not approved by the reviewer: "#;
         assert!(title.starts_with(expected), "{title}");
         let review = review_text(&server, 4);
         assert!(review.contains(") sleep 300"), "{review}");

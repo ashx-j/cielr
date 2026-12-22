@@ -329,9 +329,10 @@ mod tests {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
             let args =
-                json!({ "command": "while true; do echo tick; sleep 0.2; done", "timeout": 1 });
+                json!({ "command": "while true; do echo tick; sleep 0.2; done", "timeout": 3 });
             let out = call("bash", args, &scratch.context()).await;
-            assert!(text(&out).ends_with("Command timed out after 1 seconds"));
+            let end = "tick\n\nCommand timed out after 3 seconds";
+            assert!(text(&out).ends_with(end), "{}", text(&out));
         });
     }
 
