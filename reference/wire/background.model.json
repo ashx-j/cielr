@@ -1,0 +1,179 @@
+{
+  "files": {
+    "bin/npm": "#!/bin/sh\nhold() {\n  [ -p \"../holds/$1\" ] && cat \"../holds/$1\" > /dev/null\n}\ncase \"$2\" in\n  build) hold build; printf '> demo@1.0.0 build\\n> tsc\\n' ;;\n  dev) printf '> demo@1.0.0 dev\\n> vite\\n\\n  ready in 300 ms\\n'; hold dev; sleep 300 ;;\n  watch) printf '> demo@1.0.0 watch\\n> tsc -w\\n'; hold watch; sleep 300 ;;\nesac\n",
+    "work/package.json": "{\n  \"name\": \"demo\",\n  \"scripts\": { \"build\": \"tsc\", \"dev\": \"vite\", \"watch\": \"tsc -w\" }\n}\n"
+  },
+  "fifos": [
+    "work/.ignore",
+    "holds/build",
+    "holds/dev",
+    "holds/watch"
+  ],
+  "release": {
+    "14": "holds/build",
+    "15": "work/.ignore",
+    "23": "holds/dev",
+    "34": "holds/watch"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "npm run build",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        60,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "grep",
+          "arguments": {
+            "pattern": "\"scripts\""
+          }
+        }
+      ],
+      "usage": [
+        9700,
+        9600,
+        40,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The build finished with exit code 0. package.json defines build, dev and watch."
+      ],
+      "usage": [
+        9840,
+        9800,
+        50,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "npm run dev",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        9930,
+        9890,
+        30,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The dev server is starting in the background."
+      ],
+      "usage": [
+        9970,
+        9960,
+        40,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash_output",
+          "arguments": {
+            "taskId": "<task:1>"
+          }
+        }
+      ],
+      "usage": [
+        10050,
+        10010,
+        20,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "npm run watch",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        10110,
+        10070,
+        40,
+        0
+      ]
+    },
+    {
+      "calls": [
+        {
+          "name": "bash_stop",
+          "arguments": {
+            "taskId": "<task:1>"
+          }
+        }
+      ],
+      "usage": [
+        10170,
+        10150,
+        30,
+        0
+      ]
+    },
+    {
+      "text": [
+        "The dev server was ready in 300 ms. The watcher runs, and I stopped the dev server."
+      ],
+      "usage": [
+        10200,
+        10200,
+        50,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "has": [
+        "Started background command "
+      ],
+      "lacks": [
+        "<background_commands>"
+      ]
+    },
+    {
+      "index": 2,
+      "has": [
+        "exited with code 0. It was started as \\\"npm run build\\\"",
+        "\\n| > tsc\\n</background_commands>"
+      ]
+    },
+    {
+      "index": 8,
+      "has": [
+        "\"output\":\"Stopped.\""
+      ],
+      "count": {
+        "<background_commands>": 1
+      }
+    }
+  ]
+}

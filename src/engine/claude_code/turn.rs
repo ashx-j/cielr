@@ -79,6 +79,7 @@ const NO_REVIEWER: &str = "cielR has no reviewer on this route yet";
 
 /// The kind of a failure for want of a sign-in.
 const SIGNED_OUT: &str = "authentication_failed";
+const NO_BACKGROUND: &str = "This thread cannot run commands in the background yet. Run it without background, with a timeout.";
 
 /// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
 /// leaves Claude Code in the middle of something, so the process is killed.
@@ -926,7 +927,9 @@ impl<S: Sink> Turn<'_, S> {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
+            grant: None,
         }));
         live.unwritten.push(id.to_owned());
         live.cards.push(Card {
@@ -1118,7 +1121,9 @@ impl<S: Sink> Turn<'_, S> {
                     target: None,
                     rejected: false,
                     changed: &[],
+                    stops: None,
                     writes: 0,
+                    grant: None,
                 };
                 self.run_tool(callee, &asked, offering, &cancel).await
             }
@@ -1151,6 +1156,9 @@ impl<S: Sink> Turn<'_, S> {
         let run = async {
             if let Input::Invalid { error, .. } = call.input {
                 return failure(error.clone());
+            }
+            if call.input.is_background() {
+                return failure(NO_BACKGROUND.to_owned());
             }
             if let Some(refused) = self.refusal(callee, call, cancel).await {
                 return refused;
@@ -1204,6 +1212,7 @@ impl<S: Sink> Turn<'_, S> {
             namespace: call.namespace.unwrap_or_default(),
             name: call.name,
             arguments: &arguments,
+            grant: None,
         };
         let output_dir = &thread.context.output_dir;
         let output = thread.mcp.call(&request, output_dir, cancel).await;

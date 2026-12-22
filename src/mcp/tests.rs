@@ -1,6 +1,7 @@
 //! The MCP client against the fake server of `testkit.rs`.
 
 mod toolbox;
+mod user;
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -27,6 +28,7 @@ const TIMING: Timing = Timing {
     request: Duration::from_secs(5),
     call: Duration::from_secs(5),
     list: Duration::from_secs(5),
+    start: Duration::from_secs(5),
 };
 
 fn client(server: &FakeMcp, headers: &[(&str, &str)], timing: Timing) -> Client {

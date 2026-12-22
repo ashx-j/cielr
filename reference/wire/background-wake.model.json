@@ -1,0 +1,100 @@
+{
+  "files": {
+    "bin/sleep": "#!/bin/sh\nhold=../holds/sleep\nif [ -p \"$hold\" ]; then\n  cat \"$hold\" > /dev/null\n  rm \"$hold\"\nfi\n"
+  },
+  "fifos": [
+    "holds/sleep"
+  ],
+  "release": {
+    "14": "holds/sleep"
+  },
+  "replies": [
+    {
+      "calls": [
+        {
+          "name": "bash",
+          "arguments": {
+            "command": "for i in 1 2 3; do sleep 8; echo tock $i; done",
+            "background": true
+          }
+        }
+      ],
+      "usage": [
+        9600,
+        0,
+        80,
+        0
+      ]
+    },
+    {
+      "text": [
+        "ROOT_DONE"
+      ],
+      "usage": [
+        9700,
+        9680,
+        5,
+        0
+      ]
+    },
+    {
+      "thinking": "The background command finished. Its last line is tock 3.",
+      "calls": [
+        {
+          "name": "write",
+          "arguments": {
+            "path": "last.txt",
+            "content": "tock 3\n"
+          }
+        }
+      ],
+      "usage": [
+        9780,
+        9705,
+        40,
+        20
+      ]
+    },
+    {
+      "text": [
+        "Wrote tock 3 to last.txt. The command ran for about 24 seconds."
+      ],
+      "usage": [
+        9830,
+        9820,
+        40,
+        0
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "index": 1,
+      "lacks": [
+        "<background_commands>"
+      ]
+    },
+    {
+      "index": 2,
+      "has": [
+        "A notice from cielR, not a message from the user.",
+        "\\n| tock 3\\n</background_commands>"
+      ],
+      "lacks": [
+        "Also tell me how long it ran."
+      ]
+    },
+    {
+      "index": 3,
+      "has": [
+        "Also tell me how long it ran."
+      ],
+      "count": {
+        "<background_commands>": 1
+      }
+    }
+  ],
+  "after": {
+    "work/last.txt": "tock 3\n"
+  }
+}
