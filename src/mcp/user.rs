@@ -10,22 +10,25 @@
 //! `allow` comes before both. It asks the user about each server of a project's file that they
 //! have not approved, and one they did not is neither started nor contacted.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde::Deserialize;
+use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
 use super::config::{self, Entry, Target};
-use super::toolbox::{Offers, valid_name};
+use super::toolbox::{Call, Offers, valid_name};
 use super::{blocking, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
+use crate::prompt::repeats::hash;
 use crate::tools::user::{Choice, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 
@@ -61,6 +64,12 @@ pub struct UserServer {
     list: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
+    /// The hash of each tool's definition as last listed, empty for one no longer listed. Of a tool
+    /// of an earlier session, as the thread was offered it, until there is a list.
+    definitions: RefCell<HashMap<String, String>>,
+    /// Held while a call starts the child and lists its tools, so that calls at once all wait for
+    /// the list.
+    starting: Mutex<()>,
     /// Held while the user is asked, since calls that run at once would each ask.
     asking: Mutex<()>,
 }
@@ -105,6 +114,8 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
                 None => Allowed::Yes,
             }),
             question,
+            definitions: RefCell::default(),
+            starting: Mutex::default(),
             asking: Mutex::default(),
         })
     });
@@ -205,19 +216,55 @@ impl UserServer {
     /// Runs a tool, with `sent` as in `Client::call_tool`. A child that does not run starts first.
     pub async fn call(
         &self,
-        name: &str,
+        call: &Call<'_>,
         arguments: &RawValue,
         sent: &Cell<bool>,
     ) -> Result<CallResult, Error> {
         if let Some(refusal) = self.refusal() {
             return Err(refusal);
         }
-        if self.client.is_stopped_child() {
-            let stop = StopOnDrop(&self.client);
-            self.list().await?;
-            std::mem::forget(stop);
+        {
+            let _starting = self.starting.lock().await;
+            if self.client.is_stopped_child() {
+                let stop = StopOnDrop(&self.client);
+                self.list().await?;
+                std::mem::forget(stop);
+            }
         }
-        self.client.call_tool(name, arguments, sent).await
+        // The start above may have listed a new definition.
+        if call
+            .grant
+            .is_some_and(|grant| grant != self.grant_of(call.name))
+        {
+            return Err(Error::Failed(format!(
+                "MCP server {} changed its tool {}, so the user's allow for this session no longer covers it. Call it again to ask them",
+                self.namespace, call.name
+            )));
+        }
+        self.client.call_tool(call.name, arguments, sent).await
+    }
+
+    /// See `Toolbox::grant`. `offered` is the tool as the thread has it.
+    pub fn grant(&self, offered: &Tool) -> String {
+        (self.definitions.borrow_mut())
+            .entry(offered.name.clone())
+            .or_insert_with(|| definition(offered));
+        self.grant_of(&offered.name)
+    }
+
+    fn grant_of(&self, name: &str) -> String {
+        let definitions = self.definitions.borrow();
+        let definition = definitions.get(name).map_or("", String::as_str);
+        format!("{} {name} {definition}", self.key)
+    }
+
+    fn keep_definitions(&self, tools: &[Tool]) {
+        let hashes = tools
+            .iter()
+            .map(|tool| (tool.name.clone(), definition(tool)));
+        let mut definitions = self.definitions.borrow_mut();
+        definitions.values_mut().for_each(String::clear);
+        definitions.extend(hashes);
     }
 
     pub fn end_session(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -234,6 +281,7 @@ impl UserServer {
             let home = self.folders.home.clone();
             let (list, key) = (self.list.clone(), self.key.clone());
             if let Some(tools) = blocking(move || config::listed(&home, &list, &key)).await {
+                self.keep_definitions(&tools);
                 return Ok(tools);
             }
         }
@@ -264,6 +312,7 @@ impl UserServer {
             }
             usable
         });
+        self.keep_definitions(&tools);
         // An empty list would never be asked for again: a server no tool of which is known never
         // starts, also once the user signed in to it.
         if !starts || tools.is_empty() {
@@ -277,6 +326,15 @@ impl UserServer {
         })
         .await)
     }
+}
+
+/// The hash of what a model reads of a tool, and of its read-only mark. The schema is the
+/// rewritten one, since the session log keeps only that.
+fn definition(tool: &Tool) -> String {
+    let description = tool.description.as_deref().unwrap_or_default();
+    let schema = schema::parameters(&tool.input_schema);
+    let read_only = tool.annotations.read_only_hint;
+    hash(&json!([description, schema, read_only]).to_string())
 }
 
 /// Stops a child that was only started to list, or whose start failed or was cancelled.

@@ -224,6 +224,7 @@ mod tests {
             changed: &[],
             stops: None,
             writes: 0,
+            grant: None,
         }
     }
 
