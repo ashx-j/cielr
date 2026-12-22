@@ -834,7 +834,11 @@ impl<S: Sink> Turn<'_, S> {
             StreamEvent::MessageStop { cut } => {
                 let answer = live.answer.take().expect("an answer streams");
                 match cut {
-                    true => self.log_text(answer.text).await?,
+                    true => {
+                        let bytes = answer.streaming.len();
+                        self.emit(Event::TextLost { bytes });
+                        self.log_text(answer.text).await?;
+                    }
                     false => self.answered(answer, live).await?,
                 }
             }

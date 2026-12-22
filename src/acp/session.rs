@@ -911,6 +911,8 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 };
                 session.update(view, chunk, false);
             }
+            // The client has shown it.
+            Event::TextLost { .. } => {}
             Event::Thinking(delta) => {
                 let chunk = SessionUpdate::AgentThoughtChunk {
                     content: text(delta),

@@ -888,6 +888,19 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
     Ok(command)
 }
 
+/// Why this Claude Code is too old, if it is, before `claude auth` runs: an old one may not know the
+/// command. Blocks.
+pub fn too_old(claude: &ClaudeEnv) -> Option<String> {
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command.arg("--version").stdin(Stdio::null());
+    let printed = command.into_std().output().ok()?;
+    match supported(Some(&String::from_utf8_lossy(&printed.stdout))) {
+        Err(StartError::Refused(_, failure)) => Some(failure.message),
+        _ => None,
+    }
+}
+
 /// The command of Claude Code's own `claude auth <action>`, for a terminal.
 pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
     let mut command = Command::new(executable(claude));

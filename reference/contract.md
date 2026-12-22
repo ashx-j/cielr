@@ -104,6 +104,7 @@ Status document:
 
 - `name` is always `cielr`. Ciel checks it, so a different program that happens to be found under that name is reported and not run as a harness.
 - `wireVersion` is the number in `reference/wire/VERSION`. Ciel knows which one it was built against, and reports the provider as unavailable when the binary it found has another, which can only happen with an override or a development checkout.
+- `plan` and `claudeVersion`, only on the Claude route: the name of the account's plan, such as `Claude Max`, and the version of Claude Code. Left out when cielR knows none. Nothing else about the account is in the document or the cache, such as its email address.
 - `state`:
   - `ready`.
   - `uninitialized`: no cache yet, or one that another cielR version built. Ciel calls `--refresh` once, and again at most every 5 minutes while the refresh fails and the state stays `uninitialized`.

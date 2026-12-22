@@ -1,7 +1,5 @@
 //! `cielr status`, `login` and `run` on route `claude`.
 
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
 
 /// The child's arguments, as a JSON array.
@@ -47,6 +45,7 @@ async fn start(
         .env(COMMAND_ENV, json!(args).to_string())
         .env(HOME_ENV, scratch.home())
         .env("HOME", scratch.dir.join("user"))
+        .env("USERPROFILE", scratch.dir.join("user"))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
@@ -85,7 +84,9 @@ const REFRESH: &[&str] = &["--refresh"];
 /// A `claude` that says what `says.json` in the scratch folder holds: its `version`, the
 /// `initialize` answer's `about` and the plan's `limits`. `auth` changes the account in there,
 /// and a prompt gets `turn` as its `result` line.
+#[cfg(unix)]
 fn stand_in(scratch: &Scratch, says: &Value) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     scratch.write("says.json", &says.to_string());
     let path = scratch.dir.join("claude.py");
     let script = format!(
@@ -131,6 +132,7 @@ for line in sys.stdin:
 }
 
 /// What a signed-in Claude Code of this version says.
+#[cfg(unix)]
 fn says(version: &str) -> Value {
     let row = |value: &str, id: &str, about: &str| {
         json!({"value": value, "resolvedModel": id, "displayName": value, "description": about,
@@ -203,6 +205,7 @@ fn a_refresh_reads_the_real_claude_codes_sign_in_and_models_without_a_model_requ
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_refresh_reports_new_models_the_plans_usage_and_an_untested_version() {
     run(LIMIT, async {
@@ -250,6 +253,7 @@ fn a_refresh_reports_new_models_the_plans_usage_and_an_untested_version() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_claude_code_that_is_missing_too_old_or_broken_is_told_apart() {
     run(LIMIT, async {
@@ -295,6 +299,7 @@ fn a_claude_code_that_is_missing_too_old_or_broken_is_told_apart() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_thread_keeps_the_status_fresh_and_learns_the_context_window() {
     run(LIMIT, async {
@@ -348,6 +353,7 @@ fn a_thread_keeps_the_status_fresh_and_learns_the_context_window() {
 // Login
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
 fn login_and_sign_out_run_claude_codes_own_and_refresh_the_status() {
     run(LIMIT, async {
@@ -481,20 +487,180 @@ fn a_run_that_fails_or_is_stopped_exits_as_on_the_other_routes() {
         let failed = ended(start(&scratch, &server, &binary, &print, "Hi.").await).await;
         assert_eq!((failed.code, failed.stdout.as_str()), (1, ""));
 
-        let before = requests(&server).len();
-        let child = start(&scratch, &server, &binary, &print, "Hi.").await;
-        wait_for_requests(&server, before + 1).await;
-        signal("-TERM", child.id().unwrap());
-        let stopped = ended(child).await;
-        assert_eq!((stopped.code, stopped.stdout.as_str()), (1, ""));
-        assert!(
-            stopped.stderr.contains("stopped by a signal"),
-            "{}",
-            stopped.stderr
-        );
+        #[cfg(unix)]
+        {
+            let before = requests(&server).len();
+            let child = start(&scratch, &server, &binary, &print, "Hi.").await;
+            wait_for_requests(&server, before + 1).await;
+            processes::terminate(child.id().unwrap());
+            let stopped = ended(child).await;
+            assert_eq!((stopped.code, stopped.stdout.as_str()), (1, ""));
+            assert!(
+                stopped.stderr.contains("stopped by a signal"),
+                "{}",
+                stopped.stderr
+            );
+        }
         assert_eq!(
             fs::read_dir(scratch.home().join("print")).unwrap().count(),
             0
         );
+    });
+}
+
+/// The note leaves the state as it was, so it stands for no refresh.
+#[cfg(unix)]
+#[test]
+fn a_refresh_that_waited_for_a_threads_note_still_asks_claude_code() {
+    use crate::status::{self as cache, ClaudeEnv, Route, Sources};
+    let scratch = Scratch::new();
+    let claude = stand_in(&scratch, &says("2.1.322"));
+    let (home, env) = (
+        scratch.home(),
+        ClaudeEnv {
+            claude_path: Some(claude.to_string_lossy().into_owned()),
+            config_dir: None,
+        },
+    );
+    let refresh = {
+        let (home, env) = (home.clone(), env.clone());
+        move || cache::refresh(&home, Route::Claude, &env, &Sources::default()).unwrap()
+    };
+    assert_eq!(refresh().state, cache::State::Ready);
+    // The user signs out.
+    let mut out = says("2.1.322");
+    out["about"]["account"] = json!({"apiProvider": "firstParty"});
+    stand_in(&scratch, &out);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(home.join("status/claude.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let waiting = std::thread::spawn(refresh);
+    std::thread::sleep(Duration::from_millis(150));
+    drop(lock);
+    cache::claude::turn_ended(&home, &env, "claude-opus-7", Some(1), None);
+    assert_eq!(waiting.join().unwrap().state, cache::State::SignedOut);
+}
+
+#[cfg(unix)]
+#[test]
+fn one_odd_field_of_the_usage_does_not_lose_the_rest() {
+    run(LIMIT, async {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![]).await;
+        let mut says = says("2.1.322");
+        says["about"]["account"]["email"] = json!("someone@example.com");
+        let mut wrong = Vec::new();
+        for scoped in [
+            json!(null),
+            json!([{"display_name": null, "utilization": 3}]),
+        ] {
+            says["limits"] = json!({"five_hour": {"utilization": 41, "resets_at": null}, "model_scoped": scoped});
+            let claude = stand_in(&scratch, &says);
+            let doc = status(&scratch, &server, &claude, REFRESH).await;
+            assert!(!doc.to_string().contains("someone@"));
+            assert!(
+                !fs::read_to_string(scratch.home().join("status/claude.json"))
+                    .unwrap()
+                    .contains("someone@")
+            );
+            let windows = doc["usageLimits"]["windows"].as_array().map_or(0, Vec::len);
+            if windows != 1 {
+                wrong.push((says["limits"].clone(), windows));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// An old one may not know `claude auth`.
+#[cfg(unix)]
+#[test]
+fn login_refuses_a_claude_code_that_is_too_old_before_it_runs_it() {
+    run(LIMIT, async {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![]).await;
+        let claude = stand_in(&scratch, &says("2.1.30"));
+        let ran = ended(start(&scratch, &server, &claude, &["login", "claude"], "").await).await;
+        assert!(
+            !ran.stdout.contains("claude auth login"),
+            "it ran `claude auth login`"
+        );
+    });
+}
+
+/// The stream breaks in the middle of the text, and Claude Code asks again.
+#[test]
+fn print_gives_an_answer_once_when_its_stream_broke() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        sign_in(&scratch);
+        let Reply::Sse(mut parts) = say("Fix the") else {
+            unreachable!()
+        };
+        let Part::Bytes(first) = parts.remove(0) else {
+            unreachable!()
+        };
+        // Up to the delta, without the block's stop.
+        let text = String::from_utf8(first).unwrap();
+        let at = text.find("event: content_block_stop").unwrap();
+        let broken = Reply::Sse(vec![
+            Part::Bytes(text.as_bytes()[..at].to_vec()),
+            Part::Delay(Duration::from_millis(200)),
+            Part::Cut,
+        ]);
+        let whole = json!({"id": message_id(), "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "Fix the build"}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 3}});
+        let again = (0..4).map(|_| Reply::status(200, &[], &whole.to_string()));
+        let server = FakeServer::start([broken].into_iter().chain(again).collect()).await;
+        let ran = ended(
+            start(
+                &scratch,
+                &server,
+                &binary,
+                &[&["run", "--print"], MODEL].concat(),
+                "Title?",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!((ran.code, ran.stdout.as_str()), (0, "Fix the build"));
+    });
+}
+
+#[test]
+fn print_gives_the_whole_of_an_answer_that_hit_its_output_limit() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        sign_in(&scratch);
+        let cut = |text: &str| {
+            answer(
+                &[json!({"type": "text", "text": text})],
+                "max_tokens",
+                Duration::ZERO,
+            )
+        };
+        let server = FakeServer::start(vec![
+            cut("FIRST "),
+            cut("SECOND "),
+            say("THIRD"),
+            say("FOURTH"),
+        ])
+        .await;
+        let ran = ended(
+            start(
+                &scratch,
+                &server,
+                &binary,
+                &[&["run", "--print"], MODEL].concat(),
+                "Describe.",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!((ran.code, ran.stdout.as_str()), (0, "FIRST SECOND THIRD"));
     });
 }

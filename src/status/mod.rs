@@ -173,8 +173,9 @@ pub struct Cache {
     version: String,
     route: String,
     claude: ClaudeEnv,
-    /// When the refresh that built it ended, in Unix milliseconds. A refresh that waited for
-    /// the lock reuses a cache built after it started.
+    /// When the last refresh ended, in Unix milliseconds, 0 without one. A refresh that waited for
+    /// the lock reuses a cache another one built after it started. A thread's `update` keeps it,
+    /// because it may leave the state as it was.
     built_at_ms: u64,
     pub state: State,
     pub detail: String,
@@ -394,7 +395,7 @@ fn refresh_by(
             tokio::time::timeout_at(deadline, build).await
         })
         .map_err(|_| late())??;
-    store(home, route, claude, built, previous).map_err(failed)
+    store(home, route, claude, built, previous, now_ms()).map_err(failed)
 }
 
 /// Changes the cache of `route` to what `change` makes of it, `None` leaving it. Gives up
@@ -417,7 +418,8 @@ fn update(
     }
     let previous = read(home, route, claude);
     if let Some(built) = change(previous.as_ref()) {
-        let _ = store(home, route, claude, built, previous);
+        let built_at_ms = previous.as_ref().map_or(0, |cache| cache.built_at_ms);
+        let _ = store(home, route, claude, built, previous, built_at_ms);
     }
 }
 
@@ -439,6 +441,7 @@ fn store(
     claude: &ClaudeEnv,
     built: Built,
     previous: Option<Cache>,
+    built_at_ms: u64,
 ) -> io::Result<Cache> {
     let (models, usage_limits) = previous
         .map(|previous| (previous.models, previous.usage_limits))
@@ -448,7 +451,7 @@ fn store(
         version: identity::VERSION.to_owned(),
         route: route.id().to_owned(),
         claude: claude.clone(),
-        built_at_ms: now_ms(),
+        built_at_ms,
         state: built.state,
         detail: built.detail,
         plan: built.plan,
