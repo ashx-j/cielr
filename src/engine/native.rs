@@ -207,6 +207,7 @@ impl<C: Credentials> Native<C> {
                 used,
                 used_seq,
                 turn: None,
+                writes: Vec::new(),
             }),
             turn_ended: Notify::new(),
             warming: RefCell::new(None),
@@ -414,6 +415,9 @@ struct State {
     /// after it.
     used_seq: u64,
     turn: Option<Running>,
+    /// The file of each `write` and `edit` that ran without an approval of that very call since
+    /// the thread was opened, and whether an `allow_always` covered it.
+    writes: Vec<(PathBuf, bool)>,
 }
 
 impl State {
@@ -1628,7 +1632,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 && !approved
             {
                 match self.log_unseen(&target.path, covered).await {
-                    Ok(state) => earlier = state,
+                    Ok(state) => earlier = Some(state),
                     Err(failure) => return error_output(failure.message),
                 }
             }
@@ -1640,12 +1644,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let _ = self.log_failed(&target.path, earlier).await;
             }
             // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
-            if let (Some(target), Input::Write(args)) = (&target, input)
+            if let (Some(target), Input::Write(_)) = (&target, input)
                 && approved
                 && !output.is_error
             {
                 // Without the line a later review shows the file once more.
-                let _ = self.log_seen(&target.path, &args.content).await;
+                let _ = self.log_seen(&target.path).await;
             }
             return output;
         }
@@ -1698,6 +1702,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut asked = ToolCall {
             target: target.as_ref(),
             changed: &changed,
+            writes: self.thread.state.borrow().writes.len(),
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
@@ -1813,6 +1818,7 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         target: None,
         rejected: false,
         changed: &[],
+        writes: 0,
     }
 }
 

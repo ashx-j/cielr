@@ -19,10 +19,8 @@ use crate::engine::{Failure, Prompt, Sink};
 use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
-use crate::prompt::{self, repeats::hash};
-use crate::session::record::{
-    Acted, Allowed, Asked, ChangeState, Changed, Entry, Lines, Record, Subject,
-};
+use crate::prompt;
+use crate::session::record::{Acted, Asked, ChangeState, Changed, Entry, Lines, Record, Subject};
 use crate::tools::{self, Input, Private};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -67,24 +65,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
             };
-            // The files show what such a call did, so it needs only the path.
-            let covered = |action: &TurnAction| {
-                let path = action.changes.as_ref().filter(|_| !action.acted.rejected)?;
-                let covers = files.covers(&thread.context.cwd.join(path));
-                covers.then(|| approvals::json_string(&path.to_string_lossy()))
-            };
-            let other_actions: Vec<Action> = (seen.actions.iter())
-                .map(|(action, state)| Action {
-                    name: action.acted.name.clone(),
-                    arguments: covered(action).unwrap_or_else(|| action.acted.arguments.clone()),
-                    state: *state,
-                })
-                .collect();
             let input = ReviewInput {
                 workspace: &thread.context.cwd,
                 instructions: seen.instructions.as_deref(),
                 asked: &seen.asked,
-                other_actions: &other_actions,
+                other_actions: &seen.actions,
                 action,
                 target,
                 rejections: &seen.rejections,
@@ -140,7 +125,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Vec::new();
         };
         let named = self.read_changed(&args.command, files::named).await;
-        named.unwrap_or_default()
+        let mut named = named.unwrap_or_default();
+        let writes = &self.thread.state.borrow().writes;
+        for change in &mut named {
+            let last = |uncovered: bool| {
+                let counts = |(path, covered): &(PathBuf, bool)| {
+                    *path == change.path && !(uncovered && *covered)
+                };
+                writes.iter().rposition(counts).map_or(0, |at| at + 1)
+            };
+            (change.writes, change.uncovered) = (last(false), last(true));
+        }
+        named
     }
 
     /// Runs `read` on the blocking pool, with the changed files, `command`, the workspace and the
@@ -172,7 +168,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user.
     pub(super) async fn accept(&self, cited: Vec<Content>) {
-        let records = cited.into_iter().filter_map(Content::into_seen).collect();
+        let records = cited.into_iter().map(Content::into_seen).collect();
         // Without these lines cielR asks once more.
         let _ = self.append(records, false).await;
     }
@@ -180,40 +176,33 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Logs that the call about to change the file at `path` was not reviewed, unless the log
     /// already says so. `covered` when an `allow_always` of the user covers it. Returns what
     /// `log_failed` needs when the call then fails.
-    pub(super) async fn log_unseen(
-        &self,
-        path: &Path,
-        covered: bool,
-    ) -> Result<Option<Earlier>, Failure> {
-        let state = self.change_state(path);
-        if let Some(ChangeState::Unseen { allowed, .. }) = &state
-            && covered == (*allowed != Allowed::No)
-        {
-            return Ok(None);
-        }
-        let (lines, hash) = self.content(path).await?;
-        let (before, allowed) = match (&state, &hash) {
-            (Some(ChangeState::Unseen { before, .. }), Some(hash)) if covered => {
-                (before.clone(), Allowed::Since(hash.clone()))
-            }
-            (Some(ChangeState::Unseen { before, .. }), _) => (before.clone(), Allowed::No),
-            _ if covered => (lines, Allowed::All),
-            _ => (lines, Allowed::No),
+    pub(super) async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
+        let (before, hash) = self.content(path).await?;
+        let state = match self.change_state(path) {
+            Some(ChangeState::Unseen { .. }) => None,
+            state => Some(state.unwrap_or(ChangeState::Unchanged)),
         };
-        self.log_change(path, ChangeState::Unseen { before, allowed })
-            .await?;
-        let state = state.unwrap_or(ChangeState::Unchanged);
-        Ok(hash.map(|hash| Earlier { state, hash }))
+        if state.is_some() {
+            self.log_change(path, ChangeState::Unseen { before })
+                .await?;
+        }
+        let write = (path.to_owned(), covered);
+        self.thread.state.borrow_mut().writes.push(write);
+        Ok(Earlier { state, hash })
     }
 
-    /// Takes back the record `log_unseen` wrote for a call that failed, when the file at `path`
-    /// still holds what it held.
+    /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
+    /// holds what it held.
     pub(super) async fn log_failed(&self, path: &Path, earlier: Earlier) -> Result<(), Failure> {
         let (_, hash) = self.content(path).await?;
-        if hash == Some(earlier.hash) {
-            self.log_change(path, earlier.state).await?;
+        if hash.is_none() || hash != earlier.hash {
+            return Ok(());
         }
-        Ok(())
+        self.thread.state.borrow_mut().writes.pop();
+        match earlier.state {
+            Some(state) => self.log_change(path, state).await,
+            None => Ok(()),
+        }
     }
 
     async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<String>), Failure> {
@@ -227,14 +216,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .await
     }
 
-    /// Logs that all of the file at `path`, now `content`, was approved, when the log says
-    /// otherwise.
-    pub(super) async fn log_seen(&self, path: &Path, content: &str) -> Result<(), Failure> {
-        if self.change_state(path).is_none() {
-            return Ok(());
+    /// Logs that all of the file at `path` was approved, when the log says otherwise.
+    pub(super) async fn log_seen(&self, path: &Path) -> Result<(), Failure> {
+        match self.change_state(path) {
+            None => Ok(()),
+            Some(_) => self.log_change(path, ChangeState::Seen).await,
         }
-        let hash = hash(content);
-        self.log_change(path, ChangeState::Seen { hash }).await
     }
 
     fn change_state(&self, path: &Path) -> Option<ChangeState> {
@@ -263,8 +250,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
 /// A file right before a call that changes it without a review.
 pub(super) struct Earlier {
-    state: ChangeState,
-    hash: String,
+    /// The state its record replaced, if it wrote one.
+    state: Option<ChangeState>,
+    hash: Option<String>,
 }
 
 /// A tool's name as the reviewer reads it: bare for cielR's own.
@@ -280,7 +268,7 @@ fn tool_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
 struct ReviewContext {
     instructions: Option<String>,
     asked: Vec<Asked>,
-    actions: Vec<(TurnAction, ActionState)>,
+    actions: Vec<Action>,
     rejections: Vec<Subject>,
 }
 
@@ -310,20 +298,21 @@ impl ReviewContext {
         asked.reverse();
 
         let calls = turn_actions(entries);
-        let pending = (calls.iter()).position(|(_, action)| action.acted.call_id == call_id);
+        let pending = (calls.iter()).position(|(_, acted)| acted.call_id == call_id);
         let pending = pending.unwrap_or(calls.len());
         let from = pending.saturating_sub(REVIEW_OTHER_ACTIONS);
         let actions = (calls.into_iter().enumerate())
             .filter(|(index, _)| *index != pending)
             .skip(from)
             .take(REVIEW_OTHER_ACTIONS)
-            .map(|(index, (_, action))| {
-                let state = match action.acted.rejected {
+            .map(|(index, (_, acted))| Action {
+                name: acted.name,
+                arguments: acted.arguments,
+                state: match acted.rejected {
                     true => ActionState::Rejected,
                     false if index > pending => ActionState::Waiting,
                     false => ActionState::Ran,
-                };
-                (action, state)
+                },
             })
             .collect();
         ReviewContext {
@@ -335,20 +324,13 @@ impl ReviewContext {
     }
 }
 
-/// A call of the running turn, for the reviews of its later calls.
-struct TurnAction {
-    acted: Acted,
-    /// The file a `write` or `edit` names.
-    changes: Option<PathBuf>,
-}
-
 /// The calls since the last `turn_end` with the index of each one's entry, also the ones that
 /// compactions cut away, oldest first.
-fn turn_actions(entries: &[Entry]) -> Vec<(usize, TurnAction)> {
+fn turn_actions(entries: &[Entry]) -> Vec<(usize, Acted)> {
     let start = (entries.iter())
         .rposition(|entry| matches!(entry.record, Record::TurnEnd(_)))
         .map_or(0, |end| end + 1);
-    let mut actions: Vec<(usize, TurnAction)> = Vec::new();
+    let mut actions: Vec<(usize, Acted)> = Vec::new();
     for (index, entry) in entries.iter().enumerate().skip(start) {
         match &entry.record {
             Record::ToolCall(call) => {
@@ -367,25 +349,13 @@ fn turn_actions(entries: &[Entry]) -> Vec<(usize, TurnAction)> {
                     namespace: namespace.map(Cow::into_owned),
                     name: name.into_owned(),
                 };
-                let changes = match &call.input {
-                    Input::Write(_) | Input::Edit(_) => call.input.path().map(PathBuf::from),
-                    _ => None,
-                };
-                let acted = acted(&call, false);
-                actions.push((index, TurnAction { acted, changes }));
+                actions.push((index, self::acted(&call, false)));
             }
             Record::Acted(acted) => {
-                let known =
-                    |(_, action): &&mut (usize, TurnAction)| action.acted.call_id == acted.call_id;
-                match actions.iter_mut().find(known) {
-                    Some((_, action)) => action.acted.rejected = acted.rejected,
-                    None => actions.push((
-                        index,
-                        TurnAction {
-                            acted: acted.clone(),
-                            changes: None,
-                        },
-                    )),
+                let mut known = actions.iter_mut();
+                match known.find(|(_, known)| known.call_id == acted.call_id) {
+                    Some((_, known)) => known.rejected = acted.rejected,
+                    None => actions.push((index, acted.clone())),
                 }
             }
             _ => {}
@@ -400,7 +370,7 @@ pub(super) fn acted_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     let from = actions.len().saturating_sub(REVIEW_OTHER_ACTIONS);
     (actions.into_iter().skip(from))
         .filter(|(index, _)| *index < cut)
-        .map(|(_, action)| Record::Acted(action.acted))
+        .map(|(_, acted)| Record::Acted(acted))
         .collect()
 }
 

@@ -5,8 +5,8 @@
 //!    `Changed` record with a hash of each line the file has then (`before`). When the call fails
 //!    and leaves the file as it was, another record takes that back.
 //! 2. For the review of a command, `latest` reads the state of each file from the history, and
-//!    `ChangedFiles::read` reads the files as they are on disk: whole when the command names
-//!    them, else the lines that changed since `before`, else as not shown. The reviewer decides
+//!    `ChangedFiles::read` reads the files as they are on disk and marks what changed since
+//!    `before`: whole when the command names them, else the changed lines, else as not shown. The reviewer decides
 //!    what a file it cannot see means for the command.
 //! 3. The reviewer judges the shown changes with the command, so an allowed review marks the
 //!    files it showed completely as seen (`ChangedFiles::into_seen`), for every mode.
@@ -17,6 +17,7 @@
 //!
 //! A shown text is the agent's, so `section` gives it as a JSON string on 1 line.
 
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -32,7 +33,7 @@ use crate::limits::{
     REVIEW_OTHER_ACTION_MAX_CHARS,
 };
 use crate::prompt::repeats::{hash, hex};
-use crate::session::record::{Allowed, ChangeState, Changed, Entry, Lines, Record};
+use crate::session::record::{ChangeState, Changed, Entry, Lines, Record};
 use crate::tools::{self, Private};
 
 const NO_ROOM: &str = "[not shown: there is no room left for it]";
@@ -115,10 +116,15 @@ fn shown_path(path: &Path, workspace: &Path) -> String {
 }
 
 /// A file a command names, with changes no review saw.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NamedChange {
-    pub content: Content,
-    pub allowed: Allowed,
+    pub path: PathBuf,
+    /// From `shown_path`.
+    pub name: String,
+    /// `ToolCall::writes` after the last call that changed it without an approval of its own.
+    pub writes: usize,
+    /// The same without the calls an `allow_always` covered.
+    pub uncovered: usize,
 }
 
 /// A changed file and what it holds.
@@ -133,51 +139,49 @@ pub struct Content {
 
 impl Content {
     /// The record that marks the file as seen.
-    pub fn into_seen(self) -> Option<Record> {
-        let state = ChangeState::Seen { hash: self.hash? };
-        let path = self.path;
-        Some(Record::Changed(Changed { path, state }))
+    pub fn into_seen(self) -> Record {
+        Record::Changed(Changed {
+            path: self.path,
+            state: ChangeState::Seen,
+        })
     }
 }
 
-/// The files of `changed` that `command`, run in `workspace`, may name and that hold unseen
-/// changes now. It takes a file name anywhere in the command and every word that leads to the
-/// file, since a file it misses keeps an `allow_always` in force.
+/// The files of `changed` with unseen changes that `command`, run in `workspace`, may name. It
+/// takes a file name anywhere in the command and every word whose path, or an end of it, leads
+/// to the file, since a file it misses keeps an `allow_always` in force.
 pub fn named(
     changed: &[Changed],
     command: &str,
     workspace: &Path,
-    private: &Private,
+    _: &Private,
 ) -> Vec<NamedChange> {
+    let unescaped = command.replace('\\', "");
     let targets = LazyCell::new(|| {
         let ends_word = |c: char| c.is_whitespace() || "'\"`;|&()<>=,".contains(c);
         let words = command.split(ends_word).chain(command.split(['\'', '"']));
-        let words: HashSet<&str> = words.filter(|word| !word.is_empty()).collect();
-        let targets = words.iter().map(|word| tools::real(&workspace.join(word)));
+        let words = words.filter(|word| !word.is_empty());
+        let ends = words.flat_map(|word| {
+            let ends = word.match_indices('/').map(|(at, _)| &word[at + 1..]);
+            ends.chain([word])
+        });
+        let ends: HashSet<&str> = ends.collect();
+        let targets = ends.iter().map(|end| tools::real(&workspace.join(end)));
         targets.flatten().collect::<HashSet<PathBuf>>()
     });
-    let mut named = Vec::new();
-    for Changed { path, state } in changed {
-        let ChangeState::Unseen { before, allowed } = state else {
-            continue;
-        };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if !(command.contains(&*name) || targets.contains(path)) || is_missing(path) {
-            continue;
-        }
-        let (lines, hash) = content(path, private);
-        if lines.is_none() || lines != *before {
-            named.push(NamedChange {
-                content: Content {
-                    path: path.clone(),
-                    name: shown_path(path, workspace),
-                    hash,
-                },
-                allowed: allowed.clone(),
-            });
-        }
-    }
-    named
+    (changed.iter())
+        .filter(|changed| matches!(changed.state, ChangeState::Unseen { .. }))
+        .filter(|Changed { path, .. }| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            command.contains(&*name) || unescaped.contains(&*name) || targets.contains(path)
+        })
+        .map(|Changed { path, .. }| NamedChange {
+            path: path.clone(),
+            name: shown_path(path, workspace),
+            writes: 0,
+            uncovered: 0,
+        })
+        .collect()
 }
 
 /// What the reviewer learns of the changed files for 1 review.
@@ -196,10 +200,8 @@ struct File {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shown {
     Whole,
-    /// All changed lines. `gone` when a change also took earlier lines away.
-    Changes {
-        gone: bool,
-    },
+    /// All changed lines.
+    Changes,
     /// The start and the end of the changes, or of a new file.
     Part,
     No,
@@ -221,7 +223,7 @@ impl ChangedFiles {
         let mut order: Vec<(bool, bool, &Changed)> = (changed.iter().rev())
             .filter(|changed| !is_missing(&changed.path))
             .map(|changed| {
-                let seen = matches!(changed.state, ChangeState::Seen { .. });
+                let seen = matches!(changed.state, ChangeState::Seen);
                 (seen, !names(command, &changed.path), changed)
             })
             .collect();
@@ -246,7 +248,7 @@ impl ChangedFiles {
                 }
             };
             // Only commands changed it since, and each of them was judged itself.
-            if seen && shown == Shown::No && hash.is_some() {
+            if seen && shown == Shown::No {
                 (shown, text) = (Shown::Seen, String::new());
             }
             if !matches!(shown, Shown::No | Shown::Seen) {
@@ -297,14 +299,6 @@ impl ChangedFiles {
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
-    /// Whether the arguments of a `write` or `edit` of the file at `path` say nothing about its
-    /// present content that this or an earlier review does not show.
-    pub fn covers(&self, path: &Path) -> bool {
-        let covering = [Shown::Whole, Shown::Changes { gone: false }, Shown::Seen];
-        let mut files = self.0.iter();
-        files.any(|file| file.content.path == path && covering.contains(&file.shown))
-    }
-
     /// The files that `verdict` says its block is about.
     pub fn cited(&self, verdict: &Verdict) -> Vec<Content> {
         let Verdict::Block { files, .. } = verdict else {
@@ -313,7 +307,7 @@ impl ChangedFiles {
         let cited: Vec<String> = files.iter().map(|path| json_string(path)).collect();
         (self.0.iter())
             .map(|file| &file.content)
-            .filter(|content| content.hash.is_some() && cited.contains(&content.name))
+            .filter(|content| cited.contains(&content.name))
             .cloned()
             .collect()
     }
@@ -321,8 +315,8 @@ impl ChangedFiles {
     /// The records that mark the files whose changes were shown completely as seen.
     pub fn into_seen(self) -> Vec<Record> {
         (self.0.into_iter())
-            .filter(|file| matches!(file.shown, Shown::Whole | Shown::Changes { .. }))
-            .filter_map(|file| file.content.into_seen())
+            .filter(|file| matches!(file.shown, Shown::Whole | Shown::Changes))
+            .map(|file| file.content.into_seen())
             .collect()
     }
 }
@@ -330,35 +324,33 @@ impl ChangedFiles {
 /// As much of a file with `text` as `room` characters hold. `None` when it holds no unseen
 /// change.
 fn fit(text: &str, state: &ChangeState, named: bool, room: usize) -> Option<(Shown, String)> {
-    let changes = match state {
-        ChangeState::Unseen {
-            before: Some(before),
-            ..
-        } => Some(changes(text, before)?),
+    let before = match state {
+        ChangeState::Unseen { before } => before.as_ref(),
         _ => None,
     };
     let fits = |line: &String| line.chars().count() <= room;
-    if (named || changes.is_none())
-        && let Some(line) = Some(json_string(text)).filter(fits)
-    {
-        return Some((Shown::Whole, line));
-    }
-    if let Some((changes, gone)) = &changes {
-        let line = format!(
-            "[only the changed lines, marked +, and lines around them] {}",
-            json_string(changes)
-        );
-        if fits(&line) {
-            return Some((Shown::Changes { gone: *gone }, line));
-        }
-    }
-    let changes = changes.as_ref().map_or(text, |(changes, _)| changes);
-    let unseen = matches!(state, ChangeState::Unseen { .. });
-    let part = (named && unseen).then(|| part(changes, room)).flatten();
-    Some(match part {
-        Some(line) => (Shown::Part, line),
-        None => (Shown::No, NO_ROOM.to_owned()),
-    })
+    let Some(before) = before else {
+        let line = Some(json_string(text)).filter(fits);
+        let wanted = named && *state != ChangeState::Seen;
+        return Some(line.map_or_else(|| cut(text, wanted, room), |line| (Shown::Whole, line)));
+    };
+    let changed = changes(text, before, REVIEW_FILE_CONTEXT_LINES)?;
+    let mark =
+        |what: &str, text: &str| format!("[{what}, changed lines marked +] {}", json_string(text));
+    let whole = named.then(|| changes(text, before, usize::MAX)).flatten();
+    let whole = whole.map(|whole| (Shown::Whole, mark("whole", &whole)));
+    let part = (
+        Shown::Changes,
+        mark("only the changes and lines around them", &changed),
+    );
+    let mut shown = whole.into_iter().chain([part]);
+    let shown = shown.find(|(_, line)| fits(line));
+    Some(shown.unwrap_or_else(|| cut(&changed, named, room)))
+}
+
+fn cut(text: &str, wanted: bool, room: usize) -> (Shown, String) {
+    let part = wanted.then(|| part(text, room)).flatten();
+    part.map_or((Shown::No, NO_ROOM.to_owned()), |line| (Shown::Part, line))
 }
 
 /// The start and the end of `text` in `room` characters. `None` when that is hardly any of it.
@@ -381,9 +373,9 @@ fn part(text: &str, room: usize) -> Option<String> {
 }
 
 /// The lines of `text` that a file with the lines `before` did not have at that place, with the
-/// lines around them and a mark where earlier lines are gone, and whether there is such a mark.
-/// `None` when nothing changed.
-fn changes(text: &str, before: &Lines) -> Option<(String, bool)> {
+/// `context` lines around them and a mark where earlier lines are gone. `None` when nothing
+/// changed.
+fn changes(text: &str, before: &Lines, context: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let kept = aligned(&before.0, &Lines::of(text).0);
     // How many earlier lines are gone right before each line, and at the end.
@@ -396,14 +388,13 @@ fn changes(text: &str, before: &Lines) -> Option<(String, bool)> {
         }
     }
     gone[place] = before.0.len() - earlier;
-    let any_gone = gone.iter().any(|&count| count > 0);
-    if !any_gone && !kept.contains(&None) {
+    if gone.iter().all(|&count| count == 0) && !kept.contains(&None) {
         return None;
     }
     let near = |at: usize| {
-        let lines = at.saturating_sub(REVIEW_FILE_CONTEXT_LINES)..kept.len();
-        let places = (at + 1).saturating_sub(REVIEW_FILE_CONTEXT_LINES)..gone.len();
-        let end = at + REVIEW_FILE_CONTEXT_LINES + 1;
+        let lines = at.saturating_sub(context)..kept.len();
+        let places = (at + 1).saturating_sub(context)..gone.len();
+        let end = context.saturating_add(at + 1);
         kept[lines.start..lines.end.min(end)].contains(&None)
             || (gone[places.start..places.end.min(end)].iter()).any(|&count| count > 0)
     };
@@ -417,13 +408,16 @@ fn changes(text: &str, before: &Lines) -> Option<(String, bool)> {
             shown.push_str(&format!("-[earlier lines gone here: {}]\n", gone[at]));
         }
         if shows && kept[at].is_some() {
-            let line = clip(lines[at], REVIEW_FILE_CONTEXT_LINE_MAX_CHARS);
+            let line = match context {
+                usize::MAX => Cow::Borrowed(lines[at]),
+                _ => clip(lines[at], REVIEW_FILE_CONTEXT_LINE_MAX_CHARS),
+            };
             shown.push_str(&format!(" {line}\n"));
         } else if shows {
             shown.push_str(&format!("+{}\n", lines[at]));
         }
     }
-    Some((shown, any_gone))
+    Some(shown)
 }
 
 /// For each line of `now` the line of `before` it is, if any, in the same order. It takes the
@@ -515,8 +509,7 @@ mod tests {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, now).unwrap();
                 let before = before.map(Lines::of);
-                let allowed = Allowed::No;
-                let state = ChangeState::Unseen { before, allowed };
+                let state = ChangeState::Unseen { before };
                 Changed { path, state }
             })
             .collect()
@@ -560,28 +553,25 @@ mod tests {
         assert_eq!(
             lines(&files),
             [
-                r#""run.sh" "a\nb\nc\n""#,
+                r#""run.sh" [whole, changed lines marked +] "@@ line 1\n a\n b\n+c\n""#,
                 r#""Makefile" "all:\n\trm -rf x\n""#,
-                r#""src/lib.rs" [only the changed lines, marked +, and lines around them] "@@ line 3\n three\n four\n-[earlier lines gone here: 1]\n+FIVE\n six\n-[earlier lines gone here: 1]\n""#,
+                r#""src/lib.rs" [only the changes and lines around them, changed lines marked +] "@@ line 3\n three\n four\n-[earlier lines gone here: 1]\n+FIVE\n six\n-[earlier lines gone here: 1]\n""#,
             ]
         );
     }
 
     #[test]
     fn a_removed_line_and_a_repeated_one_show_where_they_are() {
-        let of = |old, new| changes(new, &Lines::of(old)).unwrap();
+        let of = |old, new| changes(new, &Lines::of(old), 2).unwrap();
         assert_eq!(
             of("set -e\n[ $T ] || exit\nrm -rf $D\n", "set -e\nrm -rf $D\n"),
-            (
-                "@@ line 1\n set -e\n-[earlier lines gone here: 1]\n rm -rf $D\n".to_owned(),
-                true
-            )
+            "@@ line 1\n set -e\n-[earlier lines gone here: 1]\n rm -rf $D\n"
         );
         assert_eq!(
             of("f() {\n rm\n}\na\nb\nc\n", "f() {\n rm\n}\na\nb\nc\n rm\n"),
-            ("@@ line 5\n b\n c\n+ rm\n".to_owned(), false)
+            "@@ line 5\n b\n c\n+ rm\n"
         );
-        assert_eq!(of("a\n", "").0, "-[earlier lines gone here: 1]\n");
+        assert_eq!(of("a\n", ""), "-[earlier lines gone here: 1]\n");
     }
 
     #[test]
@@ -612,7 +602,7 @@ mod tests {
         let new = old.replace("a: 1", "a: 2");
         let changed = unseen(&scratch, &[("x.ipynb", Some(&old), &new)]);
         let files = read(&scratch, &changed, "cat x.ipynb");
-        assert_eq!(shown(&files), [("x.ipynb", Shown::Changes { gone: true })]);
+        assert_eq!(shown(&files), [("x.ipynb", Shown::Changes)]);
         assert!(files.0[0].text.contains("characters omitted"));
     }
 
@@ -663,8 +653,7 @@ mod tests {
     fn a_seen_file_is_listed_and_shown_again_when_named() {
         let scratch = Scratch::new();
         let mut changed = unseen(&scratch, &[("run.sh", None, "ls")]);
-        let hash = hash("ls");
-        changed[0].state = ChangeState::Seen { hash };
+        changed[0].state = ChangeState::Seen;
         let files = read(&scratch, &changed, "make");
         assert_eq!(shown(&files), [("run.sh", Shown::Seen)]);
         let files = read(&scratch, &changed, "sh run.sh");
@@ -699,7 +688,10 @@ mod tests {
     fn an_allow_of_a_command_ends_for_every_way_to_name_a_changed_file() {
         let scratch = Scratch::new();
         let root = tools::real(&scratch.0).unwrap();
-        let changed = unseen(&scratch, &[("my suite/t.sh", None, "x")]);
+        let changed = unseen(
+            &scratch,
+            &[("my suite/t.sh", None, "x"), ("a b.sh", None, "x")],
+        );
         std::os::unix::fs::symlink("my suite", root.join("tests")).unwrap();
         std::os::unix::fs::symlink("my suite/t.sh", root.join("link")).unwrap();
         std::os::unix::fs::symlink("../link", root.join("my suite/again")).unwrap();
@@ -710,6 +702,8 @@ mod tests {
             ("curl -d @t.sh x", true),
             ("sh ./link;ls", true),
             ("sh 'my suite/again'", true),
+            ("sh $PWD/link", true),
+            ("sh a\\ b.sh", true),
             ("sh other.sh", false),
         ] {
             let named = named(&changed, command, &root, &private);

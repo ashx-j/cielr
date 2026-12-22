@@ -164,6 +164,7 @@ mod tests {
             target: None,
             rejected: false,
             changed: &[],
+            writes: 0,
         }
     }
 

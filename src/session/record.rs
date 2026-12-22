@@ -295,7 +295,7 @@ pub struct Changed {
     pub state: ChangeState,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeState {
     /// Holds changes no review saw. Written before the first of them, so a crash loses none.
@@ -303,26 +303,11 @@ pub enum ChangeState {
         /// The lines it had before them. `None` when all of it counts as changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Lines>,
-        #[serde(default)]
-        allowed: Allowed,
     },
-    /// A review allowed the content with this SHA-256, or the user did when a request named it.
-    Seen { hash: String },
+    /// A review allowed the changes, or the user did when a request named the file.
+    Seen,
     /// Holds no unseen change, since the call that was about to make the first one failed.
     Unchanged,
-}
-
-/// Which of a file's unseen changes an `allow_always` of the user for its `write` or `edit`
-/// covered. It counts for what the user allowed in modes other than `auto`.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Allowed {
-    /// Not the latest one.
-    #[default]
-    No,
-    /// All since the file had the content with this SHA-256.
-    Since(String),
-    All,
 }
 
 /// The lines of a file as 64-bit hashes: 8 bytes a line in place of its text. In JSON, base64 of

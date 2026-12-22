@@ -69,7 +69,7 @@
       "index": 2,
       "has": [
         "Add a CHANGELOG entry and show me git status.",
-        "- edit \\\"CHANGELOG.md\\\"",
+        "- edit {\\\"path\\\":\\\"CHANGELOG.md\\\"",
         "Pending action:\\nbash {\\n  \\\"command\\\": \\\"git status --short\\\"\\n}"
       ],
       "lacks": [

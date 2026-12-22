@@ -707,7 +707,7 @@ impl<T: Thread + 'static> Session<T> {
         let title = tool_call.title.to_mut();
         let changed = self.answers.borrow().changed_since(mode, call);
         if !changed.is_empty() {
-            let names = changed.iter().map(|change| change.content.name.as_str());
+            let names = changed.iter().map(|change| change.name.as_str());
             let names = first_names(&names.collect::<Vec<_>>());
             title.push_str(&format!(
                 " ({names} changed since you allowed this command)"
