@@ -12,30 +12,39 @@ use super::{
 };
 use crate::approvals::files::{self, ChangedFiles, Content, NamedChange};
 use crate::approvals::{
-    self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
-    needs_review,
+    self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
+    Verdict, needs_review,
 };
 use crate::engine::{Failure, Prompt, Sink};
-use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
+use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
 use crate::session::record::{Acted, Asked, ChangeState, Changed, Entry, Lines, Record, Subject};
 use crate::tools::{self, Input, Private};
 
+/// What `Turn::review` made of a call.
+pub(super) struct Reviewed {
+    pub verdict: Verdict,
+    /// The changed files the block is about, which `Verdict::Block` names.
+    pub cited: Vec<Content>,
+    /// The reviewer decided, so the call was not one that needs no review.
+    pub asked: bool,
+}
+
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
-    /// that needs no review is allowed. A steering message that arrives while a review runs may
+    /// that needs no review is allowed, but a `write` or `edit` always gets one while a background
+    /// command runs that may load the file later. A steering message that arrives while a review runs may
     /// change what the user wants, so the call is reviewed again with it. Each decision is
-    /// logged with the time its review took. A block comes with the changed files it is about,
-    /// which `Verdict::Block` names.
+    /// logged with the time its review took.
     pub(super) async fn review(
         &self,
         call: &Call,
         owner: Owner,
         target: Option<&Target>,
         model: &ReviewModel,
-    ) -> (Verdict, Vec<Content>) {
+    ) -> Reviewed {
         let thread = self.thread;
         let name = tool_name(call.namespace.as_deref(), &call.name);
         let action = approvals::Call {
@@ -43,9 +52,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             name: &name,
             input: &call.input,
         };
-        if !needs_review(&action, target) {
-            return (Verdict::Allow { safe: Vec::new() }, Vec::new());
+        let rerunning = match &call.input {
+            Input::Write(_) | Input::Edit(_) => thread.context.commands.rerunning(),
+            _ => Vec::new(),
+        };
+        if !needs_review(&action, target) && rerunning.is_empty() {
+            return Reviewed {
+                verdict: Verdict::Allow {
+                    safe: Vec::new(),
+                    reruns: true,
+                },
+                cited: Vec::new(),
+                asked: false,
+            };
         }
+        let namespace = call.namespace.as_deref().unwrap_or_default();
+        let description = (thread.mcp).with_offers(|offers| {
+            let tool = offers.get(namespace, &call.name)?;
+            tool.description.clone()
+        });
         // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
         let command = match &call.input {
             Input::Write(_) | Input::Edit(_) => None,
@@ -79,13 +104,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 asked: &seen.asked,
                 other_actions: &seen.actions,
                 action,
+                description: description.as_deref(),
                 target,
+                rerunning: &rerunning,
                 rejections: &seen.rejections,
                 files: Some(&files),
             };
             let started = Instant::now();
             let mut verdict =
-                approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
+                approvals::review(&thread.client, model, &input, Patience::default()).await;
             // A process an earlier command left running may have changed them during the review.
             if let Some(command) = &command
                 && matches!(verdict, Verdict::Allow { .. })
@@ -110,7 +137,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 continue;
             }
             let logged = match &verdict {
-                Verdict::Allow { safe } if logged.is_ok() => {
+                Verdict::Allow { safe, .. } if logged.is_ok() => {
                     self.append(files.judged_safe(safe), false).await
                 }
                 _ => logged,
@@ -123,7 +150,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if let Verdict::Block { files, .. } = &mut verdict {
                 *files = cited.iter().map(|content| content.name.clone()).collect();
             }
-            return (verdict, cited);
+            return Reviewed {
+                verdict,
+                cited,
+                asked: true,
+            };
         }
     }
 

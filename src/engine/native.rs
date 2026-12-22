@@ -1044,6 +1044,8 @@ struct Granted {
     covered: bool,
     /// The `Toolbox::grant` that `allow_always` was for.
     grant: Option<String>,
+    /// The reviewer said that the background command loads no project file after its start.
+    loads_once: bool,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1865,6 +1867,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 target,
                 approved,
                 covered,
+                loads_once,
                 ..
             } = granted;
             let mut earlier = None;
@@ -1877,6 +1880,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             }
             let output = tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+            if loads_once && let Some(Background::Started { task_id }) = &output.background {
+                self.thread.context.commands.loads_once(task_id);
+            }
             if let (Some(target), Some(earlier)) = (&target, earlier)
                 && output.is_error
             {
@@ -1974,16 +1980,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
-        let reviewed = Cell::new(false);
+        let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
         let cited = RefCell::new(Vec::new());
         let review = async |model: &ReviewModel| {
-            let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
-            cited.replace(files);
-            reviewed.set(
-                matches!(verdict, Verdict::Allow { .. })
-                    && !target.as_ref().is_some_and(Target::is_ordinary),
-            );
-            verdict
+            let review = self.review(call, owner, target.as_ref(), model).await;
+            cited.replace(review.cited);
+            if let Verdict::Allow { reruns, .. } = review.verdict {
+                reviewed.set(review.asked);
+                loads_once.set(!reruns);
+            }
+            review.verdict
         };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
@@ -2030,6 +2036,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approved: allowed || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
+                loads_once: loads_once.get() && !allowed,
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));

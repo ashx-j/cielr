@@ -452,9 +452,18 @@ pub const REVIEW_FILE_MAX_BYTES: u64 = MIB as u64;
 /// start and end.
 pub const REVIEW_INSTRUCTIONS_MAX_CHARS: usize = 4000;
 
+/// Characters of an MCP tool's description, its server's own words, that the Auto reviewer sees. A
+/// longer one keeps its start and end.
+pub const REVIEW_TOOL_DESCRIPTION_MAX_CHARS: usize = 1000;
+
 /// Characters of a block reason, the reviewer's or a failed request's. It lands in the
 /// permission title and the session log, and a longer one is cut.
 pub const REVIEW_REASON_MAX_CHARS: usize = 300;
+
+/// How long an Auto review waits for the first words of the answer before it sends the request a
+/// second time, on another connection. A review takes 1 to 2 s, and in one live thread some took
+/// 29.6 s and more.
+pub const REVIEW_SECOND_REQUEST: Duration = Duration::from_secs(8);
 
 /// One Auto review, from send to the end of the answer, retries included. Past it the call
 /// counts as not approved.

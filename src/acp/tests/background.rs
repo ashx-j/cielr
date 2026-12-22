@@ -916,3 +916,52 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
         assert_eq!(error["class"], "internal", "{lines:?}");
     });
 }
+
+#[test]
+fn a_file_change_is_reviewed_while_a_command_that_may_load_it_later_runs() {
+    for (reruns, asks) in [(None, false), (None, true), (Some(false), false)] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let mut start = json!({"decision": "allow"});
+            if let Some(reruns) = reruns {
+                start["reruns"] = json!(reruns);
+            }
+            let mut replies = vec![
+                calls_reply(0, json!([background("sleep 300")])),
+                verdict_reply(start),
+                calls_reply(1, json!([write_call("job.sh")])),
+            ];
+            match (reruns, asks) {
+                (Some(false), _) => {}
+                (_, true) => replies.push(block_reply()),
+                (_, false) => replies.push(allow_reply()),
+            }
+            replies.extend([
+                calls_reply(2, json!([bash("true")])),
+                allow_reply(),
+                text_reply("Done."),
+            ]);
+            let count = replies.len();
+            let (server, mut acp, session) = auto_session(&scratch, replies).await;
+            acp.send(&[prompt_request(3, &session, "Start it, then write.")])
+                .await;
+            if asks {
+                let asked = acp.next_where(asks_permission).await;
+                assert!(!scratch.work().join("job.sh").exists());
+                acp.send(&[permission_answer(&asked, "allow_once")]).await;
+            }
+            let lines = acp.lines_until(|line| line["id"] == 3).await;
+            assert!(!lines.iter().any(asks_permission), "{lines:?}");
+            assert!(scratch.work().join("job.sh").exists());
+            assert_eq!(server.seen().len(), count);
+            // A reviewed write is not shown to the next command's review, and another one is.
+            let next = review_text(&server, count - 2);
+            let shown = next.contains("Files the agent changed without a review");
+            assert_eq!(shown, reruns == Some(false), "{next}");
+            if reruns.is_none() {
+                assert!(review_text(&server, 3).ends_with("- \"sleep 300\""));
+            }
+            acp.end().await;
+        });
+    }
+}

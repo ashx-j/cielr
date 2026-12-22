@@ -1221,6 +1221,14 @@ pub struct Client<C> {
     api: Api,
 }
 
+/// What an attempt of a request goes out on.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    http: &'a reqwest::Client,
+    /// `Client::session`.
+    session: Option<&'a str>,
+}
+
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
     /// An image file could not be read.
@@ -1284,6 +1292,35 @@ impl<C: Credentials> Client<C> {
     pub async fn send(
         &self,
         request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        let way = Way {
+            http: &self.http,
+            session: self.session.as_deref(),
+        };
+        self.send_on(way, request, on_event).await
+    }
+
+    /// Like `send`, on a connection of its own and without the thread's session, for a second try
+    /// next to one that hangs: another connection, and most likely another machine of the
+    /// provider.
+    pub async fn send_apart(
+        &self,
+        request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        let http = http_client().map_err(|error| internal(error.to_string()))?;
+        let way = Way {
+            http: &http,
+            session: None,
+        };
+        self.send_on(way, request, on_event).await
+    }
+
+    async fn send_on(
+        &self,
+        way: Way<'_>,
+        request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
         let mut token = self
@@ -1294,7 +1331,7 @@ impl<C: Credentials> Client<C> {
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
         loop {
-            let mut failure = match self.attempt(request, &token, &mut on_event).await {
+            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
@@ -1337,18 +1374,19 @@ impl<C: Credentials> Client<C> {
 
     async fn attempt(
         &self,
+        way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
-        let (mut response, mut stream) =
-            self.open(request, token, first_event)
-                .await
-                .map_err(|mut failure| {
-                    failure.error.before_stream = true;
-                    failure
-                })?;
+        let (mut response, mut stream) = self
+            .open(way, request, token, first_event)
+            .await
+            .map_err(|mut failure| {
+                failure.error.before_stream = true;
+                failure
+            })?;
 
         let mut decoder = SseDecoder::default();
         loop {
@@ -1392,6 +1430,7 @@ impl<C: Credentials> Client<C> {
     /// Every failure here comes before the stream started.
     async fn open(
         &self,
+        way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
@@ -1407,12 +1446,12 @@ impl<C: Credentials> Client<C> {
                 polled: polled.clone(),
             };
             let mut post = (self.api)
-                .sign(self.http.post(&self.url), token)
+                .sign(way.http.post(&self.url), token)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, "text/event-stream");
             if self.api == Api::Anthropic {
                 post = post.header("anthropic-beta", anthropic::BETAS);
-            } else if let Some(session) = &self.session {
+            } else if let Some(session) = way.session {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());

@@ -74,6 +74,8 @@ struct Command {
     written: Arc<Mutex<Written>>,
     stop: CancelSignal,
     stopped_by_user: bool,
+    /// It may run or load project files again after it started. True until a review says no.
+    reruns: bool,
     ended: Option<Ended>,
 }
 
@@ -174,6 +176,7 @@ impl Commands {
             written: Arc::clone(&written),
             stop: stop.clone(),
             stopped_by_user: false,
+            reruns: true,
             ended: None,
         });
         let (commands, id) = (self.clone(), task_id.clone());
@@ -317,6 +320,22 @@ impl Commands {
         (self.list().iter())
             .filter(|command| command.ended.is_none())
             .map(|command| (command.task_id.clone(), command.command.clone()))
+            .collect()
+    }
+
+    /// A review said that this command runs and loads no project file again after it started.
+    pub fn loads_once(&self, task_id: &str) {
+        let mut list = self.list();
+        for command in list.iter_mut().filter(|c| c.task_id == task_id) {
+            command.reruns = false;
+        }
+    }
+
+    /// The commands that run and may run or load a project file that changes now.
+    pub fn rerunning(&self) -> Vec<String> {
+        (self.list().iter())
+            .filter(|command| command.ended.is_none() && command.reruns)
+            .map(|command| command.command.clone())
             .collect()
     }
 
