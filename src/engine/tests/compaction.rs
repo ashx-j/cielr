@@ -6,7 +6,8 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, prompt, settings,
+    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, new_thread_with, open,
+    prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, ReviewModel, Verdict};
@@ -19,9 +20,11 @@ use crate::tools::test_support::in_json;
 
 use super::Account;
 
-/// A sink that keeps each event as a line and tells the turn a context window.
+/// A sink that keeps each event as a line and tells the turn a context window and the levels of
+/// its model.
 pub(super) struct Recorder<'h> {
     window: u64,
+    efforts: Option<Vec<String>>,
     events: RefCell<Vec<String>>,
     /// Runs on each event before it is kept.
     hook: Box<dyn Fn(&Event<'_>) + 'h>,
@@ -35,6 +38,7 @@ impl<'h> Recorder<'h> {
     pub(super) fn with(window: u64, hook: impl Fn(&Event<'_>) + 'h) -> Recorder<'h> {
         Recorder {
             window,
+            efforts: None,
             events: RefCell::new(Vec::new()),
             hook: Box::new(hook),
         }
@@ -80,6 +84,10 @@ impl Sink for Recorder<'_> {
 
     fn window(&self) -> u64 {
         self.window
+    }
+
+    fn efforts(&self) -> Option<&[String]> {
+        self.efforts.as_deref()
     }
 }
 
@@ -145,7 +153,12 @@ pub(super) async fn say(
 /// `request` after one of Ciel's instruction blocks, as the repeat check leaves it against the
 /// blocks `thread` holds.
 fn ruled(thread: &NativeThread<Account>, id: u64, request: &str) -> Prompt {
-    let rules = format!("<rules>\n{}\n</rules>", "r".repeat(1100));
+    ruled_by("r", thread, id, request)
+}
+
+/// `ruled` with a block that repeats `rule`.
+fn ruled_by(rule: &str, thread: &NativeThread<Account>, id: u64, request: &str) -> Prompt {
+    let rules = format!("<rules>\n{}\n</rules>", rule.repeat(1100));
     let text = format!("{rules}\n\n<user_request>\n{request}\n</user_request>");
     let mut latest = thread.latest();
     let checked = drop_repeats(&text, &mut latest);
@@ -643,6 +656,32 @@ fn a_steering_message_staged_before_a_compaction_gets_its_dropped_blocks_back() 
         assert!(after.contains("and then stop"));
         assert_eq!(after.matches("<rules>").count(), 1);
         assert!(thread.latest().contains_key("rules"));
+    });
+}
+
+#[test]
+fn a_block_that_differs_in_the_prompt_staged_before_a_message_goes_back_into_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer("Noted.", 100), answer("Both.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let first = ruled(&thread, 1, "Remember teal.");
+        let sink = Recorder::new(272_000);
+        assert_eq!(turn_with(&thread, first, &sink).await, Ok(Stop::EndTurn));
+
+        let other = ruled_by("s", &thread, 2, "New rules.");
+        let back = ruled(&thread, 3, "The old rules again.");
+        assert_eq!((other.dropped.len(), back.dropped.len()), (0, 1));
+        let back = RefCell::new(Some(back));
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::TurnStarted { .. } = event {
+                thread.steer(back.take().unwrap()).unwrap();
+            }
+        });
+        assert_eq!(turn_with(&thread, other, &sink).await, Ok(Stop::EndTurn));
+        let sent = text_of(&server, 1);
+        assert_eq!(sent.matches(&"r".repeat(1100)).count(), 2);
     });
 }
 
@@ -1515,32 +1554,126 @@ fn a_kept_tail_leaves_out_an_older_environment_item() {
 }
 
 #[test]
-fn a_model_without_levels_picked_during_a_turn_leaves_the_turn_its_level() {
+fn a_fork_of_an_unanswered_thread_has_its_environment_item_after_the_first_message() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let refused = Reply::status(400, &[], r#"{"error":{"code":"bad","message":"no"}}"#);
+        let server = FakeServer::start(vec![refused, answer("Hi.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert!(turn(&thread, "one").await.0.is_err());
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(thread.id(), None, new).await.unwrap();
+        assert_eq!(turn(&fork, "two").await.0, Ok(Stop::EndTurn));
+        let input = input(&server, 1);
+        let roles: Vec<&Value> = input.iter().map(|item| &item["role"]).collect();
+        assert_eq!(roles[roles.len() - 2..], ["user", "developer"]);
+        assert_eq!(text_of(&server, 1).matches("<environment>").count(), 1);
+    });
+}
+
+#[test]
+fn a_thread_that_began_without_a_level_keeps_its_front_when_it_gets_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer("One.", 100), answer("Two.", 100)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        assert_eq!(turn(&thread, "one").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("high"));
+        assert_eq!(turn(&thread, "two").await.0, Ok(Stop::EndTurn));
+        assert!(body(&server, 1).starts_with(open(&body(&server, 0))));
+        assert!(text_of(&server, 1).contains(r#""effort":"high""#));
+    });
+}
+
+#[test]
+fn a_model_picked_during_a_turn_leaves_the_turn_its_level() {
+    for effort in [None, Some("low")] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 100),
+                call_answer("call_1", "ls", json!({}), 260_000),
+                answer("SUMMARY", 100),
+                answer("Listed.", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::with(272_000, |event| {
+                if let Event::ToolRunning { .. } = event {
+                    thread.set_model("gpt-other");
+                    thread.set_effort(effort);
+                }
+            });
+            assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(say(&thread, "list", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(compactions(&sink.take()), ["completed"]);
+            for index in [2, 3] {
+                let request: Value = serde_json::from_slice(&body(&server, index)).unwrap();
+                assert_eq!(request["model"], "gpt-6.2");
+                assert_eq!(request["reasoning"]["effort"], "medium", "request {index}");
+            }
+            assert!(!text_of(&server, 3).contains("configuration_update"));
+        });
+    }
+}
+
+#[test]
+fn a_thinking_level_the_model_does_not_offer_is_never_sent() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let server = FakeServer::start(vec![
             answer("One.", 100),
-            call_answer("call_1", "ls", json!({}), 260_000),
-            answer("SUMMARY", 100),
-            answer("Listed.", 100),
+            answer("Two.", 100),
+            answer("Three.", 100),
         ])
         .await;
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
-        let sink = Recorder::with(272_000, |event| {
-            if let Event::ToolRunning { .. } = event {
-                thread.set_model("gpt-plain");
-                thread.set_effort(None);
-            }
-        });
+        let id = thread.id().to_owned();
+        let offering = |levels: &[&str]| Recorder {
+            efforts: Some(levels.iter().map(|&level| level.to_owned()).collect()),
+            ..Recorder::new(272_000)
+        };
+        let sink = offering(&["low", "medium", "max"]);
         assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
-        assert_eq!(say(&thread, "list", &sink).await, Ok(Stop::EndTurn));
-        assert_eq!(compactions(&sink.take()), ["completed"]);
-        for index in [2, 3] {
-            let request: Value = serde_json::from_slice(&body(&server, index)).unwrap();
-            assert_eq!(request["model"], "gpt-6.2");
-            assert_eq!(request["reasoning"]["effort"], "medium", "request {index}");
-        }
+        thread.close().await.unwrap();
+
+        // The log of a thread that used `ultra`, in its prefix and in a later change to it.
+        let path = log_path(&scratch, &id);
+        let log = fs::read_to_string(&path).unwrap();
+        let mut log = log.replacen(r#""effort":"medium""#, r#""effort":"ultra""#, 1);
+        log.push_str(
+            r#"{"seq":99,"config":{"type":"configuration_update","reasoning":{"effort":"ultra"}}}"#,
+        );
+        fs::write(&path, format!("{log}\n")).unwrap();
+
+        let level = |index| {
+            let body: Value = serde_json::from_slice(&body(&server, index)).unwrap();
+            let input = body["input"].as_array().unwrap().iter();
+            let updates = input.filter(|item| item["type"] == "configuration_update");
+            let updates = updates.map(|item| item["reasoning"]["effort"].clone());
+            (
+                body["reasoning"]["effort"].clone(),
+                updates.collect::<Vec<_>>(),
+            )
+        };
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(level(1), (json!("max"), vec![json!("max")]));
+
+        thread.set_model("gpt-small");
+        thread.set_effort(Some("low"));
+        let sink = offering(&["low", "medium"]);
+        assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(level(2), (json!("low"), vec![json!("low")]));
     });
 }
 

@@ -303,20 +303,25 @@ impl LogWriter {
     /// end. A write that fails, such as on a full disk, is cut off the file and leaves
     /// `history` unchanged, so memory and the log hold the same items.
     pub fn append(&mut self, history: &mut History, record: Record) -> io::Result<()> {
-        self.append_with(history, record, |file, line| file.write_all(line))
+        self.append_all(history, vec![record])
     }
 
-    /// `append` that writes only the first `keep` bytes of the line and fails, the way a full
-    /// disk does.
+    /// `append` for several items in one write: a write that fails leaves out all of them.
+    pub fn append_all(&mut self, history: &mut History, records: Vec<Record>) -> io::Result<()> {
+        self.append_with(history, records, |file, lines| file.write_all(lines))
+    }
+
+    /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
+    /// full disk does.
     #[cfg(test)]
     pub(super) fn append_torn(
         &mut self,
         history: &mut History,
-        record: Record,
+        records: Vec<Record>,
         keep: usize,
     ) -> io::Result<()> {
-        self.append_with(history, record, |file, line| {
-            file.write_all(&line[..keep.min(line.len())])?;
+        self.append_with(history, records, |file, lines| {
+            file.write_all(&lines[..keep.min(lines.len())])?;
             Err(io::Error::other("disk full"))
         })
     }
@@ -335,7 +340,7 @@ impl LogWriter {
     fn append_with(
         &mut self,
         history: &mut History,
-        mut record: Record,
+        mut records: Vec<Record>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.broken {
@@ -343,17 +348,22 @@ impl LogWriter {
                 "an earlier write or sync of the session log failed",
             ));
         }
-        let seq = history.next_seq;
-        let line = Line::encode(seq, &mut record);
-        if let Err(error) = write(&mut self.file, &line.0) {
+        let mut lines = Vec::new();
+        for (seq, record) in (history.next_seq..).zip(&mut records) {
+            lines.append(&mut Line::encode(seq, record).0);
+        }
+        if let Err(error) = write(&mut self.file, &lines) {
             let cut = self.file.set_len(self.committed);
             let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
             self.broken = cut.is_err();
             return Err(error);
         }
-        self.committed += line.0.len() as u64;
-        history.next_seq += 1;
-        add(&mut history.entries, Entry { seq, record });
+        self.committed += lines.len() as u64;
+        for record in records {
+            let seq = history.next_seq;
+            history.next_seq += 1;
+            add(&mut history.entries, Entry { seq, record });
+        }
         Ok(())
     }
 

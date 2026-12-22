@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Notify;
 
 use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
@@ -217,7 +219,7 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
 }
 
 #[test]
-fn a_model_change_takes_effect_at_the_next_turn_and_an_effort_change_at_the_next_request() {
+fn a_model_picked_during_a_turn_takes_effect_with_its_level_at_the_next_turn() {
     let lines = script(&[
         INITIALIZE,
         NEW_SESSION,
@@ -250,8 +252,8 @@ fn a_model_change_takes_effect_at_the_next_turn_and_an_effort_change_at_the_next
         ],
         "requests": [
             {"index": 0, "has": ["\"model\":\"gpt-6-astra\""], "lacks": ["configuration_update"]},
-            {"index": 1, "has": ["\"model\":\"gpt-6-astra\"", "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}"]},
-            {"index": 2, "has": ["\"model\":\"gpt-6-luna\""]},
+            {"index": 1, "has": ["\"model\":\"gpt-6-astra\"", "\"effort\":\"medium\""], "lacks": ["configuration_update"]},
+            {"index": 2, "has": ["\"model\":\"gpt-6-luna\"", "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}"]},
         ],
     });
     replay_inline(&lines, sidecar);
@@ -309,8 +311,8 @@ fn every_error_class_of_a_prompt_arrives_with_its_code_and_data() {
         &failed(1073741830, "internal", false),
         r#"{"from":"client","message":{"jsonrpc":"2.0","id":1073741831,"method":"session/prompt","params":{"sessionId":"<session:other>","prompt":[{"type":"text","text":"Go."}]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741831,"error":{"code":-32000,"message":"<any>","data":{"class":"internal","message":"<any>","retryable":false}}}}
-{"from":"client","message":{"jsonrpc":"2.0","id":1073741832,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"reasoningEffort","value":"ultra"}}}
-{"from":"agent","message":{"jsonrpc":"2.0","id":1073741832,"error":{"code":-32602,"message":"The reasoning effort option does not offer ultra."}}}
+{"from":"client","message":{"jsonrpc":"2.0","id":1073741832,"method":"session/set_config_option","params":{"sessionId":"<session:main>","configId":"reasoningEffort","value":"turbo"}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741832,"error":{"code":-32602,"message":"The reasoning effort option does not offer turbo."}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741833,"method":"session/load","params":{}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741833,"error":{"code":-32601,"message":"<any>"}}}
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741834,"method":"session/fork","params":{"sessionId":"<session:gone>","cwd":"<any>","mcpServers":[]}}}
@@ -1862,7 +1864,60 @@ fn settings_changed_after_the_last_turn_survive_a_close_and_resume() {
         assert_eq!(current("model"), "gpt-6-luna", "{resumed}");
         assert_eq!(current("reasoningEffort"), "low", "{resumed}");
         assert_eq!(current("mode"), "full", "{resumed}");
+        // A client may still ask for Codex's name for the highest level.
+        acp.send(&[json!({"jsonrpc": "2.0", "id": 1073741826,
+            "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": "reasoningEffort", "value": "ultra"}})])
+            .await;
+        let answer = acp.next().await;
+        let options = answer["result"]["configOptions"].as_array().unwrap();
+        let level = (options.iter()).find(|option| option["id"] == "reasoningEffort");
+        assert_eq!(level.unwrap()["currentValue"], "high", "{answer}");
         acp.end().await;
+    });
+}
+
+#[test]
+fn a_model_picked_while_the_turn_lists_its_tools_waits_for_the_next_turn() {
+    let scratch = Scratch::new();
+    let mut cache = status_cache();
+    cache["models"][1]["contextWindow"] = json!(400_000);
+    scratch.write("home/status/chatgpt.json", &cache.to_string());
+    run(LIMIT, async {
+        let release = Arc::new(Notify::new());
+        let held = release.clone();
+        let mcp = FakeMcp::start(
+            move |seen| match (standard(seen, "s1", "[]"), seen.method()) {
+                (list, "tools/list") => crate::mcp::testkit::Reply::Held(held.clone(), list.into()),
+                (reply, _) => reply,
+            },
+        )
+        .await;
+        let server = FakeServer::start(vec![text_reply("Hi.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        let ciel = json!({"type": "http", "name": "ciel", "url": mcp.url(), "headers": []});
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741825, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": [ciel]}}),
+        ])
+        .await;
+        let session = acp.next().await["result"]["sessionId"].clone();
+        let session = session.as_str().unwrap();
+        acp.next().await;
+        acp.send(&[prompt_request(1073741826, session, "Hello.")])
+            .await;
+        while !mcp.methods().iter().any(|method| method == "tools/list") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        acp.set_option(1073741827, session, "model", "gpt-6-luna")
+            .await;
+        release.notify_one();
+        let usage = acp.next_where(|line| kind(line) == "usage_update").await;
+        assert_eq!(usage["params"]["update"]["size"], 272_000, "{usage}");
+        acp.next_where(|line| line["id"] == 1073741826).await;
+        acp.end().await;
+        assert!(model_bodies(&server)[0].contains(r#""model":"gpt-6-astra""#));
     });
 }
 
@@ -2260,10 +2315,12 @@ fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
     scratch.write("work/AGENTS.md", "Indent with tabs.\n");
     scratch.write("other/AGENTS.md", "Indent with spaces.\n");
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Hi again.")]).await;
+        let replies = ["Hi.", "Hi again.", "Hi once more."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let src = acp.new_session(&scratch).await;
-        acp.prompt(1073741826, &src, "Hello.").await;
+        let first = acp.prompt(1073741826, &src, "Hello.").await;
+        let first = first["result"]["_meta"]["cielr"]["turnId"].clone();
         acp.end().await;
 
         let other = scratch.dir.join("other");
@@ -2273,13 +2330,23 @@ fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
         acp.prompt(1073741827, &forked, "Where are we?").await;
         acp.end().await;
 
+        // A rollback of the fork to the turn it inherited, which was in the source's cwd.
+        let mut acp = Acp::start(&scratch, &server).await;
+        let answer = acp.fork(&scratch, &forked, &other, first.as_str()).await;
+        let rolled_back = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        acp.prompt(1073741827, &rolled_back, "And now?").await;
+        acp.end().await;
+
         let bodies = model_bodies(&server);
         assert!(bodies[0].contains("Indent with tabs."));
-        let fork = &bodies[1];
-        assert!(fork.contains("Indent with spaces.") && !fork.contains("Indent with tabs."));
-        assert!(fork.contains("Hello.") && fork.contains("Hi."));
-        // The environment item of the fork names its own cwd.
-        assert!(fork.contains(&format!("{}\\n", in_json(&other))), "{fork}");
+        // The environment item of each fork names its own cwd.
+        let cwd = json!(format!("cwd: {}\n", other.display())).to_string();
+        for fork in &bodies[1..] {
+            assert!(fork.contains("Indent with spaces.") && !fork.contains("Indent with tabs."));
+            assert!(fork.contains("Hello.") && fork.contains("Hi."));
+            assert!(fork.contains(cwd.trim_matches('"')), "{fork}");
+        }
+        assert!(!bodies[2].contains("Where are we?"));
     });
 }
 
@@ -2287,7 +2354,8 @@ fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
 fn only_a_fork_that_worked_drops_the_unprompted_session() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let server = FakeServer::start(vec![text_reply("Hi."), text_reply("Still here.")]).await;
+        let replies = ["Hi.", "Still here.", "Me too."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let src = acp.new_session(&scratch).await;
         acp.prompt(1073741826, &src, "Hello.").await;
@@ -2314,7 +2382,8 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
         let prompt = acp.prompt(1073741827, &kept, "Hello?").await;
         assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
 
-        // A fork that worked replaces the unprompted session.
+        // A fork that worked replaces the unprompted session made last, and no other.
+        let older = acp.new_session(&scratch).await;
         let dropped = acp.new_session(&scratch).await;
         assert!(files(&dropped));
         acp.send(&[
@@ -2326,10 +2395,35 @@ fn only_a_fork_that_worked_drops_the_unprompted_session() {
         assert!(answer.get("result").is_some(), "{answer}");
         let prompt = acp.prompt(1073741829, &dropped, "Hello?").await;
         assert_eq!(prompt["error"]["data"]["class"], "internal", "{prompt}");
+        let prompt = acp.prompt(1073741830, &older, "And you?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
         acp.end().await;
         assert!(!files(&dropped));
         assert!(files(&kept));
-        assert_eq!(server.seen().len(), 2);
+        assert_eq!(server.seen().len(), 3);
+    });
+}
+
+#[test]
+fn a_fork_after_the_newest_session_had_a_prompt_drops_none() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Still here."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let older = acp.new_session(&scratch).await;
+        let newest = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &newest, "Hello.").await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/fork",
+            "params": {"sessionId": newest, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let answer = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(answer.get("result").is_some(), "{answer}");
+        let prompt = acp.prompt(1073741830, &older, "And you?").await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+        acp.end().await;
     });
 }
 

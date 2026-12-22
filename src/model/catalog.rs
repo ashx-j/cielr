@@ -4,7 +4,8 @@
 //! On the ChatGPT route, `fetch` reads `GET /v1/models` with the route's token ("Requests" in
 //! `reference/native-routes.md`). Only `cielr status --refresh` and `cielr login` call it, never
 //! an activation. The rows keep the server's order, only those whose `visibility` is `list`.
-//! A field a row lacks comes from `KNOWN`, and a model missing there has it left out.
+//! A field a row lacks comes from `KNOWN`, and a model missing there has it left out. Codex's own
+//! names for levels (`LOCAL_LEVELS`) are never in a list.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,20 +50,77 @@ struct Known {
 }
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const EFFORTS_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/// Levels Codex offers under names of its own and sends as `max`. The API refuses the names.
+const LOCAL_LEVELS: [&str; 2] = ["ultra", "persistent"];
+
+/// The level to send for `level`: `max` for one of the `LOCAL_LEVELS`.
+pub fn sent_level(level: &str) -> &str {
+    match LOCAL_LEVELS.contains(&level) {
+        true => "max",
+        false => level,
+    }
+}
+
+/// Whether a model that offers `efforts` takes `level`. `None` is a model cielR does not know the
+/// levels of, which may take any the API has.
+pub fn takes_level(efforts: Option<&[String]>, level: &str) -> bool {
+    !LOCAL_LEVELS.contains(&level)
+        && efforts.is_none_or(|efforts| efforts.iter().any(|effort| effort == level))
+}
+
+impl ModelInfo {
+    /// The model `id` when no list holds it, with what `KNOWN` says about it.
+    pub fn unlisted(id: &str) -> ModelInfo {
+        let known = Known::of(id);
+        ModelInfo {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            default: false,
+            context_window: known.map(|known| known.context_window),
+            efforts: known.map(Known::efforts),
+            default_effort: None,
+            images: known.map(|known| known.images),
+        }
+    }
+
+    /// Leaves out the `LOCAL_LEVELS`. A default among them becomes `max` if the model has it.
+    pub fn drop_local_levels(&mut self) {
+        if let Some(efforts) = &mut self.efforts {
+            efforts.retain(|effort| !LOCAL_LEVELS.contains(&effort.as_str()));
+        }
+        let efforts = self.efforts.as_deref().unwrap_or_default();
+        self.default_effort = (self.default_effort.as_deref().map(sent_level))
+            .filter(|level| efforts.iter().any(|effort| effort == level))
+            .map(str::to_owned);
+    }
+}
 
 /// The listed ChatGPT models, as the Codex catalog reported them to lunR (`packages/ai/src/
 /// providers/openai-codex.models.ts` at `4b03013b`). Fills only what a `/v1/models` row lacks.
 const KNOWN: [Known; 8] = [
-    known("gpt-6.1-sol", EFFORTS_ULTRA),
-    known("gpt-6-sol", EFFORTS_ULTRA),
-    known("gpt-6-astra", EFFORTS_ULTRA),
+    known("gpt-6.1-sol", EFFORTS),
+    known("gpt-6-sol", EFFORTS),
+    known("gpt-6-astra", EFFORTS),
     known("gpt-6-luna", EFFORTS),
-    known("gpt-5.6-sol", EFFORTS_ULTRA),
-    known("gpt-5.6-terra", EFFORTS_ULTRA),
+    known("gpt-5.6-sol", EFFORTS),
+    known("gpt-5.6-terra", EFFORTS),
     known("gpt-5.6-luna", EFFORTS),
     known("gpt-5.5", &["low", "medium", "high", "xhigh"]),
 ];
+
+impl Known {
+    fn of(slug: &str) -> Option<&'static Known> {
+        KNOWN.iter().find(|known| known.slug == slug)
+    }
+
+    fn efforts(&self) -> Vec<String> {
+        self.efforts
+            .iter()
+            .map(|&effort| effort.to_owned())
+            .collect()
+    }
+}
 
 /// Every model in `KNOWN` has a 272,000 token window and reads images.
 const fn known(slug: &'static str, efforts: &'static [&'static str]) -> Known {
@@ -174,7 +232,7 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
         if row["visibility"].as_str() != Some("list") || models.iter().any(|m| m.id == slug) {
             continue;
         }
-        let known = KNOWN.iter().find(|known| known.slug == slug);
+        let known = Known::of(slug);
         let efforts: Option<Vec<String>> = row["supported_reasoning_levels"]
             .as_array()
             .map(|levels| {
@@ -184,13 +242,8 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
                     .map(str::to_owned)
                     .collect()
             })
-            .or_else(|| known.map(|known| known.efforts.iter().map(|&e| e.to_owned()).collect()));
-        // A default the model's own levels lack is one Ciel could not offer.
-        let default_effort = row["default_reasoning_level"]
-            .as_str()
-            .filter(|level| efforts.iter().flatten().any(|effort| effort == level))
-            .map(str::to_owned);
-        models.push(ModelInfo {
+            .or_else(|| known.map(Known::efforts));
+        let mut model = ModelInfo {
             id: slug.to_owned(),
             label: row["display_name"]
                 .as_str()
@@ -203,12 +256,15 @@ pub fn parse(json: &Value) -> Result<Vec<ModelInfo>, String> {
                 .filter(|&window| window > 0)
                 .or(known.map(|known| known.context_window)),
             efforts,
-            default_effort,
+            default_effort: row["default_reasoning_level"].as_str().map(str::to_owned),
             images: row["input_modalities"]
                 .as_array()
                 .map(|kinds| kinds.iter().any(|kind| kind == "image"))
                 .or(known.map(|known| known.images)),
-        });
+        };
+        // It drops a default the model's own levels lack too, which Ciel could not offer.
+        model.drop_local_levels();
+        models.push(model);
     }
     if models.is_empty() {
         return Err("OpenAI's model list has no listed model".to_owned());
@@ -231,7 +287,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{fetch, parse};
+    use super::{ModelInfo, fetch, parse};
     use crate::model::responses::http_client;
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
 
@@ -284,5 +340,27 @@ mod tests {
             .map(|model| model.default_effort.as_deref())
             .collect();
         assert_eq!(defaults, [None, Some("medium"), None]);
+    }
+
+    #[test]
+    fn levels_that_only_codex_knows_are_left_out() {
+        let rows = json!({"models": [{
+            "slug": "gpt-6.2-sol",
+            "visibility": "list",
+            "supported_reasoning_levels": [
+                {"effort": "low"}, {"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}
+            ],
+            "default_reasoning_level": "ultra"
+        }]});
+        let models = parse(&rows).unwrap();
+        assert_eq!(models[0].efforts.as_deref().unwrap(), ["low", "max"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn a_model_no_list_holds_has_the_levels_the_table_knows() {
+        let model = ModelInfo::unlisted("gpt-5.5");
+        assert_eq!(model.efforts.unwrap(), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(ModelInfo::unlisted("gpt-unknown").efforts, None);
     }
 }

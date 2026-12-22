@@ -15,6 +15,7 @@ use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
+use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::session::Paths;
@@ -45,17 +46,19 @@ pub(super) struct Lent<'l> {
 }
 
 impl<'l> Lent<'l> {
+    /// `takes` says whether the turn's model takes a thinking level.
     pub(super) fn new(
         log: &'l Mutex<Log>,
         paths: &Paths,
         pending: &[Pending],
+        takes: impl Fn(&str) -> bool,
     ) -> Result<Lent<'l>, Failure> {
         let blobs = paths.blobs();
         let mut guard = lock(log);
         let entries = guard.history.entries_mut();
         let (mut items, mut from) = (Vec::new(), Vec::new());
         for (index, entry) in entries.iter_mut().enumerate() {
-            let item = match request_body(&mut entry.record) {
+            let item = match request_body(&mut entry.record, &takes) {
                 None => continue,
                 Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
                 Some(body) => Ok((
@@ -121,12 +124,17 @@ fn give_back(entries: &mut [Entry], items: Vec<InputItem>, from: &[Option<usize>
 }
 
 /// The body of a record that is a request item. `None` for a record the model never sees, and
-/// for a `config` record that is not a provider item, such as a model change.
-fn request_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
-    match record {
-        Record::Config(body) if !is_provider_item(body) => None,
-        record => item_body(record),
+/// for a `config` record but a change to a thinking level the model takes. The API refuses a request
+/// that holds any other level, so one from before a model change would block the thread.
+fn request_body<'r>(
+    record: &'r mut Record,
+    takes: &impl Fn(&str) -> bool,
+) -> Option<&'r mut Box<RawValue>> {
+    if let Record::Config(body) = record {
+        let config: ConfigBody = serde_json::from_str(body.get()).ok()?;
+        config.reasoning.filter(|to| takes(&to.effort))?;
     }
+    item_body(record)
 }
 
 /// The body of a record of a kind that can be a request item.
@@ -151,16 +159,6 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Acted(_)
         | Record::Recovery(_) => None,
     }
-}
-
-/// Whether a `config` body is an item for the provider, such as a `configuration_update`.
-fn is_provider_item(body: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Kind<'a> {
-        #[serde(rename = "type", borrow)]
-        kind: Option<Cow<'a, str>>,
-    }
-    serde_json::from_str::<Kind>(body.get()).is_ok_and(|kind| kind.kind.is_some())
 }
 
 /// Whether a stored item names image files, and so needs `blob_item` before a request sends
@@ -608,10 +606,15 @@ pub(super) fn prefix_body(
 
 /// Encodes the front of a turn's requests from the thread's `prefix` record and its current
 /// model. While the thread keeps its first model, the top-level thinking level stays the
-/// prefix's first one, so a level change keeps the cached front. Another model changes the
-/// front anyway, and sends the current level, which the new model may need. A model without
-/// levels sends none.
-pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, Failure> {
+/// prefix's first one, or missing if it has none, so a level change keeps the cached front. Another model changes the
+/// front anyway, and sends the current level, which the new model may need. So does a thread
+/// whose first level the model does not offer: `efforts` holds those it does, `None` when unknown.
+/// A model without levels sends none.
+pub(super) fn encode_front(
+    prefix: &RawValue,
+    want: &Settings,
+    efforts: Option<&[String]>,
+) -> Result<Front, Failure> {
     let body: PrefixBody = serde_json::from_str(prefix.get())
         .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
     let offered = body
@@ -621,13 +624,21 @@ pub(super) fn encode_front(prefix: &RawValue, want: &Settings) -> Result<Front, 
         .flat_map(|namespace| &namespace.tools)
         .filter_map(|function| tools::find(&function.name))
         .collect();
+    let effort = want.effort.as_deref().and_then(|now| {
+        if want.model != body.model {
+            return Some(now);
+        }
+        let first = body.effort.as_deref()?;
+        Some(if takes_level(efforts, first) {
+            first
+        } else {
+            now
+        })
+    });
     let bytes = with_namespaces(&body.tools, |tools| {
         responses::encode_prefix(&responses::Prefix {
             model: &want.model,
-            effort: match want.model == body.model {
-                true => want.effort.as_ref().and(body.effort.as_deref()),
-                false => want.effort.as_deref(),
-            },
+            effort,
             prompt_cache_key: body
                 .prompt_cache_key
                 .as_deref()
