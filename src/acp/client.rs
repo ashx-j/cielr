@@ -115,6 +115,8 @@ pub struct ClientCapabilities {
 struct ClientSessionCapabilities {
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     compaction: Option<Empty>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    notices: Option<Empty>,
 }
 
 /// `clientCapabilities.elicitation`.
@@ -132,6 +134,11 @@ impl ClientCapabilities {
         self.session
             .as_ref()
             .is_some_and(|s| s.compaction.is_some())
+    }
+
+    /// Whether cielR may send a `notice`.
+    pub fn notices(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.notices.is_some())
     }
 
     /// Whether cielR may ask questions with `elicitation/create`.
