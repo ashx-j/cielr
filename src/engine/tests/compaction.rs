@@ -58,6 +58,7 @@ impl Sink for Recorder<'_> {
             Event::TurnStarted { .. } => "started".to_owned(),
             Event::Text(text) => format!("text {text}"),
             Event::Thinking(_)
+            | Event::TextLost { .. }
             | Event::Todos(_)
             | Event::PlanProposed { .. }
             | Event::Window { .. } => return,
@@ -65,6 +66,8 @@ impl Sink for Recorder<'_> {
             Event::Kept { prompt } => format!("kept {prompt}"),
             Event::ToolCall(call) => format!("call {}", call.name),
             Event::ToolRunning { .. } | Event::ToolDone { .. } => return,
+            Event::BackgroundStarted { .. } => return,
+            Event::BackgroundExited(exit) => format!("exited {}", exit.task_id),
             Event::Usage { used, turn_end, .. } => format!("usage {used} {turn_end}"),
             Event::Compaction { id, state } => {
                 let state = match state {

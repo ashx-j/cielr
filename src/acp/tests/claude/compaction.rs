@@ -268,7 +268,9 @@ fn compact_on_request_passes_its_instructions_to_the_summary() {
         let summaries: Vec<&Value> = requests.iter().filter(|r| asks_for_summary(r)).collect();
         assert_eq!(summaries.len(), 2);
         assert_eq!(count(summaries[0], "the word ochre."), 1);
-        assert_eq!(count(summaries[1], "Additional Instructions"), 0);
+        // The first one's stay in the history, so only the request's own message counts.
+        let last = summaries[1]["messages"].as_array().unwrap().last();
+        assert!(!last.unwrap().to_string().contains("ochre"));
         assert_eq!(count(&requests[3], SUMMARY), 1);
         assert_eq!(count(&requests[3], "First prompt."), 0);
         cielr.end().await;
@@ -592,13 +594,12 @@ fn a_compaction_during_a_recovery_keeps_the_recovered_messages_in_the_log() {
 fn a_steer_sent_while_a_tool_runs_keeps_its_instructions() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
+        scratch.fifo("holds/test");
         let replies = vec![
             say("1"),
             call_at(
                 COMPACTION_CEILING_TOKENS,
-                &[("toolu_1", "bash", json!({"command": hold}))],
+                &[("toolu_1", "bash", json!({"command": "cargo test"}))],
             ),
             summary(),
             say("2"),
@@ -617,7 +618,7 @@ fn a_steer_sent_while_a_tool_runs_keeps_its_instructions() {
         let steer = prompt_request(4, &session, &prompt("Steer."));
         cielr.acp.send(&[steer]).await;
         cielr.acp.next_where(answers(3)).await;
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         cielr.acp.lines_until(answers(4)).await;
         let last = requests(&server).pop().unwrap();
         for (text, times) in [("Two.", 0), ("Steer.", 1), ("Be brief.", 1)] {

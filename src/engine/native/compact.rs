@@ -17,6 +17,7 @@ use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
+use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
@@ -120,6 +121,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }
+        self.show_exits().await?;
         self.repair_history().await?;
         self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
@@ -282,8 +284,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Summarizes the history before `plan.cut`, unless it has nothing to summarize, then writes
     /// the `compaction` record: the rebuilt prefix with the instruction files read again and the
     /// MCP tools the old one had, the MCP tools offered since, the summary with the user's own
-    /// messages, a new environment item, the mode, and the kept tail without the images `kept`
-    /// takes out. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// messages, a new environment item, the mode, the open background commands, and the kept tail
+    /// without the images `kept` takes out. `None` when the user interrupted. Adds the summary
+    /// requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -322,6 +325,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         })
         .await
         .map_err(Unreplaced::NoSummary)?;
+        let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
             let old = prefix_offers(&lock(&thread.log).history);
             let in_prefix = |namespace: &str, name: &str| old.get(namespace, name).is_some();
@@ -381,6 +385,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(compaction::asked_before(entries, cut, &words.kept));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
+                start.extend(background::carried(entries, cut));
                 let left_out = left_out(entries);
                 if !left_out.is_empty() {
                     let mut names: Vec<String> = left_out.into_iter().collect();

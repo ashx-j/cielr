@@ -165,7 +165,7 @@ fn usage_limits(limits: &RawValue) -> Option<UsageLimits> {
     struct Limits {
         five_hour: Option<Bucket>,
         seven_day: Option<Bucket>,
-        model_scoped: Vec<Scoped>,
+        model_scoped: Option<Vec<Scoped>>,
     }
     #[derive(Deserialize)]
     struct Bucket {
@@ -175,7 +175,7 @@ fn usage_limits(limits: &RawValue) -> Option<UsageLimits> {
     }
     #[derive(Deserialize)]
     struct Scoped {
-        display_name: String,
+        display_name: Option<String>,
         #[serde(flatten)]
         bucket: Bucket,
     }
@@ -186,18 +186,22 @@ fn usage_limits(limits: &RawValue) -> Option<UsageLimits> {
     };
     let all = limits.five_hour.and_then(|bucket| row(session, bucket));
     let weekly = limits.seven_day.and_then(|bucket| row(week, bucket));
-    let scoped = limits.model_scoped.into_iter().filter_map(|scoped| {
-        let name = scoped.display_name;
-        let words = name.split(|c: char| !c.is_ascii_alphanumeric());
-        let words: Vec<String> = (words.filter(|word| !word.is_empty()))
-            .map(str::to_ascii_lowercase)
-            .collect();
-        Some(Window {
-            id: format!("seven_day_{}", words.join("_")),
-            label: format!("Weekly {name} limit"),
-            ..row(week, scoped.bucket)?
-        })
-    });
+    let scoped = limits
+        .model_scoped
+        .into_iter()
+        .flatten()
+        .filter_map(|scoped| {
+            let name = scoped.display_name?;
+            let words = name.split(|c: char| !c.is_ascii_alphanumeric());
+            let words: Vec<String> = (words.filter(|word| !word.is_empty()))
+                .map(str::to_ascii_lowercase)
+                .collect();
+            Some(Window {
+                id: format!("seven_day_{}", words.join("_")),
+                label: format!("Weekly {name} limit"),
+                ..row(week, scoped.bucket)?
+            })
+        });
     Some(of_windows(
         all.into_iter().chain(weekly).chain(scoped).collect(),
     ))

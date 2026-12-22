@@ -4,9 +4,10 @@
 //! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
-//! session is closed, a token refresh still running is awaited so a rotated token is saved,
-//! and the process exits. Without such a refresh it is gone within 1 s.
+//! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
+//! session is closed, which kills its background commands, a token refresh still running is
+//! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
+//! within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -19,12 +20,12 @@ use serde_json::value::RawValue;
 
 use super::agent::{
     AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
-    NewSessionResponse, PromptCapabilities, SessionCapabilities,
+    NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
 };
 use super::client::{
     ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer,
 };
-use super::common::{Empty, SessionId};
+use super::common::{CielrMeta, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
@@ -81,10 +82,19 @@ impl<E: Engine + 'static> Agent<E> {
         }
     }
 
-    /// Serves stdin until it closes, then ends every session.
+    /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = read_lines(ACP_LINE_MAX_BYTES);
-        while let Some(batch) = lines.recv().await {
+        let terminated = terminated();
+        tokio::pin!(terminated);
+        loop {
+            let batch = tokio::select! {
+                batch = lines.recv() => batch,
+                () = &mut terminated => None,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
             for line in batch {
                 match line {
                     Line::Text(line) => self.dispatch(&line),
@@ -99,7 +109,7 @@ impl<E: Engine + 'static> Agent<E> {
         }
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
-            session.stop_turns().await;
+            session.stop().await;
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
@@ -189,6 +199,16 @@ impl<E: Engine + 'static> Agent<E> {
                         }
                         Err(error) => self.peer.fail(Some(id), error),
                     }
+                }
+            }
+            ClientRequest::BackgroundStop(stop) => {
+                if let Some(session) = self.session(&id, &stop.session_id) {
+                    spawn(async move {
+                        match session.stop_command(&stop.task_id).await {
+                            Ok(()) => agent.peer.answer(id, Empty {}),
+                            Err(error) => agent.peer.fail(Some(id), error),
+                        }
+                    });
                 }
             }
         }
@@ -312,6 +332,7 @@ impl<E: Engine + 'static> Agent<E> {
         }
         let session = self.sessions.borrow_mut().remove(&id);
         if let Some(session) = session {
+            session.stop().await;
             let _ = session.thread.close().await;
         }
         let home = self.home.clone();
@@ -364,7 +385,8 @@ impl<E: Engine + 'static> Agent<E> {
         self.no_longer_unprompted(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
-            session.stop_turns().await;
+            session.stop().await;
+            session.stop_commands().await;
             if let Err(failure) = session.thread.close().await {
                 return self
                     .peer
@@ -407,8 +429,25 @@ impl<E: Engine + 'static> Agent<E> {
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
+        spawn(session.clone().wake_turns());
         session
     }
+}
+
+/// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
+#[cfg(unix)]
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut signal) => drop(signal.recv().await),
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Windows has no SIGTERM, and there a command's job ends with cielR.
+#[cfg(windows)]
+async fn terminated() {
+    std::future::pending().await
 }
 
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.
@@ -433,6 +472,11 @@ fn initialize_answer() -> InitializeResponse {
             name: NAME.to_owned(),
             title: DISPLAY_NAME.to_owned(),
             version: identity::VERSION.to_owned(),
+        },
+        meta: CielrMeta {
+            cielr: WireMark {
+                wire_version: identity::WIRE_VERSION,
+            },
         },
     }
 }

@@ -441,6 +441,40 @@ fn two_refreshes_at_once_make_one_request() {
 }
 
 #[test]
+fn a_refresh_after_a_sign_in_changed_never_reuses_one_that_began_before() {
+    let scratch = Scratch::new();
+    let home = scratch.path("home");
+    sign_in(&home, PLAN_USE);
+    run(LIMIT, async {
+        let body = json!({ "models": [listed("gpt-6-luna")] }).to_string();
+        let slow = Reply::Sse(vec![
+            Part::Delay(Duration::from_millis(500)),
+            Part::Bytes(body.into_bytes()),
+        ]);
+        let server = FakeServer::start(vec![slow, models_answer(vec![listed("gpt-5.5")])]).await;
+        let changed = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (home, sources) = (home.clone(), sources(&server));
+            let refresh = move || {
+                super::refresh_changed(&home, Route::ChatGpt, &ClaudeEnv::default(), &sources)
+            };
+            tokio::task::spawn_blocking(refresh).await.unwrap().unwrap()
+        };
+        let before = refresh_route(
+            &home,
+            Route::ChatGpt,
+            ClaudeEnv::default(),
+            sources(&server),
+        );
+        let (_, changed) = tokio::join!(before, changed);
+        assert_eq!(server.seen().len(), 2);
+        assert_eq!(changed.models[0].id, "gpt-5.5");
+    });
+}
+
+#[test]
 fn a_cache_built_with_other_claude_settings_counts_as_none() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
@@ -617,6 +651,7 @@ fn a_refresh_ends_at_its_deadline() {
                 &ClaudeEnv::default(),
                 &sources,
                 soon(),
+                true,
             );
             (result, started.elapsed())
         })

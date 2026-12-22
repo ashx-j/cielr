@@ -21,7 +21,7 @@ use super::chatgpt::{
 use super::key::KeyRoute;
 use super::key_login;
 use super::store::Store;
-use crate::engine::claude_code::process::auth_command;
+use crate::engine::claude_code::process::{auth_command, too_old};
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::Api;
@@ -41,6 +41,9 @@ enum Action {
 /// keeps the sign-in, which every program on the machine that uses Claude Code shares.
 fn claude(action: &str, home: &Path, sources: &status::Sources) -> Result<(), String> {
     let claude = status::ClaudeEnv::from_process();
+    if let Some(message) = too_old(&claude) {
+        return Err(message);
+    }
     let mut command = auth_command(action, &claude);
     let program = command.get_program().to_string_lossy().into_owned();
     let ended = command
@@ -49,7 +52,7 @@ fn claude(action: &str, home: &Path, sources: &status::Sources) -> Result<(), St
     if !ended.success() {
         return Err(format!("`claude auth {action}` did not finish."));
     }
-    let cache = status::refresh(home, status::Route::Claude, &claude, sources)?;
+    let cache = status::refresh_changed(home, status::Route::Claude, &claude, sources)?;
     match (cache.state, action) {
         (status::State::Ready, _) => {
             let plan = cache.plan.unwrap_or_default();
@@ -156,7 +159,7 @@ fn run(action: Action, home: &Path, sources: &status::Sources) -> Result<(), Str
 fn refresh_status(api: Api, home: &Path, sources: &status::Sources) {
     let route = api.route();
     let claude = status::ClaudeEnv::from_process();
-    if let Err(message) = status::refresh(home, route, &claude, sources) {
+    if let Err(message) = status::refresh_changed(home, route, &claude, sources) {
         eprintln!(
             "{NAME} could not update the status of route {}: {message}",
             route.id()
