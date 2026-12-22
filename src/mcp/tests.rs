@@ -224,6 +224,7 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
             match seen.message["params"]["name"].as_str() {
                 Some("bad arguments") => error(-32602),
                 Some("internal") => error(-32603),
+                Some("own code") => error(-32000),
                 Some("refused") => Reply::status(403, "why"),
                 Some("gateway") => Reply::status(502, "why"),
                 _ => standard(seen, "s1", TOOLS),
@@ -235,6 +236,7 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
         for (name, may_have_run, words) in [
             ("bad arguments", false, "-32602: why"),
             ("internal", true, "-32603: why"),
+            ("own code", true, "-32000: why"),
             ("refused", false, "403 Forbidden: why"),
             ("gateway", true, "502 Bad Gateway: why"),
         ] {
@@ -247,7 +249,7 @@ fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
             assert!(error.to_string().contains(words), "{error}");
         }
         let calls = requests(&server).into_iter().filter(|m| m == "tools/call");
-        assert_eq!(calls.count(), 4, "none is sent again");
+        assert_eq!(calls.count(), 5, "none is sent again");
     });
 }
 

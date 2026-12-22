@@ -213,7 +213,7 @@ fn a_result_keeps_what_a_request_can_carry_and_saves_a_text_it_cuts() {
         let server = FakeMcp::start(move |seen| match seen.message["params"]["name"].as_str() {
             Some("images") => Reply::result(
                 seen,
-                r#"{"content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
+                r#"{"content":[{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==","mimeType":"image/jpeg"},{"type":"image","data":"!","mimeType":"image/png"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ","mimeType":"image/png"}],"structuredContent":{"n":1}}"#,
             ),
             Some("long") => Reply::result(
                 seen,
@@ -392,21 +392,25 @@ fn an_activation_after_a_tool_search_still_brings_the_found_tools_in_the_same_tu
 }
 
 #[test]
-fn a_tool_keeps_its_definition_when_the_new_schema_is_unusable() {
+fn an_unusable_schema_never_takes_the_place_of_a_usable_one() {
     run(LIMIT, async {
-        let mut schema = "{}";
+        let (mut schema, mut other) = ("{}", r#"{"type":"string"}"#);
         let server = FakeMcp::start(move |seen| {
             if seen.method() == "tools/call" {
-                schema = r#"{"type":"string"}"#;
+                std::mem::swap(&mut schema, &mut other);
             }
-            let tools = format!(r#"[{{"name":"tool_search","inputSchema":{schema}}}]"#);
+            let tools = format!(
+                r#"[{{"name":"tool_search","inputSchema":{schema}}},{{"name":"late","inputSchema":{other}}}]"#
+            );
             standard(seen, "s1", &tools)
         })
         .await;
         let toolbox = toolbox(&[&server], TIMING);
-        toolbox.offer(toolbox.connect().await);
+        let first = toolbox.connect().await;
+        assert_eq!(offered(&first), ["tool_search"]);
+        toolbox.offer(first);
         call(&toolbox, "tool_search", "{}", Path::new("")).await;
-        assert!(toolbox.find_new().await.is_empty());
+        assert_eq!(offered(&toolbox.find_new().await), ["late"]);
         assert_eq!(lists(&server), 2);
         toolbox.with_offers(|offers| {
             let tool = offers.get(CIEL, "tool_search").expect("it is offered");

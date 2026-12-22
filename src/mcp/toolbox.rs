@@ -346,16 +346,17 @@ impl Toolbox {
                     continue;
                 }
                 server.owns.borrow_mut().insert(tool.name.clone());
-                let mut offers = self.offers.borrow_mut();
-                if offers.get(&server.namespace, &tool.name).is_none() {
-                    new.put(&server.namespace, tool);
-                } else if schema::parameters(&tool.input_schema).is_some() {
-                    offers.put(&server.namespace, tool);
-                } else {
+                if schema::parameters(&tool.input_schema).is_none() {
                     warn(&format!(
-                        "keeping the old definition of tool {} of MCP server {name}: the new input schema is not an object",
+                        "leaving out this definition of tool {} of MCP server {name}: no model takes its input schema",
                         tool.name
                     ));
+                    continue;
+                }
+                let mut offers = self.offers.borrow_mut();
+                match offers.get(&server.namespace, &tool.name) {
+                    None => new.put(&server.namespace, tool),
+                    Some(_) => offers.put(&server.namespace, tool),
                 }
             }
         }

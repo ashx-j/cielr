@@ -24,7 +24,7 @@
 //!
 //! The first 2 cases send a request again at most once between them, and the third at most
 //! once. Everything else fails the request. A `tools/call` that got a 404, an HTTP 5xx or
-//! JSON-RPC error -32603 (internal error), whose connection dropped, whose time ran out, or
+//! JSON-RPC error outside `REFUSED_CODES`, whose connection dropped, whose time ran out, or
 //! whose answer could not be read after the request went out fails with
 //! `Error::OutcomeUnknown`, because the tool may have run. A failed `tools/list` is
 //! `Error::Failed`.
@@ -80,8 +80,9 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// that chooses another fails the handshake.
 pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", PROTOCOL_VERSION];
 
-/// The JSON-RPC code of an error inside the server.
-const INTERNAL_ERROR: i64 = -32603;
+/// The JSON-RPC codes of a request the server refused before it ran anything: it could not parse
+/// it, or does not know its method or arguments.
+const REFUSED_CODES: [i64; 4] = [-32700, -32600, -32601, -32602];
 
 const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const PROTOCOL_VERSION_HEADER: HeaderName = HeaderName::from_static("mcp-protocol-version");
@@ -134,13 +135,13 @@ impl Annotations {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub content: Vec<Content>,
     /// The tool's JSON output, which a server may send next to `content` or in its place.
     #[serde(default)]
     pub structured_content: Option<Box<RawValue>>,
     /// The tool ran and failed. The model sees `content` as a failed result.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub is_error: bool,
 }
 
@@ -972,9 +973,9 @@ fn incoming(message: &str, id: u64) -> Incoming {
                 error.code,
                 words(&error.message, MCP_ERROR_MAX_CHARS)
             );
-            Incoming::Answer(Err(match error.code {
-                INTERNAL_ERROR => Failure::Broke(why),
-                _ => Failure::Refused(why),
+            Incoming::Answer(Err(match REFUSED_CODES.contains(&error.code) {
+                true => Failure::Refused(why),
+                false => Failure::Broke(why),
             }))
         }
         (Some(result), None) => Incoming::Answer(Ok(result)),

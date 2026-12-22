@@ -5,13 +5,14 @@
 //! (`codex-rs/tools/src/json_schema.rs`), and puts what a dropped one said in the description.
 //! The server still checks the arguments itself.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::{iter, ptr};
 
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use crate::limits::SCHEMA_HINT_MAX_BYTES;
+use crate::limits::{SCHEMA_HINT_MAX_BYTES, SCHEMA_MAX_BYTES, SCHEMA_MAX_STEPS};
 
 const TYPES: [&str; 7] = [
     "string", "number", "boolean", "integer", "object", "array", "null",
@@ -20,12 +21,17 @@ const DEFINITIONS: [&str; 2] = ["$defs", "definitions"];
 const UNIONS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
 
 /// `schema` as a function's `parameters`: an object schema with `properties`, and with no union
-/// at its top. `None` when its top level is not an object. A second rewrite changes nothing.
+/// at its top. `None` when its top level is not an object, or it is past a limit. A second
+/// rewrite changes nothing.
 pub fn parameters(schema: &RawValue) -> Option<Box<RawValue>> {
+    if schema.get().len() > SCHEMA_MAX_BYTES {
+        return None;
+    }
     let root: Value = serde_json::from_str(schema.get()).ok()?;
     let mut rewrite = Rewrite {
         root: &root,
         moved: Vec::new(),
+        steps: Cell::new(0),
     };
     let chain = rewrite.chain(root.as_object()?);
     if !chain.iter().all(|schema| takes_objects(schema)) {
@@ -54,7 +60,8 @@ pub fn parameters(schema: &RawValue) -> Option<Box<RawValue>> {
         top.remove("required");
     }
     top.extend(rewrite.definitions());
-    serde_json::value::to_raw_value(&top).ok()
+    let top = serde_json::value::to_raw_value(&top).ok()?;
+    (rewrite.steps.get() <= SCHEMA_MAX_STEPS && top.get().len() <= SCHEMA_MAX_BYTES).then_some(top)
 }
 
 /// What an object schema says about its properties, with its unions and `$ref`s followed.
@@ -87,12 +94,22 @@ struct Rewrite<'r> {
     /// The schemas that get a name in `$defs`, since the API documents a `$ref` to a definition
     /// only: those a `$ref` finds elsewhere, or by a name with other characters.
     moved: Vec<(String, &'r Map<String, Value>)>,
+    /// The `$ref`s and branches followed so far.
+    steps: Cell<usize>,
 }
 
 impl<'r> Rewrite<'r> {
+    /// Counts 1 step. `None` past the limit, where the rewrite only has to end.
+    fn step(&self) -> Option<()> {
+        self.steps.set(self.steps.get() + 1);
+        (self.steps.get() <= SCHEMA_MAX_STEPS).then_some(())
+    }
+
     /// The schema a local `$ref` names.
     fn target(&self, reference: Option<&Value>) -> Option<&'r Map<String, Value>> {
-        let pointer = percent_decoded(reference?.as_str()?.strip_prefix('#')?)?;
+        let reference = reference?.as_str()?;
+        self.step()?;
+        let pointer = percent_decoded(reference.strip_prefix('#')?)?;
         self.root.pointer(&pointer)?.as_object()
     }
 
@@ -116,7 +133,7 @@ impl<'r> Rewrite<'r> {
         within: &mut Vec<&'r Map<String, Value>>,
     ) -> Fields {
         let mut fields = Fields::default();
-        if within.iter().any(|outer| ptr::eq(*outer, schema)) {
+        if self.step().is_none() || within.iter().any(|outer| ptr::eq(*outer, schema)) {
             return fields;
         }
         within.push(schema);
@@ -186,16 +203,23 @@ impl<'r> Rewrite<'r> {
         tables
     }
 
-    /// `reference` as the rewritten schema has it, or `None` when it names nothing.
+    /// `reference` as the rewritten schema has it, or `None` when it names nothing, or only leads
+    /// from one `$ref` to the next in a circle.
     fn reference(&mut self, reference: &Value) -> Option<Value> {
         if reference == "#" {
             return Some(reference.clone());
         }
         let target = self.target(Some(reference))?;
+        if let Some(end) = self.chain(target).last()
+            && self.target(end.get("$ref")).is_some()
+        {
+            return None;
+        }
         let pointer = percent_decoded(reference.as_str()?)?;
         let parts: Vec<&str> = pointer.split('/').collect();
         if let ["#", table, name] = parts[..]
             && DEFINITIONS.contains(&table)
+            && self.root.get(table).is_some_and(Value::is_object)
             && is_plain(name)
         {
             return Some(json!(pointer));
@@ -243,9 +267,10 @@ impl<'r> Rewrite<'r> {
             let value = match (key.as_str(), value) {
                 ("description", Value::String(_))
                 | (
-                    "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf",
+                    "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum",
                     Value::Number(_),
                 ) => value.clone(),
+                ("multipleOf", Value::Number(step)) if step.as_f64() > Some(0.0) => value.clone(),
                 ("minItems" | "maxItems" | "minLength" | "maxLength", count) if count.is_u64() => {
                     value.clone()
                 }
@@ -409,7 +434,11 @@ fn known_types(kind: &Value) -> Option<Value> {
     let known = |kind: &Value| kind.as_str().is_some_and(|kind| TYPES.contains(&kind));
     match kind {
         Value::Array(kinds) => {
-            let kinds: Vec<&Value> = kinds.iter().filter(|kind| known(kind)).collect();
+            let mut kinds: Vec<&str> = (kinds.iter().filter(|kind| known(kind)))
+                .filter_map(Value::as_str)
+                .collect();
+            let mut seen = BTreeSet::new();
+            kinds.retain(|kind| seen.insert(*kind));
             (!kinds.is_empty()).then(|| json!(kinds))
         }
         kind => known(kind).then(|| kind.clone()),
@@ -547,6 +576,50 @@ mod tests {
             json!({"id": {"type": "string"}, "self": {"$ref": "#/$defs/Call"},
                 "x": {"type": "number"}, "y": {}, "z": {},
                 "do": {"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}})
+        );
+    }
+    #[test]
+    fn a_schema_past_a_limit_is_left_out() {
+        // Each definition leads to the next one twice, so 2^25 paths lead to the last.
+        let definitions = (0..25).map(|at| {
+            let next = json!({"$ref": format!("#/$defs/A{}", at + 1)});
+            (format!("A{at}"), json!({"allOf": [next, next]}))
+        });
+        let definitions: Value = definitions.collect::<serde_json::Map<_, _>>().into();
+        let paths = json!({"$ref": "#/$defs/A0", "$defs": definitions});
+        let long = json!({"description": "x".repeat(super::SCHEMA_MAX_BYTES)});
+        // A `$ref` into each level copies all levels below it.
+        let mut nested = json!({"description": "x".repeat(10_000)});
+        for _ in 0..50 {
+            nested = json!({"properties": {"in": nested}});
+        }
+        let mut nested = json!({"properties": {"in": nested}});
+        for level in 1..50 {
+            let pointer = format!("#{}", "/properties/in".repeat(level));
+            nested["properties"][format!("r{level}")] = json!({"$ref": pointer});
+        }
+        for schema in [paths, long, nested] {
+            assert_eq!(parameters(schema), None);
+        }
+    }
+
+    #[test]
+    fn what_json_schema_does_not_allow_is_dropped() {
+        let schema = json!({"properties": {
+                "self": {"$ref": "#/properties/self"}, "loop": {"$ref": "#/$defs/A"},
+                "twice": {"type": ["null", "string", "null"]}, "step": {"multipleOf": 0}},
+            "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}});
+        let rewritten = parameters(schema).unwrap();
+        assert_eq!(
+            rewritten["properties"],
+            json!({"self": {}, "loop": {}, "twice": {"type": ["null", "string"]}, "step": {}})
+        );
+        assert_eq!(rewritten["$defs"], json!({"A": {}, "B": {}}));
+
+        let list = json!({"properties": {"a": {"$ref": "#/$defs/0"}}, "$defs": [{"type": "null"}]});
+        assert_eq!(
+            parameters(list).unwrap()["$defs"],
+            json!({"0": {"type": "null"}})
         );
     }
 }

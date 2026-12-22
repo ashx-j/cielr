@@ -51,85 +51,10 @@ fn image(data: String) -> Result<tools::Content, String> {
         return Err(format!("it is larger than {IMAGE_MAX_BYTES} bytes"));
     }
     match tools::image_type(&bytes) {
-        Some(mime_type) if has_size(mime_type, &bytes) => {
+        Some(mime_type) if tools::has_image_end(mime_type, &bytes) => {
             Ok(tools::Content::Image { mime_type, data })
         }
-        Some(_) => Err("it is cut short or damaged: it has no size".to_owned()),
+        Some(_) => Err("it is cut short".to_owned()),
         None => Err("it is not a PNG, JPEG, GIF or WebP file".to_owned()),
-    }
-}
-
-/// Whether the image reaches the part that holds its width and height, and neither is 0. The
-/// pixels after it are not checked.
-fn has_size(mime_type: &str, bytes: &[u8]) -> bool {
-    let set = |at: usize, len: usize| {
-        let number = bytes.get(at..at + len);
-        number.is_some_and(|number| number.iter().any(|byte| *byte != 0))
-    };
-    match mime_type {
-        "image/png" => bytes.get(12..16) == Some(b"IHDR") && set(16, 4) && set(20, 4),
-        "image/gif" => set(6, 2) && set(8, 2),
-        "image/webp" => match bytes.get(12..16) {
-            Some(b"VP8 ") => {
-                bytes.get(23..26) == Some(&[0x9D, 0x01, 0x2A]) && set(26, 2) && set(28, 2)
-            }
-            // Both hold the size minus 1, so any value is one.
-            Some(b"VP8L") => bytes.get(20) == Some(&0x2F) && bytes.len() >= 25,
-            Some(b"VP8X") => bytes.len() >= 30,
-            _ => false,
-        },
-        _ => jpeg_frame(bytes).is_some_and(|frame| set(frame + 5, 2) && set(frame + 7, 2)),
-    }
-}
-
-/// Where the segment of a JPEG that holds its size starts, after its marker.
-fn jpeg_frame(bytes: &[u8]) -> Option<usize> {
-    let mut at = 2;
-    loop {
-        let [0xFF, marker] = *bytes.get(at..at + 2)? else {
-            return None;
-        };
-        match marker {
-            // A fill byte before the marker.
-            0xFF => at += 1,
-            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => return Some(at),
-            // The pixels start, or the image ends, before any size.
-            0xD9 | 0xDA => return None,
-            0x01 | 0xD0..=0xD8 => at += 2,
-            _ => {
-                let length = bytes.get(at + 2..at + 4)?;
-                at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::has_size;
-
-    #[test]
-    fn an_image_has_a_size_once_its_header_is_whole() {
-        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x02".as_slice();
-        let gif = b"GIF89a\x01\0\x02\0";
-        let jpeg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xff\xc2\0\x0b\x08\0\x01\0\x02";
-        let lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a\x01\0\x02\0";
-        let lossless = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\0\0\0\0";
-        let extended = b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-        for (mime_type, image) in [
-            ("image/png", png),
-            ("image/gif", gif),
-            ("image/jpeg", jpeg),
-            ("image/webp", lossy),
-            ("image/webp", lossless),
-            ("image/webp", extended),
-        ] {
-            assert!(has_size(mime_type, image), "{mime_type}");
-            assert!(
-                !has_size(mime_type, &image[..image.len() - 2]),
-                "{mime_type}"
-            );
-        }
-        assert!(!has_size("image/gif", b"GIF89a\0\0\x02\0"), "no width");
     }
 }
