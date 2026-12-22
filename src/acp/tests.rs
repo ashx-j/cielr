@@ -1456,6 +1456,28 @@ fn a_fork_of_a_fork_starts_from_a_turn_it_inherited() {
 }
 
 #[test]
+fn a_thread_and_the_forks_after_it_name_one_session_for_the_prompt_cache() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["One.", "Two.", "Three."].map(text_reply);
+        let server = FakeServer::start(replies.into()).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let src = acp.new_session(&scratch).await;
+        acp.prompt(1073741826, &src, "Hello.").await;
+        let mut last = src.clone();
+        for id in [1073741827, 1073741828] {
+            let answer = acp.fork(&scratch, &last, &scratch.work(), None).await;
+            last = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+            acp.prompt(id, &last, "Go on.").await;
+        }
+        acp.end().await;
+        let seen = server.seen();
+        let ids: Vec<_> = seen.iter().map(|seen| seen.header("session-id")).collect();
+        assert_eq!(ids, [Some(&*src); 3]);
+    });
+}
+
+#[test]
 fn a_fork_into_another_cwd_rebuilds_the_system_prompt() {
     let scratch = Scratch::new();
     scratch.write("work/AGENTS.md", "Indent with tabs.\n");
