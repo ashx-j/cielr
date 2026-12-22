@@ -69,6 +69,10 @@ pub const CLAUDE_CODE_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// fails with class `claude_unavailable`.
 pub const CLAUDE_CODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a status refresh waits for the plan's usage. Claude Code gives its own request for
+/// it 5 s.
+pub const CLAUDE_CODE_ANSWER_WAIT: Duration = Duration::from_secs(8);
+
 /// How many lines of a thread's Claude Code session cielR tries to go back to after a crash, from
 /// the newest on. Claude Code writes its transcript up to 100 ms late, so the newest can be missing.
 pub const CLAUDE_CODE_RESUME_POINTS: usize = 4;
@@ -187,6 +191,9 @@ pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
 
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);
+
+/// How long a running thread waits for that lock to note something in the cache.
+pub const STATUS_UPDATE_WAIT: Duration = Duration::from_secs(2);
 
 /// A route's status cache file. A larger one, or one that is not a regular file, counts as no
 /// cache, so `cielr status` never reads more than this.

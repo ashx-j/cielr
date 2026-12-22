@@ -9,6 +9,7 @@
 //! At most `AT_ONCE` Claude Code processes run at a time. Tests find them as the children of
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
+mod commands;
 mod compaction;
 
 use std::cell::Cell;
@@ -82,6 +83,32 @@ fn with_claude(processes: usize, test: impl AsyncFnOnce(PathBuf)) {
     }
 }
 
+/// Signs the scratch Claude Code in. It reads the file, cielR never does.
+fn sign_in(scratch: &Scratch) {
+    let expires = SystemTime::now() + Duration::from_secs(6 * 60 * 60);
+    let expires = expires.duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let sign_in = json!({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-fake", "refreshToken": "sk-ant-ort01-fake",
+        "expiresAt": expires as u64, "scopes": ["user:inference", "user:profile"],
+        "subscriptionType": "max",
+    }});
+    scratch.write("claude/.credentials.json", &sign_in.to_string());
+}
+
+/// This test binary with the environment of a cielR whose Claude Code is `binary`.
+fn command(scratch: &Scratch, server: &FakeServer, binary: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        // The tests may run under a Claude Code, whose variables must not get in.
+        .env_clear()
+        .env("LANG", "C.UTF-8")
+        .env("TMPDIR", &scratch.dir)
+        .env(CLAUDE_PATH_ENV, binary)
+        .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude"))
+        .env(TEST_ANTHROPIC_URL_ENV, server.base_url());
+    command
+}
+
 /// A running `cielr acp --route claude`.
 struct Cielr {
     acp: Acp,
@@ -96,24 +123,8 @@ impl Cielr {
         binary: &Path,
         warm: Option<Duration>,
     ) -> Cielr {
-        let expires = SystemTime::now() + Duration::from_secs(6 * 60 * 60);
-        let expires = expires.duration_since(UNIX_EPOCH).unwrap().as_millis();
-        let sign_in = json!({"claudeAiOauth": {
-            "accessToken": "sk-ant-oat01-fake", "refreshToken": "sk-ant-ort01-fake",
-            "expiresAt": expires as u64, "scopes": ["user:inference", "user:profile"],
-            "subscriptionType": "max",
-        }});
-        // Claude Code reads it. cielR never does.
-        scratch.write("claude/.credentials.json", &sign_in.to_string());
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            // The tests may run under a Claude Code, whose variables must not get in.
-            .env_clear()
-            .env("LANG", "C.UTF-8")
-            .env("TMPDIR", &scratch.dir)
-            .env(CLAUDE_PATH_ENV, binary)
-            .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude"))
-            .env(TEST_ANTHROPIC_URL_ENV, server.base_url());
+        sign_in(scratch);
+        let mut command = command(scratch, server, binary);
         if let Some(warm) = warm {
             command.env(TEST_CLAUDE_WARM_ENV, warm.as_millis().to_string());
         }
@@ -795,7 +806,7 @@ fn an_effort_change_keeps_the_process_and_a_model_change_restarts_it() {
             let effort = &request["output_config"]["effort"];
             (request["model"].as_str().unwrap(), effort.as_str().unwrap())
         };
-        assert_eq!(used(0), ("claude-opus-5-5", "high"));
+        assert_eq!(used(0), ("claude-opus-5-5", "medium"));
         assert_eq!(used(1), ("claude-opus-5-5", "low"));
         assert_eq!(used(2), (model, "low"));
         assert_eq!(count(&requests[2], "One."), 1);

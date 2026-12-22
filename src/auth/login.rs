@@ -4,6 +4,8 @@
 //! `--add` signs in another account, `--list` shows the saved ones, `--use <n>` makes one
 //! current for new threads, and `--sign-out`, or `cielr logout chatgpt`, revokes and clears the
 //! current one. The key routes are in `key_login`.
+//!
+//! `cielr login claude` and `cielr logout claude` hand the terminal to Claude Code's own sign-in.
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,6 +21,7 @@ use super::chatgpt::{
 use super::key::KeyRoute;
 use super::key_login;
 use super::store::Store;
+use crate::engine::claude_code::process::auth_command;
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::Api;
@@ -34,11 +37,35 @@ enum Action {
     SignOut,
 }
 
+/// `cielr login claude` and `cielr logout claude`. Claude Code does both in this terminal and
+/// keeps the sign-in, which every program on the machine that uses Claude Code shares.
+fn claude(action: &str, home: &Path, sources: &status::Sources) -> Result<(), String> {
+    let claude = status::ClaudeEnv::from_process();
+    let mut command = auth_command(action, &claude);
+    let program = command.get_program().to_string_lossy().into_owned();
+    let ended = command
+        .status()
+        .map_err(|error| format!("Claude Code did not start at `{program}`: {error}."))?;
+    if !ended.success() {
+        return Err(format!("`claude auth {action}` did not finish."));
+    }
+    let cache = status::refresh(home, status::Route::Claude, &claude, sources)?;
+    match (cache.state, action) {
+        (status::State::Ready, _) => {
+            let plan = cache.plan.unwrap_or_default();
+            println!("{NAME}'s Claude route is ready ({plan}).");
+            Ok(())
+        }
+        (status::State::SignedOut, "logout") => Ok(()),
+        _ => Err(cache.detail),
+    }
+}
+
 /// Runs `cielr login` with the arguments after `login`.
 pub fn main(args: &[&str]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]\n       {NAME} login <openai|anthropic>"
+            "usage: {NAME} login chatgpt [--add | --list | --use <n> | --sign-out]\n       {NAME} login <claude|openai|anthropic>"
         );
         ExitCode::from(2)
     };
@@ -63,10 +90,7 @@ pub fn main(args: &[&str]) -> ExitCode {
                 Ok(())
             })
         }
-        ["claude", ..] => {
-            eprintln!("{NAME} login claude: not implemented yet");
-            return ExitCode::FAILURE;
-        }
+        ["claude"] => in_home(|home| claude("login", home, &sources)),
         _ => return usage(),
     };
     exit_code(ran)
@@ -82,8 +106,9 @@ pub fn logout(args: &[&str]) -> ExitCode {
             refresh_status(route.api(), home, &sources);
             Ok(())
         }),
+        ["claude"] => in_home(|home| claude("logout", home, &sources)),
         _ => {
-            eprintln!("usage: {NAME} logout <chatgpt|openai|anthropic>");
+            eprintln!("usage: {NAME} logout <claude|chatgpt|openai|anthropic>");
             return ExitCode::from(2);
         }
     };

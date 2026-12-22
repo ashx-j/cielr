@@ -13,9 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
-#[cfg(any(windows, test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -27,19 +26,19 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::record::{Prefix, ResumePoint};
-use super::wire::{self, Account, Control, EffectiveSettings, FlagSettings, Line};
+use super::wire::{self, Account, Answer, Control, EffectiveSettings, FlagSettings, Line};
 use crate::acp::ErrorClass;
 use crate::engine::Failure;
-use crate::identity::{CLAUDE_PATH_ENV, NAME};
+use crate::identity::{CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, NAME};
 use crate::limits::{
-    CLAUDE_CODE_EXIT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES, CLAUDE_CODE_START_TIMEOUT,
-    CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_COMPACTION_RESERVE_TOKENS, CLAUDE_TOOL_RESULT_MAX_CHARS,
-    COMPACTION_CEILING_TOKENS,
+    CLAUDE_CODE_ANSWER_WAIT, CLAUDE_CODE_EXIT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES,
+    CLAUDE_CODE_START_TIMEOUT, CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_COMPACTION_RESERVE_TOKENS,
+    CLAUDE_TOOL_RESULT_MAX_CHARS, COMPACTION_CEILING_TOKENS,
 };
 use crate::mcp::sdk_server::{self, Asked};
 use crate::model::Usage;
 use crate::proc::{self, Child};
-use crate::status::ClaudeEnv;
+use crate::status::{ClaudeEnv, State};
 
 /// The variables Claude Code needs to run: paths, locale, identity, the session bus, proxies
 /// and certificates. lunR's list (`packages/ai/src/api/claude-code-process.ts`). Nothing on it
@@ -137,6 +136,10 @@ const PROVIDER_ENV: [&str; 34] = [
     "CLAUDE_CODE_EXTRA_BODY",
 ];
 
+/// The oldest Claude Code cielR works with, and the newest one it was tested with.
+const OLDEST: [u32; 3] = [2, 1, 306];
+pub const NEWEST_TESTED: [u32; 3] = [2, 1, 322];
+
 /// Variables that turn automatic compactions off or move their limit, which `settings` empties too.
 const COMPACTION_ENV: [&str; 2] = ["DISABLE_AUTO_COMPACT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"];
 
@@ -183,6 +186,8 @@ pub struct Spec {
     pub cwd: PathBuf,
     pub session: SessionFlags,
     pub prefix: Prefix,
+    /// Claude Code writes a transcript, so another process can resume the session.
+    pub transcript: bool,
     /// What `Process::used_so_far` starts from.
     pub used_so_far: Usage,
 }
@@ -194,6 +199,8 @@ pub enum StartError {
     NoTranscript,
     /// The transcript lacks the line to go back to.
     NoLine,
+    /// The user has to change something first. The route has this state until then.
+    Refused(State, Failure),
     Failed(Failure),
 }
 
@@ -238,6 +245,10 @@ pub struct Process {
     /// The session lacks messages the log holds, and no prompt has brought them yet: all of
     /// them after `SessionFlags::New`, those after the line after `Fork`.
     pub behind: bool,
+    /// The answers to `initialize` and `get_settings`, as one.
+    pub about: Answer,
+    /// The model's context window in tokens, once a turn ended.
+    pub window: Option<u64>,
     /// `idle` found a turn of its own.
     busy: bool,
     /// `stop` saw it exit by itself, so its transcript is complete. Its exit code is 1 after a turn
@@ -255,21 +266,33 @@ impl Drop for Process {
 }
 
 impl Process {
-    /// Starts Claude Code and waits until it answered `initialize`. Call it on the main thread
-    /// (`proc::spawn`). Dropping the future kills the process.
+    /// Starts Claude Code for a thread and waits until it answered `initialize`. Call it on the
+    /// main thread (`proc::spawn`). Dropping the future kills the process.
     pub async fn start(spec: Spec) -> Result<Process, StartError> {
-        let command = command(&spec).map_err(StartError::Failed)?;
-        let mut child = proc::spawn(command).map_err(|error| {
-            StartError::Failed(unavailable(match error.kind() {
-                io::ErrorKind::NotFound if !spec.cwd.is_dir() => {
-                    format!("The thread's folder {} is missing.", spec.cwd.display())
-                }
-                io::ErrorKind::NotFound => format!(
+        let claude = ClaudeEnv::from_process();
+        let command = command(&spec, &claude)?;
+        let process = Process::launch(command, spec, &claude).await?;
+        check(&process.about, &claude)?;
+        Ok(process)
+    }
+
+    async fn launch(
+        command: Command,
+        spec: Spec,
+        claude: &ClaudeEnv,
+    ) -> Result<Process, StartError> {
+        let mut child = proc::spawn(command).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound if !spec.cwd.is_dir() => StartError::Failed(unavailable(
+                format!("The thread's folder {} is missing.", spec.cwd.display()),
+            )),
+            io::ErrorKind::NotFound => StartError::Refused(
+                State::Unavailable,
+                unavailable(format!(
                     "cielR found no Claude Code at `{}`. Install it, or set {CLAUDE_PATH_ENV}.",
-                    executable().to_string_lossy()
-                ),
-                _ => format!("Claude Code did not start: {error}."),
-            }))
+                    executable(claude).to_string_lossy()
+                )),
+            ),
+            _ => StartError::Failed(unavailable(format!("Claude Code did not start: {error}."))),
         })?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -299,6 +322,8 @@ impl Process {
             session: spec.session,
             prefix: spec.prefix,
             used_so_far: spec.used_so_far,
+            about: Answer::default(),
+            window: None,
             busy: false,
             exited: false,
             next_request: 0,
@@ -310,7 +335,16 @@ impl Process {
         process.control(&initialize);
         process.control(&Control::GetSettings);
         match timeout(CLAUDE_CODE_START_TIMEOUT, process.initialized()).await {
-            Ok(Ok(())) => Ok(process),
+            Ok(Ok(about)) => {
+                supported(about.version.as_deref())?;
+                process.about = about;
+                Ok(process)
+            }
+            // One that is too old may not know a flag.
+            Ok(Err(StartError::Failed(failure))) => {
+                supported(version(claude).await.as_deref())?;
+                Err(StartError::Failed(failure))
+            }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(StartError::Failed(unavailable(
                 "Claude Code did not finish starting in time.".to_owned(),
@@ -318,27 +352,25 @@ impl Process {
         }
     }
 
-    /// Waits for the answers to `initialize` and to the question for the settings, which comes
-    /// some 10 ms after it.
-    async fn initialized(&mut self) -> Result<(), StartError> {
-        let mut account = None;
+    /// Waits for the answers to `initialize` and to `get_settings`, which comes some 10 ms after
+    /// it.
+    async fn initialized(&mut self) -> Result<Answer, StartError> {
+        let mut about: Option<Answer> = None;
         loop {
             match self.next().await {
-                Output::Line(Line::ControlAnswer { answer, .. }) if account.is_some() => {
-                    return (redirected(answer.effective.as_ref()).map_or(Ok(()), Err))
-                        .and_then(|()| check(&account.unwrap_or_default()))
-                        .map_err(StartError::Failed);
+                Output::Line(Line::ControlAnswer { error, answer, .. }) if about.is_some() => {
+                    let settings = error.map_or(*answer, |_| Answer::default());
+                    return Ok(Answer {
+                        effective: settings.effective,
+                        applied: settings.applied,
+                        ..about.unwrap_or_default()
+                    });
                 }
                 Output::Line(Line::ControlAnswer {
                     error: None,
                     answer,
-                }) => {
-                    let known = answer.account.unwrap_or_default();
-                    if let Some(source) = &known.api_key_source {
-                        return Err(StartError::Failed(api_key_failure(Some(source))));
-                    }
-                    account = Some(known);
-                }
+                    ..
+                }) => about = Some(*answer),
                 Output::Line(Line::ControlAnswer {
                     error: Some(error), ..
                 }) => {
@@ -359,6 +391,30 @@ impl Process {
                 }
             }
         }
+    }
+
+    /// Sends control requests and waits for their answers, in order. One that failed, or that
+    /// took longer than `CLAUDE_CODE_ANSWER_WAIT`, has an empty answer.
+    async fn ask<const N: usize>(&mut self, requests: [Control<'_>; N]) -> [Answer; N] {
+        let ids = requests.map(|request| self.control(&request));
+        let mut answers = ids.each_ref().map(|_| None);
+        let _ = timeout(CLAUDE_CODE_ANSWER_WAIT, async {
+            while answers.iter().any(Option::is_none) {
+                match self.next().await {
+                    Output::Line(Line::ControlAnswer {
+                        request_id, answer, ..
+                    }) => {
+                        if let Some(index) = ids.iter().position(|id| *id == request_id) {
+                            answers[index] = Some(*answer);
+                        }
+                    }
+                    Output::Line(_) => {}
+                    Output::Exited | Output::TooLong => return,
+                }
+            }
+        })
+        .await;
+        answers.map(Option::unwrap_or_default)
     }
 
     /// The next line, or the end of the process. Cancel-safe.
@@ -395,10 +451,12 @@ impl Process {
         let _ = self.outbox.send(line);
     }
 
-    pub fn control(&mut self, request: &Control<'_>) {
+    /// Sends a control request and returns its id.
+    pub fn control(&mut self, request: &Control<'_>) -> String {
         self.next_request += 1;
         let id = format!("cielr-{}", self.next_request);
         self.send(wire::control(&id, request));
+        id
     }
 
     /// Changes the thinking level from the next model request on, when it differs.
@@ -462,6 +520,95 @@ impl Process {
     }
 }
 
+/// What Claude Code says about itself, its sign-in and its models.
+pub struct Report {
+    pub about: Answer,
+    /// The plan's usage. `None` when Claude Code could not read it.
+    pub rate_limits: Option<Box<RawValue>>,
+    /// The thinking level Claude Code uses when it gets none.
+    pub default_effort: Option<String>,
+}
+
+/// Starts a Claude Code without a thread in the folder `cwd`, asks it, and stops it. It makes
+/// no model request and writes no transcript.
+pub async fn report(claude: &ClaudeEnv, cwd: &Path) -> Result<Report, StartError> {
+    let mut command = base(claude)?;
+    command
+        .args(["--tools", "", "--no-session-persistence"])
+        // Without it Claude Code does not read the plan's usage.
+        .env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        .current_dir(cwd);
+    let nothing = Spec {
+        model: String::new(),
+        effort: None,
+        cwd: cwd.to_owned(),
+        session: SessionFlags::New(String::new()),
+        prefix: Prefix {
+            system_prompt: String::new(),
+            tools: sdk_server::tool_list([]),
+            own_tools: false,
+        },
+        transcript: false,
+        used_so_far: Usage::default(),
+    };
+    let mut process = Process::launch(command, nothing, claude).await?;
+    check(&process.about, claude)?;
+    let usage = Control::GetUsage {
+        skip_behaviors: true,
+    };
+    let [usage] = process.ask([usage]).await;
+    let about = mem::take(&mut process.about);
+    process.stop().await;
+    Ok(Report {
+        rate_limits: usage.rate_limits,
+        default_effort: about.applied.effort.clone(),
+        about,
+    })
+}
+
+/// What `claude --version` prints, such as `2.1.322 (Claude Code)`.
+async fn version(claude: &ClaudeEnv) -> Option<String> {
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = proc::spawn(command).ok()?;
+    let mut stdout = child.stdout.take()?.take(1024);
+    let mut text = String::new();
+    timeout(CLAUDE_CODE_EXIT_WAIT, stdout.read_to_string(&mut text))
+        .await
+        .ok()?
+        .ok()?;
+    Some(text)
+}
+
+/// The numbers at the start of a version text.
+pub fn numbers(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split([' ', '-']).next()?.trim().splitn(3, '.');
+    let mut next = || parts.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
+}
+
+/// Refuses a version that is too old. An unknown one passes.
+fn supported(version: Option<&str>) -> Result<(), StartError> {
+    let Some(found) = version.and_then(numbers).filter(|found| *found < OLDEST) else {
+        return Ok(());
+    };
+    let text = |version: [u32; 3]| version.map(|number| number.to_string()).join(".");
+    let message = format!(
+        "Claude Code {} is too old. cielR needs {} or newer. Run `claude update`.",
+        text(found),
+        text(OLDEST)
+    );
+    Err(StartError::Refused(
+        State::Unavailable,
+        unavailable(message),
+    ))
+}
+
 /// Whether a line belongs to a turn.
 fn is_work(line: &Line) -> bool {
     matches!(
@@ -504,32 +651,67 @@ fn redirected(settings: Option<&EffectiveSettings>) -> Option<Failure> {
 }
 
 /// Refuses a sign-in that is not a Claude subscription's, whose requests cost API money.
-fn check(account: &Account) -> Result<(), Failure> {
+fn check(about: &Answer, claude: &ClaudeEnv) -> Result<(), StartError> {
+    let unknown = Account::default();
+    let account = about.account.as_ref().unwrap_or(&unknown);
+    if let Some(source) = &account.api_key_source {
+        let failure = api_key_failure(Some(source), claude);
+        return Err(StartError::Refused(State::Unavailable, failure));
+    }
+    if let Some(failure) = redirected(about.effective.as_ref()) {
+        return Err(StartError::Refused(State::Unavailable, failure));
+    }
     match (account.api_provider.as_deref(), &account.subscription_type) {
         (Some("firstParty"), Some(_)) => Ok(()),
-        (Some("firstParty"), None) => Err(signed_out(format!(
-            "Claude Code is not signed in with a Claude subscription. Run `{NAME} login claude`."
-        ))),
-        (provider, _) => Err(unavailable(format!(
-            "Claude Code would send its requests to {} and not to your Claude subscription. Remove that setting from Claude Code's configuration.",
-            provider.unwrap_or("an unknown provider"),
-        ))),
+        (Some("firstParty"), None) => Err(StartError::Refused(
+            State::SignedOut,
+            signed_out(format!(
+                "Claude Code is not signed in with a Claude subscription. Run `{}`.",
+                terminal_command("login", claude)
+            )),
+        )),
+        (provider, _) => Err(StartError::Refused(
+            State::Unavailable,
+            unavailable(format!(
+                "Claude Code would send its requests to {} and not to your Claude subscription. Remove that setting from Claude Code's configuration.",
+                provider.unwrap_or("an unknown provider"),
+            )),
+        )),
     }
 }
 
 /// The failure of a Claude Code that has an API key. It uses one also next to a subscription's
 /// sign-in, as soon as that is gone. `source` is where the key comes from, `None` when Claude Code
 /// did not say.
-pub fn api_key_failure(source: Option<&str>) -> Failure {
+pub fn api_key_failure(source: Option<&str>, claude: &ClaudeEnv) -> Failure {
     signed_out(match source {
         Some(CONSOLE_KEY) => format!(
-            "Claude Code has an API key from a Console login, whose use Anthropic bills on top of your subscription. Run `claude auth logout`, then `{NAME} login claude`."
+            "Claude Code has an API key from a Console login, whose use Anthropic bills on top of your subscription. Run `{}`, then `{}`.",
+            terminal_command("logout", claude),
+            terminal_command("login", claude)
         ),
         Some(source) => format!(
             "Claude Code has an API key from {source}, whose use Anthropic bills on top of your subscription. Remove it from Claude Code's settings."
         ),
         None => "Claude Code did not say whether it uses an API key, so it may not run.".to_owned(),
     })
+}
+
+/// The command that does `action`, `login` or `logout`, on this Claude Code, for the user's
+/// terminal, which lacks the variables that name another program or config folder.
+fn terminal_command(action: &str, claude: &ClaudeEnv) -> String {
+    let named = [
+        (CLAUDE_PATH_ENV, &claude.claude_path),
+        (CLAUDE_CONFIG_DIR_ENV, &claude.config_dir),
+    ];
+    let set = named.into_iter().filter_map(|(name, value)| {
+        let value = value.as_ref()?;
+        Some(match cfg!(windows) {
+            true => format!("$env:{name}='{}'; ", value.replace('\'', "''")),
+            false => format!("{name}='{}' ", value.replace('\'', r"'\''")),
+        })
+    });
+    set.chain([format!("{NAME} {action} claude")]).collect()
 }
 
 fn signed_out(message: String) -> Failure {
@@ -559,8 +741,8 @@ fn exited(reason: &str) -> Failure {
 }
 
 /// The `claude` to run: `CIELR_CLAUDE_PATH`, else the one on `PATH`.
-fn executable() -> OsString {
-    let named = ClaudeEnv::from_process().claude_path;
+fn executable(claude: &ClaudeEnv) -> OsString {
+    let named = claude.claude_path.as_ref();
     let named = named.map_or("claude".into(), OsString::from);
     #[cfg(windows)]
     {
@@ -644,29 +826,58 @@ fn settings() -> String {
     settings.to_string()
 }
 
-/// The command line of `spec`, with the environment Claude Code gets.
-fn command(spec: &Spec) -> Result<Command, Failure> {
-    let mut command = Command::new(executable());
-    command.arg("-p").args(["--model", &spec.model]);
+/// `claude` as every start of it begins, with its environment and pipes.
+fn base(claude: &ClaudeEnv) -> Result<Command, StartError> {
+    if let Some(failure) = conflicting_env() {
+        return Err(StartError::Refused(State::Unavailable, failure));
+    }
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command
+        .arg("-p")
+        .args(["--input-format", "stream-json"])
+        .args(["--output-format", "stream-json"])
+        .arg("--verbose")
+        .args(["--setting-sources", ""])
+        .args(["--settings", &settings()])
+        .arg("--strict-mcp-config")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+/// The command line of `spec`.
+fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
+    let mut command = base(claude)?;
+    command.args(["--model", &spec.model]);
     if let Some(effort) = &spec.effort {
         command.args(["--effort", effort]);
     }
     let servers = serde_json::json!({"mcpServers": {
         sdk_server::SERVER: {"type": "sdk", "name": sdk_server::SERVER},
     }});
+    let own_tools = match spec.prefix.own_tools {
+        true => BUILT_IN_TOOLS,
+        false => "",
+    };
     command
-        .args(["--input-format", "stream-json"])
-        .args(["--output-format", "stream-json"])
-        .args(["--verbose", "--include-partial-messages"])
+        .arg("--include-partial-messages")
         .arg("--replay-user-messages")
-        .args(["--tools", BUILT_IN_TOOLS])
-        .args(["--setting-sources", ""])
-        .args(["--settings", &settings()])
+        .args(["--tools", own_tools])
         .args(["--system-prompt-snapshot", "on"])
-        .args(["--strict-mcp-config", "--mcp-config", &servers.to_string()])
+        .args(["--mcp-config", &servers.to_string()])
         .args(["--permission-mode", "dontAsk"])
         .arg("--allowedTools")
-        .arg(format!("mcp__{},{BUILT_IN_TOOLS}", sdk_server::SERVER));
+        .arg(format!("mcp__{},{BUILT_IN_TOOLS}", sdk_server::SERVER))
+        .current_dir(&spec.cwd);
+    if !spec.prefix.own_tools {
+        // Nothing is deferred then, and it would add a tool of its own to the request.
+        command.env("ENABLE_TOOL_SEARCH", "false");
+    }
+    if !spec.transcript {
+        command.arg("--no-session-persistence");
+    }
     match &spec.session {
         SessionFlags::New(id) => command.args(["--session-id", id]),
         SessionFlags::Resume(id) => command.args(["--resume", id]),
@@ -674,18 +885,19 @@ fn command(spec: &Spec) -> Result<Command, Failure> {
             .args(["--resume", &from.session, "--resume-session-at", &from.line])
             .args(["--fork-session", "--session-id", id]),
     };
-    environment(&mut command)?;
-    command
-        .current_dir(&spec.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     Ok(command)
 }
 
-/// Gives Claude Code the variables of `PASSED_ENV` and the ones cielR sets. Fails when this
-/// process has one of `CONFLICTING_ENV`.
-fn environment(command: &mut Command) -> Result<(), Failure> {
+/// The command of Claude Code's own `claude auth <action>`, for a terminal.
+pub fn auth_command(action: &str, claude: &ClaudeEnv) -> std::process::Command {
+    let mut command = Command::new(executable(claude));
+    environment(&mut command, claude);
+    command.args(["auth", action]);
+    command.into_std()
+}
+
+/// The failure when this process has one of `CONFLICTING_ENV`.
+fn conflicting_env() -> Option<Failure> {
     let set = |name: &&str| {
         std::env::var_os(name).is_some_and(|value| {
             let value = value.to_string_lossy().to_ascii_lowercase();
@@ -695,19 +907,23 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
         })
     };
     let conflicts: Vec<&str> = CONFLICTING_ENV.into_iter().filter(set).collect();
-    if !conflicts.is_empty() {
-        return Err(unavailable(format!(
+    (!conflicts.is_empty()).then(|| {
+        unavailable(format!(
             "The environment sets {}, which would move this subscription's requests elsewhere. Unset it.",
             conflicts.join(", ")
-        )));
-    }
+        ))
+    })
+}
+
+/// Gives Claude Code the variables of `PASSED_ENV` and the ones cielR sets.
+fn environment(command: &mut Command, claude: &ClaudeEnv) {
     command.env_clear();
     for name in PASSED_ENV {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
-    if let Some(dir) = ClaudeEnv::from_process().config_dir {
+    if let Some(dir) = &claude.config_dir {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
     command
@@ -736,7 +952,6 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
             .env("NO_PROXY", "127.0.0.1")
             .env("CLAUDE_CODE_MAX_RETRIES", "0");
     }
-    Ok(())
 }
 
 /// Writes the queued lines to stdin, and closes it when the last sender is gone.

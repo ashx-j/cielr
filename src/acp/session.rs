@@ -60,7 +60,7 @@ pub struct Session<T> {
     id: String,
     pub thread: T,
     catalog: Arc<Catalog>,
-    models: Models,
+    models: RefCell<Models>,
     /// The client takes `compaction_update`.
     compaction: bool,
     /// The client takes `notice`.
@@ -147,6 +147,8 @@ struct View {
     on_start: Notify,
     /// The turn's model, set when the turn starts.
     model: OnceCell<ModelInfo>,
+    /// The model's context window, when the turn learned it.
+    window: Cell<Option<u64>>,
     /// Tokens of the requests since the last answer of the turn.
     usage: Cell<Tokens>,
     /// The turn's prompts not answered yet, in arrival order.
@@ -203,6 +205,7 @@ impl View {
             started: Cell::new(false),
             on_start: Notify::new(),
             model: OnceCell::new(),
+            window: Cell::new(None),
             usage: Cell::new(Tokens::default()),
             open: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
@@ -211,8 +214,8 @@ impl View {
 
     /// The model's context window, the `size` of each `usage_update`, or 0 when unknown.
     fn size(&self) -> u64 {
-        let window = self.model.get().and_then(|model| model.context_window);
-        window.unwrap_or(0)
+        let known = self.model.get().and_then(|model| model.context_window);
+        self.window.get().or(known).unwrap_or(0)
     }
 
     fn mark_started(&self) {
@@ -272,7 +275,7 @@ impl<T: Thread + 'static> Session<T> {
             peer,
             id: thread.id().to_owned(),
             catalog,
-            models,
+            models: RefCell::new(models),
             compaction,
             notices,
             mode: Cell::new(settings.mode),
@@ -305,6 +308,7 @@ impl<T: Thread + 'static> Session<T> {
     /// The `configOptions` of activation and `session/set_config_option` answers.
     pub fn config_options(&self) -> Vec<ConfigOption> {
         let settings = self.thread.settings();
+        let models = self.models.borrow();
         let select = |id: &str, name: &str, category, current: &str, options| ConfigOption {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -322,13 +326,9 @@ impl<T: Thread + 'static> Session<T> {
             "Model",
             ConfigCategory::Model,
             &settings.model,
-            self.models
-                .0
-                .iter()
-                .map(|m| value(&m.id, &m.label))
-                .collect(),
+            models.0.iter().map(|m| value(&m.id, &m.label)).collect(),
         )];
-        let efforts = (self.models.get(&settings.model))
+        let efforts = (models.get(&settings.model))
             .map(models::efforts)
             .unwrap_or_default();
         if let (Some(effort), false) = (&settings.effort, efforts.is_empty()) {
@@ -359,7 +359,8 @@ impl<T: Thread + 'static> Session<T> {
         };
         match id {
             "model" => {
-                let Some(model) = self.models.get(value) else {
+                let models = self.models.borrow();
+                let Some(model) = models.get(value) else {
                     return offers_not("model");
                 };
                 self.thread.set_model(&model.id);
@@ -371,7 +372,8 @@ impl<T: Thread + 'static> Session<T> {
             }
             "reasoningEffort" => {
                 let model = self.thread.settings().model;
-                let model = self.models.get(&model);
+                let models = self.models.borrow();
+                let model = models.get(&model);
                 let effort = match catalog::sent_level(value) {
                     sent if sent != value => model.and_then(|m| models::kept_effort(m, sent)),
                     _ => Some(value).filter(|value| {
@@ -705,7 +707,7 @@ impl<T: Thread + 'static> Session<T> {
         let mut accepts = Vec::new();
         if mode == Mode::Auto && !call.rejected {
             let thread_model = self.thread.settings().model;
-            let model = approvals::review_model(&self.models.0, &thread_model);
+            let model = approvals::review_model(&self.models.borrow().0, &thread_model);
             let verdict = review(&model).await;
             // The user may have changed the mode while the review ran.
             mode = self.mode.get();
@@ -841,7 +843,11 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         match event {
             Event::TurnStarted { turn_id } => {
                 *view.id.borrow_mut() = Some(turn_id.to_owned());
-                if let Some(model) = session.models.get(&session.thread.settings().model) {
+                if let Some(model) = session
+                    .models
+                    .borrow()
+                    .get(&session.thread.settings().model)
+                {
                     let _ = view.model.set(model.clone());
                 }
                 view.mark_started();
@@ -914,6 +920,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     size: view.size(),
                 };
                 session.update(view, update, turn_end);
+            }
+            Event::Window { model, tokens } => {
+                view.window.set(Some(tokens));
+                session.models.borrow_mut().learn_window(model, tokens);
             }
             Event::Notice { title, description } => {
                 if !session.notices {

@@ -68,6 +68,7 @@ pub enum Line {
     },
     /// The answer to a control request of cielR's.
     ControlAnswer {
+        request_id: String,
         error: Option<String>,
         answer: Box<Answer>,
     },
@@ -77,12 +78,26 @@ pub enum Line {
 /// The `Line::Init::api_key` of a Claude Code without an API key.
 pub const NO_API_KEY: &str = "none";
 
-/// The answers to `Control::Initialize` and `GetSettings`, each with its own fields.
+/// The answers to `Control::Initialize`, `GetUsage` and `GetSettings`, each with its own fields.
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct Answer {
     pub account: Option<Account>,
+    #[serde(rename = "claude_code_version")]
+    pub version: Option<String>,
+    /// The rows of `models::listed`.
+    pub models: Option<Box<RawValue>>,
+    /// The plan's usage. `None` when Claude Code could not read it.
+    pub rate_limits: Option<Box<RawValue>>,
+    pub applied: Applied,
     pub effective: Option<EffectiveSettings>,
+}
+
+/// The settings a model request would go out with.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Applied {
+    pub effort: Option<String>,
 }
 
 /// The settings Claude Code runs with, from all of its sources.
@@ -352,9 +367,17 @@ struct ModelUsage {
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
     thinking_tokens: u64,
+    context_window: Option<u64>,
 }
 
 impl ResultLine {
+    /// The context window of `model`, one of the turn's.
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        // Claude Code names a model here without the mark of its long variant.
+        let model = model.strip_suffix(super::models::LONG).unwrap_or(model);
+        self.model_usage.get(model)?.context_window
+    }
+
     /// What the process has used since its start.
     pub fn used_so_far(&self) -> Usage {
         let models = self.model_usage.values().map(|model| Usage {
@@ -395,6 +418,27 @@ pub struct RateLimit {
     /// The request ran past the plan's limit and is billed on top of the plan.
     #[serde(default)]
     pub is_using_overage: bool,
+    /// How much of the plan is used.
+    #[serde(default)]
+    pub unified_windows: Option<PlanUsage>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, Default)]
+#[serde(default)]
+pub struct PlanUsage {
+    pub five_hour: Option<Used>,
+    pub seven_day: Option<Used>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct Used {
+    /// From 0 to 1.
+    #[serde(default)]
+    pub utilization: Option<f64>,
+    /// In Unix seconds.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
 }
 
 /// The content of a message Claude Code wrote itself.
@@ -498,6 +542,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
     }
     #[derive(Deserialize)]
     struct Response {
+        request_id: String,
         #[serde(default)]
         error: Option<String>,
         #[serde(default)]
@@ -582,6 +627,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         "control_response" => {
             let line: ControlResponse = serde_json::from_slice(line)?;
             Line::ControlAnswer {
+                request_id: line.response.request_id,
                 error: line.response.error,
                 answer: line.response.response.unwrap_or_default(),
             }
@@ -606,6 +652,10 @@ pub enum Control<'a> {
     },
     ApplyFlagSettings {
         settings: FlagSettings<'a>,
+    },
+    /// Reads the plan's usage. `skip_behaviors` leaves out a scan of a week of transcripts.
+    GetUsage {
+        skip_behaviors: bool,
     },
     GetSettings,
 }

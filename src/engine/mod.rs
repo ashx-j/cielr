@@ -432,6 +432,12 @@ pub enum Event<'a> {
         used: u64,
         turn_end: bool,
     },
+    /// The context window of `model`, when it turned out during the turn. It replaces
+    /// what the model list said.
+    Window {
+        model: &'a str,
+        tokens: u64,
+    },
     /// Something the user has to know, such as that a turn costs extra.
     Notice {
         title: &'a str,

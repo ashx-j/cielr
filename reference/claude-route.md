@@ -78,8 +78,9 @@ Session flags:
 | A thread with a Claude Code session id on record | `--resume <that id>` |
 | A thread whose session is not settled (rule 4) | `--resume <its session> --resume-session-at <message uuid> --fork-session --session-id <new uuid>` |
 | A fork with no Claude Code session of its own yet | `--resume <source's id> --fork-session --session-id <new uuid> --resume-session-at <message uuid>` |
-| `cielr run --print` | `--no-session-persistence`, and `--tools ""` with no MCP server. With `--read-only`, cielR's read-only tools are served and allowed. |
+| `cielr run --print` | `--no-session-persistence` and `--session-id <new uuid>`, so no transcript is written |
 
+- Without all of cielR's tools (`cielr run --print` or `--read-only`), `--tools ""` and `ENABLE_TOOL_SEARCH=false` leave Claude Code none of its own. cielR then serves its read-only tools, or an empty list.
 - `--tools` leaves 3 of Claude Code's built-in tools on: its tool search, which loads Ciel's tools on demand, and web search and fetch, which run inside Claude Code. cielR sees their calls in the stream and shows them as tool cards. `--setting-sources ""` keeps the user's `CLAUDE.md`, settings, hooks and plugins out. `--strict-mcp-config` keeps the user's MCP servers out.
 - **`--settings` closes what `--setting-sources ""` leaves open.** Claude Code still reads `.claude.json` in its config folder, and the settings given here win over it.
   - `env` sets every variable that decides where a request goes and who pays for it to an empty string, which Claude Code treats as unset. The list is `PROVIDER_ENV` in `engine/claude_code/process.rs`, taken from 2.1.322. Compare it with a new version's own lists.
@@ -128,7 +129,7 @@ The answer lists the account's models. The system prompt travels here, so no pro
 
 **The answer's `account` decides whether the thread may run.** With a subscription it holds `apiProvider: "firstParty"` and a `subscriptionType`, such as `Claude Max`, and no `apiKeySource`. cielR refuses anything else, because it would cost API money:
 
-- An `apiKeySource` means that Claude Code has an API key, for example one from a Console login, which no setting switches off. With a subscription's sign-in next to it Claude Code uses the subscription, but it moves to the key without a word once that sign-in is gone. The error has class `auth`. For a stored Console key, whose source is `/login managed key`, it tells the user to run `claude auth logout`, which removes the key and the sign-in, and then `cielr login claude`. A logout does not remove any other key, so there it names the source.
+- An `apiKeySource` means that Claude Code has an API key, for example one from a Console login, which no setting switches off. With a subscription's sign-in next to it Claude Code uses the subscription, but it moves to the key without a word once that sign-in is gone. The error has class `auth`. For a stored Console key, whose source is `/login managed key`, it tells the user to run `cielr logout claude`, which removes the key and the sign-in, and then `cielr login claude`. A logout does not remove any other key, so there it names the source.
 - A missing `subscriptionType` means that Claude Code is signed out, class `auth`.
 - **A plan cielR does not know passes.** `subscriptionType` is a display name, and Claude Code sets it only for a sign-in with a claude.ai account, whose requests are part of its plan. A list of the known names would lock out the users of each new plan until a cielR release.
 - Another `apiProvider` has class `claude_unavailable`.
@@ -162,8 +163,8 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 |---|---|
 | `{"subtype":"interrupt","cancel_queued":true}` | Ends the running turn and drops the user frames whose turn has not started. Without `cancel_queued` Claude Code answers `still_queued` and runs them next. |
 | `{"subtype":"apply_flag_settings","settings":{"effortLevel":"<level>"}}` | Changes the thinking level for the next request, with no restart and no text added to the conversation. |
-| `{"subtype":"get_settings"}` | The settings in effect, right after `initialize`. |
-| `{"subtype":"get_usage"}` | Reads the plan's usage windows, once per start of Claude Code. Ciel's own Claude provider reads usage the same way (`apps/server/src/provider/ClaudeProvider.ts:323`). |
+| `{"subtype":"get_settings"}` | The settings in effect, right after `initialize`. A status refresh also reads `applied.effort`, the thinking level Claude Code uses when it gets none. |
+| `{"subtype":"get_usage","skip_behaviors":true}` | Reads the plan's usage, in a status refresh. Without `skip_behaviors` Claude Code also reads a week of the user's transcripts. |
 
 ## Verified
 
@@ -206,6 +207,11 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 - **Failures.** A failed turn ends in a `result` with `subtype: "success"`, `is_error: true`, `api_error_status`, Claude Code's text in `result`, and `terminal_reason`, which is `prompt_too_long` for a context overflow. Before it comes an `assistant` line whose `error` is `rate_limit`, `server_error`, `authentication_failed` or `invalid_request`. A `rate_limit_event` with status `rejected` names a plan limit when it has `rateLimitType` and `resetsAt`. Without them it is an ordinary 429.
 - **Long results.** Claude Code puts an MCP result over its own limit in a file and gives the model a 2 KB preview. The tool's `anthropic/maxResultSizeChars` and `MAX_MCP_OUTPUT_TOKENS` raise it, and both are needed.
 - **Models.** The `initialize` answer has `models`, each with `value` (an alias such as `opus`), `resolvedModel` (the full id), `displayName`, `description` and `supportedEffortLevels`. `default` and `opus` resolve to the same model. `fable` resolved to `claude-fable-5-1` on 2.1.306 and to `claude-fable-5-2` on 2.1.322.
+- **Plan usage.** On a real Max account (2.1.322, 2026-12-22):
+  - `get_usage` gives `rate_limits.five_hour` and `seven_day`, each with `utilization` from 0 to 100 and an ISO `resets_at`, and `model_scoped`, the weekly limits of single models with a `display_name`. Claude Code asks `/api/oauth/usage` for it and waits up to 5 s. With `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` set, or when the request fails, `rate_limits` is `null`.
+  - Each turn brings a `rate_limit_event` whose `unifiedWindows` holds `five_hour` and `seven_day` with `utilization` from 0 to 1 and `resetsAt` in Unix seconds. It has no limits of single models.
+- **Context window.** The `initialize` answer has none. `result.modelUsage.<model>.contextWindow` has it.
+- **Default thinking level.** 2.1.322 uses `medium` on all 4 models when it gets no `--effort`.
 - **Entrypoint label.** With `CLAUDE_CODE_ENTRYPOINT=cielr` a turn works and the request's billing line says `cc_entrypoint=cielr`.
 - **Caching.** Claude Code places `cache_control` with a 1 hour TTL on the system prompt and on the last block of the newest message. cielR adds no cache markers.
   On a real sign-in (Haiku 5.5, 2.1.322, 2026-12-22, `CLAUDE_CODE_ENTRYPOINT=cielr`), the requests of a 4-turn thread read 8,459 of 8,462, 8,505 of 8,508 and 8,547 of 8,550 tokens of the request before them from the cache. The second of these came after Claude Code was stopped and started again, the third from a new cielR process. lunR lost this once after a Claude Code update, so it is a gate in `PLAN.md`.
@@ -252,7 +258,6 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 ## Unverified, check with a real sign-in
 
 - After the model loads a tool through tool search, the next request still reads the cache for everything before it.
-- What `get_usage` and `rate_limit_event` carry on a real account. The offline `rate_limit_event` lines held only `status` and `isUsingOverage`.
 - `WebSearch` and `WebFetch` work with every other built-in tool off, and how their calls look in the stream. `WebFetch` makes a model call of its own.
 - Whether `apply_flag_settings` can turn Claude Code's fast mode on. If it can, offer it as a config option.
 - **Claude Code's auto mode with cielR's tools.** Offline, with the fake sign-in, Claude Code refused every call with "Auto mode is unavailable: its safety check does not run for this session". Check with the real sign-in that the safety check runs for cielR's MCP tools, that an approved call reaches cielR, and that a refused one arrives as `can_use_tool`. Also check whether a `set_permission_mode` control request can switch modes without a restart. If the check does not run in cielR's setup, use the fallback below and report it to Ash.
@@ -268,12 +273,16 @@ Neither is built yet. Until then every call that is not read-only asks the user 
 
 ## Sign-in and models
 
-- **Sign-in state.** `claude auth status` prints JSON with `loggedIn`, `subscriptionType` and `email`, without a network request. It costs 0.18 s and 130 MB at peak, so cielR runs it only when the status cache is rebuilt: on `--refresh`, after `cielr login claude`, and after a turn failed with an authentication error. lunR's parser is `packages/ai/src/auth/oauth/anthropic.ts:59-81`.
-- **Sign-in.** `cielr login claude` runs `claude auth login` with the terminal handed over, then rebuilds the cache.
-- **Models.** From the `initialize` answer. The model id is `resolvedModel`. Rows that resolve to the same id are merged, and the row named `default` marks the default model. A `value` ending in `[1m]` keeps that suffix on the id and has a 1,000,000 token window. Efforts come from `supportedEffortLevels`. Skip rows whose description mentions "usage credits": those bill outside the plan. When a row has a structured billing field, use it in place of the text match.
-- Every thread start refreshes the cached model list from its own `initialize` answer, at no extra cost. Leave `set_model` and `get_context_usage` out of discovery: from 2.1.310 on they contact Anthropic.
+- **A status refresh** starts one Claude Code with `--tools "" --no-session-persistence` and no thread, reads the answers every start asks for, asks `get_usage`, and stops it. It makes no model request and writes no transcript. This start alone runs without `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`. `account` gives the state by the rules of "The control channel".
+  - An API key or another provider is `unavailable`, no sign-in is `signed_out`. A sign-in that Anthropic refuses still looks signed in, and only a turn finds out.
+  - When the usage cannot be read, the cache keeps the last one with its own `checkedAt`.
+- **Threads keep the cache fresh.** Each start of Claude Code writes the state, the models and the version from its own `initialize` answer. Each turn writes the usage of its `rate_limit_event`, and the model's context window when it differs. `cielr run` writes nothing.
+- **Sign-in.** `cielr login claude` runs `claude auth login` with the terminal handed over, then refreshes the cache. `cielr logout claude` does the same with `claude auth logout`, which signs out every program on the machine that uses this Claude Code.
+- **Models.** From the `initialize` answer. The model id is `resolvedModel`. Rows that resolve to the same id are merged, and the row named `default` marks the default model. A `value` ending in `[1m]` keeps that suffix on the id and has a 1,000,000 token window. Efforts come from `supportedEffortLevels`, and the label from the start of `description`, because `displayName` lacks the version. Skip rows whose description mentions "usage credits": those bill outside the plan. When a row has a structured billing field, use it in place of the text match.
+- **Context windows** come from the last turn on the model, else from `models::known`. A model in neither has none in the status until its first turn ends.
+- Leave `set_model` and `get_context_usage` out of discovery: from 2.1.310 on they contact Anthropic.
 - **Which account.** Claude Code owns the sign-in. A thread runs under whatever account Claude Code is signed in to at that moment, as it does on Ciel's native Claude provider.
-- **Versions.** One constant holds the tested versions. `cielr status` reports the route as `unavailable` below 2.1.306 and adds a note to `detail` when the installed version is newer than the newest tested one.
+- **Versions.** `OLDEST` and `NEWEST_TESTED` in `engine/claude_code/process.rs`. An older Claude Code is `unavailable` and fails a prompt. A newer one works, with a note in the status's `detail`. The version is in the `initialize` answer. When Claude Code exits before that, cielR asks `claude --version`.
 
 ## Terms
 

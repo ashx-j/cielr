@@ -122,12 +122,11 @@ fn no_cache_is_uninitialized_within_50_ms_and_starts_nothing() {
         let took = started.elapsed();
         assert!(took < Duration::from_millis(50), "{route:?} took {took:?}");
         let doc: Value = serde_json::from_str(&text).unwrap();
-        let (state, detail) = match route {
-            Route::Claude => ("unavailable", "not built yet"),
-            _ => ("uninitialized", "--refresh"),
-        };
-        assert_eq!(doc["state"], state, "{route:?}");
-        assert!(doc["detail"].as_str().unwrap().contains(detail), "{doc}");
+        assert_eq!(doc["state"], "uninitialized", "{route:?}");
+        assert!(
+            doc["detail"].as_str().unwrap().contains("--refresh"),
+            "{doc}"
+        );
         assert_eq!(doc["models"], json!([]), "{route:?}");
         assert!(doc.get("checkedAt").is_none(), "{route:?}");
     }
@@ -442,16 +441,6 @@ fn two_refreshes_at_once_make_one_request() {
 }
 
 #[test]
-fn a_refresh_of_a_route_with_no_builder_fails_and_writes_nothing() {
-    let scratch = Scratch::new();
-    let home = scratch.path("home");
-    let claude = ClaudeEnv::default();
-    let error = refresh(&home, Route::Claude, &claude, &offline_sources()).unwrap_err();
-    assert!(error.contains("not built yet"), "{error}");
-    assert!(!home.exists(), "the refresh wrote to the cielR home");
-}
-
-#[test]
 fn a_cache_built_with_other_claude_settings_counts_as_none() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
@@ -459,7 +448,6 @@ fn a_cache_built_with_other_claude_settings_counts_as_none() {
         claude_path: Some("/opt/claude".to_owned()),
         config_dir: Some("/tmp/claude-config".to_owned()),
     };
-    // Phase 3 builds the Claude route's cache. Until then the test writes one.
     for route in [Route::Claude, Route::OpenAi] {
         std::fs::create_dir_all(home.join("status")).unwrap();
         let cache = cache_of(route, &built_with);
@@ -505,6 +493,8 @@ fn cache_of(route: Route, claude: &ClaudeEnv) -> super::Cache {
         built_at_ms: 0,
         state: super::State::Ready,
         detail: String::new(),
+        plan: None,
+        claude_version: None,
         checked_at: "2026-12-01T12:00:00Z".to_owned(),
         models: Vec::new(),
         usage_limits: None,

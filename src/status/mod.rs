@@ -6,11 +6,9 @@
 //!   is `uninitialized`.
 //! - `refresh` rebuilds the cache, under a lock file, so 2 refreshes at once do the work once,
 //!   and within `STATUS_REFRESH_DEADLINE`, so it ends before Ciel's 60 s limit. Each route's
-//!   builder fills it: `chatgpt::build` reads the sign-in and the model list.
-//!   `key::build` does the same for a key route.
-//! - A route with no builder yet (`unbuilt`) is `unavailable` without a cache, and a refresh of
-//!   it fails and writes nothing. Phase 3 adds the Claude route's builder to `build` and takes
-//!   the route out of `unbuilt`.
+//!   builder fills it: `chatgpt::build` reads the sign-in and the model list, `key::build` does
+//!   the same for a key route, and `claude::build` asks Claude Code.
+//! - `update` changes the cache from a running thread on the Claude route.
 //! - `read` and `Cache::model` are how the engine finds a model's effort levels, context
 //!   window and image input.
 //!
@@ -38,6 +36,7 @@ use crate::model::responses::iso_8601;
 use crate::session::{private_dir, private_file, sync_dir};
 
 mod chatgpt;
+pub mod claude;
 mod key;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -145,7 +144,7 @@ pub struct UsageLimits {
     pub external_usage: Option<ExternalUsage>,
 }
 
-/// One usage window of a plan. Phase 4 fills them on the Claude route.
+/// One usage window of a plan.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Window {
@@ -155,6 +154,8 @@ pub struct Window {
     pub used_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_duration_mins: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -177,6 +178,11 @@ pub struct Cache {
     built_at_ms: u64,
     pub state: State,
     pub detail: String,
+    /// The account's plan and Claude Code's version, on the Claude route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_version: Option<String>,
     pub checked_at: String,
     /// In the route's own order. A state other than `ready` keeps the last good list.
     pub models: Vec<ModelInfo>,
@@ -199,8 +205,11 @@ impl Cache {
 struct Built {
     state: State,
     detail: String,
+    plan: Option<String>,
+    claude_version: Option<String>,
     /// `None` keeps the models of the previous cache: the last good list.
     models: Option<Vec<ModelInfo>>,
+    /// `None` keeps the previous ones, whose `checked_at` says how old they are.
     usage_limits: Option<UsageLimits>,
 }
 
@@ -209,6 +218,8 @@ impl Built {
         Self {
             state,
             detail,
+            plan: None,
+            claude_version: None,
             models: None,
             usage_limits,
         }
@@ -291,10 +302,9 @@ pub fn main(args: &[&str]) -> ExitCode {
 }
 
 /// The status document of `route` as JSON text, from its cache. Reads at most one file and
-/// nothing else, and none on a route with no builder.
+/// nothing else.
 pub fn document(home: &Path, route: Route, claude: &ClaudeEnv) -> String {
-    let cache = unbuilt(route).is_none().then(|| read(home, route, claude));
-    render(route, cache.flatten().as_ref())
+    render(route, read(home, route, claude).as_ref())
 }
 
 /// The cache of `route`, or `None` when there is none, it is not a regular file of at most
@@ -341,9 +351,6 @@ fn refresh_by(
     sources: &Sources,
     deadline: Instant,
 ) -> Result<Cache, String> {
-    if let Some(detail) = unbuilt(route) {
-        return Err(detail);
-    }
     let started = now_ms();
     let failed = |error: io::Error| format!("cielR could not use its status cache: {error}");
     let late = || {
@@ -352,15 +359,7 @@ fn refresh_by(
             limits::STATUS_REFRESH_DEADLINE.as_secs()
         )
     };
-    let dir = home.join(DIR);
-    private_dir(&dir).map_err(failed)?;
-    let lock = private_file()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!("{}.lock", route.id())))
-        .map_err(failed)?;
+    let lock = lock_file(home, route).map_err(failed)?;
     // Polled, so the wait ends at the deadline too.
     let mut waited = false;
     loop {
@@ -390,10 +389,59 @@ fn refresh_by(
         .map_err(failed)?;
     let deadline = tokio::time::Instant::from_std(deadline);
     let built = runtime
-        .block_on(async { tokio::time::timeout_at(deadline, build(home, route, sources)).await })
+        .block_on(async {
+            let build = build(home, route, claude, sources, previous.as_ref());
+            tokio::time::timeout_at(deadline, build).await
+        })
         .map_err(|_| late())??;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    store(home, route, claude, built, previous).map_err(failed)
+}
+
+/// Changes the cache of `route` to what `change` makes of it, `None` leaving it. Gives up
+/// after `STATUS_UPDATE_WAIT` on the lock, and a failed write only leaves the older cache. Blocks.
+fn update(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    change: impl FnOnce(Option<&Cache>) -> Option<Built>,
+) {
+    let Ok(lock) = lock_file(home, route) else {
+        return;
+    };
+    let deadline = Instant::now() + limits::STATUS_UPDATE_WAIT;
+    while lock.try_lock().is_err() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(limits::STATUS_LOCK_POLL);
+    }
+    let previous = read(home, route, claude);
+    if let Some(built) = change(previous.as_ref()) {
+        let _ = store(home, route, claude, built, previous);
+    }
+}
+
+fn lock_file(home: &Path, route: Route) -> io::Result<fs::File> {
+    let dir = home.join(DIR);
+    private_dir(&dir)?;
+    private_file()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!("{}.lock", route.id())))
+}
+
+/// Writes what a builder found as the cache of `route`, whose lock the caller holds.
+fn store(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    built: Built,
+    previous: Option<Cache>,
+) -> io::Result<Cache> {
+    let (models, usage_limits) = previous
+        .map(|previous| (previous.models, previous.usage_limits))
         .unwrap_or_default();
     let cache = Cache {
         format: FORMAT,
@@ -403,41 +451,33 @@ fn refresh_by(
         built_at_ms: now_ms(),
         state: built.state,
         detail: built.detail,
-        checked_at: iso_8601(now.as_secs() as i64),
-        models: built
-            .models
-            .or(previous.map(|previous| previous.models))
-            .unwrap_or_default(),
-        usage_limits: built.usage_limits,
+        plan: built.plan,
+        claude_version: built.claude_version,
+        checked_at: now_iso(),
+        models: built.models.unwrap_or(models),
+        usage_limits: built.usage_limits.or(usage_limits),
     };
-    write(home, route, &cache).map_err(failed)?;
+    write(home, route, &cache)?;
     Ok(cache)
 }
 
 /// Asks `route`'s provider for its state. Each route that is built has its own builder here.
-async fn build(home: &Path, route: Route, sources: &Sources) -> Result<Built, String> {
+async fn build(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    sources: &Sources,
+    previous: Option<&Cache>,
+) -> Result<Built, String> {
     match route {
         Route::ChatGpt => chatgpt::build(home, sources).await,
         Route::OpenAi => key::build(home, KeyRoute::OpenAi, sources).await,
         Route::Anthropic => key::build(home, KeyRoute::Anthropic, sources).await,
-        // `refresh` stops at `unbuilt` before it gets here.
-        Route::Claude => Err(unbuilt(route).unwrap_or_default()),
+        Route::Claude => claude::build(home, claude, previous).await,
     }
 }
 
-/// The `detail` of a route this cielR has no builder for yet, or `None` when `build` has one.
-/// Such a route is `unavailable` without a cache, so Ciel never refreshes it.
-fn unbuilt(route: Route) -> Option<String> {
-    (route == Route::Claude).then(|| {
-        format!(
-            "{}'s Claude route is not built yet.",
-            identity::DISPLAY_NAME
-        )
-    })
-}
-
-/// The document of `route` from `cache` as JSON text. No cache gives `uninitialized`, and a
-/// route with no builder `unavailable`.
+/// The document of `route` from `cache` as JSON text. No cache gives `uninitialized`.
 fn render(route: Route, cache: Option<&Cache>) -> String {
     /// The document's fields, in the contract's order.
     #[derive(Serialize)]
@@ -451,15 +491,18 @@ fn render(route: Route, cache: Option<&Cache>) -> String {
         state: State,
         detail: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        plan: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        claude_version: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         checked_at: Option<&'a str>,
         models: &'a [ModelInfo],
         #[serde(skip_serializing_if = "Option::is_none")]
         usage_limits: Option<&'a UsageLimits>,
     }
-    let (state, detail) = match (unbuilt(route), cache) {
-        (Some(detail), _) => (State::Unavailable, detail),
-        (None, Some(cache)) => (cache.state, cache.detail.clone()),
-        (None, None) => (
+    let (state, detail) = match cache {
+        Some(cache) => (cache.state, cache.detail.clone()),
+        None => (
             State::Uninitialized,
             format!(
                 "{} has no status for this route yet; run `{NAME} status --json --route {} --refresh`.",
@@ -479,6 +522,8 @@ fn render(route: Route, cache: Option<&Cache>) -> String {
         label: route.label(),
         state,
         detail: &detail,
+        plan: cache.and_then(|cache| cache.plan.as_deref()),
+        claude_version: cache.and_then(|cache| cache.claude_version.as_deref()),
         checked_at: cache.map(|cache| cache.checked_at.as_str()),
         models: cache.map_or(&[], |cache| &cache.models),
         usage_limits: cache.and_then(|cache| cache.usage_limits.as_ref()),
@@ -513,4 +558,8 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn now_iso() -> String {
+    iso_8601((now_ms() / 1000) as i64)
 }
