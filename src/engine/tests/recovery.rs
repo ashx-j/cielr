@@ -132,6 +132,122 @@ fn an_overflow_after_a_failed_summary_asks_for_another_one_and_stays_the_error()
     });
 }
 
+/// Says "go on" until it works, and returns how many tries that took.
+async fn tries(thread: &NativeThread<Account>) -> usize {
+    let sink = Recorder::new(272_000);
+    let mut tries = 1;
+    while let Err(failure) = say(thread, "Go on.", &sink).await {
+        assert!(tries < 8, "{failure:?}");
+        tries += 1;
+    }
+    tries
+}
+
+/// Whether a request asks for a summary, and its body.
+fn read(seen: &Seen) -> (bool, String) {
+    let body = String::from_utf8(seen.body.clone()).unwrap();
+    let summary = body.contains("You are a context summarization assistant.");
+    (summary, body)
+}
+
+#[test]
+fn a_page_that_blocked_the_provider_leaves_no_thread_stuck() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let requests = Mutex::new(0);
+        let server = FakeServer::answering(move |seen| {
+            let mut requests = requests.lock().unwrap();
+            *requests += 1;
+            let (summary, body) = read(seen);
+            match *requests {
+                1 => answer("One.", 100),
+                2 => answer("Two.", 260_000),
+                3..=16 => Reply::status(403, &[], "<html>Blocked</html>"),
+                _ if summary => answer("Summary.", 50),
+                _ if body.contains("Summary.") => answer("Done.", 200),
+                _ => overflow(),
+            }
+        })
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", "second"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        while server.seen().len() < 16 {
+            assert!(say(&thread, "third", &sink).await.is_err());
+        }
+        assert_eq!(tries(&thread).await, 1);
+    });
+}
+
+#[test]
+fn an_item_the_provider_never_takes_whole_is_shortened() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::answering(|seen| {
+            let (summary, body) = read(seen);
+            match (summary, body.contains("Summary.")) {
+                (true, _) if body.contains(&"y".repeat(20_000)) => rejected(),
+                (true, _) => answer("Summary.", 50),
+                (false, true) => answer("Done.", 200),
+                (false, false) if body.contains("yyy") => match body.contains("Two.") {
+                    true => overflow(),
+                    false => answer("Two.", 260_000),
+                },
+                (false, false) => answer("One.", 100),
+            }
+        })
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", &"y".repeat(30_000)] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        assert!(tries(&thread).await <= 3);
+    });
+}
+
+#[test]
+fn a_part_that_has_its_summary_is_not_paid_for_again_when_the_rest_fails() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let summaries = Arc::new(Mutex::new(Vec::new()));
+        let asked = summaries.clone();
+        let server = FakeServer::answering(move |seen| {
+            let (summary, body) = read(seen);
+            if summary {
+                asked.lock().unwrap().push(body.clone());
+            }
+            let has = |text: &str| body.contains(text);
+            match (summary, has("One."), has("second"), has("third")) {
+                (false, false, ..) => answer("One.", 100),
+                (false, true, true, false) => answer("Two.", 260_000),
+                (false, ..) => overflow(),
+                (true, false, ..) => answer("Older half.", 50),
+                // The whole does not fit, and the model refuses the newer half.
+                (true, true, ..) if !has("Older half.") => overflow(),
+                (true, ..) => refused(),
+            }
+        })
+        .await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", "second"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        for text in ["third", "third again"] {
+            let failure = say(&thread, text, &sink).await.unwrap_err();
+            assert_eq!(failure.class, ErrorClass::ContextOverflow);
+            let cause = "Compacting the thread failed too: ";
+            assert!(failure.message.contains(cause), "{failure:?}");
+        }
+        let summaries = summaries.lock().unwrap();
+        let older = summaries.iter().filter(|body| !body.contains("One."));
+        assert_eq!(older.count(), 1, "{summaries:#?}");
+    });
+}
+
 /// The window of the random series, small so that a few prompts fill it.
 const WINDOW: u64 = 40_000;
 
@@ -192,8 +308,13 @@ struct Provider {
     /// The length of the thread's log at the last request. A kill loses nothing before it.
     logged: u64,
     requests: Vec<Request>,
-    /// The bodies of the summary requests it wrote something for, or may have.
-    paid: HashSet<Vec<u8>>,
+    /// How often it wrote something for a summary request, or may have, by its body.
+    paid: HashMap<Vec<u8>, usize>,
+    /// The summary requests it read and gave no summary for, which never go out again.
+    denied: HashSet<Vec<u8>>,
+    /// Nothing goes wrong any more except what does not fit.
+    healthy: bool,
+    last_denied: Option<Vec<u8>>,
     /// What a request did that none may.
     wrong: Vec<String>,
     calls: u64,
@@ -211,7 +332,7 @@ impl Provider {
         let chance = if summary { 50 } else { 25 };
         let fate = match self.random.percent(chance) {
             _ if tokens > WINDOW => Fate::Overflow,
-            true => self.random.pick(&[
+            true if !self.healthy => self.random.pick(&[
                 Fate::Overloaded,
                 Fate::Rejected,
                 Fate::Refused,
@@ -219,12 +340,26 @@ impl Provider {
                 Fate::CutOff,
                 Fate::Hangs,
             ]),
-            false => Fate::Answered,
+            _ => Fate::Answered,
         };
         self.requests.push(Request { summary, fate });
         let free = matches!(fate, Fate::Overflow | Fate::Overloaded | Fate::Rejected);
-        if summary && !free && !self.paid.insert(seen.body.clone()) {
-            self.wrong.push("a summary was paid for twice".to_owned());
+        if summary && self.denied.contains(&seen.body) {
+            self.wrong
+                .push("a denied summary was asked for again".to_owned());
+        }
+        if summary && !free {
+            let paid = self.paid.entry(seen.body.clone()).or_default();
+            *paid += 1;
+            let log = fs::read_to_string(&self.log).unwrap_or_default();
+            if *paid > 1 + log.matches(r#""recovery":"start_over""#).count() {
+                self.wrong.push("a summary was paid for twice".to_owned());
+            }
+        }
+        self.last_denied = None;
+        if summary && matches!(fate, Fate::Overflow | Fate::Refused | Fate::CutOff) {
+            self.denied.insert(seen.body.clone());
+            self.last_denied = Some(seen.body.clone());
         }
         let events = |items: &[String], end: Value| {
             let mut events = vec![CREATED.to_owned()];
@@ -321,6 +456,9 @@ struct Coverage {
     overflow_errors: usize,
     kills: usize,
     second_tries: usize,
+    recovered: usize,
+    /// Of those, the ones that needed a `/compact` with instructions.
+    instructed: usize,
 }
 
 /// Runs one random series on one thread and checks the rules of `make_room` after each step.
@@ -333,7 +471,10 @@ async fn series(seed: u64, coverage: &mut Coverage) {
         log: PathBuf::new(),
         logged: 0,
         requests: Vec::new(),
-        paid: HashSet::new(),
+        paid: HashMap::new(),
+        denied: HashSet::new(),
+        healthy: false,
+        last_denied: None,
         wrong: Vec::new(),
         calls: 0,
     }));
@@ -433,6 +574,16 @@ async fn series(seed: u64, coverage: &mut Coverage) {
         };
         let events = sink.take();
         drop(sink);
+        // cielR may have read nothing of the last answer.
+        if ended
+            .as_ref()
+            .is_none_or(|ended| ended.result == Ok(Stop::Cancelled))
+        {
+            let provider = &mut *provider.lock().unwrap();
+            if let Some(body) = provider.last_denied.take() {
+                provider.denied.remove(&body);
+            }
+        }
         let (sent, wrong, logged) = {
             let provider = provider.lock().unwrap();
             let sent = provider.requests[start..].to_vec();
@@ -477,6 +628,39 @@ async fn series(seed: u64, coverage: &mut Coverage) {
             threads[process] = Some(thread);
         }
     }
+
+    // Once nothing goes wrong any more, the thread works again without the user's help. A
+    // provider that counts 2.5 times the estimate can find the kept tail alone too large for so
+    // small a window.
+    let scale = {
+        let mut provider = provider.lock().unwrap();
+        provider.healthy = true;
+        provider.scale
+    };
+    if scale <= 150 {
+        if let Some(thread) = threads[1 - process].take() {
+            thread.close().await.unwrap();
+        }
+        let thread = match threads[process].take() {
+            Some(thread) => thread,
+            None => resume(process).await,
+        };
+        let sink = Recorder::with(WINDOW, |_| {});
+        let mut ended = say(&thread, "Go on.", &sink).await;
+        // The model itself refused every way to summarize, and the error says what helps.
+        if let Err(failure) = &ended
+            && failure.message.contains("Run /compact with instructions")
+        {
+            coverage.instructed += 1;
+            let compacted = thread.compact(Some("Keep names."), &sink).await;
+            assert_eq!(compacted.result, Ok(Stop::EndTurn), "seed {seed}");
+            ended = say(&thread, "Go on.", &sink).await;
+        }
+        assert!(ended.is_ok(), "seed {seed} stays stuck: {ended:?}");
+        coverage.recovered += 1;
+        let wrong = provider.lock().unwrap().wrong.clone();
+        assert!(wrong.is_empty(), "{wrong:?} seed {seed}, once healthy");
+    }
 }
 
 /// Checks a finished step against what the provider saw of it.
@@ -514,8 +698,12 @@ fn random_series_of_failures_keep_every_rule_of_making_room() {
         overflow_errors,
         kills,
         second_tries,
+        recovered,
         ..
     } = coverage;
     let least = [completed, failed, overflow_errors, kills, second_tries];
-    assert!(least.iter().all(|count| *count >= 5), "{coverage:?}");
+    assert!(
+        least.iter().all(|count| *count >= 5) && recovered >= 3,
+        "{coverage:?}"
+    );
 }
