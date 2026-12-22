@@ -23,9 +23,10 @@
 //!   ended.
 //!
 //! The first 2 cases send a request again at most once between them, and the third at most
-//! once. Everything else fails the request. A `tools/call` that got a 404, whose connection
-//! dropped, whose time ran out, or whose answer could not be read after the request went out
-//! fails with `Error::OutcomeUnknown`, because the tool may have run. A failed `tools/list` is
+//! once. Everything else fails the request. A `tools/call` that got a 404, an HTTP 5xx or
+//! JSON-RPC error -32603 (internal error), whose connection dropped, whose time ran out, or
+//! whose answer could not be read after the request went out fails with
+//! `Error::OutcomeUnknown`, because the tool may have run. A failed `tools/list` is
 //! `Error::Failed`.
 //!
 //! A server keeps a session until it is told to end it, so the client sends a `DELETE` when it
@@ -79,6 +80,9 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// that chooses another fails the handshake.
 pub const PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", PROTOCOL_VERSION];
 
+/// The JSON-RPC code of an error inside the server.
+const INTERNAL_ERROR: i64 = -32603;
+
 const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const PROTOCOL_VERSION_HEADER: HeaderName = HeaderName::from_static("mcp-protocol-version");
 
@@ -96,7 +100,11 @@ pub struct Tool {
     pub description: Option<String>,
     /// The server's JSON schema of the arguments, byte for byte.
     pub input_schema: Box<RawValue>,
-    #[serde(default, skip_serializing_if = "Annotations::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Annotations::is_empty"
+    )]
     pub annotations: Annotations,
 }
 
@@ -105,7 +113,15 @@ pub struct Tool {
 #[serde(default, rename_all = "camelCase")]
 pub struct Annotations {
     /// The tool changes nothing.
+    #[serde(deserialize_with = "or_default")]
     pub read_only_hint: bool,
+}
+
+/// A field that some servers send as `null` when they have nothing to say.
+fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 impl Annotations {
@@ -161,12 +177,11 @@ impl<'de> Deserialize<'de> for Content {
 /// A failed `list_tools` or `call_tool`. Each message names the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The request did not run: the server could not be reached, refused it, or answered
-    /// with an error. A failed connect or `initialize` before a call is this too, and so is
+    /// The request did not run: the server could not be reached, or refused it. A failed connect or `initialize` before a call is this too, and so is
     /// a `tools/list` whose answer was lost, since it changes nothing.
     Failed(String),
-    /// A `tools/call` was sent and no readable answer came back. The tool may have run. The
-    /// client never sends it again.
+    /// A `tools/call` was sent, and the server failed at it or no readable answer came back.
+    /// The tool may have run. The client never sends it again.
     OutcomeUnknown(String),
 }
 
@@ -519,7 +534,9 @@ impl Client {
     /// other requests change nothing on the server.
     fn error(&self, kind: Kind, failure: Failure) -> Error {
         match failure {
-            Failure::Unknown(_) | Failure::SessionEnded if kind == Kind::Call => {
+            Failure::Unknown(_) | Failure::Broke(_) | Failure::SessionEnded
+                if kind == Kind::Call =>
+            {
                 Error::OutcomeUnknown(format!(
                     "{}. The request was sent, so its outcome is unknown",
                     self.describe(failure)
@@ -534,7 +551,7 @@ impl Client {
         match failure {
             Failure::NotSent(why) => format!("MCP server {name} could not be reached: {why}"),
             Failure::SessionEnded => format!("MCP server {name} answered that its session ended"),
-            Failure::Refused(why) => format!("MCP server {name} {why}"),
+            Failure::Refused(why) | Failure::Broke(why) => format!("MCP server {name} {why}"),
             Failure::Unknown(why) => format!("MCP server {name}: {why}"),
         }
     }
@@ -575,6 +592,8 @@ enum Failure {
     SessionEnded,
     /// The server answered with an HTTP or JSON-RPC error, so it did not run the request.
     Refused(String),
+    /// The server answered with an error of its own, before it ran the request or after.
+    Broke(String),
     /// The request went out and no readable answer came back.
     Unknown(String),
 }
@@ -768,7 +787,11 @@ impl Http {
         }
         if !status.is_success() {
             let words = error_words(response, deadline).await;
-            return Err(Failure::Refused(format!("answered HTTP {status}{words}")));
+            let why = format!("answered HTTP {status}{words}");
+            return Err(match status.is_server_error() {
+                true => Failure::Broke(why),
+                false => Failure::Refused(why),
+            });
         }
         if kind == Kind::Initialize {
             let session = response.headers().get(SESSION_ID).cloned();
@@ -899,7 +922,8 @@ async fn next_chunk(
 
 /// One JSON-RPC message from the server, as `incoming` reads it.
 enum Incoming {
-    /// The answer to the request: its `result`, or its `error` as `Failure::Refused`.
+    /// The answer to the request: its `result`, or its `error` as `Failure::Refused` or
+    /// `Failure::Broke`.
     Answer(Result<Box<RawValue>, Failure>),
     /// A request of the server's own, which needs an answer.
     Request {
@@ -942,11 +966,17 @@ fn incoming(message: &str, id: u64) -> Incoming {
         return Incoming::Other;
     }
     match (message.result, message.error) {
-        (_, Some(error)) => Incoming::Answer(Err(Failure::Refused(format!(
-            "answered with error {}: {}",
-            error.code,
-            words(&error.message, MCP_ERROR_MAX_CHARS)
-        )))),
+        (_, Some(error)) => {
+            let why = format!(
+                "answered with error {}: {}",
+                error.code,
+                words(&error.message, MCP_ERROR_MAX_CHARS)
+            );
+            Incoming::Answer(Err(match error.code {
+                INTERNAL_ERROR => Failure::Broke(why),
+                _ => Failure::Refused(why),
+            }))
+        }
         (Some(result), None) => Incoming::Answer(Ok(result)),
         (None, None) => Incoming::Other,
     }
