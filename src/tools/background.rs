@@ -470,7 +470,7 @@ async fn follow(
     child.kill_group();
     let status = child.wait().await;
     match reason {
-        ExitReason::Exited => (status.ok().and_then(|status| status.code()), reason),
+        ExitReason::Exited => (status.ok().and_then(bash::exit_code), reason),
         reason => (None, reason),
     }
 }

@@ -247,6 +247,11 @@ impl Sink {
     }
 }
 
+/// The code a shell exited with, `None` when a signal ended it.
+pub fn exit_code(status: ExitStatus) -> Option<i32> {
+    status.code().filter(|_| signal(status).is_none())
+}
+
 #[cfg(unix)]
 fn signal(status: ExitStatus) -> Option<i32> {
     std::os::unix::process::ExitStatusExt::signal(&status)

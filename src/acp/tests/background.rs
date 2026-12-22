@@ -527,3 +527,23 @@ fn quiet_commands_leave_the_thread_working() {
         });
     }
 }
+
+#[test]
+fn a_shell_ended_by_a_signal_has_no_exit_code() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([background("sleep 0.5; kill -9 $$")])),
+            text_reply("It runs."),
+            text_reply("It ended."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &[], replies).await;
+        acp.prompt(3, &session, "Start it.").await;
+        let line = acp.next_where(exited).await;
+        acp.next_where(turn_end).await;
+        acp.end().await;
+        let code = &line["params"]["update"]["rawOutput"]["exitCode"];
+        assert_eq!(*code, Value::Null, "{line}");
+        assert!(model_bodies(&server)[2].contains("was ended by a signal"));
+    });
+}
