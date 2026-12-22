@@ -684,6 +684,24 @@ mod tests {
     }
 
     #[test]
+    fn what_a_foreground_command_leaves_running_may_load_files_until_it_ends() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let command = "while [ ! -e go ]; do sleep 0.05; done > /dev/null 2>&1 &";
+            let output = call("bash", json!({"command": command}), &ctx).await;
+            assert!(!output.is_error, "{}", text(&output));
+            // On Windows it ends with the call.
+            let left = if cfg!(windows) { vec![] } else { vec![command] };
+            assert_eq!(ctx.commands.rerunning(), left);
+            std::fs::write(scratch.path("go"), "").unwrap();
+            while !ctx.commands.rerunning().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    #[test]
     fn a_stop_ends_a_command_with_everything_it_started() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
