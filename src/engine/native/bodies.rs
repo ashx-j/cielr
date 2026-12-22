@@ -17,6 +17,7 @@ use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers};
+use crate::model::Api;
 use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
@@ -636,6 +637,7 @@ pub(super) fn encode_front(
     prefix: &RawValue,
     want: &Settings,
     efforts: Option<&[String]>,
+    api: Api,
 ) -> Result<Front, Failure> {
     let body: PrefixBody = serde_json::from_str(prefix.get())
         .map_err(|error| Failure::internal(format!("the thread's prefix is malformed: {error}")))?;
@@ -658,17 +660,20 @@ pub(super) fn encode_front(
         })
     });
     let bytes = with_namespaces(&body.tools, |tools| {
-        responses::encode_prefix(&responses::Prefix {
-            model: &want.model,
-            effort,
-            prompt_cache_key: body
-                .prompt_cache_key
-                .as_deref()
-                .filter(|_| responses::takes_cache_key(&want.model)),
-            system_prompt: &body.system_prompt,
-            tools,
-            uncached: false,
-        })
+        responses::encode_prefix(
+            api,
+            &responses::Prefix {
+                model: &want.model,
+                effort,
+                prompt_cache_key: body
+                    .prompt_cache_key
+                    .as_deref()
+                    .filter(|_| responses::takes_cache_key(&want.model)),
+                system_prompt: &body.system_prompt,
+                tools,
+                uncached: false,
+            },
+        )
     });
     Ok(Front { bytes, offered })
 }
