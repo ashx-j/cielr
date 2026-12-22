@@ -43,6 +43,8 @@ pub enum ClientRequest {
     Prompt(PromptRequest),
     #[cfg_attr(test, serde(rename = "session/set_config_option"))]
     SetConfigOption(SetConfigOptionRequest),
+    #[cfg_attr(test, serde(rename = "_cielr/background_stop"))]
+    BackgroundStop(BackgroundStopRequest),
 }
 
 impl ClientRequest {
@@ -59,6 +61,7 @@ impl ClientRequest {
             "session/close" => Self::CloseSession(serde_json::from_str(params)?),
             "session/prompt" => Self::Prompt(serde_json::from_str(params)?),
             "session/set_config_option" => Self::SetConfigOption(serde_json::from_str(params)?),
+            "_cielr/background_stop" => Self::BackgroundStop(serde_json::from_str(params)?),
             _ => return Ok(None),
         }))
     }
@@ -325,6 +328,15 @@ pub struct SetConfigOptionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionRef {
     pub session_id: SessionId<'static>,
+}
+
+/// `_cielr/background_stop`: the user stops a background command.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundStopRequest {
+    pub session_id: SessionId<'static>,
+    pub task_id: String,
 }
 
 /// The answer to `session/request_permission`.

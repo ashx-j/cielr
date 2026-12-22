@@ -120,10 +120,13 @@ pub enum Record {
 /// - the `BackgroundStart` of each background command whose exit the model has not been told of,
 ///   and its `BackgroundExit` if it ended.
 ///
-/// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
-/// `start` holds only what cielR's own records need. In memory the records of `start` follow
-/// the compaction's entry as entries of their own, with its sequence number, and the
-/// compaction keeps an empty `start` (see `History::entries`).
+/// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, so
+/// `info` holds the summary, and `start` what cielR's own records need: the `Prefix`, one
+/// `Config` with every setting, the last `TurnEnd` before the tail, the `Asked` records, and
+/// the tail with one `Held` for its messages.
+///
+/// In memory the records of `start` follow the compaction's entry as entries of their own, with
+/// its sequence number, and the compaction keeps an empty `start` (see `History::entries`).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Compaction {
@@ -231,6 +234,8 @@ pub enum ExitReason {
     Exited,
     /// By `bash_stop`, `session/close` or the end of the process.
     Stopped,
+    /// By `_cielr/background_stop`. The model has to know, or it may start the command again.
+    StoppedByUser,
     TimedOut,
     /// Its cielR process was killed before it logged an exit.
     Lost,
@@ -245,6 +250,7 @@ impl ExitReason {
             (ExitReason::Exited, Some(code)) => format!("exited with code {code}"),
             (ExitReason::Exited, None) => "was ended by a signal".to_owned(),
             (ExitReason::Stopped, _) => "was stopped".to_owned(),
+            (ExitReason::StoppedByUser, _) => "was stopped by the user".to_owned(),
             (ExitReason::TimedOut, _) => "was stopped at its timeout".to_owned(),
             (ExitReason::Lost, _) => {
                 "was lost, because cielR ended while it ran. Nobody knows how far it got, and \

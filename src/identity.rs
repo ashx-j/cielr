@@ -17,6 +17,16 @@ pub const DISPLAY_NAME: &str = "cielR";
 /// Crate version, printed by `cielr --version` and reported in the status document.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The version of the wire, `wireVersion` in the status document and the `initialize` answer
+/// ("Wire fixtures" in `reference/contract.md`).
+pub const WIRE_VERSION: u32 = {
+    let file = include_str!("../reference/wire/VERSION");
+    match u32::from_str_radix(file.trim_ascii(), 10) {
+        Ok(version) => version,
+        Err(_) => panic!("reference/wire/VERSION holds no number"),
+    }
+};
+
 /// cielR's folder under the user's home directory, unless `HOME_ENV` moves it.
 pub const HOME_DIR: &str = ".cielr";
 

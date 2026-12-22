@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::background;
+use crate::approvals::LastAsked;
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
@@ -618,6 +619,23 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, Option<String>, Option<
     let words = texts.next().map(Cow::into_owned);
     let summary = (summary != NO_SUMMARY).then(|| summary.to_owned());
     Some((index, summary, words))
+}
+
+/// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
+/// `words`, oldest first.
+pub fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
+    let mut last = LastAsked::default();
+    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
+        .filter_map(|(index, entry)| match &entry.record {
+            Record::Asked(asked) => Some((index, asked)),
+            _ => None,
+        })
+        .filter(|(index, asked)| last.takes(asked) | words.contains(index))
+        .filter(|(index, _)| *index < cut)
+        .map(|(_, asked)| Record::Asked(asked.clone()))
+        .collect();
+    asked.reverse();
+    asked
 }
 
 /// The first text of the history's summary item. The 2nd one is `UserWords::text`.

@@ -20,12 +20,12 @@ use serde_json::value::RawValue;
 
 use super::agent::{
     AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
-    NewSessionResponse, PromptCapabilities, SessionCapabilities,
+    NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
 };
 use super::client::{
     ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer,
 };
-use super::common::{Empty, SessionId};
+use super::common::{CielrMeta, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
@@ -199,6 +199,16 @@ impl<E: Engine + 'static> Agent<E> {
                         }
                         Err(error) => self.peer.fail(Some(id), error),
                     }
+                }
+            }
+            ClientRequest::BackgroundStop(stop) => {
+                if let Some(session) = self.session(&id, &stop.session_id) {
+                    spawn(async move {
+                        match session.stop_command(&stop.task_id).await {
+                            Ok(()) => agent.peer.answer(id, Empty {}),
+                            Err(error) => agent.peer.fail(Some(id), error),
+                        }
+                    });
                 }
             }
         }
@@ -462,6 +472,11 @@ fn initialize_answer() -> InitializeResponse {
             name: NAME.to_owned(),
             title: DISPLAY_NAME.to_owned(),
             version: identity::VERSION.to_owned(),
+        },
+        meta: CielrMeta {
+            cielr: WireMark {
+                wire_version: identity::WIRE_VERSION,
+            },
         },
     }
 }

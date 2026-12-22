@@ -9,6 +9,9 @@
 //! At most `AT_ONCE` Claude Code processes run at a time. Tests find them as the children of
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
+mod commands;
+mod compaction;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,9 +21,14 @@ use super::*;
 use crate::identity::{
     CLAUDE_CONFIG_DIR_ENV, CLAUDE_PATH_ENV, TEST_ANTHROPIC_URL_ENV, TEST_CLAUDE_WARM_ENV,
 };
+use crate::prompt::instructions::without_verbatim_prefix;
+use crate::tools::test_support::os_pid;
 
 mod faults;
+mod processes;
 mod recovery;
+
+use processes::{children, freeze, group, kill, runs};
 
 const LIMIT: Duration = Duration::from_secs(90);
 const AT_ONCE: usize = 3;
@@ -40,9 +48,11 @@ fn binary() -> Option<PathBuf> {
     let named = std::env::var_os(CLAUDE_PATH_ENV).filter(|path| !path.is_empty());
     let path = named.map(PathBuf::from).or_else(|| {
         let home = std::env::home_dir()?;
-        Some(home.join(".local/bin/claude"))
+        let program = format!("claude{}", std::env::consts::EXE_SUFFIX);
+        Some(home.join(".local/bin").join(program))
     });
     let found = path.and_then(|path| fs::canonicalize(path).ok());
+    let found = found.map(without_verbatim_prefix);
     Some(found.unwrap_or_else(|| {
         panic!("these tests need Claude Code: set {CLAUDE_PATH_ENV}, or {SKIP_ENV}=1")
     }))
@@ -79,6 +89,33 @@ fn with_claude(processes: usize, test: impl AsyncFnOnce(PathBuf)) {
     }
 }
 
+/// Signs the scratch Claude Code in. It reads the file, cielR never does.
+fn sign_in(scratch: &Scratch) {
+    let expires = SystemTime::now() + Duration::from_secs(6 * 60 * 60);
+    let expires = expires.duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let sign_in = json!({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-fake", "refreshToken": "sk-ant-ort01-fake",
+        "expiresAt": expires as u64, "scopes": ["user:inference", "user:profile"],
+        "subscriptionType": "max",
+    }});
+    scratch.write("claude/.credentials.json", &sign_in.to_string());
+}
+
+/// This test binary with the environment of a cielR whose Claude Code is `binary`.
+fn command(scratch: &Scratch, server: &FakeServer, binary: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        // The tests may run under a Claude Code, whose variables must not get in.
+        .env_clear()
+        .env("LANG", "C.UTF-8")
+        .env("TMPDIR", &scratch.dir)
+        .envs(windows_env(scratch))
+        .env(CLAUDE_PATH_ENV, binary)
+        .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude"))
+        .env(TEST_ANTHROPIC_URL_ENV, server.base_url());
+    command
+}
+
 /// A running `cielr acp --route claude`.
 struct Cielr {
     acp: Acp,
@@ -93,45 +130,22 @@ impl Cielr {
         binary: &Path,
         warm: Option<Duration>,
     ) -> Cielr {
-        let expires = SystemTime::now() + Duration::from_secs(6 * 60 * 60);
-        let expires = expires.duration_since(UNIX_EPOCH).unwrap().as_millis();
-        let sign_in = json!({"claudeAiOauth": {
-            "accessToken": "sk-ant-oat01-fake", "refreshToken": "sk-ant-ort01-fake",
-            "expiresAt": expires as u64, "scopes": ["user:inference", "user:profile"],
-            "subscriptionType": "max",
-        }});
-        // Claude Code reads it. cielR never does.
-        scratch.write("claude/.credentials.json", &sign_in.to_string());
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            // The tests may run under a Claude Code, whose variables must not get in.
-            .env_clear()
-            .env("LANG", "C.UTF-8")
-            .env("TMPDIR", &scratch.dir)
-            .env(CLAUDE_PATH_ENV, binary)
-            .env(CLAUDE_CONFIG_DIR_ENV, scratch.dir.join("claude"))
-            .env(TEST_ANTHROPIC_URL_ENV, server.base_url());
+        sign_in(scratch);
+        let mut command = command(scratch, server, binary);
         if let Some(warm) = warm {
             command.env(TEST_CLAUDE_WARM_ENV, warm.as_millis().to_string());
         }
+        let mut acp = Acp::launch(scratch, "claude", command).await;
+        acp.compactions = true;
         Cielr {
-            acp: Acp::launch(scratch, "claude", command).await,
+            acp,
             binary: binary.to_owned(),
         }
     }
 
     /// The ids of this cielR's Claude Code processes.
     fn processes(&self) -> Vec<u32> {
-        let parent = self.acp.child.id().expect("cielr runs");
-        let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
-            let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-            let (_, fields) = stat.rsplit_once(") ")?;
-            let its_parent: u32 = fields.split(' ').nth(1)?.parse().ok()?;
-            let exe = fs::read_link(format!("/proc/{id}/exe")).ok()?;
-            (its_parent == parent && exe == self.binary).then_some(id)
-        });
-        ids.collect()
+        children(self.acp.child.id().expect("cielr runs"), &self.binary)
     }
 
     /// The id of its only Claude Code process.
@@ -163,28 +177,44 @@ impl Cielr {
     /// Closes stdin and checks that cielR is gone, with its Claude Code processes and all they
     /// started.
     async fn end(self) {
-        let groups = self.processes();
+        let claude = self.processes();
+        let mut ids: Vec<u32> = claude.iter().copied().flat_map(group).collect();
         self.acp.end().await;
-        for id in groups.into_iter().flat_map(group) {
+        if cfg!(unix) {
+            ids.extend(claude.into_iter().flat_map(group));
+        }
+        for id in ids {
             wait_until_gone(id).await;
         }
     }
 }
 
-/// The ids of the processes in the group that `leader` leads or led.
-fn group(leader: u32) -> Vec<u32> {
-    let ids = fs::read_dir("/proc").unwrap().filter_map(|entry| {
-        let id: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-        let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-        let (_, fields) = stat.rsplit_once(") ")?;
-        let group: u32 = fields.split(' ').nth(2)?.parse().ok()?;
-        (group == leader).then_some(id)
+/// What a program needs to run on Windows, with the user's folders in `scratch`.
+fn windows_env(scratch: &Scratch) -> Vec<(&'static str, std::ffi::OsString)> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let machine = [
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "ProgramFiles",
+    ];
+    let kept = machine.map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+    let own = [
+        ("APPDATA", "user/AppData/Roaming"),
+        ("LOCALAPPDATA", "user/AppData/Local"),
+        ("PROGRAMDATA", "user/ProgramData"),
+        ("TEMP", "temp"),
+        ("TMP", "temp"),
+    ];
+    let own = own.map(|(name, folder)| {
+        let folder = scratch.dir.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        (name, folder.into_os_string())
     });
-    ids.collect()
-}
-
-fn runs(process: u32) -> bool {
-    fs::exists(format!("/proc/{process}")).unwrap()
+    kept.into_iter().chain(own).collect()
 }
 
 /// The kernel takes a moment to end a killed process.
@@ -194,17 +224,6 @@ async fn wait_until_gone(process: u32) {
         assert!(started.elapsed() < SOON, "{process} outlived cielr");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-}
-
-fn kill(process: u32) {
-    signal("-KILL", process);
-}
-
-fn signal(name: &str, process: u32) {
-    let sent = std::process::Command::new("kill")
-        .args([name, &process.to_string()])
-        .status();
-    assert!(sent.unwrap().success());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -219,10 +238,15 @@ fn message_id() -> String {
 
 /// A streamed answer with these content blocks. It pauses before its end for `pause`.
 fn answer(blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
+    answer_at(100, blocks, stop_reason, pause)
+}
+
+/// `answer` to a request that read `cached` tokens from the cache.
+fn answer_at(cached: u64, blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {
         "id": message_id(), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [], "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1,
-        "cache_read_input_tokens": 100, "cache_creation_input_tokens": 5}}})];
+        "cache_read_input_tokens": cached, "cache_creation_input_tokens": 5}}})];
     for (index, block) in blocks.iter().enumerate() {
         let (start, delta) = match block["type"].as_str() {
             Some("text") => (
@@ -265,10 +289,15 @@ fn say_slowly(text: &str, pause: Duration) -> Reply {
 
 /// An answer that calls cielR's tools: each call's id, tool and input.
 fn call(calls: &[(&str, &str, Value)]) -> Reply {
+    call_at(100, calls)
+}
+
+fn call_at(cached: u64, calls: &[(&str, &str, Value)]) -> Reply {
     let calls = calls.iter().map(|(id, tool, input)| {
         json!({"type": "tool_use", "id": id, "name": format!("mcp__cielr__{tool}"), "input": input})
     });
-    answer(&calls.collect::<Vec<_>>(), "tool_use", Duration::ZERO)
+    let calls: Vec<Value> = calls.collect();
+    answer_at(cached, &calls, "tool_use", Duration::ZERO)
 }
 
 /// A call of `bash` with id `toolu_1`.
@@ -288,6 +317,15 @@ fn requests(server: &FakeServer) -> Vec<Value> {
     seen.filter(|seen| seen.method == "POST" && seen.path.starts_with("/v1/messages"))
         .map(|seen| serde_json::from_slice(&seen.body).unwrap())
         .collect()
+}
+
+/// Waits until the server got `count` model requests.
+async fn wait_for_requests(server: &FakeServer, count: usize) {
+    let started = Instant::now();
+    while requests(server).len() < count {
+        assert!(started.elapsed() < SOON, "no request {count}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// How often the messages of a model request hold `text`.
@@ -419,14 +457,16 @@ fn a_tool_turn_with_a_granted_permission_runs_to_its_end() {
 }
 
 #[test]
-fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
+fn a_rejected_write_asks_again_after_a_compaction_and_under_a_wider_allow() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
         let write = |id: &str, path: &str| {
             let input = json!({"path": path, "content": "hello\n"});
             call(&[(id, "write", input)])
         };
-        let server = FakeServer::start(vec![write("toolu_1", "a.txt"), say("Hm.")]).await;
+        let summary = say("<summary>\nNothing yet.\n</summary>");
+        let replies = vec![write("toolu_1", "a.txt"), say("Hm."), summary];
+        let server = FakeServer::start(replies).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "Write a.txt.");
@@ -437,6 +477,8 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             .send(&[permission_answer(&asked, "reject_once")])
             .await;
         cielr.acp.next_where(answers(1)).await;
+        let lines = cielr.turn(2, &session, "/compact").await;
+        assert!(lines.last().unwrap()["result"].is_object(), "{lines:#?}");
         cielr.end().await;
 
         server.script(vec![
@@ -446,8 +488,8 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             say("Done."),
         ]);
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
-        cielr.acp.resume(2, &session).await;
-        let prompt = prompt_request(3, &session, "Write all 3.");
+        cielr.acp.resume(3, &session).await;
+        let prompt = prompt_request(4, &session, "Write all 3.");
         cielr.acp.send(&[prompt]).await;
         for call in ["toolu_2", "toolu_4"] {
             let asked = cielr.acp.next_where(asks_permission).await;
@@ -455,12 +497,14 @@ fn a_rejected_write_asks_again_after_a_restart_and_under_a_wider_allow() {
             let allow = permission_answer(&asked, "allow_always");
             cielr.acp.send(&[allow]).await;
         }
-        cielr.acp.next_where(answers(3)).await;
+        cielr.acp.next_where(answers(4)).await;
         assert!(scratch.work().join("a.txt").exists());
         cielr.end().await;
     });
 }
 
+// `ls` can only be held by a FIFO.
+#[cfg(unix)]
 #[test]
 fn two_read_only_calls_overlap() {
     with_claude(1, async |binary| {
@@ -478,10 +522,16 @@ fn two_read_only_calls_overlap() {
         let session = cielr.acp.new_session(&scratch).await;
         let prompt = prompt_request(1, &session, "List both.");
         cielr.acp.send(&[prompt]).await;
-        for call in ["toolu_a", "toolu_b"] {
-            let started = has_status(call, "in_progress");
-            cielr.acp.next_where(started).await;
-        }
+        let started = std::cell::Cell::new(0);
+        let both_run = |line: &Value| {
+            let calls = ["toolu_a", "toolu_b"];
+            let starts = calls
+                .iter()
+                .any(|call| has_status(call, "in_progress")(line));
+            started.set(started.get() + u32::from(starts));
+            started.get() == 2
+        };
+        cielr.acp.next_where(both_run).await;
         scratch.release("work/b/.ignore").await;
         let done = has_status("toolu_b", "completed");
         cielr.acp.next_where(done).await;
@@ -592,9 +642,8 @@ fn questions_and_todo_lists_reach_the_client() {
 fn a_steer_during_a_tool_call_reaches_the_next_request() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
-        let server = FakeServer::start(vec![bash(&hold), say("Done.")]).await;
+        scratch.fifo("holds/test");
+        let server = FakeServer::start(vec![bash("cargo test"), say("Done.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -605,7 +654,7 @@ fn a_steer_during_a_tool_call_reaches_the_next_request() {
         let steer = prompt_request(3, &session, "Then stop.");
         cielr.acp.send(&[steer]).await;
         lines.extend(cielr.acp.lines_until(answers(2)).await);
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         lines.extend(cielr.acp.lines_until(answers(3)).await);
 
         assert_eq!(answered(&lines), [2, 3]);
@@ -647,10 +696,9 @@ fn a_steer_during_the_final_answer_continues_the_same_turn() {
 fn two_steers_in_one_turn_are_each_answered_once() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
+        scratch.fifo("holds/test");
         let slow = say_slowly("First.", Duration::from_secs(1));
-        let server = FakeServer::start(vec![bash(&hold), slow, say("Second.")]).await;
+        let server = FakeServer::start(vec![bash("cargo test"), slow, say("Second.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -661,7 +709,7 @@ fn two_steers_in_one_turn_are_each_answered_once() {
         let steer = prompt_request(3, &session, "Be brief.");
         cielr.acp.send(&[steer]).await;
         lines.extend(cielr.acp.lines_until(answers(2)).await);
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         lines.extend(cielr.acp.lines_until(is_text).await);
         let steer = prompt_request(4, &session, "And polite.");
         cielr.acp.send(&[steer]).await;
@@ -726,8 +774,11 @@ fn stop_reason(lines: &[Value]) -> &str {
 fn an_interrupt_during_a_tool_call_stops_its_command() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let server =
-            FakeServer::start(vec![bash("echo $$ > pid; exec sleep 60"), say("Ok.")]).await;
+        let server = FakeServer::start(vec![
+            bash(&format!("echo {} > pid; sleep 60", os_pid("$$"))),
+            say("Ok."),
+        ])
+        .await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -781,7 +832,7 @@ fn an_effort_change_keeps_the_process_and_a_model_change_restarts_it() {
             let effort = &request["output_config"]["effort"];
             (request["model"].as_str().unwrap(), effort.as_str().unwrap())
         };
-        assert_eq!(used(0), ("claude-opus-5-5", "high"));
+        assert_eq!(used(0), ("claude-opus-5-5", "medium"));
         assert_eq!(used(1), ("claude-opus-5-5", "low"));
         assert_eq!(used(2), (model, "low"));
         assert_eq!(count(&requests[2], "One."), 1);

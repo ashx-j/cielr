@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Add;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde_json::value::RawValue;
 
 use crate::engine::Part;
 use crate::mcp::sdk_server::{self, Reply};
+use crate::model::Usage;
 
 /// A line of Claude Code's stdout.
 #[derive(Debug)]
@@ -33,6 +35,15 @@ pub enum Line {
         state: Lifecycle,
     },
     RateLimit(RateLimit),
+    /// Claude Code started to summarize the thread.
+    Compacting,
+    /// The summary request ended. A `Compacted` and the summary follow one without `error`.
+    CompactingEnded {
+        error: Option<String>,
+    },
+    /// Claude Code replaced the history before `Compacted::kept` with a summary, which comes as
+    /// the next `UserLine::synthetic`.
+    Compacted(Compacted),
     /// A message for cielR's MCP server.
     Mcp {
         request_id: String,
@@ -57,6 +68,7 @@ pub enum Line {
     },
     /// The answer to a control request of cielR's.
     ControlAnswer {
+        request_id: String,
         error: Option<String>,
         answer: Box<Answer>,
     },
@@ -66,12 +78,26 @@ pub enum Line {
 /// The `Line::Init::api_key` of a Claude Code without an API key.
 pub const NO_API_KEY: &str = "none";
 
-/// The answers to `Control::Initialize` and `GetSettings`, each with its own fields.
+/// The answers to `Control::Initialize`, `GetUsage` and `GetSettings`, each with its own fields.
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct Answer {
     pub account: Option<Account>,
+    #[serde(rename = "claude_code_version")]
+    pub version: Option<String>,
+    /// The rows of `models::listed`.
+    pub models: Option<Box<RawValue>>,
+    /// The plan's usage. `None` when Claude Code could not read it.
+    pub rate_limits: Option<Box<RawValue>>,
+    pub applied: Applied,
     pub effective: Option<EffectiveSettings>,
+}
+
+/// The settings a model request would go out with.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Applied {
+    pub effort: Option<String>,
 }
 
 /// The settings Claude Code runs with, from all of its sources.
@@ -247,6 +273,28 @@ pub struct UserLine {
     pub is_replay: bool,
     /// Empty when the content is a plain text.
     pub blocks: Vec<UserBlock>,
+    /// The text of a message Claude Code wrote itself, such as a compaction's summary.
+    pub synthetic: Option<String>,
+}
+
+/// What a compaction left, from its `compact_boundary` line.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Compacted {
+    /// The size of the context before it.
+    pub pre_tokens: u64,
+    /// The estimated size of the messages after it, without the system prompt and the tools.
+    pub post_tokens: u64,
+    #[serde(rename = "preserved_messages")]
+    pub kept: Option<KeptMessages>,
+}
+
+/// The messages of the last exchange, which a compaction keeps as they were.
+#[derive(Deserialize, Debug)]
+pub struct KeptMessages {
+    /// The uuids of their lines. A user frame has the uuid cielR gave it.
+    #[serde(rename = "all_uuids", default)]
+    pub uuids: Vec<String>,
 }
 
 /// A block of a user line. Only tool results are kept: an echoed image is megabytes long.
@@ -305,6 +353,41 @@ pub struct ResultLine {
     /// Why the turn ended, such as `prompt_too_long`.
     #[serde(default)]
     pub terminal_reason: Option<String>,
+    /// By model, what the process has used since its start. Unlike the line's `usage`, it
+    /// counts summary requests.
+    #[serde(default, rename = "modelUsage")]
+    model_usage: HashMap<String, ModelUsage>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ModelUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    thinking_tokens: u64,
+    context_window: Option<u64>,
+}
+
+impl ResultLine {
+    /// The context window of `model`, one of the turn's.
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        // Claude Code names a model here without the mark of its long variant.
+        let model = model.strip_suffix(super::models::LONG).unwrap_or(model);
+        self.model_usage.get(model)?.context_window
+    }
+
+    /// What the process has used since its start.
+    pub fn used_so_far(&self) -> Usage {
+        let models = self.model_usage.values().map(|model| Usage {
+            uncached_input: model.input_tokens + model.cache_creation_input_tokens,
+            cached_input: model.cache_read_input_tokens,
+            output: model.output_tokens,
+            reasoning: model.thinking_tokens,
+        });
+        models.fold(Usage::default(), Usage::add)
+    }
 }
 
 impl ResultLine {
@@ -316,6 +399,7 @@ impl ResultLine {
             stop_reason: None,
             api_error_status: None,
             terminal_reason: None,
+            model_usage: Default::default(),
         }
     }
 }
@@ -334,6 +418,50 @@ pub struct RateLimit {
     /// The request ran past the plan's limit and is billed on top of the plan.
     #[serde(default)]
     pub is_using_overage: bool,
+    /// How much of the plan is used.
+    #[serde(default)]
+    pub unified_windows: Option<PlanUsage>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, Default)]
+#[serde(default)]
+pub struct PlanUsage {
+    pub five_hour: Option<Used>,
+    pub seven_day: Option<Used>,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct Used {
+    /// From 0 to 1.
+    #[serde(default)]
+    pub utilization: Option<f64>,
+    /// In Unix seconds.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+}
+
+/// The content of a message Claude Code wrote itself.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SyntheticContent {
+    Text(String),
+    Blocks(Vec<TextBlock>),
+}
+
+#[derive(Deserialize)]
+struct TextBlock {
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl SyntheticContent {
+    fn text(self) -> Option<String> {
+        match self {
+            SyntheticContent::Text(text) => Some(text),
+            SyntheticContent::Blocks(blocks) => blocks.into_iter().find_map(|block| block.text),
+        }
+    }
 }
 
 /// Reads one line of stdout. A line that is not JSON, or lacks a field cielR needs, is `Other`.
@@ -352,19 +480,13 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct System<'a> {
-        #[serde(borrow)]
-        subtype: Cow<'a, str>,
-        #[serde(default)]
-        api_key_source: Option<String>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct User<'a> {
         #[serde(default)]
         uuid: Option<String>,
         #[serde(default)]
         is_replay: bool,
+        #[serde(default)]
+        is_synthetic: bool,
         #[serde(borrow)]
         message: UserMessage<'a>,
     }
@@ -383,6 +505,21 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
     struct CommandLifecycle {
         command_uuid: String,
         state: Lifecycle,
+    }
+    #[derive(Deserialize)]
+    struct System<'a> {
+        #[serde(borrow)]
+        subtype: Cow<'a, str>,
+        #[serde(borrow, default)]
+        status: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        compact_result: Option<Cow<'a, str>>,
+        #[serde(default)]
+        compact_error: Option<String>,
+        #[serde(default)]
+        compact_metadata: Compacted,
+        #[serde(default, rename = "apiKeySource")]
+        api_key_source: Option<String>,
     }
     #[derive(Deserialize)]
     struct RateLimitEvent {
@@ -405,6 +542,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
     }
     #[derive(Deserialize)]
     struct Response {
+        request_id: String,
         #[serde(default)]
         error: Option<String>,
         #[serde(default)]
@@ -427,10 +565,15 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         "assistant" => Line::Assistant(serde_json::from_slice(line)?),
         "user" => {
             let line: User = serde_json::from_slice(line)?;
+            let content = line.message.content.get();
             Line::User(UserLine {
                 uuid: line.uuid,
                 is_replay: line.is_replay,
-                blocks: serde_json::from_str(line.message.content.get()).unwrap_or_default(),
+                blocks: serde_json::from_str(content).unwrap_or_default(),
+                synthetic: match line.is_synthetic {
+                    true => serde_json::from_str::<SyntheticContent>(content)?.text(),
+                    false => None,
+                },
             })
         }
         // The turn waits for it, so an unreadable one ends the turn too.
@@ -441,10 +584,16 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         })),
         "system" => {
             let line: System = serde_json::from_slice(line)?;
-            match &*line.subtype {
-                "init" => Line::Init {
+            match (&*line.subtype, line.status.as_deref(), line.compact_result) {
+                ("init", ..) => Line::Init {
                     api_key: line.api_key_source,
                 },
+                ("status", Some("compacting"), _) => Line::Compacting,
+                ("status", _, Some(result)) => Line::CompactingEnded {
+                    error: (result != "success")
+                        .then(|| line.compact_error.unwrap_or_else(|| result.into_owned())),
+                },
+                ("compact_boundary", ..) => Line::Compacted(line.compact_metadata),
                 _ => Line::Other,
             }
         }
@@ -478,6 +627,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         "control_response" => {
             let line: ControlResponse = serde_json::from_slice(line)?;
             Line::ControlAnswer {
+                request_id: line.response.request_id,
                 error: line.response.error,
                 answer: line.response.response.unwrap_or_default(),
             }
@@ -502,6 +652,10 @@ pub enum Control<'a> {
     },
     ApplyFlagSettings {
         settings: FlagSettings<'a>,
+    },
+    /// Reads the plan's usage. `skip_behaviors` leaves out a scan of a week of transcripts.
+    GetUsage {
+        skip_behaviors: bool,
     },
     GetSettings,
 }
@@ -577,21 +731,40 @@ fn control_answer(request_id: &str, response: &impl Serialize) -> Vec<u8> {
     })
 }
 
+#[derive(Serialize)]
+struct Frame<'a, C> {
+    r#type: &'static str,
+    uuid: &'a str,
+    message: FrameMessage<C>,
+}
+
+#[derive(Serialize)]
+struct FrameMessage<C> {
+    role: &'static str,
+    content: C,
+}
+
+fn frame(uuid: &str, content: impl Serialize) -> Vec<u8> {
+    line(&Frame {
+        r#type: "user",
+        uuid,
+        message: FrameMessage {
+            role: "user",
+            content,
+        },
+    })
+}
+
+/// The user frame that runs Claude Code's `/compact`, with `instructions` for the summary.
+pub fn compact_frame(uuid: &str, instructions: Option<&str>) -> Vec<u8> {
+    let instructions = instructions.unwrap_or_default();
+    frame(uuid, format!("/compact {instructions}").trim_end())
+}
+
 /// A user frame as a line. `before` is text of cielR's own that goes in front of the prompt's
 /// `parts`. A text that starts with `/` gets a space in front, because Claude Code would run it
 /// as one of its own commands: `/clear` wipes the thread.
 pub fn user_frame(uuid: &str, before: Option<&str>, parts: &[Part]) -> Vec<u8> {
-    #[derive(Serialize)]
-    struct Frame<'a> {
-        r#type: &'static str,
-        uuid: &'a str,
-        message: Message<'a>,
-    }
-    #[derive(Serialize)]
-    struct Message<'a> {
-        role: &'static str,
-        content: Vec<Block<'a>>,
-    }
     #[derive(Serialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum Block<'a> {
@@ -618,14 +791,8 @@ pub fn user_frame(uuid: &str, before: Option<&str>, parts: &[Part]) -> Vec<u8> {
             },
         },
     });
-    line(&Frame {
-        r#type: "user",
-        uuid,
-        message: Message {
-            role: "user",
-            content: before.into_iter().chain(parts).collect(),
-        },
-    })
+    let blocks: Vec<Block> = before.into_iter().chain(parts).collect();
+    frame(uuid, blocks)
 }
 
 fn line(message: &impl Serialize) -> Vec<u8> {

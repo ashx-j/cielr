@@ -1,8 +1,6 @@
 //! What Claude Code must not do in a cielR thread, and what cielR does when Claude Code dies or
 //! sends something else than expected.
 
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
 
 /// The credentials the model requests came with: `x-api-key` and `authorization`.
@@ -14,14 +12,6 @@ fn credentials(server: &FakeServer) -> Vec<(Option<String>, Option<String>)> {
             (value("x-api-key"), value("authorization"))
         })
         .collect()
-}
-
-async fn wait_for_requests(server: &FakeServer, count: usize) {
-    let started = Instant::now();
-    while requests(server).len() < count {
-        assert!(started.elapsed() < SOON, "no request {count}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -58,8 +48,8 @@ fn a_thread_without_a_subscription_or_with_an_api_key_does_not_start() {
     with_claude(1, async |binary| {
         let key = json!({"primaryApiKey": "sk-ant-api03-paid"});
         let cases = [
-            (&key, true, "claude auth logout"),
-            (&key, false, "claude auth logout"),
+            (&key, true, "logout claude"),
+            (&key, false, "logout claude"),
             (&json!({}), false, "login claude"),
         ];
         for (config, signed_in, advice) in cases {
@@ -83,6 +73,7 @@ fn a_thread_without_a_subscription_or_with_an_api_key_does_not_start() {
 }
 
 /// Claude Code says before each turn's first request how it signs in.
+#[cfg(unix)]
 #[test]
 fn a_running_claude_code_that_changes_to_an_api_key_is_killed() {
     run(LIMIT, async {
@@ -112,7 +103,10 @@ fn a_running_claude_code_that_changes_to_an_api_key_is_killed() {
 fn a_profile_of_another_tool_never_replaces_the_sign_in() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
-        let folder = "user/.config/anthropic";
+        let folder = match cfg!(windows) {
+            true => "user/AppData/Roaming/Anthropic",
+            false => "user/.config/anthropic",
+        };
         let config = json!({"version": "1.0", "organization_id": "7d9f5f0a-5f0e-4a51-9d57-0d3f5c3c9a11",
             "authentication": {"type": "user_oauth"}});
         scratch.write(
@@ -123,11 +117,14 @@ fn a_profile_of_another_tool_never_replaces_the_sign_in() {
             "access_token": "sk-ant-oat01-profile", "expires_at": 4_000_000_000_u64});
         let profile = format!("{folder}/credentials/default.json");
         scratch.write(&profile, &token.to_string());
-        let private = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(scratch.dir.join(&profile), private).unwrap();
-        scratch.fifo("holds/tool");
-        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
-        let server = FakeServer::start(vec![bash(&hold), say("Paid.")]).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = fs::Permissions::from_mode(0o600);
+            fs::set_permissions(scratch.dir.join(&profile), private).unwrap();
+        }
+        scratch.fifo("holds/test");
+        let server = FakeServer::start(vec![bash("cargo test"), say("Paid.")]).await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -137,7 +134,7 @@ fn a_profile_of_another_tool_never_replaces_the_sign_in() {
         fs::remove_file(scratch.dir.join("claude/.credentials.json")).unwrap();
         // Claude Code looks at the file again after some seconds.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        scratch.release("holds/tool").await;
+        scratch.release("holds/test").await;
         let answer = cielr.acp.next_where(answers(2)).await;
         assert_eq!(answer["error"]["data"]["class"], "auth", "{answer}");
         assert_eq!(credentials(&server).len(), 1, "{:?}", credentials(&server));
@@ -146,6 +143,7 @@ fn a_profile_of_another_tool_never_replaces_the_sign_in() {
 }
 
 /// `get_settings` as Claude Code answers it on a machine whose administrator set these.
+#[cfg(unix)]
 #[test]
 fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
     let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
@@ -180,6 +178,7 @@ fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn extra_usage_is_announced_once_and_is_no_plan_limit() {
     let title = |line: &Value| {
@@ -259,6 +258,7 @@ fn claude_code_does_not_read_a_file_a_prompt_mentions() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn another_claude_session_cannot_start_a_turn() {
     use tokio::io::AsyncWriteExt;
@@ -312,7 +312,7 @@ fn a_prompt_sent_again_after_an_end_before_the_echo_is_in_the_history_once() {
                 kill(cielr.process());
             } else {
                 // It does not answer the cancel, so cielR kills it.
-                signal("-STOP", cielr.process());
+                freeze(cielr.process());
                 cielr.acp.send(&[cancel(&session)]).await;
             }
             let answer = cielr.acp.next_where(answers(2)).await;
@@ -550,13 +550,16 @@ fn a_tool_of_claude_codes_own_ends_as_it_did() {
 }
 
 /// A program that answers `initialize` like Claude Code, and each prompt with `body`: `out`
-/// sends a line, `echo` is the prompt's, `u` its uuid. It writes its arguments to `starts`.
+/// sends a line, `echo` is the prompt's, `u` its uuid. It writes its arguments to `starts`. Windows
+/// starts no script as a program, so the tests with one run on Unix only.
+#[cfg(unix)]
 fn scripted(scratch: &Scratch, body: &str) -> PathBuf {
     let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
     scripted_as(scratch, &json!({"account": account, "effective": {}}), body)
 }
 
 /// `scripted`, with `about` as the answer to every control request.
+#[cfg(unix)]
 fn scripted_as(scratch: &Scratch, about: &Value, body: &str) -> PathBuf {
     let path = scratch.dir.join("scripted.py");
     let script = format!(
@@ -583,10 +586,11 @@ for line in sys.stdin:
         about = about.to_string(),
     );
     fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     path
 }
 
+#[cfg(unix)]
 #[test]
 fn a_command_claude_code_left_running_ends_when_claude_code_exits() {
     run(LIMIT, async {
@@ -620,6 +624,7 @@ fn a_command_claude_code_left_running_ends_when_claude_code_exits() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
     let cases = [
@@ -663,6 +668,7 @@ fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn a_claude_code_that_ran_something_between_turns_goes_back_to_the_last_answer() {
     /// What comes after Claude Code ran something.

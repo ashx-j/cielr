@@ -5,7 +5,24 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc;
+
+use super::super::client::PromptRequest;
+use super::super::models::Models;
+use super::super::peer::Peer;
+use super::super::session::{Activation, Session};
+use super::super::stdio::Out;
 use super::*;
+use crate::approvals::Mode;
+use crate::auth::route::SignIn;
+use crate::engine::native::{self, Native};
+use crate::engine::{Engine, NewThread, Settings, ToolSet};
+use crate::model::Api;
+use crate::model::responses::{Timing, http_client};
+use crate::prompt::catalog::Catalog;
+use crate::prompt::instructions::Homes;
 use crate::tools::test_support::dead;
 
 /// How long a test watches for a wake that must not come: more than `BACKGROUND_WAKE_WAIT`.
@@ -44,6 +61,31 @@ async fn session(
     let session = acp.new_session(scratch).await;
     acp.set_option(2, &session, "mode", "full").await;
     (server, acp, session)
+}
+
+fn stop_request(id: u64, session: &str, task: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "_cielr/background_stop",
+        "params": {"sessionId": session, "taskId": task}})
+}
+
+/// The task id of the next command that starts.
+async fn next_task(acp: &mut Acp) -> String {
+    let line = acp
+        .next_where(|line| background_kind(line) == "background_started")
+        .await;
+    let task = &line["params"]["update"]["rawOutput"]["taskId"];
+    task.as_str().unwrap().to_owned()
+}
+
+/// Waits until the log of `session` holds a command's exit. Its wake comes 1 s after the exit.
+async fn wait_for_exit(scratch: &Scratch, session: &str) {
+    let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("\"background_exit\"")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// The `rawOutput` type of an update line, or "".
@@ -313,13 +355,7 @@ fn a_kill_before_the_wake_tells_the_exit_after_the_resume_as_maybe_repeated() {
         let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
         acp.prompt(3, &session, "Start them.").await;
         scratch.release("holds/one").await;
-        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
-        while !fs::read_to_string(&log)
-            .unwrap()
-            .contains("\"background_exit\"")
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for_exit(&scratch, &session).await;
         acp.child.kill().await.unwrap();
         assert_eq!(server.seen().len(), 2, "no wake yet");
 
@@ -692,5 +728,191 @@ fn a_stop_between_turns_in_a_row_holds_the_next_one_until_the_user_writes() {
         acp.next_where(turn_end).await;
         acp.end().await;
         assert_eq!(notices(&server, 6), 3);
+    });
+}
+
+#[test]
+fn a_command_the_user_stops_during_a_turn_is_gone_before_the_answer_and_told_in_that_turn() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let child = format!("sleep 300 & echo {} > child; wait", os_pid("$!"));
+        let replies = vec![
+            calls_reply(0, json!([background(&child)])),
+            calls_reply(1, json!([bash(&wait_for("gate"))])),
+            text_reply("You stopped it."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &["gate"], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        let child = read_pid(&scratch.work().join("child")).await;
+        acp.next_where(|line| {
+            let update = &line["params"]["update"];
+            update["toolCallId"] == "call_1_0" && update["status"] == "in_progress"
+        })
+        .await;
+        // 2 stops at once, as from 2 clicks.
+        acp.send(&[4, 5].map(|id| stop_request(id, &session, &task)))
+            .await;
+        let lines = [acp.next().await, acp.next().await, acp.next().await];
+        assert!(exited(&lines[0]), "{lines:?}");
+        assert_eq!(
+            lines[0]["params"]["update"]["rawOutput"]["reason"],
+            "stopped"
+        );
+        assert!(turn_id(&lines[0]).is_string(), "{lines:?}");
+        assert!(dead(child));
+        for (line, id) in lines[1..].iter().zip([4, 5]) {
+            assert_eq!(*line, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+        }
+        scratch.release("holds/gate").await;
+        acp.next_where(|line| line["id"] == 3).await;
+        stays_quiet(&mut acp).await;
+        acp.end().await;
+        assert_eq!(notices(&server, 2), 1);
+        assert!(model_bodies(&server)[2].contains("was stopped by the user"));
+    });
+}
+
+#[test]
+fn a_stop_of_a_command_that_ended_but_still_shows_as_running_ends_it_and_no_wake_follows() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([held("one")])),
+            text_reply("It runs."),
+            text_reply("It ended."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        scratch.release("holds/one").await;
+        wait_for_exit(&scratch, &session).await;
+        acp.send(&[stop_request(4, &session, &task)]).await;
+        let line = acp.next().await;
+        assert_eq!(line["params"]["update"]["rawOutput"]["reason"], "exited");
+        assert!(turn_id(&line).is_null(), "{line}");
+        assert_eq!(acp.next().await["result"], json!({}));
+        stays_quiet(&mut acp).await;
+        for (id, task) in [(5, task.as_str()), (6, "nope")] {
+            acp.send(&[stop_request(id, &session, task)]).await;
+            assert_eq!(acp.next().await["error"]["code"], -32602);
+        }
+        acp.prompt(7, &session, "And now?").await;
+        acp.end().await;
+        assert_eq!(notices(&server, 2), 1);
+    });
+}
+
+#[test]
+fn a_kill_after_the_notice_of_a_command_the_user_stopped_tells_it_again_as_maybe_repeated() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([background("sleep 300")])),
+            text_reply("It runs."),
+            Reply::Hang,
+            text_reply("I see."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &[], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        let task = next_task(&mut acp).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.send(&[stop_request(4, &session, &task)]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.send(&[prompt_request(5, &session, "Go on.")]).await;
+        wait_for_requests(&server, 3).await;
+        acp.child.kill().await.unwrap();
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(6, &session).await;
+        acp.prompt(7, &session, "Go on.").await;
+        acp.end().await;
+        let body = &model_bodies(&server)[3];
+        assert!(body.contains("was stopped by the user"), "{body}");
+        assert!(
+            body.contains("You may have been told this before."),
+            "{body}"
+        );
+        assert_eq!(notices(&server, 3), 1);
+    });
+}
+
+#[test]
+fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
+    let scratch = Scratch::new();
+    scratch.fifo("holds/one");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([held("one")])),
+            text_reply("It runs."),
+            after(Duration::from_millis(500), text_reply("It ended.")),
+        ])
+        .await;
+        let (home, http) = (scratch.home(), http_client().unwrap());
+        let homes = Homes {
+            cielr: home.clone(),
+            user: None,
+        };
+        let sign_in = SignIn::of(Api::ChatGpt, Store::new(&home), http.clone());
+        let registration = sign_in.registration().await.unwrap();
+        let config = native::Config {
+            home,
+            homes: homes.clone(),
+            api: Api::ChatGpt,
+            url: server.url(),
+            timing: Timing::default(),
+        };
+        let engine = Native::new(config, http, move |id| sign_in.credentials(id));
+        let settings = Settings {
+            model: "gpt-6-astra".to_owned(),
+            effort: None,
+            tools: ToolSet::All,
+            mode: Mode::Full,
+        };
+        let thread = NewThread {
+            id: new_id(),
+            cwd: scratch.work().to_string_lossy().into_owned(),
+            registration,
+            settings,
+        };
+        let (sender, received) = mpsc::channel::<Vec<u8>>();
+        let lines = RefCell::new(Vec::<Value>::new());
+        let turns_ended = async |count| {
+            while lines.borrow().iter().filter(|line| turn_end(line)).count() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let new = received.try_iter();
+                (lines.borrow_mut())
+                    .extend(new.map(|line| serde_json::from_slice::<Value>(&line).unwrap()));
+            }
+        };
+        let session = Rc::new(Session::new(Activation {
+            peer: Rc::new(Peer::new(Out::to(sender))),
+            thread: engine.create(thread).await.unwrap(),
+            catalog: Arc::new(Catalog::read(&scratch.work(), &homes)),
+            models: Models(Vec::new()),
+            compaction: false,
+            notices: false,
+        }));
+        let wake = async {
+            let prompt = prompt_request(3, session.id(), "Start it.");
+            let prompt: PromptRequest = serde_json::from_value(prompt["params"].clone()).unwrap();
+            let (content, sent) = prompt.into_parts();
+            let request = serde_json::from_value(json!(3)).unwrap();
+            session.clone().prompt(request, content, sent).await;
+            turns_ended(1).await;
+            scratch.release("holds/one").await;
+            tokio::task::spawn_local(session.clone().wake_turns());
+            wait_for_requests(&server, 3).await;
+            // The answer is written without a sync, and the turn's end with one.
+            session.thread.fail_next_sync();
+            turns_ended(2).await;
+        };
+        tokio::task::LocalSet::new().run_until(wake).await;
+        let lines = lines.into_inner();
+        let last = lines.last().unwrap();
+        assert!(turn_end(last), "{lines:?}");
+        let error = &last["params"]["_meta"]["cielr"]["error"];
+        assert_eq!(error["class"], "internal", "{lines:?}");
     });
 }

@@ -10,6 +10,9 @@
 )]
 
 use std::fmt;
+use std::ops::Add;
+
+use serde::{Deserialize, Serialize};
 
 use reqwest::RequestBuilder;
 use reqwest::header::HeaderValue;
@@ -188,7 +191,8 @@ impl fmt::Display for ModelError {
 
 /// Token counts of one model request. Input and output are kept apart from their cached and
 /// reasoning parts, so the engine can sum them into the contract's `usage`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Usage {
     /// Input tokens the cache did not cover.
     pub uncached_input: u64,
@@ -196,4 +200,29 @@ pub struct Usage {
     /// Output tokens, reasoning included.
     pub output: u64,
     pub reasoning: u64,
+}
+
+impl Add for Usage {
+    type Output = Usage;
+
+    fn add(self, other: Usage) -> Usage {
+        Usage {
+            uncached_input: self.uncached_input + other.uncached_input,
+            cached_input: self.cached_input + other.cached_input,
+            output: self.output + other.output,
+            reasoning: self.reasoning + other.reasoning,
+        }
+    }
+}
+
+impl Usage {
+    /// What `self` counts beyond `other`.
+    pub fn beyond(self, other: Usage) -> Usage {
+        Usage {
+            uncached_input: self.uncached_input.saturating_sub(other.uncached_input),
+            cached_input: self.cached_input.saturating_sub(other.cached_input),
+            output: self.output.saturating_sub(other.output),
+            reasoning: self.reasoning.saturating_sub(other.reasoning),
+        }
+    }
 }

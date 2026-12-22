@@ -1,22 +1,52 @@
 //! Random turns that break off, against the rule all of the recovery serves: the next model
 //! request holds every kept message, every answer and every finished tool result exactly once,
-//! in order.
+//! in order, or the summary of a compaction that read it.
 //!
 //! Each step runs a turn with some rounds of calls that ends as `End` says, then a plain turn
-//! whose request is checked. `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads than the
-//! suite's, and a failure prints its seed and steps.
+//! whose request is checked, and cielR's log too. Compactions run in between, by request and
+//! because an answer fills the context. `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads
+//! than the suite's, and a failure prints its seed and steps.
 
 use std::mem;
 
+use super::compaction::asks_for_summary;
 use super::*;
+use crate::limits::COMPACTION_CEILING_TOKENS;
+use crate::model::testkit::Seen;
 
 const SEEDS_ENV: &str = "CIELR_RECOVERY_SEEDS";
-/// The recovered text of seed 100 holds several rounds.
-const SEEDS: [u64; 3] = [0, 1, 100];
+const SEEDS: [u64; 2] = [20, 21];
 const STEPS: usize = 9;
 
 /// Claude Code writes its transcript up to 100 ms late, and this machine may be busy.
 const WRITTEN: Duration = Duration::from_millis(400);
+
+/// Claude Code gives up when compactions follow each other sooner, in model answers.
+const BETWEEN_COMPACTIONS: usize = 5;
+
+/// A context with room for a prompt of these tests, and none for a recovered thread.
+const NEARLY_FULL: u64 = COMPACTION_CEILING_TOKENS - 60;
+
+/// The text of the summary number `n`.
+fn summary(n: usize) -> String {
+    format!("summary-{n}.")
+}
+
+/// Answers a summary request, so that the script holds only the turns' own answers.
+fn summarize(seen: &[Seen]) -> Option<Reply> {
+    let asks = |seen: &Seen| {
+        let body = serde_json::from_slice(&seen.body);
+        body.is_ok_and(|body| asks_for_summary(&body))
+    };
+    let (last, earlier) = seen.split_last()?;
+    if !asks(last) {
+        return None;
+    }
+    let n = earlier.iter().filter(|seen| asks(seen)).count();
+    let text = format!("<summary>\n{}\n</summary>", summary(n));
+    let pause = Duration::from_millis([0, 0, 100][n % 3]);
+    Some(say_slowly(&text, pause))
+}
 
 /// SplitMix64.
 struct Random(u64);
@@ -74,8 +104,12 @@ struct Thread {
     next: u64,
     /// The texts of the thread, in order.
     texts: Vec<(String, Times)>,
+    /// Those only the transcript holds: what calls returned, and calls that may not have run.
+    unlogged: Vec<String>,
     /// Those that stand in this order when a request holds them.
     order: Vec<String>,
+    /// The model answers since one that filled the context.
+    since_full: usize,
 }
 
 /// One call of a turn: its texts are `command`, and `output` in the result.
@@ -91,6 +125,7 @@ impl Thread {
     async fn start(seed: u64, binary: &Path) -> Thread {
         let scratch = Scratch::new();
         let server = FakeServer::start(vec![]).await;
+        server.answer_first(summarize);
         let mut cielr = Cielr::start(&scratch, &server, binary, None).await;
         let session = cielr.acp.new_session(&scratch).await;
         cielr.acp.set_option(1, &session, "mode", "full").await;
@@ -103,8 +138,22 @@ impl Thread {
             random: Random(seed),
             next: 1000,
             texts: Vec::new(),
+            unlogged: Vec::new(),
             order: Vec::new(),
+            since_full: 0,
         }
+    }
+
+    /// The tokens an answer says it read, sometimes as many as make Claude Code compact.
+    fn cached(&mut self) -> u64 {
+        self.since_full += 1;
+        if self.since_full > BETWEEN_COMPACTIONS && self.random.below(4) == 0 {
+            self.since_full = 0;
+            let tokens = self.random.pick(&[COMPACTION_CEILING_TOKENS, NEARLY_FULL]);
+            println!("  an answer fills the context to {tokens}");
+            return tokens;
+        }
+        100
     }
 
     fn id(&mut self) -> u64 {
@@ -112,17 +161,28 @@ impl Thread {
         self.next
     }
 
+    /// The turns' own model requests so far.
     fn requests(&self) -> usize {
-        let seen = self.server.seen();
-        seen.iter().filter(|seen| seen.method == "POST").count()
+        let requests = requests(&self.server);
+        let own = requests.iter().filter(|request| !asks_for_summary(request));
+        own.count()
     }
 
-    /// Resumes the thread in a new cielR. The old one is ended first when it still runs.
-    async fn restart(&mut self) {
+    /// Resumes the thread in a new cielR, without Claude Code's transcripts when these are `lost`.
+    /// The old one is ended first when it still runs.
+    async fn restart(&mut self, lost: bool) {
         let new = Cielr::start(&self.scratch, &self.server, &self.binary, None).await;
         let old = mem::replace(&mut self.cielr, new);
         if old.acp.child.id().is_some() {
             old.end().await;
+        }
+        if lost {
+            fs::remove_dir_all(self.scratch.dir.join("claude/projects")).unwrap();
+            for (text, times) in &mut self.texts {
+                if self.unlogged.contains(text) {
+                    *times = Times::Unsure;
+                }
+            }
         }
         let id = self.id();
         let answer = self.cielr.acp.resume(id, &self.session).await;
@@ -143,13 +203,18 @@ impl Thread {
             "kill Claude Code",
             "restart cielR",
             "another model",
+            "compact",
+            "compact",
+            "lose the transcripts",
         ]);
         println!("  idle: {what}");
         match what {
             "kill Claude Code" => self.kill_claude().await,
-            "restart cielR" => self.restart().await,
+            "restart cielR" => self.restart(false).await,
+            "compact" => self.compact().await,
+            "lose the transcripts" => self.restart(true).await,
             "another model" => {
-                let model = self.random.pick(&["claude-opus-5-5", "claude-sonnet-5-5"]);
+                let model = self.random.pick(&["claude-fable-5-2", "claude-haiku-5-5"]);
                 let id = self.id();
                 let session = self.session.clone();
                 self.cielr
@@ -159,6 +224,23 @@ impl Thread {
             }
             _ => {}
         }
+    }
+
+    /// `/compact`, during which Claude Code may be killed.
+    async fn compact(&mut self) {
+        let (id, session) = (self.id(), self.session.clone());
+        let compact = prompt_request(id, &session, "/compact");
+        self.cielr.acp.send(&[compact]).await;
+        if self.random.below(3) == 0 {
+            let delay = self.random.pick(&[1, 30, 100, 400]);
+            println!("  killed after {delay} ms");
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            self.kill_claude().await;
+        }
+        let lines = self.cielr.acp.lines_until(answers(id)).await;
+        let answer = lines.last().unwrap();
+        println!("  {}", answer["error"]["message"]);
+        self.since_full = 0;
     }
 
     /// The replies of a turn with these rounds of calls, and the calls.
@@ -195,7 +277,7 @@ impl Thread {
             let blocks: Vec<(&str, &str, Value)> = (blocks.iter())
                 .map(|(id, tool, input)| (id.as_str(), *tool, input.clone()))
                 .collect();
-            replies.push(call(&blocks));
+            replies.push(call_at(self.cached(), &blocks));
         }
         (replies, calls)
     }
@@ -233,7 +315,8 @@ impl Thread {
             _ if breaks && at == At::Request => replies.push(Reply::Hang),
             _ => {
                 let pause = Duration::from_millis(self.random.pick(&[0, 150]));
-                replies.push(say_slowly(&answer, pause));
+                let text = json!({"type": "text", "text": answer});
+                replies.push(answer_at(self.cached(), &[text], "end_turn", pause));
             }
         }
         // For a steer that comes too late for the turn's last request.
@@ -299,7 +382,7 @@ impl Thread {
             }
         }
         if killed {
-            self.restart().await;
+            self.restart(false).await;
         }
         let died = matches!(end, End::KillClaude | End::KillCielr);
         // A round that ended this shortly before the end may lack in the transcript, and so may
@@ -332,6 +415,10 @@ impl Thread {
             } else {
                 Times::Unsure
             };
+            if !done {
+                self.unlogged.push(call.command.clone());
+            }
+            self.unlogged.push(call.output.clone());
             self.texts.push((call.command, made));
             self.texts.push((call.output, result));
         }
@@ -347,11 +434,61 @@ impl Thread {
         }
     }
 
+    /// Checks the messages and calls in cielR's log, which stand in for a lost transcript.
+    fn check_log(&self) {
+        let log = format!("home/sessions/{}.jsonl", self.session);
+        let log = fs::read_to_string(self.scratch.dir.join(log)).unwrap();
+        let mut entries: Vec<Value> = Vec::new();
+        let mut summary = Value::Null;
+        for line in log.lines() {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if let Some(compaction) = entry.get_mut("compaction") {
+                summary = compaction["info"]["summary"].take();
+                entries = compaction["start"].as_array().unwrap().clone();
+            } else {
+                entries.push(entry);
+            }
+        }
+        entries.retain(|entry| {
+            let kinds = ["user", "assistant", "tool_call"];
+            kinds.iter().any(|kind| entry.get(kind).is_some())
+        });
+        // `count` reads messages.
+        let entries = json!({"messages": entries});
+        let summarized = self.summarized(&json!({"messages": summary}));
+        for (text, times) in &self.texts {
+            if *times == Times::Exactly(1) && !self.unlogged.contains(text) {
+                let found = count(&entries, text);
+                let in_summary = summarized.iter().any(|request| count(request, text) > 0);
+                assert!(
+                    found == 1 || found == 0 && in_summary,
+                    "{text} is {found} times in the log: {entries:#}"
+                );
+            }
+        }
+    }
+
+    /// The summary requests whose summaries `request` holds, and those these hold in turn.
+    fn summarized(&self, request: &Value) -> Vec<Value> {
+        let requests = requests(&self.server).into_iter();
+        let summaries: Vec<Value> = requests.filter(asks_for_summary).collect();
+        let mut held: Vec<Value> = Vec::new();
+        for (n, summarized) in summaries.into_iter().enumerate().rev() {
+            let holds = |request: &Value| count(request, &summary(n)) > 0;
+            if holds(request) || held.iter().any(holds) {
+                held.push(summarized);
+            }
+        }
+        held
+    }
+
     /// Runs a plain turn and checks the texts its request holds.
     async fn check(&mut self) {
         let (id, answer) = (self.id(), self.id());
         let (prompt, answer) = (format!("prompt-{id}."), format!("answer-{answer}."));
-        self.server.script(vec![say(&answer)]);
+        let text = json!({"type": "text", "text": answer});
+        let reply = answer_at(self.cached(), &[text], "end_turn", Duration::ZERO);
+        self.server.script(vec![reply]);
         let session = self.session.clone();
         let lines = self.cielr.turn(id, &session, &prompt).await;
         assert_eq!(stop_reason(&lines), "end_turn");
@@ -359,13 +496,17 @@ impl Thread {
         self.order.extend([prompt.clone(), answer.clone()]);
         self.texts.push((prompt, Times::Exactly(1)));
         let mut wrong = Vec::new();
+        let summarized = self.summarized(&request);
         for (text, times) in &mut self.texts {
             let found = count(&request, text);
+            let in_summary = || summarized.iter().any(|request| count(request, text) > 0);
             match *times {
+                _ if found > 1 => wrong.push(format!("{text}: {found}")),
+                // A crash can bring the history from before the compaction back.
+                _ if found == 0 && in_summary() => {}
                 Times::Exactly(wanted) if found != wanted => {
                     wrong.push(format!("{text}: {found}, not {wanted}"));
                 }
-                Times::Unsure if found > 1 => wrong.push(format!("{text}: {found}")),
                 _ => *times = Times::Exactly(found),
             }
         }
@@ -382,6 +523,7 @@ impl Thread {
         }
         assert!(wrong.is_empty(), "{wrong:#?}\n{:#}", request["messages"]);
         self.texts.push((answer, Times::Exactly(1)));
+        self.check_log();
     }
 }
 

@@ -122,12 +122,11 @@ fn no_cache_is_uninitialized_within_50_ms_and_starts_nothing() {
         let took = started.elapsed();
         assert!(took < Duration::from_millis(50), "{route:?} took {took:?}");
         let doc: Value = serde_json::from_str(&text).unwrap();
-        let (state, detail) = match route {
-            Route::Claude => ("unavailable", "not built yet"),
-            _ => ("uninitialized", "--refresh"),
-        };
-        assert_eq!(doc["state"], state, "{route:?}");
-        assert!(doc["detail"].as_str().unwrap().contains(detail), "{doc}");
+        assert_eq!(doc["state"], "uninitialized", "{route:?}");
+        assert!(
+            doc["detail"].as_str().unwrap().contains("--refresh"),
+            "{doc}"
+        );
         assert_eq!(doc["models"], json!([]), "{route:?}");
         assert!(doc.get("checkedAt").is_none(), "{route:?}");
     }
@@ -442,13 +441,37 @@ fn two_refreshes_at_once_make_one_request() {
 }
 
 #[test]
-fn a_refresh_of_a_route_with_no_builder_fails_and_writes_nothing() {
+fn a_refresh_after_a_sign_in_changed_never_reuses_one_that_began_before() {
     let scratch = Scratch::new();
     let home = scratch.path("home");
-    let claude = ClaudeEnv::default();
-    let error = refresh(&home, Route::Claude, &claude, &offline_sources()).unwrap_err();
-    assert!(error.contains("not built yet"), "{error}");
-    assert!(!home.exists(), "the refresh wrote to the cielR home");
+    sign_in(&home, PLAN_USE);
+    run(LIMIT, async {
+        let body = json!({ "models": [listed("gpt-6-luna")] }).to_string();
+        let slow = Reply::Sse(vec![
+            Part::Delay(Duration::from_millis(500)),
+            Part::Bytes(body.into_bytes()),
+        ]);
+        let server = FakeServer::start(vec![slow, models_answer(vec![listed("gpt-5.5")])]).await;
+        let changed = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (home, sources) = (home.clone(), sources(&server));
+            let refresh = move || {
+                super::refresh_changed(&home, Route::ChatGpt, &ClaudeEnv::default(), &sources)
+            };
+            tokio::task::spawn_blocking(refresh).await.unwrap().unwrap()
+        };
+        let before = refresh_route(
+            &home,
+            Route::ChatGpt,
+            ClaudeEnv::default(),
+            sources(&server),
+        );
+        let (_, changed) = tokio::join!(before, changed);
+        assert_eq!(server.seen().len(), 2);
+        assert_eq!(changed.models[0].id, "gpt-5.5");
+    });
 }
 
 #[test]
@@ -459,7 +482,6 @@ fn a_cache_built_with_other_claude_settings_counts_as_none() {
         claude_path: Some("/opt/claude".to_owned()),
         config_dir: Some("/tmp/claude-config".to_owned()),
     };
-    // Phase 3 builds the Claude route's cache. Until then the test writes one.
     for route in [Route::Claude, Route::OpenAi] {
         std::fs::create_dir_all(home.join("status")).unwrap();
         let cache = cache_of(route, &built_with);
@@ -505,6 +527,8 @@ fn cache_of(route: Route, claude: &ClaudeEnv) -> super::Cache {
         built_at_ms: 0,
         state: super::State::Ready,
         detail: String::new(),
+        plan: None,
+        claude_version: None,
         checked_at: "2026-12-01T12:00:00Z".to_owned(),
         models: Vec::new(),
         usage_limits: None,
@@ -627,6 +651,7 @@ fn a_refresh_ends_at_its_deadline() {
                 &ClaudeEnv::default(),
                 &sources,
                 soon(),
+                true,
             );
             (result, started.elapsed())
         })

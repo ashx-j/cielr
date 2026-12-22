@@ -33,6 +33,13 @@ impl Models {
         self.0.iter().find(|model| model.default).or(self.0.first())
     }
 
+    /// A turn on model `id` showed its context window.
+    pub fn learn_window(&mut self, id: &str, tokens: u64) {
+        if let Some(model) = self.0.iter_mut().find(|model| model.id == id) {
+            model.context_window = Some(tokens);
+        }
+    }
+
     /// Makes sure `id` is offered, for a thread whose model the list does not hold, such as one
     /// made before the list changed.
     pub fn include(&mut self, id: &str) {
