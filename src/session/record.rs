@@ -235,6 +235,8 @@ pub enum ExitReason {
     Exited,
     /// By `bash_stop`, `session/close` or the end of the process.
     Stopped,
+    /// By `_cielr/background_stop`. The model has to know, or it may start the command again.
+    StoppedByUser,
     TimedOut,
     /// Its cielR process was killed before it logged an exit.
     Lost,
@@ -249,6 +251,7 @@ impl ExitReason {
             (ExitReason::Exited, Some(code)) => format!("exited with code {code}"),
             (ExitReason::Exited, None) => "was ended by a signal".to_owned(),
             (ExitReason::Stopped, _) => "was stopped".to_owned(),
+            (ExitReason::StoppedByUser, _) => "was stopped by the user".to_owned(),
             (ExitReason::TimedOut, _) => "was stopped at its timeout".to_owned(),
             (ExitReason::Lost, _) => {
                 "was lost, because cielR ended while it ran. Nobody knows how far it got, and \

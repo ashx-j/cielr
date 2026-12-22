@@ -168,7 +168,7 @@ fn check_types(
             Some("session/resume" | "session/set_config_option") => {
                 rewrite::<Response<ConfigOptionsResponse>>(raw)?
             }
-            Some("session/close") => rewrite::<Response<Empty>>(raw)?,
+            Some("session/close" | "_cielr/background_stop") => rewrite::<Response<Empty>>(raw)?,
             Some("session/prompt") => rewrite::<Response<PromptResponse>>(raw)?,
             Some(other) => return Err(format!("no answer type for {other}").into()),
         },
@@ -414,6 +414,9 @@ impl Exchange {
         let meta = message.pointer("/params/_meta/cielr");
         let turn = meta.and_then(|meta| meta.get("turnId")?.as_str());
         let end = meta.and_then(|meta| meta.get("turnEnd")) == Some(&Value::Bool(true));
+        if !end && meta.is_some_and(|meta| meta.get("error").is_some()) {
+            return Err("an error on an update that does not end its turn".into());
+        }
         let kind = message.pointer("/params/update/sessionUpdate");
         let Some(turn) = turn else {
             return match self.open_turns.get(&session) {

@@ -25,7 +25,8 @@ pub struct TurnId<'a>(pub Cow<'a, str>);
 #[serde(transparent)]
 pub struct ToolCallId<'a>(pub Cow<'a, str>);
 
-/// `{}`: the answer to `session/close`, and a capability that is offered.
+/// `{}`: the answer to `session/close` and `_cielr/background_stop`, and a capability that is
+/// offered.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Empty {}
 
@@ -53,8 +54,8 @@ pub enum ContentBlock<'a> {
 }
 
 /// cielR's `_meta`, `{"cielr": {...}}`. `T` is what cielR puts there: `TurnMark` on a
-/// `session/update`, `PromptMark` on a prompt's answer, `ForkFrom` on the client's
-/// `session/fork`, and `PromptMeta` on its `session/prompt`.
+/// `session/update`, `WireMark` on the answer to `initialize`, `PromptMark` on a prompt's answer,
+/// `ForkFrom` on the client's `session/fork`, and `PromptMeta` on its `session/prompt`.
 #[derive(Serialize, Deserialize)]
 pub struct CielrMeta<T> {
     pub cielr: T,

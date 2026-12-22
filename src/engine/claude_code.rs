@@ -879,6 +879,10 @@ impl Thread for ClaudeThread {
         }
     }
 
+    async fn stop_command(&self, task_id: &str) -> Result<Option<Exit>, String> {
+        Err(format!("There is no background command {task_id}."))
+    }
+
     async fn stop_commands(&self) -> Vec<Exit> {
         Vec::new()
     }
