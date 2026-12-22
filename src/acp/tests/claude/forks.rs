@@ -215,6 +215,52 @@ fn a_fork_from_a_turn_before_the_last_compaction_fails() {
     });
 }
 
+/// Claude Code reads the source's session only when the fork starts. By then it holds the summary,
+/// or the turn the fork starts from no longer.
+#[test]
+fn a_fork_whose_source_is_compacted_before_it_starts_goes_on_with_the_instruction_blocks() {
+    with_claude(2, async |binary| {
+        for turns_after in [0, 1] {
+            let scratch = Scratch::new();
+            let mut replies = vec![say("Teal."), say("Amber.")];
+            replies.extend((0..turns_after).map(|_| say("Later.")));
+            replies.extend([summary(), say("Yes."), say("No.")]);
+            let server = FakeServer::start(replies).await;
+            let mut source = Cielr::start(&scratch, &server, &binary, None).await;
+            let session = source.acp.new_session(&scratch).await;
+            let block = format!("<rules>Be brief. {}</rules>", "x".repeat(1100));
+            let prompt = |text: &str| format!("{block}\n<user_request>{text}</user_request>");
+            source.turn(1, &session, &prompt("Remember teal.")).await;
+            let second = source.turn(2, &session, &prompt("And amber.")).await;
+            for id in 0..turns_after {
+                source.turn(3 + id, &session, &prompt("Later on.")).await;
+            }
+            let from = Some(turn_id(&second));
+            let (forked, fork) = fork(&scratch, &server, &binary, &session, from).await;
+            forked.end().await;
+            source.turn(5, &session, "/compact").await;
+            source.end().await;
+
+            let mut resumed = Cielr::start(&scratch, &server, &binary, None).await;
+            resumed.acp.resume(6, &fork).await;
+            for (id, text) in [(7, "Which word?"), (8, "Again?")] {
+                resumed.turn(id, &fork, &prompt(text)).await;
+                let last = requests(&server).pop().unwrap();
+                assert!(count(&last, "Be brief.") >= 1, "{last:#}");
+                assert_eq!(count(&last, "Later on."), 0);
+                let of_summary = 1 - turns_after as usize;
+                assert_eq!(count(&last, SUMMARY), of_summary);
+                assert_eq!(count(&last, "Remember teal."), 1 - of_summary);
+            }
+            // The second prompt does not repeat what the first one brought.
+            let blocks = requests(&server).split_off(3 + turns_after as usize);
+            let blocks: Vec<usize> = blocks.iter().map(|r| count(r, "Be brief.")).collect();
+            assert_eq!(blocks[0], blocks[1]);
+            resumed.end().await;
+        }
+    });
+}
+
 #[test]
 fn a_fork_whose_process_exits_before_its_first_prompt_works_on_its_next_start() {
     with_claude(1, async |binary| {

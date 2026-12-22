@@ -50,6 +50,7 @@ use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
 use crate::model::Usage;
 use crate::model::responses::iso_8601;
 use crate::prompt::repeats::Latest;
+use crate::session::fork;
 use crate::session::record::{
     Asked, ClaudeTurn, Held, HeldBlock, Record, Rejection, Subject, TurnEnd,
 };
@@ -257,6 +258,9 @@ impl<S: Sink> Turn<'_, S> {
             ..Live::default()
         };
         let recovered = self.recovered(lease.process());
+        if recovered.is_none() {
+            self.forget_summarized_blocks(lease.process()).await?;
+        }
         self.send(prompt, recovered, &mut live, lease.process());
         self.follow(live, lease).await
     }
@@ -271,6 +275,26 @@ impl<S: Sink> Turn<'_, S> {
         (process.behind)
             .then(|| record::recovered(&log.history, since))
             .flatten()
+    }
+
+    /// A fork whose source was compacted before Claude Code read its session can hold that summary,
+    /// which drops the instruction blocks. So the next prompt brings its blocks again.
+    async fn forget_summarized_blocks(&self, process: &Process) -> Result<(), Failure> {
+        if !process.behind || !matches!(process.session, SessionFlags::Fork { .. }) {
+            return Ok(());
+        }
+        let home = self.thread.shared.config.home.clone();
+        let forgets = self.thread.with_log(move |log| {
+            let compacted = fork::source_compacted(&home, &log.history);
+            if compacted {
+                log.append(vec![record::shortened()], false)?;
+            }
+            Ok(compacted)
+        });
+        if forgets.await.map_err(log_failure)? {
+            self.thread.state.borrow_mut().latest.clear();
+        }
+        Ok(())
     }
 
     /// The turn of `/compact`: Claude Code runs it as a command of its own.

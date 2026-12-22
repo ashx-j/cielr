@@ -105,6 +105,47 @@ pub fn finish(
     })
 }
 
+/// Whether a thread that `history` was forked from was compacted after the last turn they share.
+/// Also `true` when its log is gone, since nobody can tell then. Reads the logs without a lock.
+pub fn source_compacted(home: &Path, history: &History) -> bool {
+    let turns = history
+        .entries()
+        .iter()
+        .filter_map(|entry| match &entry.record {
+            Record::TurnEnd(end) => Some(end.turn_id.as_str()),
+            _ => None,
+        });
+    let turns: Vec<&str> = turns.collect();
+    let mut parent = history.header().parent.clone();
+    while let Some(id) = parent {
+        match compacted_since(home, &id, &turns) {
+            Ok((false, next)) => parent = next,
+            Ok((true, _)) | Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Whether session `id` was compacted after the last of `turns` in its log, and its own parent.
+fn compacted_since(home: &Path, id: &str, turns: &[&str]) -> Result<(bool, Option<String>), Error> {
+    let (mut reader, header) = LogReader::open(&Paths::new(home, id)?)?;
+    let (mut shared, mut compacted) = (false, false);
+    while let Some(peek) = reader.next()? {
+        match peek.kind {
+            Kind::Compaction => compacted = shared,
+            Kind::TurnEnd => {
+                if let Record::TurnEnd(end) = reader.entry()?.record
+                    && turns.contains(&end.turn_id.as_str())
+                {
+                    (shared, compacted) = (true, false);
+                }
+            }
+            Kind::Config | Kind::Changed | Kind::Other => {}
+        }
+    }
+    Ok((compacted, header.parent))
+}
+
 /// Appends the source's lines to `file` and returns how many bytes of them the fork keeps:
 /// those up to the end of the turn it starts from. Then the lines it takes from after that turn.
 fn copy_lines(

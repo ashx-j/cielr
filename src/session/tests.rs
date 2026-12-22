@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::fork::{ForkCopy, fork};
+use super::fork::{ForkCopy, fork, source_compacted};
 use super::history::{History, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -785,6 +785,40 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
         ));
         let second = claude_fork("f1", "f3", Some("t2")).unwrap();
         assert_eq!(summary(&second), ["two", "end t2"]);
+    });
+}
+
+#[test]
+fn a_fork_sees_a_compaction_of_any_thread_it_came_from_after_the_last_turn_they_share() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            user("one"),
+            claude_end("t1", "a1"),
+            compaction(Vec::new()),
+            user("two"),
+            claude_end("t2", "a2"),
+        ];
+        let (mut source, mut writer) = session(&home, "src", records);
+        let claude_fork = |source: &str, id: &str| {
+            let header = Header {
+                parent: Some(source.to_owned()),
+                ..header(id)
+            };
+            let copy = ForkCopy::SinceCompaction(&mut Vec::new());
+            fork(&home, source, header, None, copy, interrupted).unwrap()
+        };
+        let mut first = claude_fork("src", "f1");
+        let own = vec![user("three"), claude_end("t3", "a3")];
+        first.lock().unwrap().append_all(&mut first, own).unwrap();
+        let second = claude_fork("f1", "f2");
+        assert!(!source_compacted(&home, &first) && !source_compacted(&home, &second));
+
+        writer.append(&mut source, user("later")).unwrap();
+        writer.append(&mut source, claude_end("t4", "a4")).unwrap();
+        writer.append(&mut source, compaction(Vec::new())).unwrap();
+        assert!(source_compacted(&home, &first) && source_compacted(&home, &second));
+        assert!(!source_compacted(&home, &source));
     });
 }
 

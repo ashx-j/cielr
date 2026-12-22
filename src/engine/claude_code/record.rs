@@ -82,8 +82,8 @@ struct Config {
     /// The user knows that requests are billed as extra usage in this window of a plan limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_usage: Option<String>,
-    /// The session got the thread back in a shortened text, so it may lack any instruction block
-    /// held before this record.
+    /// The session got the thread back in a shortened text, or a compaction of the thread it was
+    /// forked from, so it may lack any instruction block held before this record.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     shortened: bool,
 }
@@ -578,7 +578,7 @@ pub struct Recovered {
     pub shortened: bool,
 }
 
-/// The `config` record that the prompt after it brings a shortened `Recovered`.
+/// The `config` record that the session may lack the instruction blocks held so far.
 pub fn shortened() -> Record {
     Record::Config(raw(&Config {
         shortened: true,
