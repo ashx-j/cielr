@@ -322,7 +322,7 @@ fn a_kill_before_the_wake_tells_the_exit_after_the_resume_as_maybe_repeated() {
             1
         );
         assert!(
-            body.contains(" is gone, because cielR ended while it ran."),
+            body.contains(" was lost, because cielR ended while it ran."),
             "{body}"
         );
         assert_eq!((notices(&server, 2), notices(&server, 3)), (2, 2));

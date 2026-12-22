@@ -2459,8 +2459,26 @@ impl Scratch {
     }
 }
 
+/// The processes that work in `dir`.
+#[cfg(unix)]
+fn processes_in(dir: &Path) -> Vec<libc::pid_t> {
+    (fs::read_dir("/proc").into_iter().flatten().flatten())
+        .filter(|entry| {
+            fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(dir))
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 impl Drop for Scratch {
+    /// Ends what the test's commands started too. A test that fails kills cielR before it can
+    /// stop them, and a process left behind holds the lock of `agent-build`.
     fn drop(&mut self) {
+        #[cfg(unix)]
+        for pid in processes_in(&self.dir) {
+            // SAFETY: `kill` takes no pointers.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

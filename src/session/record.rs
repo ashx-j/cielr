@@ -232,7 +232,9 @@ impl ExitReason {
             (ExitReason::Stopped, _) => "was stopped".to_owned(),
             (ExitReason::TimedOut, _) => "was stopped at its timeout".to_owned(),
             (ExitReason::Lost, _) => {
-                "is gone, because cielR ended while it ran. Nobody knows how far it got".to_owned()
+                "was lost, because cielR ended while it ran. Nobody knows how far it got, and \
+                 a process it started may still run"
+                    .to_owned()
             }
             (ExitReason::Forked, _) => {
                 "belongs to the thread this one was forked from and does not run here".to_owned()
