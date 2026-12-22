@@ -47,9 +47,6 @@ const FORMAT: u32 = 1;
 /// The folder under cielR's home that holds each route's cache and lock.
 const DIR: &str = "status";
 
-/// The number in `reference/wire/VERSION`, which Ciel compares with the one it was built for.
-const WIRE_VERSION: &str = include_str!("../../reference/wire/VERSION");
-
 /// A route of the contract ("Routes"). One cielR process serves one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -530,10 +527,7 @@ fn render(route: Route, cache: Option<&Cache>) -> String {
     let document = Document {
         name: NAME,
         version: identity::VERSION,
-        wire_version: WIRE_VERSION
-            .trim()
-            .parse()
-            .expect("reference/wire/VERSION holds a number"),
+        wire_version: identity::WIRE_VERSION,
         route: route.id(),
         label: route.label(),
         state,

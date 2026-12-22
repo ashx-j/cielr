@@ -15,7 +15,8 @@
 //! 3. [`Commands::told`]: once the model was told, by a notice (`engine::background`) or by the
 //!    result of a call that names it (`Background::Told`).
 //!
-//! [`Commands::waking`] is what an idle thread wakes for, and [`Commands::quiet`] ends that.
+//! [`Commands::waking`] is what an idle thread wakes for, and [`Commands::quiet`] ends that. A
+//! command the user stops ([`Commands::stop_for_user`]) never wakes it.
 
 use std::collections::VecDeque;
 use std::future::{pending, poll_fn};
@@ -72,6 +73,7 @@ struct Command {
     path: PathBuf,
     written: Arc<Mutex<Written>>,
     stop: CancelSignal,
+    stopped_by_user: bool,
     ended: Option<Ended>,
 }
 
@@ -84,6 +86,13 @@ struct Ended {
     shown: bool,
     told: bool,
     wakes: bool,
+}
+
+impl Ended {
+    /// The exit, the first time only.
+    fn show(&mut self) -> Option<Exit> {
+        (!std::mem::replace(&mut self.shown, true)).then(|| self.exit.clone())
+    }
 }
 
 /// How a command ended.
@@ -164,6 +173,7 @@ impl Commands {
             path: path.clone(),
             written: Arc::clone(&written),
             stop: stop.clone(),
+            stopped_by_user: false,
             ended: None,
         });
         let (commands, id) = (self.clone(), task_id.clone());
@@ -192,6 +202,10 @@ impl Commands {
 
     fn end(&self, task_id: &str, exit_code: Option<i32>, reason: ExitReason, output: String) {
         if let Some(command) = (self.list().iter_mut()).find(|c| c.task_id == task_id) {
+            let reason = match reason {
+                ExitReason::Stopped if command.stopped_by_user => ExitReason::StoppedByUser,
+                reason => reason,
+            };
             command.ended = Some(Ended {
                 exit: Exit {
                     task_id: command.task_id.clone(),
@@ -205,7 +219,7 @@ impl Commands {
                 logged: false,
                 shown: false,
                 told: false,
-                wakes: reason != ExitReason::Stopped,
+                wakes: reason != ExitReason::Stopped && !command.stopped_by_user,
             });
         }
         self.0.changed.notify_waiters();
@@ -250,6 +264,30 @@ impl Commands {
                     ),
                 };
                 return Ok(tells(exit, text));
+            }
+            changed.await;
+        }
+    }
+
+    /// `_cielr/background_stop`: stops a command and waits until it is gone. Its end wakes
+    /// nobody, also when it came by itself a moment before. Fails for an id the thread does not
+    /// have and for a command whose final update was sent.
+    pub async fn stop_for_user(&self, task_id: &str) -> Result<(), String> {
+        self.find(task_id, |command| {
+            match &mut command.ended {
+                Some(ended) if ended.shown => {
+                    return Err(format!("Background command {task_id} has already ended."));
+                }
+                Some(ended) => ended.wakes = false,
+                None => command.stop.cancel(),
+            }
+            command.stopped_by_user = true;
+            Ok(())
+        })??;
+        loop {
+            let changed = self.changed();
+            if !self.runs(task_id) {
+                return Ok(());
             }
             changed.await;
         }
@@ -332,14 +370,15 @@ impl Commands {
 
     /// The exits whose final update was not sent, each given once.
     pub fn unshown(&self) -> Vec<Exit> {
+        self.ended(|ended| ended.into_iter().filter_map(Ended::show).collect())
+    }
+
+    /// The exit of 1 command, if its final update was not sent. Given once.
+    pub fn unshown_exit(&self, task_id: &str) -> Option<Exit> {
         self.ended(|ended| {
-            ended
-                .into_iter()
-                .filter_map(|ended| {
-                    let shown = std::mem::replace(&mut ended.shown, true);
-                    (!shown).then(|| ended.exit.clone())
-                })
-                .collect()
+            (ended.into_iter())
+                .find(|ended| ended.exit.task_id == task_id)?
+                .show()
         })
     }
 
@@ -400,8 +439,8 @@ impl Commands {
         lock(&self.0.list)
     }
 
-    fn find<R>(&self, task_id: &str, pick: impl FnOnce(&Command) -> R) -> Result<R, String> {
-        let found = (self.list().iter())
+    fn find<R>(&self, task_id: &str, pick: impl FnOnce(&mut Command) -> R) -> Result<R, String> {
+        let found = (self.list().iter_mut())
             .find(|command| command.task_id == task_id)
             .map(pick);
         found.ok_or_else(|| {

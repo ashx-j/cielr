@@ -49,6 +49,11 @@ impl Wakes {
         self.held.set(true);
     }
 
+    /// No turn is due any more.
+    pub fn release(&self) {
+        self.held.set(false);
+    }
+
     /// Whether the user has to write before another turn may send a request.
     pub fn used_up(&self) -> bool {
         self.row.get() == BACKGROUND_WAKES_IN_A_ROW
@@ -122,10 +127,13 @@ impl Untold {
             self.exit.reason.describe(self.exit.exit_code),
             serde_json::to_string(&command).expect("a string always serializes"),
         );
-        let ended_by_itself = matches!(self.exit.reason, ExitReason::Exited | ExitReason::TimedOut);
+        let had_notice = matches!(
+            self.exit.reason,
+            ExitReason::Exited | ExitReason::StoppedByUser | ExitReason::TimedOut
+        );
         match self.output.as_deref() {
             // cielR may have been killed after it sent the notice and before it logged that.
-            None if ended_by_itself => {
+            None if had_notice => {
                 text.push_str(" You may have been told this before.");
             }
             None => {}
