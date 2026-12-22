@@ -124,7 +124,7 @@ Status document:
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
-- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONIOENCODING=utf-8` for these commands unless its own environment has that variable.
+- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONUTF8=1` for these commands unless its own environment has `PYTHONUTF8` or `PYTHONIOENCODING`.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize

@@ -9,10 +9,14 @@ use tokio::process::Command;
 #[cfg(windows)]
 use crate::identity::BASH_PATH_ENV;
 
-/// Without it Python writes to a pipe in the Windows code page, and fails on a character that
-/// page lacks.
+/// Turns on Python's UTF-8 mode, the default from Python 3.15 on. Without it Python reads and
+/// writes in the Windows code page, and fails on a character that page lacks.
 #[cfg(windows)]
-const PYTHON_ENCODING_ENV: &str = "PYTHONIOENCODING";
+const PYTHON_UTF8_ENV: &str = "PYTHONUTF8";
+
+/// The variables a user chooses Python's encoding with. cielR leaves Python alone when one is set.
+#[cfg(windows)]
+const PYTHON_ENCODING_ENV: [&str; 2] = [PYTHON_UTF8_ENV, "PYTHONIOENCODING"];
 
 /// The shell's path, for the environment item the model reads.
 pub fn shell() -> &'static str {
@@ -42,8 +46,8 @@ pub fn command(text: &str) -> Result<Command, String> {
     }
     let mut command = Command::new(path()?);
     command.raw_arg("-c").raw_arg(quoted);
-    if std::env::var_os(PYTHON_ENCODING_ENV).is_none() {
-        command.env(PYTHON_ENCODING_ENV, "utf-8");
+    if PYTHON_ENCODING_ENV.map(std::env::var_os) == [None, None] {
+        command.env(PYTHON_UTF8_ENV, "1");
     }
     Ok(command)
 }
@@ -190,12 +194,15 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn python_writes_utf_8_unless_the_user_chose_an_encoding() {
-        let expected = std::env::var(PYTHON_ENCODING_ENV).unwrap_or("utf-8".into());
-        let mut print = command("printf %s \"$PYTHONIOENCODING\"")
-            .unwrap()
-            .into_std();
-        assert_eq!(print.output().unwrap().stdout, expected.as_bytes());
+    fn python_runs_in_utf_8_mode_unless_the_user_chose_an_encoding() {
+        let set = PYTHON_ENCODING_ENV.map(|name| std::env::var(name).ok());
+        let expected = match &set {
+            [None, None] => "1|".to_owned(),
+            set => set.each_ref().map(|v| v.as_deref().unwrap_or("")).join("|"),
+        };
+        let print = "printf %s \"$PYTHONUTF8|$PYTHONIOENCODING\"";
+        let out = command(print).unwrap().into_std().output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
     }
 
     #[cfg(windows)]
