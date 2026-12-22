@@ -3,8 +3,10 @@
 //! sign-in files cielR promises never to read: `~/.claude/.credentials.json`,
 //! `$CIELR_CLAUDE_CONFIG_DIR/.credentials.json`, `~/.codex/auth.json` and
 //! `$CODEX_HOME/auth.json`. The thread's own output folder is the one exception, so `read` can
-//! open a cut command's full output. The skill and command files a prompt loads are checked
-//! the same way, with cielR's own `skills` and `commands` folders as the exceptions.
+//! open a cut command's full output. The tools that only read may also open the output folders of
+//! the threads a fork came from, since the history it copied names files there. An output folder
+//! that a command replaced with a link is no exception. The skill and command files a prompt loads
+//! are checked the same way, with cielR's own `skills` and `commands` folders as the exceptions.
 //!
 //! The check compares real paths, with symlinks resolved, dangling ones too, so a `~/` path, a
 //! `../` path and a link into the folder all fail. On Windows it ignores case and the dots and
@@ -35,9 +37,19 @@ pub struct Private {
 }
 
 impl Private {
-    /// The private paths of a file tool's call.
+    /// The private paths of a call that changes files.
     pub fn of(ctx: &ToolContext) -> Private {
-        Private::new(&private_paths(), std::slice::from_ref(&ctx.output_dir))
+        Private::beside_outputs(std::iter::once(&ctx.output_dir))
+    }
+
+    /// The private paths of a call that only reads.
+    pub fn of_reader(ctx: &ToolContext) -> Private {
+        Private::beside_outputs(std::iter::once(&ctx.output_dir).chain(&ctx.parent_output_dirs))
+    }
+
+    fn beside_outputs<'a>(folders: impl Iterator<Item = &'a PathBuf>) -> Private {
+        let own = folders.filter(|folder| !folder.is_symlink());
+        Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
     /// The private paths for the skill and command files a prompt loads.
@@ -334,6 +346,19 @@ mod tests {
             real(&scratch.path("cielr/new/x")).unwrap()
         );
         assert!(private.check(&sneaky, "x").is_err());
+    }
+
+    #[test]
+    fn an_output_folder_replaced_with_a_link_opens_no_private_file() {
+        let scratch = Scratch::new();
+        let codex = std::env::home_dir().unwrap().join(".codex");
+        let mut ctx = scratch.context();
+        ctx.parent_output_dirs = vec![scratch.path("parent.out")];
+        for folder in ["session.out", "parent.out"] {
+            link_folder(&codex, &scratch.path(folder));
+        }
+        assert!(Private::of(&ctx).denies(&scratch.path("session.out/auth.json")));
+        assert!(Private::of_reader(&ctx).denies(&scratch.path("parent.out/auth.json")));
     }
 
     #[test]

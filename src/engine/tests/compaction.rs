@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::fs;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
@@ -525,6 +526,93 @@ fn a_large_tool_result_in_the_kept_tail_keeps_its_start_and_end() {
             !text_of(&server, 5).contains("\"hi\""),
             "the oldest turn is summarized"
         );
+    });
+}
+
+/// A PNG of 1 pixel.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const REMOVED: &str = "[An image was here. A compaction removed it.]";
+
+fn write_png(scratch: &Scratch, name: &str) {
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    fs::write(scratch.file(name), png).unwrap();
+}
+
+fn refused_image() -> Reply {
+    let body = r#"{"error":{"message":"The image data is not valid."}}"#;
+    Reply::status(400, &[], body)
+}
+
+#[test]
+fn a_compaction_replaces_older_images_of_tool_results_and_compact_all_of_them() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    write_png(&scratch, "b.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            call_answer("call_b", "read", json!({"path": "b.png"}), 260_000),
+            answer("SUMMARY", 100),
+            refused_image(),
+            answer("SUMMARY-2", 100),
+            answer("Works again.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        // Longer than the tail, so the tail starts at it and holds both images.
+        let look = format!("look {}", "x".repeat(100_000));
+        let failure = say(&thread, &look, &sink).await.unwrap_err();
+        assert!(failure.message.contains("/compact removes"), "{failure:?}");
+        let sent = input(&server, 4);
+        assert_eq!(
+            super::output_of(&sent, "call_a")["output"]
+                .to_string()
+                .matches(REMOVED)
+                .count(),
+            1
+        );
+        let last = super::output_of(&sent, "call_b")["output"].to_string();
+        assert!(
+            last.contains("input_image"),
+            "the model has not seen it yet"
+        );
+
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+        let sent = text_of(&server, 6);
+        assert!(!sent.contains("input_image") && sent.contains(REMOVED));
+    });
+}
+
+#[test]
+fn compact_removes_an_image_from_a_thread_with_nothing_to_summarize() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_a", "read", json!({"path": "a.png"}), 260_000),
+            answer("SUMMARY", 100),
+            refused_image(),
+            answer("Works again.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        assert!(say(&thread, "look", &sink).await.is_err());
+        // The thread is now the summary and the call with its image.
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "go on", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(server.seen().len(), 4, "no summary was asked for");
+        let sent = text_of(&server, 3);
+        assert!(sent.contains("SUMMARY") && sent.contains(REMOVED));
+        assert!(!sent.contains("input_image"));
     });
 }
 

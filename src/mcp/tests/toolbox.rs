@@ -169,7 +169,7 @@ fn a_call_whose_connection_drops_is_reported_as_outcome_unknown_and_sent_once() 
 }
 
 #[test]
-fn a_cancelled_call_ends_at_once_and_the_server_is_told() {
+fn a_call_stopped_after_it_was_sent_ends_at_once_with_an_unknown_outcome() {
     run(LIMIT, async {
         let server = FakeMcp::start(|seen| match seen.method() {
             "tools/call" => Reply::Hang,
@@ -190,8 +190,32 @@ fn a_cancelled_call_ends_at_once_and_the_server_is_told() {
             wait_for(&server, |seen| seen.method() == "tools/call").await;
             cancel.cancel();
         });
-        assert_eq!(output_text(&output), "Operation aborted");
+        let text = output_text(&output);
+        assert!(
+            text.starts_with("Outcome unknown. The user stopped"),
+            "{text}"
+        );
         wait_for(&server, |seen| seen.method() == "notifications/cancelled").await;
+    });
+}
+
+#[test]
+fn a_call_stopped_before_it_was_sent_is_aborted() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|_| Reply::Hang).await;
+        let toolbox = toolbox(&[&server], TIMING);
+        let cancel = CancelSignal::default();
+        let request = Call {
+            call_id: "call_1",
+            namespace: CIEL,
+            name: "tool_search",
+            arguments: "{}",
+        };
+        let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
+            wait_for(&server, |seen| seen.method() == "initialize").await;
+            cancel.cancel();
+        });
+        assert_eq!(output_text(&output), "Operation aborted");
     });
 }
 

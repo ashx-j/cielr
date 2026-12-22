@@ -193,6 +193,7 @@ impl<C: Credentials> Native<C> {
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
+                parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
             mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
@@ -1056,7 +1057,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     refusal = Some(failure);
                     continue;
                 }
-                result => result?,
+                result => result.map_err(|failure| self.name_way_out(failure))?,
             };
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);

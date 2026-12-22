@@ -58,9 +58,10 @@ impl<'l> Lent<'l> {
         let entries = guard.history.entries_mut();
         let (mut items, mut from) = (Vec::new(), Vec::new());
         for (index, entry) in entries.iter_mut().enumerate() {
+            let has_images = has_images(&entry.record);
             let item = match request_body(&mut entry.record, &takes) {
                 None => continue,
-                Some(body) if has_blobs(body) => blob_item(body, &blobs).map(|item| (item, None)),
+                Some(body) if has_images => blob_item(body, &blobs).map(|item| (item, None)),
                 Some(body) => Ok((
                     InputItem::Raw(mem::replace(body, RawValue::NULL.to_owned())),
                     Some(index),
@@ -82,7 +83,7 @@ impl<'l> Lent<'l> {
             let Record::User(body) = &pending.record else {
                 continue;
             };
-            let item = match has_blobs(body) {
+            let item = match has_images(&pending.record) {
                 false => InputItem::Raw(body.clone()),
                 true => match blob_item(body, &blobs) {
                     Ok(item) => item,
@@ -161,9 +162,15 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
     }
 }
 
-/// Whether a stored item names image files, and so needs `blob_item` before a request sends
-/// it. In JSON text, `"blob":` with its quotes unescaped can only be a key.
-fn has_blobs(body: &RawValue) -> bool {
+/// Whether a stored item names image files, and so needs `blob_item` before a request sends it.
+/// Only a message and a tool result can. In their JSON, `"blob":` with its quotes unescaped can
+/// only be the key of an image, while an MCP tool's schema may have a parameter of that name.
+pub(super) fn has_images(record: &Record) -> bool {
+    let body = match record {
+        Record::User(body) => body,
+        Record::ToolResult(result) => &result.item,
+        _ => return false,
+    };
     body.get().contains("\"blob\":")
 }
 

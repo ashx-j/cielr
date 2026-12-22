@@ -54,7 +54,7 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
-    let private = Private::of(ctx);
+    let private = Private::of_reader(ctx);
     let cancel = cancel.clone();
     blocking(move || grep(&root, private, &args, &cancel)).await
 }
