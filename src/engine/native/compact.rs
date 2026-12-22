@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 
 use super::bodies::{
     ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
+    prefix_offers, stored_offers, tools_offered,
 };
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
@@ -20,6 +21,7 @@ use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     COMPACTION_TAIL_RESULT_MAX_BYTES,
 };
+use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
 use crate::model::{Credentials, ModelError, Usage};
 use crate::prompt::SystemPrompt;
@@ -99,7 +101,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Err(nothing_to_compact());
         }
         self.repair_history().await?;
-        self.front().await?;
+        self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
             Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
@@ -244,8 +246,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
-    /// rebuilt prefix with the instruction files read again, the found tools, the summary, a new
-    /// environment item, the mode, and the kept tail. `None` when the user interrupted.
+    /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
+    /// the MCP tools offered since, the summary, a new environment item, the mode, and the kept
+    /// tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -281,7 +284,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         })
         .await
         .map_err(Unreplaced::NoSummary)?;
-        let prefix = prefix_body(&settings, system_prompt.as_str(), thread.paths.id());
+        let (prefix, found) = {
+            let old = prefix_offers(&lock(&thread.log).history);
+            let in_prefix = |namespace: &str, name: &str| old.get(namespace, name).is_some();
+            thread.mcp.with_offers(|offers| {
+                let kept = stored_offers(offers, in_prefix);
+                let found = stored_offers(offers, |namespace, name| !in_prefix(namespace, name));
+                let id = thread.paths.id();
+                let prefix = prefix_body(&settings, system_prompt.as_str(), id, kept);
+                (prefix, tools_offered(&found))
+            })
+        };
         let summary_text = compaction::summary_message(&summary);
         let summary_item = message_body("user", &[PartBody::text(&summary_text)]);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
@@ -298,7 +311,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .with_log(move |log| {
                 let entries = log.history.entries();
                 let mut start = vec![Record::Prefix(prefix)];
-                start.extend(compaction::offered_tools(entries).map(Record::ToolsOffered));
+                start.extend(found);
                 start.push(Record::User(summary_item));
                 start.push(Record::User(environment_item));
                 start.extend(mode_record);

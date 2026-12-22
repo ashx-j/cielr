@@ -215,13 +215,6 @@ impl Answers {
 
 /// Whose tool a call names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the engine runs only cielR's tools until MCP tools reach it"
-    )
-)]
 pub enum Owner {
     /// One of cielR's own tools.
     Cielr,

@@ -24,6 +24,7 @@ use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -1556,6 +1557,58 @@ fn a_close_during_a_turn_answers_after_the_turn_ended() {
 }
 
 #[test]
+fn ciels_tools_are_listed_after_the_first_prompt_and_run_in_plan_and_auto_without_asking() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let tools = r#"[{"name":"delegate_task","inputSchema":{"type":"object"}}]"#;
+        let mcp = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let calls = json!([{"namespace": "ciel", "name": "delegate_task", "arguments": {}}]);
+        let server = FakeServer::start(vec![
+            calls_reply(0, calls.clone()),
+            text_reply("Done."),
+            calls_reply(2, calls),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.initialize().await;
+        let ciel = json!({"type": "http", "name": "ciel", "url": mcp.url(),
+            "headers": [{"name": "Authorization", "value": "Bearer t"}]});
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741825, "method": "session/new",
+            "params": {"cwd": scratch.work(), "mcpServers": [ciel]}}),
+        ])
+        .await;
+        let session = acp.next().await["result"]["sessionId"].clone();
+        let session = session.as_str().unwrap();
+        acp.next().await;
+        for (id, mode) in [(1073741826, "plan"), (1073741828, "auto")] {
+            acp.set_option(id, session, "mode", mode).await;
+            if mode == "plan" {
+                assert!(mcp.seen().is_empty(), "nothing is sent before the prompt");
+            }
+            acp.send(&[prompt_request(id + 1, session, "Delegate it.")])
+                .await;
+            let lines = acp.lines_until(|line| line["id"] == id + 1).await;
+            assert!(!lines.iter().any(asks_permission), "{lines:?}");
+            let card = lines.iter().find(|line| kind(line) == "tool_call");
+            assert_eq!(
+                card.unwrap()["params"]["update"]["title"],
+                "ciel.delegate_task"
+            );
+            let last = lines.iter().rfind(|line| kind(line) == "tool_call_update");
+            assert_eq!(last.unwrap()["params"]["update"]["status"], "completed");
+        }
+        assert_eq!(server.seen().len(), 4, "no request asks for a review");
+        let call = mcp.seen().pop().unwrap();
+        assert_eq!(call.method(), "tools/call");
+        assert_eq!(call.header("authorization"), Some("Bearer t"));
+        acp.end().await;
+        assert_eq!(mcp.seen().pop().unwrap().method(), "DELETE");
+    });
+}
+
+#[test]
 fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -1917,8 +1970,14 @@ struct ReplySpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallSpec {
+    #[serde(default = "own_namespace")]
+    namespace: String,
     name: String,
     arguments: Value,
+}
+
+fn own_namespace() -> String {
+    "cielr".to_owned()
 }
 
 /// What one model request's body must hold and lack, as text, and how often.
@@ -2149,7 +2208,7 @@ fn reply(spec: &ReplySpec, index: usize) -> Reply {
     for (number, call) in spec.calls.iter().enumerate() {
         let call_id = format!("call_{index}_{number}");
         events.push(done(json!({"type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
-            "namespace": "cielr", "name": call.name, "arguments": call.arguments.to_string(), "status": "completed"})));
+            "namespace": call.namespace, "name": call.name, "arguments": call.arguments.to_string(), "status": "completed"})));
     }
     let [input, cached, output, reasoning] = spec.usage.unwrap_or_default();
     events.push(json!({"type": "response.completed", "response": {"id": "resp", "status": "completed", "usage": {

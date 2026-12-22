@@ -68,8 +68,8 @@ pub enum Record {
     Compaction(Compaction),
     /// A change of model, effort or mode, and the provider item that announces it, if any.
     Config(Box<RawValue>),
-    /// Tools the thread was offered after its prefix, such as tools found by `tool_search`.
-    ToolsOffered(Box<RawValue>),
+    /// MCP tools the thread was offered after its prefix, such as tools found by `tool_search`.
+    ToolsOffered(ToolsOffered),
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundExit(BackgroundExit),
@@ -90,7 +90,7 @@ pub enum Record {
 ///
 /// `start` holds, in request order, every record the thread needs from before the cut:
 /// - the rebuilt `Prefix`, with the thread's model and thinking level at the compaction, and
-///   one `ToolsOffered` with every found tool the thread offered,
+///   one `ToolsOffered` with every offered MCP tool the old prefix did not have,
 /// - the summary, as a user message,
 /// - a new environment item,
 /// - a `Config` with the mode, unless it is `ask`,
@@ -114,6 +114,16 @@ pub struct Compaction {
     /// The engine's own JSON about the compaction, such as its id and what started it.
     pub info: Box<RawValue>,
     pub start: Vec<Record>,
+}
+
+/// Offered MCP tools: the item that tells the model, and what else a resume needs of them.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsOffered {
+    pub item: Box<RawValue>,
+    /// The namespace and name of each tool that changes nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<(String, String)>,
 }
 
 /// A tool call as the model made it. Written, and synced when the tool is not read-only,
@@ -354,8 +364,8 @@ impl Record {
             | Record::User(body)
             | Record::Assistant(body)
             | Record::Thinking(body)
-            | Record::Config(body)
-            | Record::ToolsOffered(body) => one_line(body),
+            | Record::Config(body) => one_line(body),
+            Record::ToolsOffered(offered) => one_line(&mut offered.item),
             Record::ToolCall(call) => one_line(&mut call.item),
             Record::ToolResult(result) => one_line(&mut result.item),
             Record::Compaction(compaction) => {

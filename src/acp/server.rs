@@ -21,7 +21,9 @@ use super::agent::{
     AgentCapabilities, ConfigOptionsResponse, Implementation, InitializeResponse, McpCapabilities,
     NewSessionResponse, PromptCapabilities, SessionCapabilities,
 };
-use super::client::{ClientNotification, ClientRequest, ForkSessionRequest, McpServer};
+use super::client::{
+    ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer,
+};
 use super::common::{Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
@@ -34,6 +36,7 @@ use crate::engine::native::{Native, NativeThread};
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
+use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
@@ -149,15 +152,14 @@ impl Agent {
                 tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
             }
             ClientRequest::NewSession(new) => {
-                warn_other_servers(&new.mcp_servers);
-                spawn(async move { agent.new_session(id, new.cwd).await });
+                let servers = http_servers(new.mcp_servers);
+                spawn(async move { agent.new_session(id, new.cwd, servers).await });
             }
             ClientRequest::ResumeSession(resume) => {
-                warn_other_servers(&resume.mcp_servers);
-                spawn(async move { agent.resume(id, resume.session_id).await });
+                let servers = http_servers(resume.mcp_servers);
+                spawn(async move { agent.resume(id, resume.session_id, servers).await });
             }
             ClientRequest::ForkSession(fork) => {
-                warn_other_servers(&fork.mcp_servers);
                 spawn(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
@@ -221,7 +223,12 @@ impl Agent {
         session
     }
 
-    async fn new_session(self: Rc<Self>, request: RequestId, cwd: PathBuf) {
+    async fn new_session(
+        self: Rc<Self>,
+        request: RequestId,
+        cwd: PathBuf,
+        servers: Vec<HttpServer>,
+    ) {
         let (models, catalog) = self.read_route(cwd.clone()).await;
         let Some(model) = models.default_model() else {
             let failure = Failure::internal(format!(
@@ -248,6 +255,7 @@ impl Agent {
         };
         match self.engine.create(thread).await {
             Ok(thread) => {
+                thread.set_mcp_servers(servers);
                 let session = self.open(thread, models, catalog);
                 self.unprompted.borrow_mut().insert(session.id().to_owned());
                 self.answer_new(request, &session);
@@ -274,6 +282,7 @@ impl Agent {
             // Only a fork that worked replaces the unprompted session, which Ciel falls back to.
             Ok(thread) => {
                 self.drop_unprompted().await;
+                thread.set_mcp_servers(http_servers(fork.mcp_servers));
                 let session = self.open(thread, models, catalog);
                 self.answer_new(request, &session);
             }
@@ -306,8 +315,14 @@ impl Agent {
         }
     }
 
-    async fn resume(self: Rc<Self>, request: RequestId, id: SessionId<'static>) {
+    async fn resume(
+        self: Rc<Self>,
+        request: RequestId,
+        id: SessionId<'static>,
+        servers: Vec<HttpServer>,
+    ) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
+            session.thread.set_mcp_servers(servers);
             let config_options = session.config_options();
             self.peer
                 .answer(request, ConfigOptionsResponse { config_options });
@@ -320,6 +335,7 @@ impl Agent {
         };
         match self.engine.resume(&id.0, fallback_settings(&models)).await {
             Ok(thread) => {
+                thread.set_mcp_servers(servers);
                 let cwd = thread.cwd().to_owned();
                 let homes = self.homes.clone();
                 let catalog = blocking(move || Catalog::read(&cwd, &homes)).await;
@@ -417,16 +433,27 @@ fn fallback_settings(models: &Models) -> Settings {
     }
 }
 
-/// cielR uses HTTP MCP servers only, and says so on stderr for any other.
-fn warn_other_servers(servers: &[McpServer]) {
-    for server in servers {
-        if let McpServer::Other { kind, name } = server {
+/// The HTTP servers of an activation. cielR uses no others, and says so on stderr.
+fn http_servers(servers: Vec<McpServer>) -> Vec<HttpServer> {
+    let http = servers.into_iter().filter_map(|server| match server {
+        McpServer::Http(HttpMcpServer {
+            name, url, headers, ..
+        }) => Some(HttpServer {
+            name,
+            url,
+            headers: (headers.into_iter())
+                .map(|header| (header.name, header.value))
+                .collect(),
+        }),
+        McpServer::Other { kind, name } => {
             let kind = kind.as_deref().unwrap_or("stdio");
             eprintln!(
                 "{NAME}: ignoring MCP server {name}: cielR uses HTTP servers only, not {kind}"
             );
+            None
         }
-    }
+    });
+    http.collect()
 }
 
 fn empty_params() -> &'static RawValue {

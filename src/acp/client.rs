@@ -400,7 +400,7 @@ mod tests {
             panic!("a stdio server is not Other");
         };
         assert_eq!(name, "files");
-        let no_url = r#"{"type": "http", "name": "t3-code", "headers": []}"#;
+        let no_url = r#"{"type": "http", "name": "ciel", "headers": []}"#;
         assert!(serde_json::from_str::<McpServer>(no_url).is_err());
     }
 }

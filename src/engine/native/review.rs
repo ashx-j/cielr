@@ -1,6 +1,7 @@
 //! The engine's review step in mode `auto`: what the reviewer sees of a thread, and the log's
 //! line about its decision.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Instant;
@@ -20,20 +21,22 @@ use crate::session::record::{self, Asked, Record, Subject};
 use crate::tools::{self, Input};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
-    /// review is allowed. A steering message that arrives while a review runs may change what
-    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
-    /// time its review took.
+    /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
+    /// that needs no review is allowed. A steering message that arrives while a review runs may
+    /// change what the user wants, so the call is reviewed again with it. Each decision is
+    /// logged with the time its review took.
     pub(super) async fn review(
         &self,
         call: &Call,
+        owner: Owner,
         target: Option<&Target>,
         model: &ReviewModel,
     ) -> Verdict {
         let thread = self.thread;
+        let name = tool_name(call.namespace.as_deref(), &call.name);
         let action = approvals::Call {
-            owner: Owner::Cielr,
-            name: &call.name,
+            owner,
+            name: &name,
             input: &call.input,
         };
         if !needs_review(&action, target) {
@@ -100,6 +103,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             None => Err(tools::UNREACHABLE.to_owned()),
             target => Ok(target),
         }
+    }
+}
+
+/// A tool's name as the reviewer reads it: bare for cielR's own.
+fn tool_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
+    match namespace {
+        Some(NAMESPACE) | None => Cow::Borrowed(name),
+        Some(namespace) => Cow::Owned(format!("{namespace}.{name}")),
     }
 }
 
@@ -175,10 +186,7 @@ impl ReviewContext {
                     ..
                 }) => {
                     let input = Input::parse(named(namespace.as_deref(), &name), &arguments);
-                    let name = match namespace.as_deref() {
-                        Some(NAMESPACE) | None => name.into_owned(),
-                        Some(namespace) => format!("{namespace}.{name}"),
-                    };
+                    let name = tool_name(namespace.as_deref(), &name).into_owned();
                     Some((name, input, state))
                 }
                 _ => None,

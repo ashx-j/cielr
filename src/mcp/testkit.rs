@@ -3,7 +3,7 @@
 //!
 //! ```ignore
 //! let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
-//! let client = Client::http(http_client()?, "t3-code", &server.url(), [], timing)?;
+//! let client = Client::http(&HttpClients::default(), "ciel", &server.url(), [], timing)?;
 //! client.list_tools().await?;
 //! assert_eq!(server.methods(), ["initialize", "notifications/initialized", "tools/list"]);
 //! ```
@@ -24,15 +24,21 @@ pub const SERVER_VERSION: &str = "2025-03-26";
 /// A request the server read.
 #[derive(Clone, Debug)]
 pub struct Seen {
+    /// The HTTP method.
+    pub verb: String,
     /// In the order sent, names in lowercase.
     pub headers: Vec<(String, String)>,
-    /// The JSON-RPC message.
+    /// The JSON-RPC message, or null when the body is none.
     pub message: Value,
 }
 
 impl Seen {
+    /// The JSON-RPC method, or `DELETE` for the request that ends a session.
     pub fn method(&self) -> &str {
-        self.message["method"].as_str().unwrap_or_default()
+        match self.verb.as_str() {
+            "DELETE" => "DELETE",
+            _ => self.message["method"].as_str().unwrap_or_default(),
+        }
     }
 
     /// The first value of the header `name`, given in lowercase.
@@ -104,7 +110,7 @@ pub fn standard(seen: &Seen, session: &str, tools: &str) -> Reply {
             );
             Reply::result(seen, &result).with_header("mcp-session-id", session)
         }
-        "notifications/initialized" => Reply::Accepted,
+        "notifications/initialized" | "DELETE" => Reply::Accepted,
         "tools/list" => Reply::result(seen, &format!(r#"{{"tools":{tools}}}"#)),
         "tools/call" => {
             let name = seen.message["params"]["name"].as_str().unwrap_or_default();
@@ -185,8 +191,9 @@ impl FakeMcp {
 async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
-    while let Some((_, _, headers, body)) = read_request(&mut read).await {
+    while let Some((verb, _, headers, body)) = read_request(&mut read).await {
         let seen = Seen {
+            verb,
             headers,
             message: serde_json::from_slice(&body).unwrap_or(Value::Null),
         };

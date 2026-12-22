@@ -27,6 +27,11 @@
 //! without a result the result "interrupted", as loading does: a turn dropped midway, or one
 //! that failed to write its results, leaves such calls behind.
 //!
+//! MCP tools (`mcp::toolbox`): a turn lists the servers' tools before its first request. The
+//! ones there at the thread's first prompt go into the prefix, in a namespace next to cielR's
+//! own. Any later one goes into the history as an `additional_tools` item where it was found, a
+//! `tools_offered` record, so the front of the requests stays the same.
+//!
 //! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
 //! `engine::compaction` for its decisions): `Turn::make_room` decides before each request, and
 //! again when the provider refuses it as too large. It compacts at most once for each, and only
@@ -59,7 +64,8 @@ use tokio::sync::Notify;
 
 use self::bodies::{
     ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
-    message_body, output_record, prefix_body, result_record,
+    logged_offers, message_body, output_record, prefix_body, result_record, stored_offers,
+    tools_offered,
 };
 use self::compact::{Fit, Room};
 use super::{
@@ -67,8 +73,11 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Rejections, ReviewModel};
+use crate::approvals::{Mode, Owner, Rejections, ReviewModel};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::mcp;
+use crate::mcp::client::HttpClients;
+use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
 use crate::model::Credentials;
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
@@ -84,9 +93,11 @@ use crate::session::record::{
 };
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{self, CancelSignal, Input, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
+use crate::tools::{
+    self, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+};
 
-/// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
+/// The namespace of cielR's own tools. MCP tools have the toolbox's.
 const NAMESPACE: &str = "cielr";
 const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
 
@@ -127,6 +138,7 @@ type CredentialsFor<C> = Box<dyn Fn(Option<&str>) -> C>;
 struct Shared<C> {
     config: Config,
     http: reqwest::Client,
+    mcp: HttpClients,
     credentials: CredentialsFor<C>,
     scheduler: Scheduler,
 }
@@ -145,6 +157,7 @@ impl<C: Credentials> Native<C> {
             shared: Rc::new(Shared {
                 config,
                 http,
+                mcp: HttpClients::default(),
                 credentials: Box::new(credentials),
                 scheduler: Scheduler::default(),
             }),
@@ -176,6 +189,7 @@ impl<C: Credentials> Native<C> {
                 output_dir: paths.out(),
             },
             paths,
+            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
@@ -325,6 +339,8 @@ pub struct NativeThread<C> {
     client: Client<C>,
     paths: Paths,
     context: ToolContext,
+    /// Holds the tools the log says the thread was offered from the first turn on (`lock_log`).
+    mcp: Toolbox,
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
     log_order: Arc<tokio::sync::Mutex<()>>,
@@ -614,22 +630,24 @@ impl<C: Credentials> NativeThread<C> {
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
-    /// blocks and rejections again, because the lock reloads a log another process appended to
-    /// since it was read. The same goes for `used`, when the log holds a newer one.
+    /// blocks, rejections and offered tools again, because the lock reloads a log another process
+    /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
-        let (logged, latest, rejections, last) = self
+        let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
+                    logged_offers(history),
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want),
                 ))
             })
             .await?;
+        self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
@@ -638,6 +656,11 @@ impl<C: Credentials> NativeThread<C> {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
         Ok(())
+    }
+
+    /// The MCP tool a call names, if the thread is offered it.
+    fn found(&self, call: &Call) -> Option<Found> {
+        self.mcp.find(call.namespace.as_deref()?, &call.name)
     }
 
     /// Runs one turn of `work`: a prompt's, or a compaction's, which takes no steering and waits
@@ -779,6 +802,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow_mut().want.mode = mode;
     }
 
+    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
+        self.mcp.set_servers(servers);
+    }
+
     async fn log_settings(&self) -> Result<(), Failure> {
         let want = {
             let state = self.state.borrow();
@@ -861,12 +888,15 @@ impl<C: Credentials> Thread for NativeThread<C> {
     async fn close(&self) -> Result<(), Failure> {
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
-        self.with_log(|log| match log.writer.take() {
-            Some(mut writer) => writer.sync(),
-            None => Ok(()),
-        })
-        .await
-        .map_err(log_failure)
+        let released = self
+            .with_log(|log| match log.writer.take() {
+                Some(mut writer) => writer.sync(),
+                None => Ok(()),
+            })
+            .await;
+        // Last, so a slow server never keeps the log locked.
+        self.mcp.close().await;
+        released.map_err(log_failure)
     }
 }
 
@@ -944,7 +974,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let thread = self.thread;
         thread.lock_log().await?;
         self.repair_history().await?;
-        let mut front = self.front().await?;
+        let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
+            return Ok(Stop::Cancelled);
+        };
+        let mut front = self.front(new).await?;
         let first = !lock(&thread.log)
             .history
             .entries()
@@ -999,7 +1032,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // The one place a turn decides whether a waiting steering message joins it.
             let complete = status == Status::Completed;
             let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
-            let resolved = match complete {
+            let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
             };
@@ -1031,7 +1064,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                self.run_tools(calls, resolved).await?;
+                self.run_tools(calls, callees).await?;
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -1039,8 +1072,31 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 {
                     return Ok(Stop::EndTurn);
                 }
+                let Some(new) = self.uninterrupted(thread.mcp.find_new()).await else {
+                    return Ok(Stop::Cancelled);
+                };
+                self.offer(new).await?;
             }
         }
+    }
+
+    /// The result of `work`, or `None` when the user interrupts it.
+    async fn uninterrupted<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            result = work => Some(result),
+            () = self.cancel.cancelled() => None,
+        }
+    }
+
+    /// Offers the model MCP tools it did not have, from this point of the history on.
+    async fn offer(&self, new: Offers) -> Result<(), Failure> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let record = tools_offered(&stored_offers(&new, |_, _| true));
+        self.append(record.into_iter().collect(), false).await?;
+        self.thread.mcp.offer(new);
+        Ok(())
     }
 
     /// Appends the turn's `turn_end` and syncs, when the turn wrote anything.
@@ -1076,14 +1132,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
-    /// instruction files, unless the thread is offered no tools, and writes the prefix. A
-    /// changed model is logged here: it takes effect at the next turn. So is a changed mode,
-    /// for a resume to restore.
-    async fn front(&self) -> Result<Front, Failure> {
+    /// instruction files, unless the thread is offered no tools, and writes the prefix with the
+    /// MCP tools in `new`. Later it offers those after the history. A changed model is logged
+    /// here: it takes effect at the next turn. So is a changed mode, for a resume to restore.
+    async fn front(&self, new: Offers) -> Result<Front, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
         let want = thread.state.borrow().want.clone();
-        if !has_prefix {
+        if has_prefix {
+            self.offer(new).await?;
+        } else {
             let (cwd, homes) = (
                 thread.context.cwd.clone(),
                 thread.shared.config.homes.clone(),
@@ -1095,8 +1153,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             };
             let cache_key = thread.paths.id();
-            let prefix = prefix_body(&want, prompt.as_str(), cache_key);
+            let mcp = stored_offers(&new, |_, _| true);
+            let prefix = prefix_body(&want, prompt.as_str(), cache_key, mcp);
             self.append(vec![Record::Prefix(prefix)], false).await?;
+            thread.mcp.offer(new);
             let logged = &mut thread.state.borrow_mut().logged;
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
@@ -1400,9 +1460,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         while matches!(records.last(), Some(Record::Thinking(_))) {
             records.pop();
         }
-        let sync = calls
-            .iter()
-            .any(|call| !call.tool().is_some_and(|tool| tool.read_only));
+        let sync = calls.iter().any(|call| match self.thread.found(call) {
+            Some(found) => !found.read_only,
+            None => !call.tool().is_some_and(|tool| tool.read_only),
+        });
         self.commit(records, sync).await?;
         Ok(calls)
     }
@@ -1421,26 +1482,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(results, false).await
     }
 
-    /// Finds the tool and location of each of an answer's calls, and reports each call with
+    /// Finds the tool of each of an answer's calls, and reports each call with
     /// `Event::ToolCall`.
-    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Resolved> {
+    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Callee> {
         let cwd = &self.thread.context.cwd;
-        let resolved: Vec<Resolved> = calls
+        let callees: Vec<Callee> = calls
             .iter()
-            .map(|call| {
-                let tool = resolve(call, offered);
-                let location = tool.and_then(|_| call.input.location(cwd));
-                (tool, location)
-            })
+            .map(
+                |call| match (resolve(call, offered), self.thread.found(call)) {
+                    (Some(tool), _) => Callee::Own {
+                        tool,
+                        location: call.input.location(cwd),
+                    },
+                    (None, Some(found)) => Callee::Mcp(found),
+                    (None, None) => Callee::Unknown,
+                },
+            )
             .collect();
-        for (call, (tool, location)) in calls.iter().zip(&resolved) {
-            self.emit(Event::ToolCall(event_call(
-                call,
-                *tool,
-                location.as_deref(),
-            )));
+        for (call, callee) in calls.iter().zip(&callees) {
+            self.emit(Event::ToolCall(event_call(call, callee)));
         }
-        resolved
+        callees
     }
 
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's
@@ -1448,32 +1510,34 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
     /// the rest once all have ended. When that first append fails, the turn interrupts itself,
     /// so no later call runs, and fails.
-    async fn run_tools(&self, calls: Vec<Call>, resolved: Vec<Resolved>) -> Result<(), Failure> {
+    async fn run_tools(&self, calls: Vec<Call>, callees: Vec<Callee>) -> Result<(), Failure> {
         let round = Round {
             calls,
-            outputs: RefCell::new(resolved.iter().map(|_| None).collect()),
+            outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
         };
         let failed = RefCell::new(None);
         let runs = round
             .calls
             .iter()
-            .zip(&resolved)
+            .zip(&callees)
             .enumerate()
-            .map(|(index, (call, (tool, location)))| {
-                let read_only = tool.is_none_or(|tool| tool.read_only);
+            .map(|(index, (call, callee))| {
+                let lane = callee.lane();
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, *tool, location.as_deref()).await;
+                    let output = self.run_call(call, callee).await;
                     round.outputs.borrow_mut()[index] = Some(output);
                     // The scheduler ran this call alone, after every earlier one ended.
-                    if !read_only && let Err(failure) = self.append_results(round).await {
+                    if lane == Lane::Alone
+                        && let Err(failure) = self.append_results(round).await
+                    {
                         // The turn fails: the later calls end as "Operation aborted" unrun.
                         self.thread.interrupt();
                         failed.borrow_mut().get_or_insert(failure);
                     }
                 };
-                (read_only, run)
+                (lane, run)
             })
             .collect();
         self.thread.shared.scheduler.run_in_order(runs).await;
@@ -1510,51 +1574,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    async fn run_call(
-        &self,
-        call: &Call,
-        tool: Option<&'static Tool>,
-        location: Option<&Path>,
-    ) -> ToolOutput {
-        let output = match tool {
-            None => error_output(format!("Tool {} does not exist.", shown_name(call))),
+    async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+        let output = match callee {
+            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
-            Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
-            Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
-            Some(_) if let Input::Invalid { error, .. } = &call.input => {
-                error_output(error.clone())
-            }
-            Some(tool) => match self.refusal(call, tool, location).await {
+            _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
+            _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
+            _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
+            _ => match self.refusal(call, callee).await {
                 Some(refused) => refused,
                 None => {
                     self.emit(Event::ToolRunning {
                         call_id: &call.call_id,
                     });
-                    if tool.talks_to_user() {
-                        let mode = self.thread.state.borrow().want.mode;
-                        let (id, input) = (&call.call_id, &call.input);
-                        let (mut output, asked) =
-                            user::run(id, input, mode, self.sink, &self.cancel).await;
-                        // Before the answer's later calls, whose review reads it.
-                        if let Some(asked) = asked
-                            && let Err(failure) =
-                                self.append(vec![Record::Asked(asked)], false).await
-                        {
-                            output = error_output(failure.message);
-                        }
-                        if tool.id == ToolId::ProposePlan && !output.is_error {
-                            self.proposed.set(true);
-                        }
-                        output
-                    } else {
-                        tools::run(
-                            call.input.clone(),
-                            &call.call_id,
-                            &self.thread.context,
-                            &self.cancel,
-                        )
-                        .await
+                    match callee {
+                        Callee::Own { tool, .. } => self.run_own(call, tool).await,
+                        _ => self.run_mcp(call).await,
                     }
                 }
             },
@@ -1566,6 +1602,36 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
+    async fn run_own(&self, call: &Call, tool: &'static Tool) -> ToolOutput {
+        let (id, input) = (&call.call_id, &call.input);
+        if !tool.talks_to_user() {
+            return tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+        }
+        let mode = self.thread.state.borrow().want.mode;
+        let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
+        // Before the answer's later calls, whose review reads it.
+        if let Some(asked) = asked
+            && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
+        {
+            output = error_output(failure.message);
+        }
+        if tool.id == ToolId::ProposePlan && !output.is_error {
+            self.proposed.set(true);
+        }
+        output
+    }
+
+    async fn run_mcp(&self, call: &Call) -> ToolOutput {
+        let request = toolbox::Call {
+            call_id: &call.call_id,
+            namespace: call.namespace.as_deref().unwrap_or_default(),
+            name: &call.name,
+            arguments: &call.input.json(),
+        };
+        let output_dir = &self.thread.context.output_dir;
+        (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
+    }
+
     /// Remembers what the user answered about a rejected call, in the log too.
     async fn answered(&self, rejection: Rejection) {
         self.thread.state.borrow_mut().rejections.apply(&rejection);
@@ -1573,15 +1639,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let _ = self.append(vec![Record::Rejection(rejection)], false).await;
     }
 
-    /// Asks the sink whether a call that is not read-only may run. Returns the failed result
-    /// of a call that may not. A cancelled permission request interrupts the turn.
-    async fn refusal(
-        &self,
-        call: &Call,
-        tool: &'static Tool,
-        location: Option<&Path>,
-    ) -> Option<ToolOutput> {
-        if tool.read_only {
+    /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
+    /// cielR's, and every one of Ciel's in every mode. Returns the failed result of a call that
+    /// may not. A cancelled permission request interrupts the turn.
+    async fn refusal(&self, call: &Call, callee: &Callee) -> Option<ToolOutput> {
+        let (owner, free, location) = match callee {
+            Callee::Own { tool, location } => (Owner::Cielr, tool.read_only, location.as_deref()),
+            Callee::Mcp(found) => (found.owner, found.owner == Owner::Ciel, None),
+            Callee::Unknown => (Owner::Cielr, false, None),
+        };
+        if free {
             return None;
         }
         let target = match self.target(location).await {
@@ -1590,11 +1657,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let mut asked = ToolCall {
             target: target.as_ref(),
-            ..event_call(call, Some(tool), location)
+            ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
-        let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        let review =
+            async |model: &ReviewModel| self.review(call, owner, target.as_ref(), model).await;
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
@@ -1644,15 +1712,35 @@ fn last_seq(history: &History) -> u64 {
     history.entries().last().map_or(0, |entry| entry.seq)
 }
 
-/// A call's tool, if cielR offers it, and the path it works on.
-type Resolved = (Option<&'static Tool>, Option<PathBuf>);
+/// The tool a call names.
+enum Callee {
+    /// One of cielR's own, with the path the call works on.
+    Own {
+        tool: &'static Tool,
+        location: Option<PathBuf>,
+    },
+    Mcp(Found),
+    /// None the thread is offered. The call fails.
+    Unknown,
+}
+
+impl Callee {
+    fn lane(&self) -> Lane {
+        match self {
+            Callee::Own { tool, .. } if !tool.read_only => Lane::Alone,
+            Callee::Mcp(found) if !found.read_only => Lane::Alone,
+            Callee::Mcp(_) => Lane::Remote,
+            Callee::Own { .. } | Callee::Unknown => Lane::Read,
+        }
+    }
+}
 
 /// A call as `Event::ToolCall` and `Sink::permission` show it.
-fn event_call<'a>(
-    call: &'a Call,
-    tool: Option<&'static Tool>,
-    location: Option<&'a Path>,
-) -> ToolCall<'a> {
+fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
+    let (tool, location) = match callee {
+        Callee::Own { tool, location } => (Some(*tool), location.as_deref()),
+        Callee::Mcp(_) | Callee::Unknown => (None, None),
+    };
     ToolCall {
         call_id: &call.call_id,
         namespace: call.namespace.as_deref(),

@@ -1004,10 +1004,14 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 /// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
 /// request carries `User-Agent: cielr/<version>`.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
+    http_builder().build()
+}
+
+/// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.
+pub fn http_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .pool_idle_timeout(None)
         .user_agent(format!("{}/{}", identity::NAME, identity::VERSION))
-        .build()
 }
 
 /// Deadlines and retry pacing of a `Client`. Each deadline belongs to one attempt; the client

@@ -1,15 +1,16 @@
-//! MCP, written by hand: cielR as a client, and as Claude Code's tool server.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the engine starts using the client with phase 2's tool_search work"
-    )
-)]
+//! MCP, written by hand: cielR as a client (`client`), a thread's MCP tools as every engine
+//! uses them (`toolbox`), and cielR as Claude Code's tool server (`sdk_server`).
 
 pub mod client;
+mod output;
 mod sdk_server;
 #[cfg(test)]
-mod testkit;
+pub mod testkit;
 #[cfg(test)]
 mod tests;
+pub mod toolbox;
+
+/// Tells the user, on stderr, about something a thread goes on without.
+pub fn warn(message: &impl std::fmt::Display) {
+    eprintln!("{}: {message}", crate::identity::NAME);
+}
