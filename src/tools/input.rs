@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::{
@@ -59,7 +59,8 @@ impl Input {
             Some(ToolId::Bash) => read(arguments, Input::Bash),
             Some(ToolId::BashOutput) => read(arguments, Input::BashOutput),
             Some(ToolId::BashStop) => read(arguments, Input::BashStop),
-            Some(ToolId::Edit) => read(arguments, Input::Edit),
+            Some(ToolId::Edit) => read(arguments, Input::Edit)
+                .or_else(|error| broken_edit(arguments).map(Input::Edit).ok_or(error)),
             Some(ToolId::Write) => read(arguments, Input::Write),
             Some(ToolId::Grep) => read(arguments, Input::Grep),
             Some(ToolId::Find) => read(arguments, Input::Find),
@@ -109,6 +110,45 @@ impl Input {
     }
 }
 
+/// The 1 replacement in `{"path": "a", "edits": "[{\"oldText\">old", "newText": "new"}`, which Haiku
+/// 5.5 sometimes sends: the start of the list is in a string, with `">` in place of `":"`. Not when
+/// a quote or bracket of the list may have ended up in one of the texts, and so in the file.
+fn broken_edit(arguments: &str) -> Option<edit::Args> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Broken {
+        path: String,
+        edits: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    }
+    if !is_object(arguments) {
+        return None;
+    }
+    let broken: Broken = serde_json::from_str(arguments).ok()?;
+    let old_text = broken.edits.strip_prefix(r#"[{"oldText">"#)?.to_owned();
+    let new_text = broken.new_text;
+    let holds_field = |text: &str| text.contains(r#""oldText""#) || text.contains(r#""newText""#);
+    if holds_field(&old_text)
+        || holds_field(&new_text)
+        || old_text.starts_with('"') != new_text.starts_with('"')
+        || list_end(&old_text) != list_end(&new_text)
+    {
+        return None;
+    }
+    Some(edit::Args {
+        path: broken.path,
+        edits: vec![edit::Replace { old_text, new_text }],
+    })
+}
+
+/// The characters at the end of `text` that could also end a JSON list of objects, the last first.
+fn list_end(text: &str) -> String {
+    let end = text.chars().rev().filter(|c| !c.is_whitespace());
+    end.take_while(|c| matches!(c, '"' | '}' | ']' | ','))
+        .collect()
+}
+
 /// Arguments the tool cannot read, as JSON: what the model sent, or a string of it when that is
 /// not JSON.
 fn as_sent<S: Serializer>(text: &str, _error: &str, serializer: S) -> Result<S::Ok, S::Error> {
@@ -153,5 +193,35 @@ mod tests {
             r#"{"path":"a","edits":[{"oldText":"b","newText":"c"}]}"#
         );
         assert_eq!(parse("ls", r#"{"limit":5}"#).json(), r#"{"limit":5}"#);
+    }
+
+    #[test]
+    fn an_edit_whose_list_starts_in_a_string_is_one_replacement_and_no_other_form_is() {
+        let parse = |text: &str| Input::parse(super::super::find("edit"), text);
+        let sent =
+            r#"{"path": "a.py", "edits": "[{\"oldText\">    return x", "newText": "    return y"}"#;
+        assert_eq!(
+            parse(sent).json(),
+            r#"{"path":"a.py","edits":[{"oldText":"    return x","newText":"    return y"}]}"#
+        );
+        let same_end =
+            r#"{"path": "a.js", "edits": "[{\"oldText\">f(\"x\")\n}", "newText": "g(\"x\")\n}\n"}"#;
+        assert!(matches!(parse(same_end), Input::Edit(_)));
+        for text in [
+            // The rest of the list, or a quote of it, is in the new text or in the old one.
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y\"}]"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y}]"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y\"}, {\"oldText\": \"z\", \"newText\": \"w"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x\"", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">\"x", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">    return x"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\":\"    return x", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "    return x", "newText": "y"}"#,
+            r#"{"path": "a.py", "edits": "[{\"oldText\">x", "newText": "y", "all": true}"#,
+            r#"["a.py", "[{\"oldText\">x", "y"]"#,
+        ] {
+            let input = parse(text);
+            assert!(matches!(input, Input::Invalid { .. }), "{text}: {input:?}");
+        }
     }
 }
