@@ -6,14 +6,17 @@
 //! cielR's own tools carry the always-load mark, so they are in every request from the first
 //! one. The thread's MCP tools (`toolbox`) come without it and are deferred: Claude Code names them
 //! to the model, which loads one with Claude Code's tool search. cielR calls them itself, so
-//! Claude Code never learns of their servers.
+//! Claude Code never learns of their servers. Only `find_tools`, by which the model finds the tools
+//! of the user's servers, is always loaded (`with_search`).
 
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::toolbox::Offers;
+use super::client;
+use super::toolbox::{Offers, SEARCH};
+use super::user::FIND_TOOLS;
 use super::warn;
 use crate::identity;
 use crate::limits::{CLAUDE_TOOL_RESULT_MAX_CHARS, MCP_TOOL_NAME_MAX_BYTES};
@@ -246,6 +249,12 @@ struct ToolList {
     tools: Vec<Box<RawValue>>,
 }
 
+impl ToolList {
+    fn read(list: &RawValue) -> ToolList {
+        serde_json::from_str(list.get()).expect("`tool_list` made it")
+    }
+}
+
 /// The `tools/list` result that offers cielR's own `tools`, each always loaded.
 pub fn tool_list(tools: impl IntoIterator<Item = &'static Tool>) -> Box<RawValue> {
     let tools = tools.into_iter().map(|tool| {
@@ -267,37 +276,74 @@ pub fn tool_list(tools: impl IntoIterator<Item = &'static Tool>) -> Box<RawValue
     })
 }
 
-/// The `tools/list` result with the tools of `own` (`tool_list`), each byte for byte, and then
-/// the thread's MCP tools, deferred. `mcp_tool` reads their names back.
+/// The list `own` (`tool_list`) with the `find_tools` of `offers`, if there is one, always loaded.
+pub fn with_search(own: &RawValue, offers: &Offers) -> Box<RawValue> {
+    let mut list = ToolList::read(own);
+    list.tools.retain(|tool| !is_search(tool));
+    let find_tools = offers.get(SEARCH, FIND_TOOLS);
+    let find_tools = find_tools.and_then(|tool| mcp_entry(SEARCH, tool, true));
+    list.tools.extend(find_tools);
+    raw(&list)
+}
+
+/// The `tools/list` result with the tools of `own` (`with_search`), each byte for byte, and then
+/// the thread's other MCP tools, deferred. `mcp_tool` reads their names back.
 pub fn with_offers(own: &RawValue, offers: &Offers) -> Box<RawValue> {
-    let mut list: ToolList = serde_json::from_str(own.get()).expect("`tool_list` made it");
+    let mut list = ToolList::read(own);
+    let has_search = list.tools.iter().any(|tool| is_search(tool));
     for namespace in offers.namespaces() {
-        for tool in &namespace.tools {
-            let name = format!("{}{NAMESPACE_END}{}", namespace.name, tool.name);
-            if TOOL_PREFIX.len() + name.len() > MCP_TOOL_NAME_MAX_BYTES {
-                warn(&format!(
-                    "leaving out tool {} of MCP server {}: its name is too long for Claude",
-                    tool.name, namespace.name
-                ));
-                continue;
-            }
-            // The toolbox offers no tool without one.
-            let Some(input_schema) = schema::parameters(&tool.input_schema) else {
-                continue;
-            };
-            list.tools.push(raw(&Offered {
-                name: name.into(),
-                description: tool.description.as_deref().unwrap_or_default(),
-                input_schema: Cow::Owned(input_schema),
-                annotations: Annotations::of(tool.annotations.read_only_hint),
-                meta: Meta {
-                    always_load: false,
-                    max_result_size: CLAUDE_TOOL_RESULT_MAX_CHARS,
-                },
-            }));
+        if namespace.name == SEARCH && has_search {
+            continue;
         }
+        let tools = namespace.tools.iter();
+        let entries = tools.filter_map(|tool| mcp_entry(&namespace.name, tool, false));
+        list.tools.extend(entries);
     }
     raw(&list)
+}
+
+/// The entry of an MCP tool in a `tools/list` result. None for one Claude cannot take, which the
+/// toolbox offers only when the thread's log has it.
+fn mcp_entry(namespace: &str, tool: &client::Tool, always_load: bool) -> Option<Box<RawValue>> {
+    let full = full_name(namespace, &tool.name);
+    if !can_name(namespace, &tool.name) {
+        warn(&format!(
+            "leaving out tool {} of MCP server {namespace}: its name is too long for Claude",
+            tool.name
+        ));
+        return None;
+    }
+    Some(raw(&Offered {
+        name: full[TOOL_PREFIX.len()..].into(),
+        description: tool.description.as_deref().unwrap_or_default(),
+        // The toolbox offers no tool without one.
+        input_schema: Cow::Owned(schema::parameters(&tool.input_schema)?),
+        annotations: Annotations::of(tool.annotations.read_only_hint),
+        meta: Meta {
+            always_load,
+            max_result_size: CLAUDE_TOOL_RESULT_MAX_CHARS,
+        },
+    }))
+}
+
+fn is_search(entry: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Named<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+    }
+    serde_json::from_str::<Named>(entry.get())
+        .is_ok_and(|entry| mcp_tool(&entry.name) == Some((SEARCH, FIND_TOOLS)))
+}
+
+/// Whether Claude takes the name `full_name` gives.
+pub fn can_name(namespace: &str, name: &str) -> bool {
+    full_name(namespace, name).len() <= MCP_TOOL_NAME_MAX_BYTES
+}
+
+/// What the model calls an MCP tool.
+pub fn full_name(namespace: &str, name: &str) -> String {
+    format!("{TOOL_PREFIX}{namespace}{NAMESPACE_END}{name}")
 }
 
 /// The namespace and the name of the MCP tool that `with_offers` calls `name`.
