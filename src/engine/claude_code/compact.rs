@@ -20,6 +20,7 @@ use crate::engine::{CompactionState, Event, Failure, Part, Prompt, Sink, new_id}
 use crate::limits::{
     CLAUDE_COMPACTION_NEAR_TOKENS, CLAUDE_COMPACTION_RESERVE_TOKENS, COMPACTION_CEILING_TOKENS,
 };
+use crate::mcp::sdk_server;
 use crate::model::Usage;
 use crate::session::record::HeldBlock;
 
@@ -156,7 +157,10 @@ impl<S: Sink> Turn<'_, S> {
             .iter()
             .filter(|frame| frame.unlogged.is_none() && kept.contains(&frame.uuid));
         let blocks: Vec<HeldBlock> = frames.flat_map(|frame| frame.held.clone()).collect();
-        let prefix = process.prefix.clone();
+        let mut prefix = process.prefix.clone();
+        // For the next process. This one keeps the tools at the front of its requests.
+        prefix.tools =
+            (self.thread.mcp).with_offers(|offers| sdk_server::with_search(&prefix.tools, offers));
         let front = prefix.system_prompt.len() + prefix.tools.get().len();
         let used = compacted.post_tokens + front as u64 / 4;
         let info = CompactionInfo {

@@ -31,7 +31,8 @@ use crate::session::record::{
 #[serde(rename_all = "camelCase")]
 pub struct Prefix {
     pub system_prompt: String,
-    /// The `tools/list` result with cielR's own tools.
+    /// The `tools/list` result with the tools that are always loaded: cielR's own, and `find_tools`
+    /// when the user had MCP servers at the thread's start or its last compaction.
     pub tools: Box<RawValue>,
     /// The thread also has Claude Code's own tools for the web.
     #[serde(default = "on")]

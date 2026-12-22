@@ -1,4 +1,7 @@
-//! MCP tools on route `claude`: found through Claude Code's tool search, called by cielR.
+//! MCP tools on route `claude`: found through Claude Code's tool search, called by cielR. Those of
+//! the user's own servers are in `user`.
+
+mod user;
 
 use super::*;
 use crate::mcp::testkit::{Reply as McpReply, Seen};
