@@ -106,7 +106,7 @@ async fn serve_native(api: Api, home: PathBuf, homes: Homes) -> Result<(), Strin
         home: home.clone(),
         homes: homes.clone(),
         api,
-        url: responses::url()?,
+        url: responses::url(api)?,
         timing: Timing::default(),
     };
     let threads = sign_in.clone();

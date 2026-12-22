@@ -274,7 +274,7 @@ async fn run_turn(
         home: thread_home,
         homes: Homes::detect().map_err(internal)?,
         api,
-        url: responses::url().map_err(|message| Exit::new(EXIT_USAGE, message))?,
+        url: responses::url(api).map_err(|message| Exit::new(EXIT_USAGE, message))?,
         timing: Timing::default(),
     };
     let threads = sign_in.clone();

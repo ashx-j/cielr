@@ -1,4 +1,5 @@
-//! OpenAI Responses API over HTTP with SSE (routes `chatgpt`, `openai`).
+//! OpenAI Responses API over HTTP with SSE (routes `chatgpt`, `openai`), and the client of every
+//! route. On route `anthropic` the client writes requests and reads streams with `anthropic`.
 //!
 //! How the engine uses it:
 //!
@@ -36,6 +37,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
@@ -47,17 +49,18 @@ use crate::limits::{
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
-/// The Responses endpoint `cielr acp` and `cielr run` send to. Test builds read it from
-/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches OpenAI. Fails
-/// only there, with a message that names the variable.
-pub fn url() -> Result<String, String> {
+/// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Test builds read it from
+/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches a
+/// provider. Fails only there, with a message that names the variable.
+pub fn url(api: Api) -> Result<String, String> {
     #[cfg(test)]
     {
+        let _ = api;
         let name = identity::TEST_RESPONSES_URL_ENV;
         std::env::var(name).map_err(|_| format!("{name} is not set"))
     }
     #[cfg(not(test))]
-    Ok(URL.to_owned())
+    Ok(api.url().to_owned())
 }
 
 /// Where a ChatGPT plan's usage is shown. Named in its usage-limit message, and the status
@@ -66,7 +69,7 @@ pub(crate) const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
 /// Error codes and types that mean the plan's limit, or a key's credit or spend limit, is
 /// reached. Never retried.
-const USAGE_LIMIT_CODES: [&str; 9] = [
+const USAGE_LIMIT_CODES: [&str; 11] = [
     "usage_limit_reached",
     "usage_not_included",
     "insufficient_quota",
@@ -76,6 +79,8 @@ const USAGE_LIMIT_CODES: [&str; 9] = [
     "project_spend_limit_exceeded",
     "api_key_spend_limit_exceeded",
     "organization_usage_limit_exceeded",
+    "billing_error",
+    "enforced_spend_limit_reached",
 ];
 const PLAN_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
@@ -90,10 +95,13 @@ const UNAVAILABLE_CODES: [&str; 2] = [
 ];
 
 /// The codes and types of a failure inside the stream that is retried like a 5xx.
-const SERVER_ERROR_CODES: [&str; 3] = [
+const SERVER_ERROR_CODES: [&str; 6] = [
     "server_error",
     "server_is_overloaded",
     "service_unavailable_error",
+    "api_error",
+    "overloaded_error",
+    "timeout_error",
 ];
 
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
@@ -152,7 +160,7 @@ pub struct Prefix<'a> {
     pub system_prompt: &'a str,
     /// In a fixed order. Empty sends no `tools`.
     pub tools: &'a [Namespace<'a>],
-    /// Asks OpenAI not to store this request in its prompt cache (`Client::can_skip_cache`).
+    /// Asks the provider not to store this request in its prompt cache (`Client::can_skip_cache`).
     pub uncached: bool,
 }
 
@@ -199,7 +207,12 @@ struct Reasoning<'a> {
 /// The engine encodes it once per thread and after each compaction, and reuses the bytes for
 /// every request, also after a resume. No `instructions` field is sent: newer models bill it
 /// uncached on every request.
-pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
+///
+/// Route `anthropic` has a front of its own (`anthropic::encode_prefix`).
+pub fn encode_prefix(api: Api, prefix: &Prefix<'_>) -> Vec<u8> {
+    if api == Api::Anthropic {
+        return anthropic::encode_prefix(prefix);
+    }
     let head = Head {
         model: prefix.model,
         store: false,
@@ -318,17 +331,17 @@ pub struct Request<'a> {
 }
 
 /// Serializes a value that cannot fail to serialize: no map in it has non-string keys.
-fn to_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+pub(super) fn to_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).expect("the value has only string keys")
 }
 
-fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
+pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
     let json = String::from_utf8(to_json(value)).expect("serde_json writes UTF-8");
     RawValue::from_string(json).expect("serde_json writes valid JSON")
 }
 
 /// Why writing a body stopped early.
-enum Stop {
+pub(super) enum Stop {
     /// The connection stopped reading. `send` reports why.
     Closed,
     /// An image file could not be read. The request fails.
@@ -345,13 +358,13 @@ enum Piece {
 
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about
 /// `BODY_PIECE` bytes, so the body is never whole in memory.
-struct BodyWriter {
+pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
     buf: Vec<u8>,
 }
 
 impl BodyWriter {
-    async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
+    pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
             let take = (BODY_PIECE - self.buf.len().min(BODY_PIECE)).min(bytes.len());
             self.buf.extend_from_slice(&bytes[..take]);
@@ -363,7 +376,10 @@ impl BodyWriter {
         Ok(())
     }
 
-    async fn write_json<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Stop> {
+    pub(super) async fn write_json<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Stop> {
         serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
         if self.buf.len() >= BODY_PIECE {
             self.flush().await?;
@@ -410,7 +426,7 @@ impl BodyWriter {
     /// Streams an image file as base64, read in pieces, so a large image never sits in memory
     /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
     /// take it, so a slow upload holds no thread of the pool.
-    async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
+    pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         self.flush().await?;
         let fail = |error| Stop::Io(path.to_owned(), error);
         let from = path.to_owned();
@@ -484,17 +500,21 @@ async fn pooled<T: Send + 'static>(
     done.unwrap_or_else(|join| Err(io::Error::other(join)))
 }
 
-/// Writes the body of `request` into `tx`: the prefix, `,` and each item, then `]}`, then
-/// `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
-async fn write_body(tx: mpsc::Sender<Piece>, request: &Request<'_>) -> Result<(), Stop> {
+/// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
+/// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
+async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
     let mut writer = BodyWriter {
         tx,
         buf: Vec::with_capacity(BODY_PIECE),
     };
     writer.write(request.prefix).await?;
-    for item in request.items {
-        writer.write(b",").await?;
-        writer.write_item(item).await?;
+    if api == Api::Anthropic {
+        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
+    } else {
+        for item in request.items {
+            writer.write(b",").await?;
+            writer.write_item(item).await?;
+        }
     }
     writer.write(b"]}").await?;
     writer.flush().await?;
@@ -564,16 +584,20 @@ pub enum Status {
     Incomplete {
         reason: Option<String>,
     },
+    /// The model, or a filter over it, refused to go on.
+    Refused,
+    /// The provider paused a long answer. The next request, with these items sent back, has the
+    /// rest of it.
+    Paused,
+    /// The model wrote no call that fits its strict tool. Nothing of the answer counts.
+    Mismatched,
 }
 
 /// What the engine reads from a finished item, borrowed from its JSON.
 #[derive(Debug, PartialEq)]
 pub enum ItemView<'a> {
     /// Assistant text, its parts joined. A refusal's text counts as text, and sets `refused`.
-    Message {
-        text: String,
-        refused: bool,
-    },
+    Message { text: String, refused: bool },
     /// A tool call. Dispatch on `namespace` and `name`, and answer with the same `call_id`.
     FunctionCall {
         call_id: Cow<'a, str>,
@@ -582,12 +606,13 @@ pub enum ItemView<'a> {
         /// A JSON string, as the model wrote it.
         arguments: Cow<'a, str>,
     },
-    Reasoning,
+    /// The model's thinking. `summary` is empty when the provider gave none to read.
+    Reasoning { summary: String },
     /// Any other item, such as `web_search_call`. Kept and replayed, never acted on.
     Other,
 }
 
-/// Reads the parts of a finished item the engine acts on.
+/// Reads the parts of a finished item the engine acts on, whichever route's API it came from.
 pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
     #[derive(Deserialize)]
     struct Fields<'a> {
@@ -602,7 +627,9 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         #[serde(default, borrow)]
         arguments: Option<Cow<'a, str>>,
         #[serde(default, borrow)]
-        content: Vec<Part<'a>>,
+        content: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        summary: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     struct Part<'a> {
@@ -611,29 +638,46 @@ pub fn view(item: &RawValue) -> Result<ItemView<'_>, ModelError> {
         #[serde(default, borrow)]
         refusal: Option<Cow<'a, str>>,
     }
-    let fields: Fields<'_> = serde_json::from_str(item.get()).map_err(|error| {
+    fn parts(list: Option<&RawValue>) -> serde_json::Result<Vec<Part<'_>>> {
+        list.map_or(Ok(Vec::new()), |list| serde_json::from_str(list.get()))
+    }
+    let malformed = |error: serde_json::Error| {
         internal(sentence(
             "A finished item is malformed",
             [error.to_string()],
             None,
         ))
-    })?;
+    };
+    let fields: Fields<'_> = serde_json::from_str(item.get()).map_err(malformed)?;
     Ok(match &*fields.kind {
-        "message" => ItemView::Message {
-            refused: fields.content.iter().any(|part| part.refusal.is_some()),
-            text: fields
-                .content
-                .iter()
-                .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
-                .collect(),
-        },
+        "message" => {
+            let content = parts(fields.content).map_err(malformed)?;
+            ItemView::Message {
+                refused: content.iter().any(|part| part.refusal.is_some()),
+                text: content
+                    .iter()
+                    .filter_map(|part| part.text.as_deref().or(part.refusal.as_deref()))
+                    .collect(),
+            }
+        }
         "function_call" => ItemView::FunctionCall {
             call_id: fields.call_id.unwrap_or_default(),
             namespace: fields.namespace,
             name: fields.name.unwrap_or_default(),
             arguments: fields.arguments.unwrap_or_default(),
         },
-        "reasoning" => ItemView::Reasoning,
+        "reasoning" => {
+            let summary = parts(fields.summary).map_err(malformed)?;
+            let texts: Vec<&str> = (summary.iter())
+                .filter_map(|part| part.text.as_deref())
+                .collect();
+            ItemView::Reasoning {
+                summary: texts.join("\n"),
+            }
+        }
+        "text" | "thinking" | "redacted_thinking" | "tool_use" => {
+            return anthropic::view(item).map_err(malformed);
+        }
         _ => ItemView::Other,
     })
 }
@@ -719,6 +763,8 @@ struct Stream {
     /// lines, which carry no event, do not move it.
     last_event: Option<Instant>,
     request_id: Option<String>,
+    /// The answer so far on route `anthropic`, whose events are of another kind.
+    message: Option<anthropic::Message>,
 }
 
 impl Stream {
@@ -729,12 +775,20 @@ impl Stream {
         on_event: &mut impl FnMut(StreamEvent<'_>),
         remedy: &str,
     ) -> Result<Option<Finished>, Failure> {
-        let event: WireEvent<'_> = serde_json::from_str(data).map_err(|error| {
-            self.fatal(
-                "The provider sent a malformed event",
-                Some(error.to_string()),
-            )
-        })?;
+        if let Some(message) = &mut self.message {
+            let heard = message.handle(data, &mut self.items, on_event);
+            return match heard.map_err(|error| self.malformed_event(&error))? {
+                Heard::Nothing => Ok(None),
+                Heard::Output => {
+                    self.output = true;
+                    Ok(None)
+                }
+                Heard::Finished(finished) => Ok(Some(finished)),
+                Heard::Failed => Err(self.provider_failure(data, remedy)),
+            };
+        }
+        let event: WireEvent<'_> =
+            serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
         let delta = event.delta.as_deref().unwrap_or("");
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
@@ -835,6 +889,11 @@ impl Stream {
         }
     }
 
+    fn malformed_event(&self, error: &serde_json::Error) -> Failure {
+        let lead = "The provider sent a malformed event";
+        self.fatal(lead, Some(error.to_string()))
+    }
+
     fn fatal(&self, lead: &str, detail: Option<String>) -> Failure {
         Failure {
             error: internal(sentence(lead, detail, self.request_id.as_deref())),
@@ -900,7 +959,10 @@ pub(super) fn classify(
 ) -> Failure {
     let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
     let field = |key: &str| error.get(key).and_then(Value::as_str);
-    let (code, kind) = (field("code"), field("type"));
+    let details = error.get("details");
+    let detail_code = details.and_then(|details| details.get("error_code"));
+    let code = field("code").or_else(|| detail_code.and_then(Value::as_str));
+    let kind = field("type");
     let said = field("message")
         .or_else(|| body.get("detail").and_then(Value::as_str))
         .filter(|said| !said.trim().is_empty());
@@ -909,14 +971,18 @@ pub(super) fn classify(
     };
     let resets_at = find_key(body, "resets_at", 4);
 
-    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() {
+    let spent = said.is_some_and(anthropic::is_spend_limit);
+    let (class, next, lead) = if named(&USAGE_LIMIT_CODES) || resets_at.is_some() || spent {
         let lead = if code == Some(PLAN_LIMIT_CODE) || kind == Some(PLAN_LIMIT_CODE) {
             format!("The ChatGPT plan's usage limit is reached, see {USAGE_URL}")
         } else {
             "The usage limit is reached".to_owned()
         };
         (ErrorClass::UsageLimit, Next::Stop, lead)
-    } else if code == Some("context_length_exceeded") {
+    } else if code == Some("context_length_exceeded")
+        || kind == Some("request_too_large")
+        || said.is_some_and(anthropic::is_overflow)
+    {
         let lead = "The request does not fit the model's context window".to_owned();
         (ErrorClass::ContextOverflow, Next::Stop, lead)
     } else if status == Some(401) {
@@ -1043,6 +1109,14 @@ fn before_stream(mut error: ModelError, reached: bool) -> ModelError {
     error
 }
 
+/// The id the provider gave a request, for its support.
+pub(super) fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let id = headers
+        .get("x-request-id")
+        .or_else(|| headers.get("request-id"))?;
+    id.to_str().ok().map(str::to_owned)
+}
+
 /// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most
 /// `RETRY_AFTER_MAX`. The cap applies to the number before it becomes a `Duration`, which a
 /// huge number would overflow.
@@ -1131,7 +1205,7 @@ impl Timing {
     }
 }
 
-/// Sends Responses requests. The engine makes one per thread, from the process's one
+/// Sends model requests. The engine makes one per thread, from the process's one
 /// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
     http: reqwest::Client,
@@ -1178,10 +1252,19 @@ impl<C: Credentials> Client<C> {
         self
     }
 
+    /// `encode_prefix` for this client's route.
+    pub fn encode_prefix(&self, prefix: &Prefix<'_>) -> Vec<u8> {
+        encode_prefix(self.api, prefix)
+    }
+
     /// Whether a request no later one starts with can stay out of the prompt cache, where a key
     /// pays for each write. The plan route refuses the field.
     pub fn can_skip_cache(&self, model: &str) -> bool {
-        self.api == Api::OpenAi && !takes_cache_key(model)
+        match self.api {
+            Api::ChatGpt => false,
+            Api::OpenAi => !takes_cache_key(model),
+            Api::Anthropic => true,
+        }
     }
 
     pub fn for_session(mut self, id: &str) -> Self {
@@ -1322,17 +1405,17 @@ impl<C: Credentials> Client<C> {
                 rx,
                 polled: polled.clone(),
             };
-            let mut post = self
-                .http
-                .post(&self.url)
-                .bearer_auth(token)
+            let mut post = (self.api)
+                .sign(self.http.post(&self.url), token)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, "text/event-stream");
-            if let Some(session) = &self.session {
+            if self.api == Api::Anthropic {
+                post = post.header("anthropic-beta", anthropic::BETAS);
+            } else if let Some(session) = &self.session {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            let mut produce = pin!(write_body(tx, request));
+            let mut produce = pin!(write_body(tx, self.api, request));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             poll_fn(|cx| {
@@ -1359,7 +1442,10 @@ impl<C: Credentials> Client<C> {
             .await
         };
 
-        let mut stream = Stream::default();
+        let mut stream = Stream {
+            message: (self.api == Api::Anthropic).then(anthropic::Message::default),
+            ..Stream::default()
+        };
         // Without the whole request the provider did no work, so sending it again costs nothing.
         let whole = produced && polled.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
@@ -1389,11 +1475,7 @@ impl<C: Credentials> Client<C> {
                 return Err(unanswered(&lead, None));
             }
         };
-        stream.request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|id| id.to_str().ok())
-            .map(str::to_owned);
+        stream.request_id = request_id(response.headers());
 
         let status = response.status();
         if !status.is_success() {
@@ -1504,18 +1586,21 @@ mod tests {
             description: "Read a file.",
             parameters: params(),
         }];
-        encode_prefix(&Prefix {
-            model: "gpt-6.2",
-            effort: Some("medium"),
-            prompt_cache_key: None,
-            system_prompt: "You are cielR.",
-            tools: &[Namespace {
-                name: "cielr",
-                description: "cielR's tools.",
-                tools: &tools,
-            }],
-            uncached: false,
-        })
+        encode_prefix(
+            Api::ChatGpt,
+            &Prefix {
+                model: "gpt-6.2",
+                effort: Some("medium"),
+                prompt_cache_key: None,
+                system_prompt: "You are cielR.",
+                tools: &[Namespace {
+                    name: "cielr",
+                    description: "cielR's tools.",
+                    tools: &tools,
+                }],
+                uncached: false,
+            },
+        )
     }
 
     fn user(text: &str) -> InputItem {
@@ -1558,7 +1643,7 @@ mod tests {
             }
             body
         };
-        let (written, body) = join2(write_body(tx, request), collect).await;
+        let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
         assert!(written.is_ok(), "the body was written");
         body
     }
@@ -1597,7 +1682,7 @@ mod tests {
                 while rx.recv().await.is_some() {}
                 ran
             };
-            join2(write_body(tx, &request), other).await.1
+            join2(write_body(tx, Api::ChatGpt, &request), other).await.1
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
@@ -1666,7 +1751,11 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             let finished = result.expect("the first answer finished");
             assert_eq!(finished.items[0].get(), reasoning);
-            assert_eq!(view(&finished.items[0]), Ok(ItemView::Reasoning));
+            let summary = "Plan é".to_owned();
+            assert_eq!(
+                view(&finished.items[0]),
+                Ok(ItemView::Reasoning { summary })
+            );
 
             let mut items = vec![user("hi")];
             items.extend(finished.items.into_iter().map(InputItem::Raw));
@@ -2493,18 +2582,21 @@ mod tests {
                 description: "Read a file.",
                 parameters: params(),
             }];
-            let prefix = encode_prefix(&Prefix {
-                model: "gpt-5.5",
-                effort: Some("medium"),
-                prompt_cache_key: Some("ses_1"),
-                system_prompt: "You are cielR.",
-                tools: &[Namespace {
-                    name: "cielr",
-                    description: "cielR's tools.",
-                    tools: &tools,
-                }],
-                uncached: false,
-            });
+            let prefix = encode_prefix(
+                Api::ChatGpt,
+                &Prefix {
+                    model: "gpt-5.5",
+                    effort: Some("medium"),
+                    prompt_cache_key: Some("ses_1"),
+                    system_prompt: "You are cielR.",
+                    tools: &[Namespace {
+                        name: "cielr",
+                        description: "cielR's tools.",
+                        tools: &tools,
+                    }],
+                    uncached: false,
+                },
+            );
             let found = [Namespace {
                 name: "ciel",
                 description: "Ciel's tools.",

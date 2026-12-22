@@ -1,16 +1,17 @@
-//! The exact requests of the native routes, against the fake Responses server.
+//! The exact requests of the native routes, against the fake model server.
 
 use std::time::SystemTime;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::mcp::{ciel, connect};
 use super::{
     LIMIT, Scratch, answer, body, call_in, engine_on, message, new_thread_with, settings, turn,
 };
 use crate::engine::{Listen, Settings, Stop, Thread, ToolSet};
+use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::model::Api;
-use crate::model::testkit::{FakeServer, run};
+use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::tools;
@@ -74,4 +75,253 @@ fn a_key_sends_the_plans_requests_and_leaves_its_summary_out_of_the_cache() {
         let before = pair[0].strip_suffix("]}").unwrap();
         assert!(pair[1].starts_with(before), "{}", pair[1]);
     }
+}
+
+fn text(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn claude(effort: &str) -> Settings {
+    Settings {
+        model: "claude-opus-5-6".to_owned(),
+        tools: ToolSet::ReadOnly,
+        ..settings(Some(effort))
+    }
+}
+
+fn messages(server: &FakeServer, index: usize) -> Vec<Value> {
+    let body: Value = serde_json::from_slice(&body(server, index)).unwrap();
+    body["messages"].as_array().unwrap().clone()
+}
+
+#[test]
+fn an_anthropic_thread_only_adds_to_its_request_until_a_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let thinking = json!({"type": "thinking", "thinking": "I need a tool.",
+            "signature": "c2lnbmVk"});
+        let call = |id: &str, name: &str| {
+            json!({"type": "tool_use", "id": id, "name": name,
+            "input": {}})
+        };
+        let search = json!({"type": "server_tool_use", "id": "srvtoolu_1",
+            "name": "tool_search_tool_bm25", "input": {"query": "pull request"}});
+        let found = json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": [
+                {"type": "tool_reference", "tool_name": "mcp__ciel__open_pr"}]}});
+        let first = [thinking.clone(), call("toolu_1", "mcp__ciel__tool_search")];
+        let second = [search, found, call("toolu_2", "mcp__ciel__open_pr")];
+        let server = FakeServer::start(vec![
+            Reply::blocks(&first, "tool_use"),
+            Reply::blocks(&second, "tool_use"),
+            Reply::blocks(&[text("Opened.")], "end_turn"),
+            Reply::blocks(&[thinking.clone(), text("Done.")], "end_turn"),
+            Reply::blocks(&[text("A summary.")], "end_turn"),
+            Reply::blocks(&[text("Sure.")], "end_turn"),
+        ])
+        .await;
+        let ciel = ciel().await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        connect(&thread, &ciel);
+        assert_eq!(turn(&thread, "open a PR").await.0, Ok(Stop::EndTurn));
+        thread.set_effort(Some("high"));
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let compacted = thread.compact(None, &Listen::new(|_| {})).await;
+        assert_eq!(compacted.result, Ok(Stop::EndTurn));
+        assert_eq!(turn(&thread, "and now?").await.0, Ok(Stop::EndTurn));
+
+        for index in 0..3 {
+            let (before, after) = (body(&server, index), body(&server, index + 1));
+            let after = String::from_utf8(after).unwrap();
+            let before = String::from_utf8(before).unwrap();
+            assert!(
+                after.starts_with(before.strip_suffix("]}").unwrap()),
+                "{after}"
+            );
+        }
+
+        let front: Value = serde_json::from_slice(&body(&server, 3)).unwrap();
+        let cached = json!({"type": "ephemeral"});
+        assert_eq!(front["cache_control"], cached);
+        assert_eq!(front["system"][0]["cache_control"], cached);
+        assert_eq!(front["output_config"], json!({"effort": "medium"}));
+        let tools = front["tools"].as_array().unwrap();
+        let deferred = tools
+            .iter()
+            .position(|tool| tool["defer_loading"] == true)
+            .unwrap();
+        assert_eq!(tools[deferred]["name"], "mcp__ciel__tool_search");
+        assert_eq!(tools[deferred - 1]["name"], "tool_search_tool_bm25");
+        assert!(tools[..deferred].iter().any(|tool| tool["name"] == "read"));
+        let own = &tools[..deferred - 1];
+        assert!(own.iter().all(|tool| tool["strict"] == true), "{own:?}");
+        assert!(
+            tools[deferred..]
+                .iter()
+                .all(|tool| tool["strict"].is_null())
+        );
+
+        let environment = environment(&scratch.cwd(), tools::shell(), SystemTime::now());
+        let result = |id: &str, output: &str| {
+            json!({"type": "tool_result", "tool_use_id": id,
+            "content": [text(output)]})
+        };
+        assert_eq!(
+            json!(messages(&server, 3)),
+            json!([
+                {"role": "user", "content": [text("open a PR"), text(&environment)]},
+                {"role": "assistant", "content": first},
+                {"role": "user", "content": [result("toolu_1", "ran tool_search")]},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": {
+                    "type": "tool_definition", "definition": {"name": "mcp__ciel__open_pr",
+                        "description": "Opens a PR.", "defer_loading": true,
+                        "input_schema": {"type": "object", "properties": {},
+                            "additionalProperties": false}}}}]},
+                {"role": "assistant", "content": second},
+                {"role": "user", "content": [result("toolu_2", "ran open_pr")]},
+                {"role": "assistant", "content": [text("Opened.")]},
+                {"role": "user", "content": [text("go on")]},
+                {"role": "system", "content": [], "output_config": {"effort": "high"}},
+            ])
+        );
+
+        let summary = String::from_utf8(body(&server, 4)).unwrap();
+        assert!(!summary.contains("cache_control"), "{summary}");
+        assert!(
+            summary.contains("[Assistant thinking]: I need a tool."),
+            "{summary}"
+        );
+        let after = messages(&server, 5);
+        assert_eq!(after[0]["role"], "user");
+        assert!(after[0].to_string().contains("A summary."), "{after:?}");
+        assert_eq!(after.last().unwrap()["content"], json!([text("and now?")]));
+    });
+}
+
+#[test]
+fn an_anthropic_turn_goes_on_after_a_pause_and_ends_at_a_refusal() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[text("Part 1.")], "pause_turn"),
+            Reply::blocks(&[text("Part 2.")], "end_turn"),
+            Reply::blocks(&[], "refusal"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        assert_eq!(turn(&thread, "write").await.0, Ok(Stop::EndTurn));
+        let last = messages(&server, 1).pop().unwrap();
+        assert_eq!(
+            last,
+            json!({"role": "assistant", "content": [text("Part 1.")]})
+        );
+        assert_eq!(turn(&thread, "more").await.0, Ok(Stop::Refusal));
+        assert_eq!(server.seen().len(), 3);
+    });
+}
+
+/// Anthropic refuses every later request that still holds the refused turn.
+#[test]
+fn a_refused_prompt_and_its_partial_answer_leave_the_thread() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let part = json!({"type": "text", "text": "Half an ans"});
+        let cut = json!({"type": "tool_use", "id": "toolu_9", "name": "read", "input": {}});
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[text("Hi.")], "end_turn"),
+            Reply::blocks(&[part, cut], "refusal"),
+            Reply::blocks(&[text("Sure.")], "end_turn"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let (result, seen) = turn(&thread, "a forbidden thing").await;
+        assert_eq!(result, Ok(Stop::Refusal));
+        let kept = seen
+            .iter()
+            .any(|event| matches!(event, super::Seen::Kept(_)));
+        assert!(!kept, "{seen:?}");
+        assert_eq!(turn(&thread, "something else").await.0, Ok(Stop::EndTurn));
+        let sent = json!(messages(&server, 2)).to_string();
+        assert!(!sent.contains("forbidden"), "{sent}");
+        assert!(!sent.contains("Half an ans"), "{sent}");
+        assert!(sent.contains("something else"), "{sent}");
+    });
+}
+
+/// A search next to a call of cielR's is answered at the start of the next answer, where a
+/// compaction may cut.
+#[test]
+fn a_compaction_between_a_search_and_its_answer_leaves_the_answer_out() {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.file("a.txt"), "one").unwrap();
+    run(LIMIT, async {
+        let search = json!({"type": "server_tool_use", "id": "srvtoolu_1",
+            "name": "tool_search_tool_bm25", "input": {"query": "pr"}});
+        let found = json!({"type": "tool_search_tool_result", "tool_use_id": "srvtoolu_1",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": []}});
+        let read = json!({"type": "tool_use", "id": "toolu_1", "name": "read",
+            "input": {"path": "a.txt"}});
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[read, search], "tool_use"),
+            Reply::blocks(&[found, text("Nothing found.")], "end_turn"),
+            Reply::blocks(&[text("A summary.")], "end_turn"),
+            Reply::blocks(&[text("Sure.")], "end_turn"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        assert_eq!(turn(&thread, "look").await.0, Ok(Stop::EndTurn));
+        let compacted = thread.compact(None, &Listen::new(|_| {})).await;
+        assert_eq!(compacted.result, Ok(Stop::EndTurn));
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = json!(messages(&server, 3)).to_string();
+        assert!(sent.contains("Nothing found."), "{sent}");
+        assert!(!sent.contains("srvtoolu_1"), "{sent}");
+    });
+}
+
+/// Each request after a pause is paid.
+#[test]
+fn an_answer_that_only_pauses_fails_the_turn() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let paused = || Reply::blocks(&[text("Still at it.")], "pause_turn");
+        let replies = (0..=ANTHROPIC_PAUSES_MAX).map(|_| paused());
+        let server = FakeServer::start(replies.collect()).await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        let failure = turn(&thread, "write").await.0.unwrap_err();
+        assert!(failure.message.contains("paused"), "{failure:?}");
+        assert_eq!(server.seen().len(), ANTHROPIC_PAUSES_MAX as usize + 1);
+    });
+}
+
+/// The calls that fit can still be in such an answer, but none may run.
+#[test]
+fn an_answer_that_does_not_fit_a_strict_tool_is_asked_for_once_more() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = [json!({"type": "tool_use", "id": "toolu_1", "name": "write",
+            "input": {"path": "a.txt", "content": "x"}})];
+        let failed = || Reply::blocks(&write, "schema_enforcement_failed");
+        let server = FakeServer::start(vec![
+            failed(),
+            Reply::blocks(&[text("Done.")], "end_turn"),
+            failed(),
+            failed(),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        assert_eq!(turn(&thread, "write").await.0, Ok(Stop::EndTurn));
+        assert_eq!(body(&server, 0), body(&server, 1));
+        let failure = turn(&thread, "again").await.0.unwrap_err();
+        assert!(failure.message.contains("does not fit"), "{failure:?}");
+        assert_eq!(server.seen().len(), 4);
+        assert!(!scratch.file("a.txt").exists());
+    });
 }
