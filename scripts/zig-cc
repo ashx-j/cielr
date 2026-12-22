@@ -43,7 +43,7 @@ esac
 
 # A musl link brings the start files rustc ships. Take its libc and unwinder from the same folder,
 # and pass -nostdlib, or zig adds its own. zig's compiler_rt goes in front of that libc for its
-# memcpy and memmove, because musl's cost a turn with several greps 14% more CPU time.
+# memcpy and memmove, because musl's cost a turn with several greps about 13% more CPU time.
 if [[ -n "$rust_musl" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
