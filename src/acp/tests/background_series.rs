@@ -563,13 +563,13 @@ async fn series(seed: u64) -> Coverage {
                 client = Client::new(acp, fork);
                 client.set_full().await;
             }
-            // Long enough for a wake to start, or almost.
-            79..90 => {
+            // Long enough for a wake to start, if a command ended before.
+            79..95 => {
                 client.settle(&model, &scratch).await;
-                let wait = Duration::from_millis(600 + random.below(1000));
+                let wait = Duration::from_millis(1100 + random.below(700));
                 client.drain(wait, &scratch).await;
             }
-            // 40..45 and 90..100.
+            // 40..45 and 95..100.
             _ => {
                 let stopped = client.stop_command(&mut random).await;
                 coverage.user_stops += usize::from(stopped);
@@ -592,6 +592,8 @@ async fn series(seed: u64) -> Coverage {
     client.settle(&model, &scratch).await;
     client.drain(Duration::from_secs(2), &scratch).await;
     client.settle(&model, &scratch).await;
+    // It stays set after a kill, and `settle` would cancel this prompt if its request is slow.
+    model.lock().unwrap().hangs = false;
     client.prompt("And now?").await;
     client.settle(&model, &scratch).await;
     for (id, times) in told(&scratch, &client.session) {

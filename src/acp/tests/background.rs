@@ -77,6 +77,17 @@ async fn next_task(acp: &mut Acp) -> String {
     task.as_str().unwrap().to_owned()
 }
 
+/// Waits until the log of `session` holds a command's exit. Its wake comes 1 s after the exit.
+async fn wait_for_exit(scratch: &Scratch, session: &str) {
+    let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("\"background_exit\"")
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The `rawOutput` type of an update line, or "".
 fn background_kind(line: &Value) -> &str {
     let kind = &line["params"]["update"]["rawOutput"]["type"];
@@ -344,13 +355,7 @@ fn a_kill_before_the_wake_tells_the_exit_after_the_resume_as_maybe_repeated() {
         let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
         acp.prompt(3, &session, "Start them.").await;
         scratch.release("holds/one").await;
-        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
-        while !fs::read_to_string(&log)
-            .unwrap()
-            .contains("\"background_exit\"")
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for_exit(&scratch, &session).await;
         acp.child.kill().await.unwrap();
         assert_eq!(server.seen().len(), 2, "no wake yet");
 
@@ -782,8 +787,7 @@ fn a_stop_of_a_command_that_ended_but_still_shows_as_running_ends_it_and_no_wake
         let task = next_task(&mut acp).await;
         acp.next_where(|line| line["id"] == 3).await;
         scratch.release("holds/one").await;
-        // The command ends, and its wake would come 1 s later.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        wait_for_exit(&scratch, &session).await;
         acp.send(&[stop_request(4, &session, &task)]).await;
         let line = acp.next().await;
         assert_eq!(line["params"]["update"]["rawOutput"]["reason"], "exited");
