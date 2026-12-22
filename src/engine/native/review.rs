@@ -10,7 +10,7 @@ use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
 };
-use crate::approvals::files::{self, ChangedFiles, Content, NamedChange};
+use crate::approvals::files::{self, ChangedFiles, Content, NamedChange, Pending};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
     Verdict, needs_review,
@@ -28,6 +28,8 @@ pub(super) struct Reviewed {
     pub verdict: Verdict,
     /// The changed files the block is about, which `Verdict::Block` names.
     pub cited: Vec<Content>,
+    /// The hash of the content the call would give its file, when any command may run that.
+    pub judged: Option<String>,
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -60,6 +62,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     reruns: true,
                 },
                 cited: Vec::new(),
+                judged: None,
             };
         }
         let namespace = call.namespace.as_deref().unwrap_or_default();
@@ -94,6 +97,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
             };
+            let pending = match target {
+                Some(target) if loaded && target.is_ordinary() => {
+                    self.pending(&call.input, &target.path).await
+                }
+                _ => None,
+            };
             let input = ReviewInput {
                 workspace: &thread.context.cwd,
                 instructions: seen.instructions.as_deref(),
@@ -105,6 +114,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 rerunning: &rerunning,
                 rejections: &seen.rejections,
                 files: Some(&files),
+                pending: pending.as_ref(),
             };
             let started = Instant::now();
             let mut verdict =
@@ -146,7 +156,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if let Verdict::Block { files, .. } = &mut verdict {
                 *files = cited.iter().map(|content| content.name.clone()).collect();
             }
-            return Reviewed { verdict, cited };
+            let judged = match &verdict {
+                Verdict::Allow { safe, .. } => pending.and_then(|file| file.judged_safe(safe)),
+                Verdict::Block { .. } => None,
+            };
+            return Reviewed {
+                verdict,
+                cited,
+                judged,
+            };
         }
     }
 
@@ -163,6 +181,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn changed_files(&self, command: &str) -> ChangedFiles {
         let files = self.read_changed(command, ChangedFiles::read).await;
         files.unwrap_or_default()
+    }
+
+    /// The file at `path` as `input` would leave it.
+    async fn pending(&self, input: &Input, path: &Path) -> Option<Pending> {
+        let state = self.change_state(path);
+        let (input, path, context) = (input.clone(), path.to_owned(), self.thread.context.clone());
+        let read = blocking(move || {
+            let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
+            let private = Private::of(&context);
+            Ok(Pending::read(&input, &path, state, &workspace, &private))
+        });
+        read.await.ok().flatten()
     }
 
     /// The files the command of `call` may name that hold changes no review saw.
@@ -263,7 +293,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// The hash of the file at `path`. `None` when it cannot be read.
-    async fn hash(&self, path: &Path) -> Option<String> {
+    pub(super) async fn hash(&self, path: &Path) -> Option<String> {
         self.content(path).await.ok().and_then(|(_, hash)| hash)
     }
 

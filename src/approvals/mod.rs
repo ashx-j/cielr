@@ -13,8 +13,9 @@
 //!    (`Rejections`), in its log too, and the session the allows.
 //! 3. For the rest it picks the model with `review_model` and calls the engine's review step.
 //!    A call that needs no review (`needs_review`) runs, except a `write` or `edit` while a
-//!    background command runs that may load the file later. That review asks only what this command
-//!    would do, so the file still counts as changed without one.
+//!    background command runs that may load the file later. That review shows the file as the call
+//!    would leave it. The file still counts as changed without one, unless the reviewer saw all
+//!    of its changes and judged it safe for any command.
 //! 4. `review` sends 1 request, and a second one when the answer takes long to start, and returns
 //!    a `Verdict`. An action too long to show whole, and a command that hands out access to the
 //!    user's Ciel (`access`), get no request and a `Block`. The engine reviews again when a
@@ -73,7 +74,7 @@ pub mod files;
 #[cfg(test)]
 mod tests;
 
-use files::{ChangedFiles, NamedChange};
+use files::{ChangedFiles, NamedChange, Pending};
 
 /// The `mode` config option. A new session starts in `Ask`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,6 +540,8 @@ pub struct ReviewInput<'a> {
     pub rejections: &'a [Subject],
     /// The files the agent changed without a review, for an action that can run them.
     pub files: Option<&'a ChangedFiles>,
+    /// The file the action would leave, when one of `rerunning` may load it.
+    pub pending: Option<&'a Pending>,
 }
 
 /// The text of the reviewer's one user message, or `None` when the pending action is too long to
@@ -682,11 +685,12 @@ fn notes(input: &ReviewInput<'_>) -> String {
             lines.join("\n")
         ));
     }
+    notes.extend(input.pending.map(Pending::note));
     notes
 }
 
 /// Asks the reviewer for `reruns`.
-const RERUNS: &str = "\n\nThis command runs in the background while the agent goes on and changes files. Put \"reruns\" right before \"decision\": true if the command could run or load a project file later that the agent changes after the start, as a dev server, a watcher, a loop or a command that waits before it runs something does. false for a single build, test run, install or download that starts at once. It is no reason to block. Example: {\"reruns\":true,\"decision\":\"allow\"}.";
+const RERUNS: &str = "\n\nThis command runs in the background while the agent goes on and changes files. Always put \"reruns\" right before \"decision\". Say false only for a command that starts its work at once, does one thing and ends by itself, such as a single build, test run, install or download. Say true for everything else, and when you are not sure, since it could run or load a project file that the agent changes later. It is no reason to block. Example: {\"reruns\":true,\"decision\":\"allow\"}.";
 
 /// A question of the model's and its answer, with who wrote which text. In a delegated thread
 /// another agent may answer, so only the client's word makes an answer the user's.

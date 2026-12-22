@@ -1046,6 +1046,8 @@ struct Granted {
     grant: Option<String>,
     /// The reviewer said that the background command loads no project file after its start.
     loads_once: bool,
+    /// `Reviewed::judged`.
+    judged: Option<String>,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1868,6 +1870,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approved,
                 covered,
                 loads_once,
+                judged,
                 ..
             } = granted;
             let mut earlier = None;
@@ -1890,9 +1893,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let _ = self.log_failed(&target.path, earlier).await;
             }
             // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
-            if let (Some(target), Input::Write(_)) = (&target, input)
-                && approved
+            if let Some(target) = &target
                 && !output.is_error
+                && match approved {
+                    true => matches!(input, Input::Write(_)),
+                    false => judged.is_some() && self.hash(&target.path).await == judged,
+                }
             {
                 // Without the line a later review shows the file once more.
                 let _ = self.log_seen(&target.path).await;
@@ -1981,13 +1987,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
-        let cited = RefCell::new(Vec::new());
+        let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
         let review = async |model: &ReviewModel| {
             let review = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(review.cited);
+            judged.replace(review.judged);
             if let Verdict::Allow { reruns, .. } = review.verdict {
-                // A review of an ordinary file asks what the running commands would do with it, not
-                // what another command would.
+                // The decision about an ordinary file asks what the running commands would do with
+                // it, not what another command would. `judged` does.
                 reviewed.set(!target.as_ref().is_some_and(Target::is_ordinary));
                 loads_once.set(!reruns);
             }
@@ -2039,6 +2046,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 covered,
                 grant: grant.filter(|_| covered),
                 loads_once: loads_once.get() && !allowed,
+                judged: judged.take(),
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));

@@ -31,6 +31,19 @@ pub struct Replace {
     new_text: String,
 }
 
+impl Args {
+    /// What a file that holds `raw` would hold after the edit. `None` when the edit does not fit.
+    pub fn applied(&self, raw: &str) -> Option<String> {
+        let (bom, text) = split_bom(raw);
+        let new_text = apply(text, &self.edits, &self.path).ok()?;
+        Some(format!("{bom}{new_text}"))
+    }
+}
+
+fn split_bom(raw: &str) -> (&str, &str) {
+    raw.split_at(if raw.starts_with(BOM) { BOM.len() } else { 0 })
+}
+
 /// Reads `edits` as a list, or as a JSON string holding the list, which some models send.
 fn edits_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Replace>, D::Error> {
     #[derive(Deserialize)]
@@ -60,10 +73,7 @@ pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         let bytes = std::fs::read(&path).map_err(fail)?;
         let raw = String::from_utf8(bytes)
             .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
-        let (bom, old_text) = match raw.strip_prefix(BOM) {
-            Some(text) => (BOM, text),
-            None => ("", raw.as_str()),
-        };
+        let (bom, old_text) = split_bom(&raw);
         let new_text = apply(old_text, &args.edits, &args.path)?;
         std::fs::write(&path, format!("{bom}{new_text}")).map_err(fail)?;
         let mut output = text_output(format!(

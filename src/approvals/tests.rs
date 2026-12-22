@@ -48,6 +48,7 @@ fn alone(action: Call<'_>) -> ReviewInput<'_> {
         rerunning: &[],
         rejections: &[],
         files: None,
+        pending: None,
     }
 }
 

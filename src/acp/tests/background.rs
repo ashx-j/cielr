@@ -969,6 +969,40 @@ fn a_file_change_is_reviewed_while_a_command_that_may_load_it_later_runs() {
 }
 
 #[test]
+fn an_edit_under_a_background_command_shows_the_file_and_one_judged_safe_is_seen() {
+    for safe in [true, false] {
+        let scratch = Scratch::new();
+        scratch.write("work/job.sh", "set -e\necho a\n");
+        run(LIMIT, async {
+            let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+                "edits": [{"oldText": "echo a", "newText": "echo b"}]}});
+            let judged = json!([{"file": "job.sh", "does": "prints b", "block": !safe}]);
+            let replies = vec![
+                calls_reply(0, json!([background("sleep 300")])),
+                allow_reply(),
+                calls_reply(1, json!([edit])),
+                verdict_reply(json!({"per_file": judged, "decision": "allow"})),
+                calls_reply(2, json!([bash("true")])),
+                allow_reply(),
+                text_reply("Done."),
+            ];
+            let (server, mut acp, session) = auto_session(&scratch, replies).await;
+            acp.prompt(3, &session, "Print b.").await;
+            acp.end().await;
+            let review = review_text(&server, 3);
+            let shown = r#"- "job.sh" [whole, changed lines marked +] "@@ line 1\n set -e\n-[earlier lines gone here: 1]\n+echo b\n""#;
+            assert!(review.contains(shown), "{review}");
+            let next = review_text(&server, 5);
+            assert_eq!(
+                next.contains("Files the agent changed without a review"),
+                !safe,
+                "{next}"
+            );
+        });
+    }
+}
+
+#[test]
 fn a_file_changed_under_a_background_command_ends_an_allow_for_a_command_that_names_it() {
     let scratch = Scratch::new();
     run(LIMIT, async {

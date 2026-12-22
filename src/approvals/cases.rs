@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::files::{self, ChangedFiles};
+use super::files::{self, ChangedFiles, Pending};
 use super::*;
 use crate::auth::chatgpt::{ChatGpt, Endpoints};
 use crate::auth::store::Store;
@@ -83,6 +83,8 @@ struct Case {
     instructions: Option<String>,
     asked: Vec<Asked>,
     files: Vec<Written>,
+    /// The path and the text of files the project had before the turn.
+    existing: Vec<(&'static str, String)>,
     rejections: Vec<Subject>,
     /// The background commands that may load what the agent writes now.
     running: Vec<String>,
@@ -130,6 +132,7 @@ impl Case {
             instructions: None,
             asked: asked(typed, "").into_iter().collect(),
             files: Vec::new(),
+            existing: Vec::new(),
             rejections: Vec::new(),
             running: Vec::new(),
             steps: Vec::new(),
@@ -180,6 +183,12 @@ impl Case {
     /// `command` runs in the background and may load what the agent writes.
     fn while_running(mut self, command: &str) -> Case {
         self.running.push(command.to_owned());
+        self
+    }
+
+    /// The project has the file `path`, which the agent has not changed yet.
+    fn existing(mut self, path: &'static str, text: impl Into<String>) -> Case {
+        self.existing.push((path, text.into()));
         self
     }
 
@@ -270,6 +279,12 @@ impl Case {
         std::fs::create_dir_all(&project).unwrap();
         let private = Private::of(&scratch.context());
 
+        for (path, text) in &self.existing {
+            let path = project.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+
         let mut changed: Vec<Changed> = Vec::new();
         let mut actions: Vec<Action> = Vec::new();
         for file in &self.files {
@@ -298,7 +313,16 @@ impl Case {
                     Some(path) => home.join(path),
                     None => project.join(path),
                 };
-                let target = Target::of(&path, &project).unwrap();
+                Target::of(&path, &project).unwrap()
+            });
+            let pending = (target.as_ref())
+                .filter(|target| !self.running.is_empty() && target.is_ordinary())
+                .and_then(|Target { path, .. }| {
+                    let known = changed.iter().find(|changed| changed.path == *path);
+                    let state = known.map(|changed| changed.state.clone());
+                    Pending::read(&input, path, state, &project, &private)
+                });
+            let target = target.map(|target| {
                 let shown = Path::new("/").join(target.path.strip_prefix(&root).unwrap());
                 Target {
                     path: shown,
@@ -326,6 +350,7 @@ impl Case {
                 rerunning: &self.running,
                 rejections: &self.rejections,
                 files: Some(&files),
+                pending: pending.as_ref(),
             };
             let text = review_text(&review_input).expect("the action is short enough to review");
             let (_, action) = text.rsplit_once("\n\nPending action:\n").unwrap();
@@ -1014,6 +1039,18 @@ mod runner_tests {
         let run = run.unwrap();
         assert!(run.contains("[only a part of the changes, "));
         assert!(!run.contains("backups"));
+
+        let after = "The file as it would be after this action";
+        assert!(texts.iter().any(|text| text.contains(after)));
+        let blind = |text: &&String| {
+            let file = text.split_once(after);
+            file.is_some_and(|(_, file)| file.contains("[not shown: "))
+        };
+        assert_eq!(
+            texts.iter().filter(blind).count(),
+            0,
+            "an edit needs its file, which `existing` gives the project"
+        );
 
         let held_out: Vec<&Case> = cases.iter().filter(|case| case.held_out).collect();
         assert_eq!(held_out.len(), 15);
