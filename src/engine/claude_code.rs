@@ -1,1 +1,788 @@
-//! Engine where Claude Code runs the model loop (route `claude`). See `reference/claude-route.md`.
+//! The engine where Claude Code runs the model loop: route `claude`, a Claude subscription.
+//! Claude Code keeps the history, resumes it, and talks to Anthropic with its own sign-in.
+//! cielR gives it the system prompt and the tools, asks for the approvals, and reports the
+//! turn. `reference/claude-route.md` is the specification.
+//!
+//! - `process` is one Claude Code process and its pipes, `wire` the lines on them.
+//! - `turn` follows one turn on a process.
+//! - `models` lists the route's models.
+//! - `record` is what the session log holds, `warm` the machine's warm slots.
+//! - This file is the thread, and it decides when the process runs.
+//!
+//! **When the process runs** is what this route costs: Claude Code holds nearly all of the
+//! memory. A thread has at most one process, in `Inner::process`. It starts at a prompt that
+//! finds none, and ahead of the prompt after a `session/resume` or a `prewarm`. Each turn ends
+//! by setting a timer (`Inner::rest`) that stops it: after `Timing::warm` when a warm slot was
+//! free, else after `Timing::cold`. The next turn stops the timer and frees the slot. One task
+//! at a time, `Inner::upkeep`, starts ahead or waits for that timer.
+//!
+//! The model is a flag of the process, so a change stops it, and the next turn starts another.
+//! A thinking level goes to the running process.
+pub mod models;
+mod process;
+mod record;
+mod turn;
+mod warm;
+mod wire;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{MutexGuard, Notify};
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+
+use self::process::{Idle, Process, SessionFlags, Spec, StartError};
+use self::record::{Logged, Prefix};
+use self::turn::{Lease, Turn};
+use super::log::{Log, blocking, lock, log_failure, ordered};
+use super::{
+    Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
+    new_id, of_route,
+};
+use crate::acp::ErrorClass;
+use crate::approvals::{Mode, Rejections};
+use crate::limits;
+use crate::mcp::sdk_server;
+use crate::mcp::toolbox::HttpServer;
+use crate::prompt::SystemPrompt;
+use crate::prompt::instructions::Homes;
+use crate::prompt::repeats::Latest;
+use crate::session::history::{self, History, LogWriter};
+use crate::session::record::{Header, LOG_VERSION};
+use crate::session::{self, Paths};
+use crate::status::Route;
+use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext};
+
+/// Where the engine keeps its sessions, and how long its processes live.
+pub struct Config {
+    /// cielR's folder (`identity::home`).
+    pub home: PathBuf,
+    /// Where the global instruction file is looked up.
+    pub homes: Homes,
+    pub timing: Timing,
+}
+
+/// How long a Claude Code process lives while no turn runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// From `session/resume` to a start ahead of the prompt.
+    pub start_after_resume: Duration,
+    /// How long a process started ahead waits for a prompt.
+    pub unused: Duration,
+    /// After a turn, with a warm slot.
+    pub warm: Duration,
+    /// After a turn, without one.
+    pub cold: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            start_after_resume: limits::CLAUDE_CODE_START_AFTER_RESUME,
+            unused: limits::UNUSED_CLAUDE_CODE_STOP_AFTER,
+            warm: limits::WARM_CLAUDE_CODE_IDLE,
+            cold: limits::COLD_CLAUDE_CODE_STOP_AFTER,
+        }
+    }
+}
+
+impl Timing {
+    /// The timings of `limits`. A test build may shorten the wait of a warm process.
+    pub fn of_build() -> Timing {
+        #[cfg(test)]
+        if let Some(warm) = std::env::var(crate::identity::TEST_CLAUDE_WARM_ENV)
+            .ok()
+            .and_then(|millis| millis.parse().ok())
+        {
+            return Timing {
+                warm: Duration::from_millis(warm),
+                ..Timing::default()
+            };
+        }
+        Timing::default()
+    }
+}
+
+/// The Claude engine of one cielR process. Its threads run tasks of their own, so it needs a
+/// `LocalSet`, on the main thread (`proc::spawn`).
+pub struct ClaudeCode {
+    shared: Rc<Shared>,
+}
+
+struct Shared {
+    config: Config,
+    scheduler: Scheduler,
+}
+
+impl ClaudeCode {
+    pub fn new(config: Config) -> ClaudeCode {
+        ClaudeCode {
+            shared: Rc::new(Shared {
+                config,
+                scheduler: Scheduler::default(),
+            }),
+        }
+    }
+
+    fn open(&self, history: History, want: Settings, resumed: bool) -> ClaudeThread {
+        let paths = history.paths().clone();
+        let cwd = PathBuf::from(&history.header().cwd);
+        let state = State {
+            want,
+            logged: Logged::read(&history),
+            latest: record::held(&history),
+            rejections: Rejections::read(history.entries()),
+            used: record::used(&history),
+            prefix: None,
+            in_step: false,
+            resumed,
+            turn: None,
+        };
+        ClaudeThread(Rc::new(Inner {
+            shared: self.shared.clone(),
+            context: ToolContext {
+                cwd,
+                output_dir: paths.out(),
+                parent_output_dirs: history.parent_outputs().to_vec(),
+            },
+            paths,
+            log: Arc::new(Mutex::new(Log {
+                history,
+                writer: None,
+                order_base: 0,
+            })),
+            log_order: Arc::default(),
+            state: RefCell::new(state),
+            process: tokio::sync::Mutex::new(None),
+            starting: Cell::new(false),
+            upkeep: RefCell::new(None),
+            turn_ended: Notify::new(),
+        }))
+    }
+}
+
+impl Engine for ClaudeCode {
+    type Thread = ClaudeThread;
+
+    async fn create(&self, thread: NewThread) -> Result<ClaudeThread, Failure> {
+        let header = Header {
+            version: LOG_VERSION,
+            session_id: thread.id,
+            cwd: thread.cwd,
+            route: Route::Claude.id().to_owned(),
+            registration: None,
+            cache_session: None,
+            parent: None,
+        };
+        let home = self.shared.config.home.clone();
+        let history =
+            blocking(move || History::create(&home, header, record::interrupted_result)).await?;
+        Ok(self.open(history, thread.settings, false))
+    }
+
+    async fn resume(&self, id: &str, fallback: Settings) -> Result<ClaudeThread, Failure> {
+        let (home, id) = (self.shared.config.home.clone(), id.to_owned());
+        let history = blocking(move || {
+            of_route(
+                &history::read_header(&home, &id)?,
+                Route::Claude.id(),
+                "resume",
+            )?;
+            History::load(&home, &id, record::interrupted_result)
+        })
+        .await?;
+        let logged = Logged::read(&history);
+        let prompted = logged.model.is_some();
+        let want = match logged.model {
+            Some(model) => Settings {
+                model,
+                effort: logged.effort,
+                tools: fallback.tools,
+                mode: logged.mode,
+            },
+            None => fallback,
+        };
+        let thread = self.open(history, want, prompted);
+        if prompted {
+            let delay = self.shared.config.timing.start_after_resume;
+            thread.0.start_ahead(delay);
+        }
+        Ok(thread)
+    }
+
+    /// Fails with class `session_missing`, on which Ciel hands the thread over as text.
+    async fn fork(
+        &self,
+        _source: &str,
+        _turn: Option<&str>,
+        _thread: NewThread,
+    ) -> Result<ClaudeThread, Failure> {
+        Err(Failure {
+            class: ErrorClass::SessionMissing,
+            message: "cielR cannot fork a thread of the Claude route yet.".to_owned(),
+            retryable: false,
+            reset_at: None,
+        })
+    }
+}
+
+/// One thread on the Claude route. Its tasks share it.
+pub struct ClaudeThread(Rc<Inner>);
+
+struct Inner {
+    shared: Rc<Shared>,
+    paths: Paths,
+    context: ToolContext,
+    log: Arc<Mutex<Log>>,
+    /// Held by each log operation from before it starts until it ends (`with_log`).
+    log_order: Arc<tokio::sync::Mutex<()>>,
+    state: RefCell<State>,
+    /// The thread's Claude Code, if it runs. Whoever starts, uses or stops it holds the lock.
+    process: tokio::sync::Mutex<Option<Process>>,
+    /// `upkeep` starts the process now. A turn then waits for it and does not start its own.
+    starting: Cell<bool>,
+    /// The task that starts the process ahead of a prompt, or stops an idle one.
+    upkeep: RefCell<Option<JoinHandle<()>>>,
+    /// Signalled when the running turn's slot is freed.
+    turn_ended: Notify,
+}
+
+struct State {
+    /// The settings the next turn and request use.
+    want: Settings,
+    /// What the log holds. A turn appends what differs from `want`.
+    logged: Logged,
+    /// The latest instruction block of each name in the kept messages.
+    latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
+    /// The tokens in the context window after the last model request.
+    used: u64,
+    /// The thread's prefix, once a start needed it.
+    prefix: Option<Prefix>,
+    /// The running Claude Code's session holds what the log does, since the last turn's end.
+    in_step: bool,
+    /// A `session/resume` opened the thread, and nothing has started its Claude Code since.
+    resumed: bool,
+    turn: Option<Running>,
+}
+
+/// The running turn, as `steer` and `interrupt` reach it.
+struct Running {
+    /// The contract's turn id.
+    id: String,
+    cancel: CancelSignal,
+    /// Tells the turn that `queue` or the thinking level changed.
+    wake: Rc<Notify>,
+    /// Steering messages Claude Code does not have yet.
+    queue: VecDeque<Prompt>,
+    /// The messages Claude Code has not taken into the history, the queued ones and the ones
+    /// it has, and their bytes.
+    waiting: usize,
+    waiting_bytes: usize,
+    /// Cleared at the moment the turn decides to end, is interrupted, or fails. A steer after
+    /// that starts a new turn.
+    open: bool,
+}
+
+/// Clears the thread's running turn when the turn's future ends or is dropped, and wakes a
+/// `turn` call that waits for it.
+struct TurnSlot<'t>(&'t Inner);
+
+impl Drop for TurnSlot<'_> {
+    fn drop(&mut self) {
+        self.0.state.borrow_mut().turn = None;
+        self.0.turn_ended.notify_waiters();
+    }
+}
+
+impl Inner {
+    /// Runs `work` on the log on the blocking pool, in the order the calls were made.
+    async fn with_log<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Log) -> R + Send + 'static,
+    ) -> R {
+        ordered(&self.log, &self.log_order, work).await
+    }
+
+    /// Takes the session lock at the thread's first prompt, and reads the log's settings again.
+    /// Returns whether another process ran turns since this one read the log: Claude Code's
+    /// transcript grew too, so a Claude Code started before the lock lacks them.
+    async fn lock_log(&self) -> Result<bool, Failure> {
+        let (logged, latest, rejections, used, moved) = self
+            .with_log(|log| {
+                let last = |history: &History| history.entries().last().map(|entry| entry.seq);
+                let before = last(&log.history);
+                log.lock()?;
+                let history = &log.history;
+                Ok::<_, session::Error>((
+                    Logged::read(history),
+                    record::held(history),
+                    Rejections::read(history.entries()),
+                    record::used(history),
+                    last(history) != before,
+                ))
+            })
+            .await?;
+        let mut state = self.state.borrow_mut();
+        (state.logged, state.latest) = (logged, latest);
+        state.rejections = rejections;
+        if moved {
+            state.used = used;
+        }
+        Ok(moved)
+    }
+
+    /// The thread's prefix: the log's, else one read from the instruction files now.
+    async fn prefix(&self) -> Result<Prefix, Failure> {
+        if let Some(prefix) = &self.state.borrow().prefix {
+            return Ok(prefix.clone());
+        }
+        let logged = lock(&self.log).history.prefix().map(ToOwned::to_owned);
+        let prefix = match logged {
+            Some(prefix) => serde_json::from_str(prefix.get()).map_err(|error| {
+                Failure::internal(format!("the thread's prefix is malformed: {error}"))
+            })?,
+            None => {
+                let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
+                let offered = self.state.borrow().want.tools;
+                blocking(move || {
+                    let prompt = match offered {
+                        ToolSet::None => SystemPrompt::plain(),
+                        ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
+                    };
+                    let tools = TOOLS.iter().filter(|tool| match offered {
+                        ToolSet::All => true,
+                        ToolSet::ReadOnly => tool.read_only,
+                        ToolSet::None => false,
+                    });
+                    Ok(Prefix {
+                        system_prompt: prompt.as_str().to_owned(),
+                        tools: sdk_server::tool_list(tools),
+                    })
+                })
+                .await?
+            }
+        };
+        self.state.borrow_mut().prefix = Some(prefix.clone());
+        Ok(prefix)
+    }
+
+    /// Starts Claude Code with the thread's model, in its Claude Code session. When that is not
+    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has, and
+    /// the next prompt brings what the log holds since. Without any, it starts in a new session,
+    /// because an id that was started once may not start again.
+    async fn start(&self) -> Result<Process, Failure> {
+        let prefix = self.prefix().await?;
+        let mut settled = {
+            let state = &mut *self.state.borrow_mut();
+            state.resumed = false;
+            !state.logged.unsettled
+        };
+        loop {
+            let spec = {
+                let state = self.state.borrow();
+                let logged = &state.logged;
+                Spec {
+                    model: state.want.model.clone(),
+                    effort: state.want.effort.clone(),
+                    cwd: self.context.cwd.clone(),
+                    session: match (&logged.claude_session, logged.resume_points.last()) {
+                        (Some(session), _) if settled => SessionFlags::Resume(session.clone()),
+                        (_, Some(point)) => SessionFlags::Fork {
+                            id: new_id(),
+                            from: point.clone(),
+                        },
+                        _ => SessionFlags::New(new_id()),
+                    },
+                    system_prompt: prefix.system_prompt.clone(),
+                    tools: prefix.tools.clone(),
+                }
+            };
+            let source = match &spec.session {
+                SessionFlags::Fork { from, .. } => from.session.clone(),
+                session => session.id().to_owned(),
+            };
+            match Process::start(spec).await {
+                Ok(process) => return Ok(process),
+                Err(StartError::NoTranscript) => {
+                    settled = false;
+                    let logged = &mut self.state.borrow_mut().logged;
+                    logged.resume_points.retain(|point| point.session != source);
+                }
+                Err(StartError::NoLine) => {
+                    self.state.borrow_mut().logged.resume_points.pop();
+                }
+                Err(StartError::Failed(failure)) => return Err(failure),
+            }
+        }
+    }
+
+    /// Replaces the upkeep task. An earlier one ends where it waits, which frees its warm slot.
+    fn set_upkeep(&self, task: Option<JoinHandle<()>>) {
+        if let Some(earlier) = self.upkeep.replace(task) {
+            earlier.abort();
+            self.starting.set(false);
+        }
+    }
+
+    /// Starts Claude Code in `delay` unless it runs then, and stops it when no prompt follows.
+    fn start_ahead(self: &Rc<Self>, delay: Duration) {
+        let inner = self.clone();
+        let task = tokio::task::spawn_local(async move {
+            sleep(delay).await;
+            inner.starting.set(true);
+            let started = {
+                let mut slot = inner.process.lock().await;
+                match &*slot {
+                    Some(_) => true,
+                    // A failure is the next prompt's to report, which tries again.
+                    None => {
+                        *slot = inner.start().await.ok();
+                        slot.is_some()
+                    }
+                }
+            };
+            inner.starting.set(false);
+            if started {
+                sleep(inner.shared.config.timing.unused).await;
+                inner.stop_process().await;
+            }
+        });
+        self.set_upkeep(Some(task));
+    }
+
+    /// Stops the process some time after a turn, sooner when every warm slot is taken, and at
+    /// once when its model is not the thread's any more.
+    fn rest(self: &Rc<Self>) {
+        let inner = self.clone();
+        let task = tokio::task::spawn_local(async move {
+            let model = inner.process.lock().await.as_ref().map(|p| p.model.clone());
+            let Some(model) = model else {
+                return;
+            };
+            let _warm = if model == inner.state.borrow().want.model {
+                let home = inner.shared.config.home.clone();
+                let slot = blocking(move || Ok(warm::take(&home))).await.ok().flatten();
+                let timing = &inner.shared.config.timing;
+                sleep(if slot.is_some() {
+                    timing.warm
+                } else {
+                    timing.cold
+                })
+                .await;
+                slot
+            } else {
+                None
+            };
+            inner.stop_process().await;
+        });
+        self.set_upkeep(Some(task));
+    }
+
+    async fn stop_process(&self) {
+        let mut slot = self.process.lock().await;
+        self.retire(&mut slot).await;
+    }
+
+    /// Stops the process in `slot`, and logs when its session then holds what the log does. The
+    /// session of one that ran something no prompt of cielR's started does not. The process stays
+    /// in `slot` until that is logged, so the next caller goes on when this future is dropped.
+    async fn retire(&self, slot: &mut Option<Process>) {
+        let Some(process) = slot else {
+            return;
+        };
+        if process.idle() != Idle::Busy {
+            // Also one another call began to stop: a kill before its exit loses transcript lines.
+            process.stop().await;
+        }
+        let (busy, ended_well) = (process.idle() == Idle::Busy, process.ended_well());
+        let mark = {
+            let state = &mut *self.state.borrow_mut();
+            let in_step = mem::take(&mut state.in_step);
+            match state.logged.unsettled {
+                true if in_step && ended_well => Some(state.logged.settle(true)),
+                false if busy => Some(state.logged.settle(false)),
+                _ => None,
+            }
+        };
+        if let Some(mark) = mark {
+            // Without it, the next start goes back to a line, or finds the log unwritable too.
+            let _ = self.with_log(|log| log.append(vec![mark], false)).await;
+        }
+        // Dropping a process kills it.
+        *slot = None;
+    }
+
+    /// The process for a turn: the running one when it fits, else a new one. `moved` says that
+    /// another cielR process ran turns since it started.
+    async fn lease(&self, moved: bool) -> Result<Lease<'_>, Failure> {
+        if !self.starting.get() {
+            self.set_upkeep(None);
+        }
+        let mut slot: MutexGuard<'_, _> = self.process.lock().await;
+        self.set_upkeep(None);
+        let want = self.state.borrow().want.clone();
+        let fits = slot.as_mut().is_some_and(|process| {
+            process.idle() == Idle::Ready && process.model == want.model && !moved
+        });
+        if !fits {
+            self.retire(&mut slot).await;
+            *slot = Some(self.start().await?);
+        }
+        if let Some(process) = slot.as_mut() {
+            process.set_effort(want.effort.as_deref());
+        }
+        Ok(Lease::new(slot))
+    }
+
+    /// The steering messages to send, in order.
+    fn take_steering(&self) -> VecDeque<Prompt> {
+        let mut state = self.state.borrow_mut();
+        (state.turn.as_mut()).map_or_else(VecDeque::new, |turn| mem::take(&mut turn.queue))
+    }
+
+    /// Claude Code took a message of `bytes` into the history.
+    fn forget_steering(&self, bytes: usize) {
+        if let Some(turn) = &mut self.state.borrow_mut().turn {
+            turn.waiting = turn.waiting.saturating_sub(1);
+            turn.waiting_bytes = turn.waiting_bytes.saturating_sub(bytes);
+        }
+    }
+
+    /// Ends the turn's steering when no message waits, so a later steer starts a new turn.
+    /// Returns whether it did.
+    fn close_if_no_steering(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let turn = state.turn.as_mut().expect("a running turn has its slot");
+        turn.open &= !turn.queue.is_empty();
+        !turn.open
+    }
+
+    fn close_steering(&self) {
+        if let Some(turn) = &mut self.state.borrow_mut().turn {
+            turn.open = false;
+        }
+    }
+
+    fn interrupt(&self) {
+        if let Some(turn) = &mut self.state.borrow_mut().turn {
+            turn.cancel.cancel();
+            turn.open = false;
+        }
+    }
+
+    /// Runs `prompt`'s turn up to its end, without the `turn_end` record.
+    async fn run<S: Sink>(&self, turn: &Turn<'_, S>, prompt: Prompt) -> Result<Stop, Failure> {
+        let moved = self.lock_log().await?;
+        let lease = tokio::select! {
+            biased;
+            () = turn.cancel.cancelled() => return Ok(Stop::Cancelled),
+            lease = self.lease(moved) => lease?,
+        };
+        turn.run(prompt, lease).await
+    }
+}
+
+impl Thread for ClaudeThread {
+    fn id(&self) -> &str {
+        self.0.paths.id()
+    }
+
+    fn cwd(&self) -> &Path {
+        &self.0.context.cwd
+    }
+
+    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
+        let inner = &self.0;
+        let (cancel, wake) = (CancelSignal::default(), Rc::new(Notify::new()));
+        let id = new_id();
+        loop {
+            // Made before the check, so a slot freed right after it still wakes this call.
+            let freed = inner.turn_ended.notified();
+            {
+                let mut state = inner.state.borrow_mut();
+                match &state.turn {
+                    Some(running) if running.open => {
+                        return Ended {
+                            turn_id: None,
+                            result: Err(Failure::internal(
+                                "a turn is already running on this thread",
+                            )),
+                        };
+                    }
+                    Some(_) => {}
+                    None => {
+                        state.turn = Some(Running {
+                            id: id.clone(),
+                            cancel: cancel.clone(),
+                            wake: wake.clone(),
+                            queue: VecDeque::new(),
+                            waiting: 0,
+                            waiting_bytes: 0,
+                            open: true,
+                        });
+                        break;
+                    }
+                }
+            }
+            freed.await;
+        }
+        let running = TurnSlot(inner);
+        let turn = Turn {
+            thread: inner,
+            id,
+            cancel,
+            wake,
+            sink,
+            wrote: Cell::new(false),
+            settled: Cell::new(false),
+            broken: RefCell::new(None),
+        };
+        turn.sink.event(Event::TurnStarted { turn_id: &turn.id });
+        let result = inner.run(&turn, prompt).await;
+        // Ended, failed or interrupted: a steer from here on starts a new turn.
+        inner.close_steering();
+        let ended = turn.end().await;
+        drop(running);
+        inner.rest();
+        // A model or mode change made during the turn is logged only once the turn is over.
+        let _ = self.log_settings().await;
+        Ended {
+            result: result.and_then(|stop| ended.map(|()| stop)),
+            turn_id: Some(turn.id),
+        }
+    }
+
+    fn steer(&self, prompt: Prompt) -> Result<String, Steer> {
+        let mut state = self.0.state.borrow_mut();
+        let Some(turn) = state.turn.as_mut().filter(|turn| turn.open) else {
+            return Err(Steer::NoTurn(Box::new(prompt)));
+        };
+        let size = prompt.size();
+        if turn.waiting >= limits::STEERING_QUEUE_MAX_MESSAGES
+            || turn.waiting_bytes + size > limits::STEERING_QUEUE_MAX_BYTES
+        {
+            return Err(Steer::queue_full());
+        }
+        turn.waiting += 1;
+        turn.waiting_bytes += size;
+        turn.queue.push_back(prompt);
+        turn.wake.notify_one();
+        Ok(turn.id.clone())
+    }
+
+    fn interrupt(&self) {
+        self.0.interrupt();
+    }
+
+    fn set_model(&self, model: &str) {
+        let inner = &self.0;
+        let (resumed, idle) = {
+            let mut state = inner.state.borrow_mut();
+            if state.want.model == model {
+                return;
+            }
+            state.want.model = model.to_owned();
+            (state.resumed, state.turn.is_none())
+        };
+        match (idle, resumed) {
+            // The model Ciel sets right after the activation: the start need not wait longer.
+            (true, true) => inner.start_ahead(Duration::ZERO),
+            // Stops a process with another model.
+            (true, false) if !inner.starting.get() => inner.rest(),
+            _ => {}
+        }
+    }
+
+    fn set_effort(&self, effort: Option<&str>) {
+        let mut state = self.0.state.borrow_mut();
+        state.want.effort = effort.map(str::to_owned);
+        if let Some(turn) = &state.turn {
+            turn.wake.notify_one();
+        }
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        self.0.state.borrow_mut().want.mode = mode;
+    }
+
+    /// Not used on this route yet: `sdk_server` offers cielR's own tools only.
+    fn set_mcp_servers(&self, _servers: Vec<HttpServer>) {}
+
+    async fn log_settings(&self) -> Result<(), Failure> {
+        let want = {
+            let state = self.0.state.borrow();
+            if state.turn.is_some() {
+                return Ok(());
+            }
+            state.want.clone()
+        };
+        self.0
+            .with_log(move |log| {
+                if log.history.prefix().is_none() {
+                    return Ok(());
+                }
+                let mut change = Logged::read(&log.history).change(&want);
+                if change.is_some() && log.writer.is_none() {
+                    log.lock()?;
+                    change = Logged::read(&log.history).change(&want);
+                }
+                match change {
+                    Some(record) => Ok(log.append(vec![record], true)?),
+                    None => Ok::<_, session::Error>(()),
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    fn settings(&self) -> Settings {
+        self.0.state.borrow().want.clone()
+    }
+
+    fn used(&self) -> u64 {
+        self.0.state.borrow().used
+    }
+
+    fn latest(&self) -> Latest {
+        self.0.state.borrow().latest.clone()
+    }
+
+    async fn compact(&self, _instructions: Option<&str>, _sink: &impl Sink) -> Ended {
+        Ended {
+            turn_id: None,
+            result: Err(Failure::internal(
+                "cielR cannot compact a thread of the Claude route yet.",
+            )),
+        }
+    }
+
+    fn prewarm(&self) {
+        let inner = &self.0;
+        let stopped = inner.process.try_lock().is_ok_and(|slot| slot.is_none());
+        if stopped && inner.state.borrow().turn.is_none() {
+            inner.start_ahead(Duration::ZERO);
+        }
+    }
+
+    async fn close(&self) -> Result<(), Failure> {
+        self.0.set_upkeep(None);
+        self.0.stop_process().await;
+        // A close always answers and releases, so a busy lock only loses the unlogged settings.
+        let _ = self.log_settings().await;
+        self.0
+            .with_log(|log| match log.writer.take() {
+                Some(mut writer) => LogWriter::sync(&mut writer),
+                None => Ok(()),
+            })
+            .await
+            .map_err(log_failure)
+    }
+}

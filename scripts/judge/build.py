@@ -83,13 +83,16 @@ class Commit:
         print(f"  {self.role}: {step} ...", file=sys.stderr, flush=True)
         log = CACHE / f"logs/{self.role}-{step.replace(' ', '-')}.log"
         log.parent.mkdir(exist_ok=True)
-        zig = (HOME / ".local/bin/zig").resolve()
+        zig, claude = (HOME / ".local/bin/zig").resolve(), (HOME / ".local/bin/claude").resolve()
+        # The Claude route's tests start the real program against a fake server of their own.
+        claude_env = {"CIELR_CLAUDE_PATH": claude} if claude.exists() else {"CIELR_SKIP_CLAUDE_TESTS": 1}
         inside = sandbox(
-            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent], writable={self.folder: INSIDE}, network=network,
+            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent, *([claude] if claude.exists() else [])],
+            writable={self.folder: INSIDE}, network=network,
             env={"PATH": f"{HOME}/.cargo/bin:/usr/bin:/bin", "RUSTUP_HOME": HOME / ".rustup", "ZIG": zig,
                  "CARGO_HOME": INSIDE / "cargo", "CARGO_TARGET_DIR": INSIDE / "target",
                  "ZIG_GLOBAL_CACHE_DIR": INSIDE / "zig", "CIELR_HOME": INSIDE / "no-home",
-                 "CARGO_TERM_COLOR": "never", **({} if network else {"CARGO_NET_OFFLINE": "true"})})
+                 "CARGO_TERM_COLOR": "never", **claude_env, **({} if network else {"CARGO_NET_OFFLINE": "true"})})
         # The lock stays outside the sandbox.
         command = ["bash", "-c", f'exec {LOCK_FD}>&-; exec "$@"', "judge", *inside, "--chdir", INSIDE / "tree",
                    "cargo", *arguments]
