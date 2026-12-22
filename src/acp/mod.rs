@@ -69,7 +69,7 @@ pub fn main(args: &[&str]) -> ExitCode {
         (Some(api), _) => serve(async |home, homes| serve_native(api, home, homes).await),
         (None, Some(Route::Claude)) => serve(serve_claude),
         _ => {
-            eprintln!("{NAME} acp: route {route} is not built yet");
+            eprintln!("{NAME} acp: no route {route}");
             return ExitCode::FAILURE;
         }
     };
@@ -123,6 +123,8 @@ async fn serve_claude(home: PathBuf, homes: Homes) -> Result<(), String> {
         home: home.clone(),
         homes: homes.clone(),
         timing: claude_code::Timing::of_build(),
+        status: Some(home.clone()),
+        transcripts: true,
     });
     let agent = Agent::new(engine, None, home, homes, Route::Claude);
     Rc::new(agent).serve().await;

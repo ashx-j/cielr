@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
+pub use os::terminate;
 pub use os::{children, freeze, group, kill, runs};
 
 #[cfg(target_os = "linux")]
@@ -44,6 +46,10 @@ mod os {
 
     pub fn freeze(process: u32) {
         signal("-STOP", process);
+    }
+
+    pub fn terminate(process: u32) {
+        signal("-TERM", process);
     }
 
     fn signal(name: &str, process: u32) {

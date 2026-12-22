@@ -50,6 +50,8 @@ pub(super) async fn build(home: &Path, sources: &Sources) -> Result<Built, Strin
         Ok(models) => Ok(Built {
             state: State::Ready,
             detail: String::new(),
+            plan: None,
+            claude_version: None,
             models: Some(models),
             usage_limits,
         }),

@@ -19,6 +19,8 @@ pub(super) async fn build(
     let key = ApiKey::of_process(route, Store::new(home));
     match catalog::fetch(&http, sources.key_models(route), &key, route.api()).await {
         Ok(models) => Ok(Built {
+            plan: None,
+            claude_version: None,
             state: State::Ready,
             detail: String::new(),
             models: Some(models),

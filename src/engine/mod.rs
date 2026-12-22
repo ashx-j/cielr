@@ -437,6 +437,11 @@ pub enum Event<'a> {
         turn_id: &'a str,
     },
     Text(&'a str),
+    /// The connection broke in the middle of a text, and the model is asked again. The last
+    /// `bytes` of the text so far are not part of the answer.
+    TextLost {
+        bytes: usize,
+    },
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
     /// session log and the model's answer to the request it went in began. On route `claude`,
@@ -479,6 +484,12 @@ pub enum Event<'a> {
         usage: Usage,
         used: u64,
         turn_end: bool,
+    },
+    /// The context window of `model`, when it turned out during the turn. It replaces
+    /// what the model list said.
+    Window {
+        model: &'a str,
+        tokens: u64,
     },
     /// Something the user has to know, such as that a turn costs extra.
     Notice {

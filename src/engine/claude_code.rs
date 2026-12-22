@@ -20,11 +20,11 @@
 //! A thinking level goes to the running process.
 mod compact;
 pub mod models;
-mod process;
+pub mod process;
 mod record;
 mod turn;
 mod warm;
-mod wire;
+pub mod wire;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -58,7 +58,7 @@ use crate::prompt::repeats::Latest;
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
-use crate::status::Route;
+use crate::status::{self, ClaudeEnv, Route};
 use crate::tools::background::{Commands, Exit};
 use crate::tools::{CancelSignal, Scheduler, TOOLS, ToolContext, ToolId};
 
@@ -69,6 +69,11 @@ pub struct Config {
     /// Where the global instruction file is looked up.
     pub homes: Homes,
     pub timing: Timing,
+    /// The folder whose status cache learns what each Claude Code says about the route.
+    /// `None` for `cielr run`.
+    pub status: Option<PathBuf>,
+    /// Another process may resume the threads, so Claude Code writes transcripts.
+    pub transcripts: bool,
 }
 
 /// How long a Claude Code process lives while no turn runs.
@@ -355,17 +360,23 @@ impl Inner {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
             };
-            Ok(Prefix {
-                system_prompt: prompt.as_str().to_owned(),
-                tools: logged.map(|prefix| prefix.tools).unwrap_or_else(|| {
-                    sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
+            let system_prompt = prompt.as_str().to_owned();
+            Ok(match logged {
+                Some(logged) => Prefix {
+                    system_prompt,
+                    ..logged
+                },
+                None => Prefix {
+                    system_prompt,
+                    tools: sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
                         // `Turn::run_tool` starts no background command yet.
                         _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
                         ToolSet::All => true,
                         ToolSet::ReadOnly => tool.read_only,
                         ToolSet::None => false,
-                    }))
-                }),
+                    })),
+                    own_tools: offered == ToolSet::All,
+                },
             })
         })
         .await
@@ -399,6 +410,7 @@ impl Inner {
                         _ => SessionFlags::New(new_id()),
                     },
                     prefix: prefix.clone(),
+                    transcript: self.shared.config.transcripts,
                     used_so_far: match settled {
                         true => logged.used_so_far,
                         false => Usage::default(),
@@ -410,7 +422,18 @@ impl Inner {
                 session => session.id().to_owned(),
             };
             match Process::start(spec).await {
-                Ok(process) => return Ok(process),
+                Ok(mut process) => {
+                    let about = mem::take(&mut process.about);
+                    self.learn(move |home, claude| status::claude::started(home, claude, &about));
+                    return Ok(process);
+                }
+                Err(StartError::Refused(state, failure)) => {
+                    let detail = failure.message.clone();
+                    self.learn(move |home, claude| {
+                        status::claude::refused(home, claude, state, detail);
+                    });
+                    return Err(failure);
+                }
                 Err(StartError::NoTranscript) => {
                     settled = false;
                     let logged = &mut self.state.borrow_mut().logged;
@@ -421,6 +444,13 @@ impl Inner {
                 }
                 Err(StartError::Failed(failure)) => return Err(failure),
             }
+        }
+    }
+
+    /// Runs `note` on the route's status cache in the background.
+    fn learn(&self, note: impl FnOnce(&Path, &ClaudeEnv) + Send + 'static) {
+        if let Some(home) = self.shared.config.status.clone() {
+            tokio::task::spawn_blocking(move || note(&home, &ClaudeEnv::from_process()));
         }
     }
 
