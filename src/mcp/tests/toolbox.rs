@@ -43,6 +43,7 @@ async fn call(toolbox: &Toolbox, name: &str, arguments: &str, dir: &Path) -> Too
         namespace: CIEL,
         name,
         arguments,
+        grant: None,
     };
     toolbox.call(&call, dir, &CancelSignal::default()).await
 }
@@ -185,6 +186,7 @@ fn a_call_stopped_after_it_was_sent_ends_at_once_with_an_unknown_outcome() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
             wait_for(&server, |seen| seen.method() == "tools/call").await;
@@ -210,6 +212,7 @@ fn a_call_stopped_before_it_was_sent_is_aborted() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
             wait_for(&server, |seen| seen.method() == "initialize").await;
@@ -338,6 +341,7 @@ fn a_replaced_servers_session_ends_after_its_last_call() {
             namespace: CIEL,
             name: "tool_search",
             arguments: "{}",
+            grant: None,
         };
         let (_, ()) = tokio::join!(toolbox.call(&request, Path::new(""), &cancel), async {
             wait_for(&server, |seen| seen.method() == "tools/call").await;

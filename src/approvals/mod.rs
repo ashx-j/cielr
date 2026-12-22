@@ -7,7 +7,8 @@
 //!
 //! 1. Right before the call, the engine reads where a `write` or `edit` lands (`Target`), so a
 //!    path an earlier call of the same answer changed is checked as it is now.
-//! 2. The ACP session's `Answers::decide` lets through what `allow_always` covers. A call the
+//! 2. The ACP session's `Answers::decide` lets through what `allow_always` covers, which in this
+//!    mode is never a tool of the user's MCP servers. A call the
 //!    user rejected before goes straight to the user. The thread keeps the rejections
 //!    (`Rejections`), in its log too, and the session the allows.
 //! 3. For the rest it picks the model with `review_model` and calls the engine's review step.
@@ -33,7 +34,7 @@
 //! that is not read-only may run, so a mode change takes effect at the next tool call.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -175,6 +176,9 @@ pub struct Answers {
     /// An `allow_always` in mode `ask` for an ordinary workspace file. In `ask` it covers all
     /// of them.
     workspace: bool,
+    /// The `ToolCall::grant` of each tool of the user's MCP servers they allowed, with any
+    /// arguments. It counts only in mode `ask`: a review reads the arguments.
+    tools: HashSet<String>,
 }
 
 /// What `Answers::decide` says about one call.
@@ -204,7 +208,8 @@ impl Answers {
         let ordinary = call.target.is_some_and(Target::is_ordinary);
         let covered = (self.allowed.contains_key(&Subject::of(call))
             && self.changed_since(mode, call).is_empty())
-            || (mode == Mode::Ask && self.workspace && ordinary);
+            || (mode == Mode::Ask && self.workspace && ordinary)
+            || (mode == Mode::Ask && call.grant.is_some_and(|grant| self.tools.contains(grant)));
         if covered && !call.rejected {
             Decision::Covered
         } else {
@@ -230,6 +235,7 @@ impl Answers {
     pub fn allow_always(&mut self, mode: Mode, call: &ToolCall<'_>) {
         let subject = Subject::of(call);
         if matches!(subject, Subject::Other(_)) {
+            self.tools.extend(call.grant.map(str::to_owned));
             return;
         }
         self.allowed.insert(subject, call.writes);

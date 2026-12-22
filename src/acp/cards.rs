@@ -172,6 +172,7 @@ mod tests {
             rejected: false,
             changed: &[],
             writes: 0,
+            grant: None,
         }
     }
 

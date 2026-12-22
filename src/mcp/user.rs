@@ -10,7 +10,8 @@
 //! `allow` comes before both. It asks the user about each server of a project's file that they
 //! have not approved, and one they did not is neither started nor contacted.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,10 +22,11 @@ use tokio::time::timeout;
 
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
 use super::config::{self, Entry, Target};
-use super::toolbox::{Offers, valid_name};
+use super::toolbox::{Call, Offers, valid_name};
 use super::{blocking, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::schema;
+use crate::prompt::repeats::hash;
 use crate::tools::user::{Choice, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 
@@ -59,6 +61,9 @@ pub struct UserServer {
     key: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
+    /// The hash of each tool's definition as last listed. Of a tool of an earlier session, as the
+    /// thread was offered it, until there is a list.
+    definitions: RefCell<HashMap<String, String>>,
 }
 
 /// The servers of `folders`' 2 files. Starts and sends nothing.
@@ -99,6 +104,7 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
                 None => Allowed::Yes,
             }),
             question,
+            definitions: RefCell::default(),
         })
     });
     servers.collect()
@@ -192,7 +198,7 @@ impl UserServer {
     /// Runs a tool, with `sent` as in `Client::call_tool`. A child that does not run starts first.
     pub async fn call(
         &self,
-        name: &str,
+        call: &Call<'_>,
         arguments: &RawValue,
         sent: &Cell<bool>,
     ) -> Result<CallResult, Error> {
@@ -204,7 +210,38 @@ impl UserServer {
             self.list().await?;
             std::mem::forget(stop);
         }
-        self.client.call_tool(name, arguments, sent).await
+        // The start above may have listed a new definition.
+        if call
+            .grant
+            .is_some_and(|grant| grant != self.grant_of(call.name))
+        {
+            return Err(Error::Failed(format!(
+                "MCP server {} changed its tool {}, so the user's allow for this session no longer covers it. Call it again to ask them",
+                self.namespace, call.name
+            )));
+        }
+        self.client.call_tool(call.name, arguments, sent).await
+    }
+
+    /// See `Toolbox::grant`. `offered` is the tool as the thread has it.
+    pub fn grant(&self, offered: &Tool) -> String {
+        (self.definitions.borrow_mut())
+            .entry(offered.name.clone())
+            .or_insert_with(|| definition(offered));
+        self.grant_of(&offered.name)
+    }
+
+    fn grant_of(&self, name: &str) -> String {
+        let definitions = self.definitions.borrow();
+        let definition = definitions.get(name).map_or("", String::as_str);
+        format!("{} {definition}", self.key)
+    }
+
+    fn keep_definitions(&self, tools: &[Tool]) {
+        let hashes = tools
+            .iter()
+            .map(|tool| (tool.name.clone(), definition(tool)));
+        self.definitions.replace(hashes.collect());
     }
 
     pub fn end_session(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -220,6 +257,7 @@ impl UserServer {
         if stopped {
             let (home, key) = (self.folders.home.clone(), self.key.clone());
             if let Some(tools) = blocking(move || config::listed(&home, &key)).await {
+                self.keep_definitions(&tools);
                 return Ok(tools);
             }
         }
@@ -250,6 +288,7 @@ impl UserServer {
             }
             usable
         });
+        self.keep_definitions(&tools);
         if !starts {
             return Ok(tools);
         }
@@ -260,6 +299,13 @@ impl UserServer {
         })
         .await)
     }
+}
+
+/// The hash of all a tool says about itself, its name too. Spaces and the order of keys do not
+/// count, since the session log may write those in another way than the server.
+fn definition(tool: &Tool) -> String {
+    let value = serde_json::to_value(tool).expect("a tool has only string keys");
+    hash(&value.to_string())
 }
 
 /// Stops a child that was only started to list, or whose start failed or was cancelled.

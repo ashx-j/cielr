@@ -594,6 +594,7 @@ fn with_call<R>(
         rejected: false,
         changed: &[],
         writes: 0,
+        grant: None,
     })
 }
 
@@ -671,6 +672,39 @@ fn an_allow_covers_the_same_command_until_the_user_rejects_it() {
     assert_eq!(decide(&answers, "cargo test", false), Decision::Covered);
     assert_eq!(decide(&answers, "cargo test", true), Decision::Ask);
     assert_eq!(decide(&answers, "cargo test --all", false), Decision::Ask);
+}
+
+#[test]
+fn an_allow_of_a_users_mcp_tool_covers_any_arguments_in_ask_and_never_skips_a_review() {
+    let decide = |answers: &Answers, mode, grant, rejected| {
+        let arguments = json!({"title": "another"});
+        with_call("create_issue", arguments, Path::new("/project"), |call| {
+            let grant = Some(grant);
+            let call = ToolCall {
+                rejected,
+                grant,
+                ..*call
+            };
+            answers.decide(mode, &call)
+        })
+    };
+    let mut answers = Answers::default();
+    with_call("create_issue", json!({}), Path::new("/project"), |call| {
+        let grant = Some("this tool");
+        answers.allow_always(Mode::Ask, &ToolCall { grant, ..*call })
+    });
+    let covered = decide(&answers, Mode::Ask, "this tool", false);
+    assert_eq!(covered, Decision::Covered);
+    for (mode, grant, rejected) in [
+        (Mode::Ask, "another tool", false),
+        (Mode::Ask, "this tool", true),
+        (Mode::Auto, "this tool", false),
+    ] {
+        let decision = decide(&answers, mode, grant, rejected);
+        assert_eq!(decision, Decision::Ask, "{mode:?} {grant} {rejected}");
+    }
+    let refused = decide(&answers, Mode::Plan, "this tool", false);
+    assert!(matches!(refused, Decision::Refuse(_)));
 }
 
 #[test]

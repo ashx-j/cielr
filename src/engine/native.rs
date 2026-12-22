@@ -1002,6 +1002,8 @@ struct Granted {
     approved: bool,
     /// An `allow_always` of the user covers the call.
     covered: bool,
+    /// The `Toolbox::grant` that `allow_always` was for.
+    grant: Option<String>,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1652,7 +1654,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     });
                     match callee {
                         Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
-                        _ => self.run_mcp(call).await,
+                        _ => self.run_mcp(call, granted.grant.as_deref()).await,
                     }
                 }
             },
@@ -1673,6 +1675,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 target,
                 approved,
                 covered,
+                ..
             } = granted;
             let mut earlier = None;
             if let Some(target) = &target
@@ -1714,12 +1717,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    async fn run_mcp(&self, call: &Call) -> ToolOutput {
+    async fn run_mcp(&self, call: &Call, grant: Option<&str>) -> ToolOutput {
         let request = toolbox::Call {
             call_id: &call.call_id,
             namespace: call.namespace.as_deref().unwrap_or_default(),
             name: &call.name,
             arguments: &call.input.json(),
+            grant,
         };
         let output_dir = &self.thread.context.output_dir;
         let ask = async |question: &user::Question| {
@@ -1761,10 +1765,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let target = self.target(location).await?;
         let changed = self.named_changes(call).await;
+        let namespace = call.namespace.as_deref().unwrap_or_default();
+        let grant = self.thread.mcp.grant(namespace, &call.name);
         let mut asked = ToolCall {
             target: target.as_ref(),
             changed: &changed,
             writes: self.thread.state.borrow().writes.len(),
+            grant: grant.as_deref(),
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
@@ -1821,6 +1828,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 target,
                 approved: allowed || reviewed.get(),
                 covered,
+                grant: grant.filter(|_| covered),
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));
@@ -1881,6 +1889,7 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         rejected: false,
         changed: &[],
         writes: 0,
+        grant: None,
     }
 }
 

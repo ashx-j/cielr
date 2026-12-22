@@ -77,6 +77,7 @@ async fn call(toolbox: &Toolbox, namespace: &str, name: &str) -> ToolOutput {
         namespace,
         name,
         arguments: r#"{"query": "echo"}"#,
+        grant: None,
     };
     let cancel = CancelSignal::default();
     toolbox.call(&call, Path::new(""), &cancel).await
@@ -95,6 +96,7 @@ async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
         namespace: SEARCH,
         name: FIND_TOOLS,
         arguments: "{}",
+        grant: None,
     };
     let asked = Cell::new(0);
     let ask = async |_: &Question| {
@@ -178,6 +180,53 @@ fn a_child_starts_at_the_first_call_and_ends_with_the_session_and_all_it_started
         second.close().await;
         gone(running[1]).await;
         gone(left).await;
+    });
+}
+
+#[test]
+fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_starts_the_server() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        let real = toolbox.grant("files", "echo").unwrap();
+        assert_ne!(Some(&real), toolbox.grant("files", "hang").as_ref());
+        assert_eq!(toolbox.grant(SEARCH, FIND_TOOLS), None);
+
+        // What the server listed at an earlier version.
+        let list = fs::read_dir(place.home().join("mcp-tools")).unwrap();
+        let list = list.last().unwrap().unwrap().path();
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(&list, text.replace("Does echo.", "Did echo.")).unwrap();
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "echo").unwrap();
+        assert_ne!(old, real);
+
+        let covered = async |grant: &str| {
+            let call = Call {
+                call_id: "call_1",
+                namespace: "files",
+                name: "echo",
+                arguments: "{}",
+                grant: Some(grant),
+            };
+            let cancel = CancelSignal::default();
+            let output = toolbox.call(&call, Path::new(""), &cancel).await;
+            output_text(&output).to_owned()
+        };
+        let refused = covered(&old).await;
+        assert!(refused.contains("changed its tool echo"), "{refused}");
+        assert_eq!(toolbox.grant("files", "echo").as_ref(), Some(&real));
+        assert_eq!(covered(&real).await, "ran echo");
+        toolbox.close().await;
+
+        let mut entry = stdio_entry(&place.starts());
+        entry["env"]["MORE"] = json!("1");
+        place.user_file(json!({"files": entry}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        assert_ne!(toolbox.grant("files", "echo"), Some(real));
     });
 }
 
@@ -303,6 +352,7 @@ fn a_server_that_dies_floods_or_hangs_costs_only_its_own_call() {
             namespace: "bad",
             name: "hang",
             arguments: "{}",
+            grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&hang, Path::new(""), &cancel), async {
             tokio::time::sleep(Duration::from_millis(100)).await;

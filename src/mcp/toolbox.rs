@@ -134,6 +134,9 @@ pub struct Call<'a> {
     pub name: &'a str,
     /// The model's arguments, as text. Empty text counts as no arguments.
     pub arguments: &'a str,
+    /// Of a call that runs only because the user allowed its tool for the session: the
+    /// `Toolbox::grant` they allowed. The call fails when that is no longer the tool's.
+    pub grant: Option<&'a str>,
 }
 
 struct Server {
@@ -302,6 +305,15 @@ impl Toolbox {
         })
     }
 
+    /// What it covers when the user allows this tool of one of their servers for the session. It
+    /// changes with the server's entry and with the tool's definition. `None` for a tool of any
+    /// other server.
+    pub fn grant(&self, namespace: &str, name: &str) -> Option<String> {
+        let (user, offers) = (self.user.borrow(), self.offers.borrow());
+        let server = user.iter().find(|s| s.namespace == namespace)?;
+        Some(server.grant(offers.get(namespace, name)?))
+    }
+
     /// Asks the user, with `ask`, about each server of a project's file that `call` would start
     /// or contact and they have not decided on. Call it before `call`, which uses none without
     /// their approval.
@@ -349,7 +361,7 @@ impl Toolbox {
                 return Err(output);
             }
             if let Some(server) = user.iter().find(|s| s.namespace == call.namespace) {
-                return Ok(server.call(call.name, arguments, &sent).await);
+                return Ok(server.call(call, arguments, &sent).await);
             }
             let Some(server) = pick(&servers, call) else {
                 return Err(failure(format!(
