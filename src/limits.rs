@@ -310,6 +310,11 @@ pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// start of its child, the handshake and every page. A child may first download itself.
 pub const MCP_START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long cielR waits on Windows for the processes of a killed command to be gone. They take a few
+/// ms, and one that hangs in a driver must not hold up a stop.
+#[cfg(windows)]
+pub const KILLED_JOB_WAIT: Duration = Duration::from_millis(500);
+
 /// How long a stdio MCP server has to end by itself once its stdin closed, before cielR kills it
 /// with everything it started. It is part of `MCP_CLOSE_TIMEOUT`.
 pub const MCP_STOP_WAIT: Duration = Duration::from_millis(100);

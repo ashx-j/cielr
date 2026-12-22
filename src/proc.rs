@@ -58,6 +58,8 @@ pub struct Child {
     reaped: bool,
     #[cfg(windows)]
     job: windows::Job,
+    #[cfg(windows)]
+    killed: bool,
 }
 
 /// Starts `command` as a contained child. See the module comment for what that means per
@@ -137,6 +139,8 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
         reaped: false,
         #[cfg(windows)]
         job,
+        #[cfg(windows)]
+        killed: false,
     })
 }
 
@@ -148,9 +152,14 @@ impl Child {
 
     /// Waits for the child itself to exit and reaps it. Cancel-safe. Processes it started may
     /// still run in its group afterwards; a reaped child's group is never killed, because its
-    /// id may then belong to an unrelated group.
+    /// id may then belong to an unrelated group. On Windows, after [`Child::kill_group`], it
+    /// returns once the whole job is gone.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.inner.wait().await?;
+        #[cfg(windows)]
+        if self.killed {
+            self.job.emptied().await;
+        }
         self.reaped = true;
         Ok(status)
     }
@@ -189,7 +198,10 @@ impl Child {
             unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
         }
         #[cfg(windows)]
-        self.job.terminate();
+        {
+            self.job.terminate();
+            self.killed = true;
+        }
         let _ = self.inner.start_kill();
     }
 }
@@ -233,22 +245,26 @@ mod windows {
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::{IntoRawHandle, OwnedHandle};
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
     use tokio::net::windows::named_pipe::NamedPipeServer;
+    use tokio::time::{Duration, sleep, timeout};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
+
+    use crate::limits::KILLED_JOB_WAIT;
 
     /// A kill-on-close job object that holds one child and everything it starts.
     pub struct Job(HANDLE);
@@ -284,6 +300,30 @@ mod windows {
         pub fn terminate(&self) {
             // SAFETY: the handle is open until drop.
             unsafe { TerminateJobObject(self.0, 1) };
+        }
+
+        /// Waits until no process of the job is left, since `terminate` returns before they are
+        /// gone. Gives up after `KILLED_JOB_WAIT`.
+        pub async fn emptied(&self) {
+            let empty = async {
+                while self.active() > 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let _ = timeout(KILLED_JOB_WAIT, empty).await;
+        }
+
+        /// How many processes of the job run, or 0 when Windows does not say.
+        fn active(&self) -> u32 {
+            // SAFETY: the handle is open until drop, and Windows writes at most `size` bytes.
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+                let size = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+                let class = JobObjectBasicAccountingInformation;
+                let into = (&raw mut info).cast();
+                QueryInformationJobObject(self.0, class, into, size, null_mut());
+                info.ActiveProcesses
+            }
         }
     }
 

@@ -324,6 +324,7 @@ For a tool of one of the user's MCP servers it covers that tool with any argumen
   - A `write` the user or a review approved is not shown to later reviews, except an ordinary file reviewed only because of a background command. An approved `edit` shows only its own replacements, so the earlier changes of that file stay unseen.
 - A reviewer whose answer has not started after 8 s is asked a second time, and the first answer that is a decision counts. A provider that hit its rate limit or asked for a wait gets no second request.
 - A reviewer that fails, times out after 30 s, answers something cielR cannot read, or allows a call and gives a reason or files counts as "not approved".
+- **A known weakness.** A script that builds a path in several steps can lead outside the project without the reviewer noticing.
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
 
 **What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words. On the native routes a compaction also keeps these words next to its summary, word for word up to a limit, so the thread does not forget what the user said. The client says what they are in `_meta` on the params of `session/prompt`:
