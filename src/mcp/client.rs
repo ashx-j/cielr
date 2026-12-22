@@ -42,7 +42,8 @@
 //! with `{}`, any other method with error -32601.
 //!
 //! A server may repeat what cielR sent it, a token too. So every message of an `Error` or a
-//! warning goes through the client's `Secrets` first.
+//! warning goes through the client's `Secrets` first, and a result and a tool's definition lose
+//! the credentials.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::convert::Infallible;
@@ -67,7 +68,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use super::secrets::Secrets;
+use super::secrets::{Secrets, named_arguments};
 use super::stdio::{ServerCommand, Stdio};
 use crate::identity;
 use crate::limits::{
@@ -279,8 +280,8 @@ impl Client {
     ) -> Result<Self, Error> {
         let failed = |what: String| Error::Failed(format!("MCP server {name} {what}"));
         let headers: Vec<(&str, &str)> = headers.into_iter().collect();
-        let sent = headers.iter().map(|(_, value)| *value);
-        let secrets = Rc::new(Secrets::of(sent.chain([url])));
+        let values = headers.iter().copied().chain([("", url)]);
+        let secrets = Rc::new(Secrets::of(values));
         let url = Url::parse(url).map_err(|error| failed(format!("has a bad URL: {error}")))?;
         let mut map = HeaderMap::new();
         for (header, value) in headers {
@@ -311,10 +312,8 @@ impl Client {
     /// and again with the first one after it ended. Its arguments and variables count as
     /// secrets.
     pub fn stdio(name: &str, command: ServerCommand, timing: Timing) -> Self {
-        let values = command.env.iter().map(|(_, value)| value);
-        let secrets = Rc::new(Secrets::of(
-            command.args.iter().chain(values).map(String::as_str),
-        ));
+        let values = command.env.iter().map(|(name, value)| (&**name, &**value));
+        let secrets = Rc::new(Secrets::of(named_arguments(&command.args).chain(values)));
         let transport = Transport::Stdio(Stdio::new(command, secrets.clone()));
         let timing = Timing {
             request: timing.start,
@@ -401,7 +400,17 @@ impl Client {
             }
             for tool in page.tools {
                 match serde_json::from_str::<Tool>(tool.get()) {
-                    Ok(tool) => tools.push(tool),
+                    Ok(tool) if self.secrets.hide_credentials(tool.name.clone()) != tool.name => {
+                        super::warn(&format!(
+                            "leaving out a tool of MCP server {} whose name holds a credential of its entry",
+                            self.name
+                        ))
+                    }
+                    Ok(tool) => tools.push(Tool {
+                        description: (tool.description).map(|d| self.secrets.hide_credentials(d)),
+                        input_schema: self.secrets.hide_credentials_in_schema(tool.input_schema),
+                        ..tool
+                    }),
                     Err(error) => super::warn(&format!(
                         "leaving out a tool of MCP server {} that cielR cannot read: {}: {}",
                         self.name,
@@ -435,8 +444,21 @@ impl Client {
             arguments: &'a RawValue,
         }
         let params = Params { name, arguments };
-        self.request(Kind::Call(sent), "tools/call", &params, self.timing.call)
-            .await
+        let result: CallResult = self
+            .request(Kind::Call(sent), "tools/call", &params, self.timing.call)
+            .await?;
+        let secrets = &self.secrets;
+        let content = result.content.into_iter().map(|content| match content {
+            Content::Text(text) => Content::Text(secrets.hide_credentials(text)),
+            Content::Other(raw) => Content::Other(secrets.hide_credentials_in(raw)),
+            image => image,
+        });
+        Ok(CallResult {
+            content: content.collect(),
+            structured_content: (result.structured_content)
+                .map(|json| secrets.hide_credentials_in(json)),
+            is_error: result.is_error,
+        })
     }
 
     /// Sends one request in the current session, starting one first if none is ready, and
