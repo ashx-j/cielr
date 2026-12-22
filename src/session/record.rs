@@ -88,6 +88,8 @@ pub enum Record {
     Acted(Acted),
     /// A request that did not fit, or a summary request.
     Recovery(Recovery),
+    /// Image files that requests leave out from here on, by the names the items hold.
+    ImagesLeftOut(Vec<String>),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -105,6 +107,7 @@ pub enum Record {
 ///   the user's words from nothing else,
 /// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
 ///   for the session there, in order, since a rejected call asks the user again,
+/// - one `ImagesLeftOut` with every image left out so far, if any,
 /// - an `Acted` for each call of the running turn before the tail, up to the
 ///   `limits::REVIEW_OTHER_ACTIONS` the Auto reviewer still sees,
 /// - the latest `Changed` of each file before the tail, in order, since a later command may run a
@@ -467,7 +470,8 @@ impl Record {
             | Record::Review(_)
             | Record::Changed(_)
             | Record::Acted(_)
-            | Record::Recovery(_) => {}
+            | Record::Recovery(_)
+            | Record::ImagesLeftOut(_) => {}
         }
     }
 }
