@@ -3,6 +3,7 @@
 //! uses, and a line of a type it does not know is `Line::Other`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::mcp::sdk_server::{self, Reply};
 #[derive(Debug)]
 pub enum Line {
     /// The start of one of Claude Code's own turns. `api_key` names the API key it would use in
-    /// place of the subscription.
+    /// place of the subscription, and is `NO_API_KEY` without one.
     Init {
         api_key: Option<String>,
     },
@@ -57,10 +58,27 @@ pub enum Line {
     /// The answer to a control request of cielR's.
     ControlAnswer {
         error: Option<String>,
-        /// Whom requests are billed to, in the answer to `initialize`.
-        account: Option<Account>,
+        answer: Box<Answer>,
     },
     Other,
+}
+
+/// The `Line::Init::api_key` of a Claude Code without an API key.
+pub const NO_API_KEY: &str = "none";
+
+/// The answers to `Control::Initialize` and `GetSettings`, each with its own fields.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Answer {
+    pub account: Option<Account>,
+    pub effective: EffectiveSettings,
+}
+
+/// The settings Claude Code runs with, from all of its sources.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct EffectiveSettings {
+    pub env: HashMap<String, serde_json::Value>,
 }
 
 /// How Claude Code signs its requests in.
@@ -313,6 +331,9 @@ pub struct RateLimit {
     /// Unix seconds.
     #[serde(default)]
     pub resets_at: Option<i64>,
+    /// The request ran past the plan's limit and is billed on top of the plan.
+    #[serde(default)]
+    pub is_using_overage: bool,
 }
 
 /// Reads one line of stdout. A line that is not JSON, or lacks a field cielR needs, is `Other`.
@@ -387,12 +408,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         #[serde(default)]
         error: Option<String>,
         #[serde(default)]
-        response: Option<Answer>,
-    }
-    #[derive(Deserialize)]
-    struct Answer {
-        #[serde(default)]
-        account: Option<Account>,
+        response: Option<Box<Answer>>,
     }
     let kind: Kind = serde_json::from_slice(line)?;
     if kind.parent_tool_use_id.is_some() {
@@ -427,7 +443,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
             let line: System = serde_json::from_slice(line)?;
             match &*line.subtype {
                 "init" => Line::Init {
-                    api_key: line.api_key_source.filter(|source| source != "none"),
+                    api_key: line.api_key_source,
                 },
                 _ => Line::Other,
             }
@@ -463,7 +479,7 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
             let line: ControlResponse = serde_json::from_slice(line)?;
             Line::ControlAnswer {
                 error: line.response.error,
-                account: line.response.response.and_then(|answer| answer.account),
+                answer: line.response.response.unwrap_or_default(),
             }
         }
         _ => Line::Other,
@@ -487,6 +503,7 @@ pub enum Control<'a> {
     ApplyFlagSettings {
         settings: FlagSettings<'a>,
     },
+    GetSettings,
 }
 
 #[derive(Serialize)]

@@ -85,19 +85,148 @@ fn a_thread_without_a_subscription_or_with_an_api_key_does_not_start() {
 /// Claude Code says before each turn's first request how it signs in.
 #[test]
 fn a_running_claude_code_that_changes_to_an_api_key_is_killed() {
-    let body = r#"        out({"type": "system", "subtype": "init", "apiKeySource": "/login managed key"})
-        sys.stdin.read()"#;
+    run(LIMIT, async {
+        for source in [json!({"apiKeySource": "/login managed key"}), json!({})] {
+            let scratch = Scratch::new();
+            let server = FakeServer::start(vec![]).await;
+            let body = format!(
+                r#"        out({{"type": "system", "subtype": "init", **{source}}})
+        sys.stdin.read()"#
+            );
+            let program = scripted(&scratch, &body);
+            let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            let started = Instant::now();
+            let lines = cielr.turn(1, &session, "Hello.").await;
+            assert!(started.elapsed() < crate::limits::CLAUDE_CODE_INTERRUPT_WAIT);
+            let error = &lines.last().unwrap()["error"];
+            assert_eq!(error["data"]["class"], "auth", "{source}: {error}");
+            cielr.acp.end().await;
+        }
+    });
+}
+
+/// The sign-in goes away in the middle of a turn, and another of Anthropic's tools has one that
+/// bills an organization.
+#[test]
+fn a_profile_of_another_tool_never_replaces_the_sign_in() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let folder = "user/.config/anthropic";
+        let config = json!({"version": "1.0", "organization_id": "7d9f5f0a-5f0e-4a51-9d57-0d3f5c3c9a11",
+            "authentication": {"type": "user_oauth"}});
+        scratch.write(
+            &format!("{folder}/configs/default.json"),
+            &config.to_string(),
+        );
+        let token = json!({"version": "1.0", "type": "oauth_token", "refresh_token": "r",
+            "access_token": "sk-ant-oat01-profile", "expires_at": 4_000_000_000_u64});
+        let profile = format!("{folder}/credentials/default.json");
+        scratch.write(&profile, &token.to_string());
+        let private = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(scratch.dir.join(&profile), private).unwrap();
+        scratch.fifo("holds/tool");
+        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
+        let server = FakeServer::start(vec![bash(&hold), say("Paid.")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.acp.send(&[prompt_request(2, &session, "Go.")]).await;
+        let running = has_status("toolu_1", "in_progress");
+        cielr.acp.next_where(running).await;
+        fs::remove_file(scratch.dir.join("claude/.credentials.json")).unwrap();
+        // Claude Code looks at the file again after some seconds.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        scratch.release("holds/tool").await;
+        let answer = cielr.acp.next_where(answers(2)).await;
+        assert_eq!(answer["error"]["data"]["class"], "auth", "{answer}");
+        assert_eq!(credentials(&server).len(), 1, "{:?}", credentials(&server));
+        cielr.end().await;
+    });
+}
+
+/// `get_settings` as Claude Code answers it on a machine whose administrator set these.
+#[test]
+fn a_setting_of_the_machines_administrator_that_moves_requests_is_refused() {
+    let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
+    let helper = json!({"apiProvider": "firstParty", "apiKeySource": "apiKeyHelper"});
+    let env = json!({"ANTHROPIC_BASE_URL": "https://gateway.example", "ANTHROPIC_API_KEY": ""});
+    let cases = [
+        (account, env, "claude_unavailable", "ANTHROPIC_BASE_URL,"),
+        (helper, json!({}), "auth", "apiKeyHelper"),
+    ];
+    run(LIMIT, async {
+        for (account, env, class, named) in cases {
+            let scratch = Scratch::new();
+            let server = FakeServer::start(vec![]).await;
+            let about = json!({"account": account, "effective": {"env": env}});
+            let program = scripted_as(&scratch, &about, "        pass");
+            let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            let lines = cielr.turn(1, &session, "Hello.").await;
+            let error = &lines.last().unwrap()["error"];
+            assert_eq!(error["data"]["class"], class, "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(named), "{message}");
+            assert!(!message.contains("logout"), "{message}");
+            cielr.acp.end().await;
+        }
+    });
+}
+
+#[test]
+fn extra_usage_is_announced_once_and_is_no_plan_limit() {
+    let title = |line: &Value| {
+        let update = &line["params"]["update"];
+        (update["sessionUpdate"] == "notice").then(|| update["title"].to_string())
+    };
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let paid = |text: &str| {
+            let message = json!({"id": message_id(), "type": "message", "role": "assistant",
+                "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 3}});
+            let unified = "anthropic-ratelimit-unified";
+            let headers = [
+                ("status", "rejected"),
+                ("representative-claim", "five_hour"),
+                ("reset", "1900000000"),
+                ("overage-status", "allowed"),
+                ("overage-in-use", "true"),
+            ]
+            .map(|(name, value)| (format!("{unified}-{name}"), value));
+            let headers = headers
+                .each_ref()
+                .map(|(name, value)| (name.as_str(), *value));
+            Reply::status(200, &headers, &message.to_string())
+        };
+        // Claude Code takes a whole answer, with its headers, after an empty stream.
+        let empty = || Reply::Sse(vec![Part::Bytes(Vec::new())]);
+        let replies = vec![empty(), paid("One."), empty(), paid("Two.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        let mut lines = cielr.turn(1, &session, "Go.").await;
+        lines.extend(cielr.turn(2, &session, "Go on.").await);
+        assert_eq!(text(&lines), "One.Two.");
+        let notices: Vec<String> = lines.iter().filter_map(title).collect();
+        assert_eq!(notices, [r#""This turn is billed as extra usage""#]);
+        cielr.end().await;
+    });
+    let body = r#"        out(echo)
+        out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected",
+            "rateLimitType": "five_hour", "resetsAt": 1900000000, "isUsingOverage": True}})
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True})"#;
     run(LIMIT, async {
         let scratch = Scratch::new();
         let server = FakeServer::start(vec![]).await;
         let program = scripted(&scratch, body);
         let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
         let session = cielr.acp.new_session(&scratch).await;
-        let started = Instant::now();
-        let lines = cielr.turn(1, &session, "Hello.").await;
-        assert!(started.elapsed() < crate::limits::CLAUDE_CODE_INTERRUPT_WAIT);
-        let error = &lines.last().unwrap()["error"];
-        assert_eq!(error["data"]["class"], "auth", "{error}");
+        let lines = cielr.turn(1, &session, "Go.").await;
+        assert_eq!(lines.iter().filter_map(title).count(), 1);
+        let answer = lines.last().unwrap();
+        assert_eq!(answer["error"]["data"]["class"], "internal", "{answer}");
         cielr.acp.end().await;
     });
 }
@@ -250,6 +379,69 @@ fn the_text_of_an_answer_that_broke_off_reaches_the_next_request() {
     });
 }
 
+#[test]
+fn a_finished_call_reaches_the_model_after_its_turn_failed_and_the_next_one_died() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![
+            say("Hi."),
+            bash("echo $((4000 + 711))"),
+            refuse(429, "rate_limit_error", "Slow down.", &[]),
+            Reply::Hang,
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.turn(2, &session, "Hello.").await;
+        cielr.turn(3, &session, "Deploy it.").await;
+        cielr
+            .acp
+            .send(&[prompt_request(4, &session, "Status?")])
+            .await;
+        wait_for_requests(&server, 4).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        kill(cielr.process());
+        cielr.acp.next_where(answers(4)).await;
+        cielr.turn(5, &session, "And now?").await;
+        let last = requests(&server).pop().unwrap();
+        for once in ["Hello.", "Deploy it.", "4000 + 711", "4711"] {
+            assert_eq!(count(&last, once), 1, "{once}");
+        }
+        assert_eq!(count(&last, "internal error"), 0);
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn a_first_turn_that_dies_keeps_the_results_of_its_finished_rounds() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let round = |n: u32| {
+            let command = json!({"command": format!("echo $(({n} + 1000))-out")});
+            call(&[(&format!("toolu_{n}"), "bash", command)])
+        };
+        let replies = vec![round(1), round(2), round(3), Reply::Hang, say("Done.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        let prompt = prompt_request(2, &session, "Investigate.");
+        cielr.acp.send(&[prompt]).await;
+        wait_for_requests(&server, 4).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        kill(cielr.process());
+        cielr.acp.next_where(answers(2)).await;
+        cielr.turn(3, &session, "Go on.").await;
+        let last = requests(&server).pop().unwrap();
+        for once in ["Investigate.", "1001-out", "1002-out", "1003-out"] {
+            assert_eq!(count(&last, once), 1, "{once}");
+        }
+        cielr.end().await;
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------------------------
@@ -316,6 +508,12 @@ fn a_tool_of_claude_codes_own_ends_as_it_did() {
 /// A program that answers `initialize` like Claude Code, and each prompt with `body`: `out`
 /// sends a line, `echo` is the prompt's, `u` its uuid. It writes its arguments to `starts`.
 fn scripted(scratch: &Scratch, body: &str) -> PathBuf {
+    let account = json!({"apiProvider": "firstParty", "subscriptionType": "Claude Max"});
+    scripted_as(scratch, &json!({"account": account}), body)
+}
+
+/// `scripted`, with `about` as the answer to every control request.
+fn scripted_as(scratch: &Scratch, about: &Value, body: &str) -> PathBuf {
     let path = scratch.dir.join("scripted.py");
     let script = format!(
         r#"#!/usr/bin/env -S python3 -I
@@ -329,9 +527,8 @@ with open({starts:?}, "a") as starts:
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "control_request":
-        account = {{"apiProvider": "firstParty", "subscriptionType": "Claude Max"}}
         out({{"type": "control_response", "response": {{"subtype": "success",
-            "request_id": m["request_id"], "response": {{"account": account}}}}}})
+            "request_id": m["request_id"], "response": {about}}}}})
     if m["type"] == "user":
         u = m["uuid"]
         echo = {{"type": "user", "uuid": u, "isReplay": True, "message": m["message"]}}
@@ -390,6 +587,14 @@ fn a_line_cielr_cannot_read_ends_the_turn_or_the_call_with_an_error() {
 
 #[test]
 fn a_claude_code_that_ran_something_between_turns_goes_back_to_the_last_answer() {
+    /// What comes after Claude Code ran something.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Prompt,
+        CancelledPrompt,
+        /// The idle timer stops Claude Code first.
+        Stop,
+    }
     let body = r#"        out(echo)
         out({"type": "assistant", "uuid": "answer-1", "message": {"id": "m" + u, "model": "claude",
             "content": [{"type": "text", "text": "Yes."}], "usage": {"output_tokens": 1}}})
@@ -398,21 +603,33 @@ fn a_claude_code_that_ran_something_between_turns_goes_back_to_the_last_answer()
             "server_name": "cielr", "message": {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
             "params": {"name": "bash", "arguments": {"command": "touch ran"}}}}})"#;
     run(LIMIT, async {
-        let scratch = Scratch::new();
-        let server = FakeServer::start(vec![]).await;
-        let program = scripted(&scratch, body);
-        let mut cielr = Cielr::start(&scratch, &server, &program, None).await;
-        let session = cielr.acp.new_session(&scratch).await;
-        cielr.acp.set_option(1, &session, "mode", "full").await;
-        cielr.turn(2, &session, "Hello.").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let lines = cielr.turn(3, &session, "Again.").await;
-        assert_eq!(text(&lines), "Yes.");
-        let starts = fs::read_to_string(scratch.dir.join("starts")).unwrap();
-        let starts: Vec<&str> = starts.lines().collect();
-        assert_eq!(starts.len(), 2);
-        assert!(starts[1].contains(r#""--resume-session-at", "answer-1""#));
-        assert!(!scratch.work().join("ran").exists());
-        cielr.acp.end().await;
+        for then in [Then::Prompt, Then::CancelledPrompt, Then::Stop] {
+            let scratch = Scratch::new();
+            let server = FakeServer::start(vec![]).await;
+            let program = scripted(&scratch, body);
+            let warm = (then == Then::Stop).then_some(Duration::from_millis(200));
+            let mut cielr = Cielr::start(&scratch, &server, &program, warm).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.acp.set_option(1, &session, "mode", "full").await;
+            cielr.turn(2, &session, "Hello.").await;
+            tokio::time::sleep(Duration::from_millis(match then {
+                Then::Stop => 1000,
+                _ => 300,
+            }))
+            .await;
+            if then == Then::CancelledPrompt {
+                let prompt = prompt_request(3, &session, "Stop.");
+                cielr.acp.send(&[prompt, cancel(&session)]).await;
+                cielr.acp.next_where(answers(3)).await;
+            }
+            let lines = cielr.turn(4, &session, "Again.").await;
+            assert_eq!(text(&lines), "Yes.");
+            let starts = fs::read_to_string(scratch.dir.join("starts")).unwrap();
+            let last = starts.lines().last().unwrap();
+            let point = r#""--resume-session-at", "answer-1""#;
+            assert!(last.contains(point), "{then:?}: {last}");
+            assert!(!scratch.work().join("ran").exists());
+            cielr.acp.end().await;
+        }
     });
 }

@@ -20,6 +20,7 @@ use crate::identity::{
 };
 
 mod faults;
+mod recovery;
 
 const LIMIT: Duration = Duration::from_secs(90);
 const AT_ONCE: usize = 3;

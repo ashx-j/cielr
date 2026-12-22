@@ -52,6 +52,7 @@ impl Sink for Recorder<'_> {
             Event::TurnStarted { .. } => "started".to_owned(),
             Event::Text(text) => format!("text {text}"),
             Event::Thinking(_) | Event::Todos(_) | Event::PlanProposed { .. } => return,
+            Event::Notice { title, .. } => format!("notice {title}"),
             Event::Kept { prompt } => format!("kept {prompt}"),
             Event::ToolCall(call) => format!("call {}", call.name),
             Event::ToolRunning { .. } | Event::ToolDone { .. } => return,

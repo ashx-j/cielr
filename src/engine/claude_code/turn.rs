@@ -13,9 +13,10 @@
 //!   is killed.
 //! - **Unsettled turns.** Claude Code writes a frame to its transcript before the echo, and
 //!   some lines only 100 ms after it sent them. So after a turn whose end Claude Code did not
-//!   reach, the log is what happened, and the next start goes back to the last settled answer
-//!   (`Inner::start`). A `config` record before the first frame marks the turn, so this also
-//!   holds when cielR dies.
+//!   reach, the log is what happened, and the next start goes back to a line whose place in the
+//!   log is known (`Inner::start`). `Turn::note_point` logs such lines: each finished round of
+//!   calls and each answer without calls. A `config` record before the first frame marks the
+//!   turn, so this also holds when cielR dies.
 
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
@@ -159,7 +160,12 @@ struct Live {
     cards: Vec<Card>,
     /// Calls that arrived while their answer still streamed, with their control request's id.
     early: Vec<(String, sdk_server::Call)>,
-    last_assistant: Option<String>,
+    /// The calls of the last answer whose result Claude Code has not written into the history.
+    unwritten: Vec<String>,
+    /// The uuid of the last line that went into the history, until it is logged.
+    last_line: Option<String>,
+    /// The session holds what the log does.
+    in_step: bool,
     /// The kind of the failure Claude Code last wrote about, such as `authentication_failed`.
     error: Option<String>,
     /// The plan limit the provider refused for.
@@ -220,12 +226,15 @@ impl<S: Sink> Turn<'_, S> {
     pub async fn run(&self, prompt: Prompt, mut lease: Lease<'_>) -> Result<Stop, Failure> {
         lease.clean = false;
         self.log_start(lease.process()).await?;
-        let mut live = Live::default();
+        let mut live = Live {
+            in_step: !lease.process().behind,
+            ..Live::default()
+        };
         let mut calls: Vec<Running<'_>> = Vec::new();
         let recovered = {
             let process = lease.process();
             let since = match &process.session {
-                SessionFlags::ResumeAt { answer, .. } => Some(answer.as_str()),
+                SessionFlags::Fork { from, .. } => Some(from.through),
                 SessionFlags::New(_) | SessionFlags::Resume(_) => None,
             };
             let log = lock(&self.thread.log);
@@ -305,9 +314,6 @@ impl<S: Sink> Turn<'_, S> {
             }
         }
         self.report_usage(&mut live, false);
-        if let Some(uuid) = live.last_assistant.take().filter(|_| self.settled.get()) {
-            self.thread.state.borrow_mut().logged.last_assistant = Some(uuid);
-        }
         let ending = live
             .ending
             .expect("the loop ends once an ending is settled");
@@ -320,7 +326,7 @@ impl<S: Sink> Turn<'_, S> {
 
     /// Logs what this start of the turn changed: the prefix at the thread's first prompt, the
     /// settings, and the Claude Code session, which a restart after a crash needs on disk. Then
-    /// marks the turn as unsettled.
+    /// marks the session as unsettled.
     async fn log_start(&self, process: &Process) -> Result<(), Failure> {
         let (records, mark) = {
             let has_prefix = lock(&self.thread.log).history.prefix().is_some();
@@ -333,13 +339,19 @@ impl<S: Sink> Turn<'_, S> {
             records.extend(state.logged.change(&state.want));
             let session = process.session.id();
             if state.logged.claude_session.as_deref() != Some(session) {
-                records.push(state.logged.move_to(session));
+                let fork = matches!(process.session, SessionFlags::Fork { .. });
+                records.push(state.logged.move_to(session, fork));
             }
-            (records, state.logged.settle(false))
+            state.in_step = false;
+            let mark = (!state.logged.unsettled).then(|| state.logged.settle(false));
+            (records, mark)
         };
         let sync = !records.is_empty();
         self.append(records, sync).await?;
-        self.log(vec![mark], false).await
+        match mark {
+            Some(mark) => self.log(vec![mark], false).await,
+            None => Ok(()),
+        }
     }
 
     /// Writes records that are part of the turn.
@@ -365,36 +377,65 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
-    /// Writes the turn's `turn_end` record when the turn wrote anything, and that it settled.
+    /// Writes the turn's `turn_end` record when the turn wrote anything.
     pub async fn end(&self) -> Result<(), Failure> {
-        let settled = self.settled.get();
-        let mut records = Vec::new();
-        {
+        let end = {
             let state = &mut *self.thread.state.borrow_mut();
-            let logged = &mut state.logged;
-            if self.wrote.get() {
-                let answer = logged.last_assistant.clone().filter(|_| settled);
-                let claude = answer.zip(logged.claude_session.clone()).map(
-                    |(last_assistant_uuid, claude_session_id)| ClaudeTurn {
-                        last_assistant_uuid,
-                        claude_session_id,
-                    },
-                );
-                records.push(Record::TurnEnd(TurnEnd {
-                    turn_id: self.id.clone(),
-                    used: Some(state.used),
-                    used_seq: None,
-                    claude,
-                }));
+            state.in_step = self.settled.get();
+            let point = state.logged.resume_points.last();
+            TurnEnd {
+                turn_id: self.id.clone(),
+                used: Some(state.used),
+                used_seq: None,
+                claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
+                    resume_at: point.line.clone(),
+                    claude_session_id: point.session.clone(),
+                }),
             }
-            if settled {
-                records.push(logged.settle(true));
-            }
+        };
+        match self.wrote.get() {
+            true => self.log(vec![Record::TurnEnd(end)], true).await,
+            false => Ok(()),
         }
-        if records.is_empty() {
+    }
+
+    /// Logs `Live::last_line` as a line to go back to, when the session holds up to it what the log
+    /// holds now: no answer streams and no call waits for its result.
+    async fn note_point(&self, live: &mut Live) -> Result<(), Failure> {
+        if live.answer.is_some() || !live.unwritten.is_empty() || !live.in_step {
             return Ok(());
         }
-        self.log(records, self.wrote.get()).await
+        let Some(line) = live.last_line.take() else {
+            return Ok(());
+        };
+        let point = record::resume_at(&line);
+        let write = move |log: &mut Log| {
+            log.append(vec![point], false)?;
+            Ok(log.history.entries().last().map_or(0, |entry| entry.seq))
+        };
+        let seq = self.thread.with_log(write).await.map_err(log_failure)?;
+        self.thread.state.borrow_mut().logged.push_point(line, seq);
+        Ok(())
+    }
+
+    /// Tells the user that the turn goes past the plan and costs extra, once in each window of the
+    /// plan's limit.
+    async fn extra_usage(&self, limit: &RateLimit) -> Result<(), Failure> {
+        let resets_at = limit.resets_at.map(iso_8601);
+        let kind = limit.rate_limit_type.as_deref().unwrap_or_default();
+        let window = format!("{kind} {}", resets_at.as_deref().unwrap_or_default());
+        let told = (self.thread.state.borrow_mut().logged).told_extra_usage(window);
+        let Some(told) = told else {
+            return Ok(());
+        };
+        let until = resets_at.map_or(String::new(), |at| format!(" until {at}"));
+        self.emit(Event::Notice {
+            title: "This turn is billed as extra usage",
+            description: &format!(
+                "Your Claude plan's limit is reached{until}. Your account allows extra usage, so Anthropic bills requests on top of the plan."
+            ),
+        });
+        self.log(vec![told], false).await
     }
 
     /// Sends a prompt as a user frame, with `before` in front of it.
@@ -460,11 +501,9 @@ impl<S: Sink> Turn<'_, S> {
                     }
                 }
             }
-            Line::Init {
-                api_key: Some(source),
-            } => {
+            Line::Init { api_key } if api_key.as_deref() != Some(wire::NO_API_KEY) => {
                 process.kill();
-                return Err(process::api_key_failure(&source));
+                return Err(process::api_key_failure(api_key.as_deref()));
             }
             Line::Assistant(line) => self.assistant(line, live).await?,
             Line::User(UserLine {
@@ -473,17 +512,24 @@ impl<S: Sink> Turn<'_, S> {
                 ..
             }) => {
                 process.behind = false;
+                live.in_step = true;
                 self.echoed(&uuid, live).await?;
             }
             Line::User(line) => {
                 self.answered_whole(live).await?;
                 self.results(line, live);
+                self.note_point(live).await?;
             }
             Line::Result(result) => {
                 self.answered_whole(live).await?;
                 self.result(result, live, calls, process);
             }
             Line::Lifecycle { frame, state } => self.let_go(&frame, state, live)?,
+            // The account allows it, so the request goes on and says nothing about a failure.
+            Line::RateLimit(limit) if limit.is_using_overage => {
+                live.limit = None;
+                self.extra_usage(&limit).await?;
+            }
             Line::RateLimit(limit) => {
                 let plan_limit = limit.status == "rejected" && limit.rate_limit_type.is_some();
                 live.limit = plan_limit.then_some(limit);
@@ -501,7 +547,7 @@ impl<S: Sink> Turn<'_, S> {
                 }
                 live.early.retain(|(_, call)| call.rpc_id != rpc_id);
             }
-            Line::Init { api_key: None }
+            Line::Init { .. }
             | Line::Mcp { .. }
             | Line::UnknownRequest { .. }
             | Line::UnreadableRequest { .. }
@@ -571,10 +617,10 @@ impl<S: Sink> Turn<'_, S> {
             live.error = error;
             return Ok(());
         }
-        live.last_assistant = Some(uuid);
         if message.model == wire::SYNTHETIC {
             return Ok(());
         }
+        live.last_line = Some(uuid);
         let whole = match &live.answer {
             Some(answer) => answer.whole.is_some(),
             None if live.streamed == message.id => return Ok(()),
@@ -588,6 +634,9 @@ impl<S: Sink> Turn<'_, S> {
                 true => MessageUsage::default(),
                 false => message.usage,
             };
+            if live.whole != message.id {
+                live.unwritten.clear();
+            }
             live.whole.clone_from(&message.id);
             live.answer = Some(Answer {
                 usage,
@@ -635,6 +684,7 @@ impl<S: Sink> Turn<'_, S> {
             self.answered_whole(live).await?;
             self.report_usage(live, false);
             live.streamed = message.id;
+            live.unwritten.clear();
             live.answer = Some(Answer {
                 usage: message.usage,
                 ..Answer::default()
@@ -712,7 +762,7 @@ impl<S: Sink> Turn<'_, S> {
                 self.emit(Event::ToolRunning { call_id: &card.id });
             }
         }
-        Ok(())
+        self.note_point(live).await
     }
 
     fn report_usage(&self, live: &mut Live, turn_end: bool) {
@@ -746,6 +796,7 @@ impl<S: Sink> Turn<'_, S> {
             location: location.as_deref(),
             target: None,
         }));
+        live.unwritten.push(id.to_owned());
         live.cards.push(Card {
             id: id.to_owned(),
             built_in: own.is_none(),
@@ -769,7 +820,12 @@ impl<S: Sink> Turn<'_, S> {
     /// it refused without asking cielR.
     fn results(&self, line: UserLine, live: &mut Live) {
         for block in line.blocks {
-            let Some(card) = (block.tool_use_id.as_deref()).and_then(|id| live.card(id)) else {
+            let Some(id) = block.tool_use_id.as_deref() else {
+                continue;
+            };
+            live.last_line.clone_from(&line.uuid);
+            live.unwritten.retain(|unwritten| unwritten != id);
+            let Some(card) = live.card(id) else {
                 continue;
             };
             // A call of cielR's own reports its end itself.

@@ -156,6 +156,11 @@ impl FakeServer {
         format!("http://{}", self.addr)
     }
 
+    /// Replaces the replies not sent yet.
+    pub fn script(&self, replies: Vec<Reply>) {
+        self.shared.lock().expect("no test panicked").replies = replies.into();
+    }
+
     /// Every request read so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         self.shared.lock().expect("no test panicked").seen.clone()

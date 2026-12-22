@@ -422,6 +422,11 @@ pub enum Event<'a> {
         used: u64,
         turn_end: bool,
     },
+    /// Something the user has to know, such as that a turn costs extra.
+    Notice {
+        title: &'a str,
+        description: &'a str,
+    },
     /// A compaction started, then ended. Every compaction sends both, automatic ones too.
     Compaction {
         id: &'a str,

@@ -67,6 +67,10 @@ pub const CLAUDE_CODE_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// fails with class `claude_unavailable`.
 pub const CLAUDE_CODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many lines of a thread's Claude Code session cielR tries to go back to after a crash, from
+/// the newest on. Claude Code writes its transcript up to 100 ms late, so the newest can be missing.
+pub const CLAUDE_CODE_RESUME_POINTS: usize = 4;
+
 /// How long Claude Code may take to end a turn cielR interrupted. Past it the process is
 /// killed, and the next prompt starts another.
 pub const CLAUDE_CODE_INTERRUPT_WAIT: Duration = Duration::from_secs(5);

@@ -437,6 +437,10 @@ impl Answer {
             Event::Usage {
                 turn_end: false, ..
             } => self.text.clear(),
+            // Stdout is for the answer alone.
+            Event::Notice { title, description } => {
+                eprintln!("{NAME} run: {title}. {description}");
+            }
             _ => {}
         }
     }
@@ -519,6 +523,7 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             usage.output,
             usage.reasoning
         ),
+        Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::Text(_)
         | Event::Thinking(_)

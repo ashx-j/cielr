@@ -335,6 +335,12 @@ pub enum SessionUpdate<'a> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Something the user has to know, as ACP's session notices have it.
+    Notice {
+        severity: NoticeSeverity,
+        title: Cow<'a, str>,
+        description: Cow<'a, str>,
+    },
     /// Once per activation, outside any turn.
     AvailableCommandsUpdate {
         available_commands: Vec<AvailableCommand>,
@@ -532,6 +538,14 @@ pub enum PlanEntryStatus {
 )]
 pub enum ProposedPlan {
     Markdown { plan_id: String, content: String },
+}
+
+/// How much a `notice` matters.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeSeverity {
+    Warning,
 }
 
 /// The state of a compaction, in `compaction_update`.

@@ -13,9 +13,11 @@ use crate::approvals::Mode;
 use crate::engine::compaction::cut_middle;
 use crate::engine::{Part, Settings};
 use crate::identity::DISPLAY_NAME;
-use crate::limits::{CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS};
+use crate::limits::{
+    CLAUDE_CODE_RESUME_POINTS, CLAUDE_RECOVERED_MAX_BYTES, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS,
+};
 use crate::session::history::History;
-use crate::session::record::{Entry, INTERRUPTED, Record, ToolCall, ToolResult, TurnEnd};
+use crate::session::record::{INTERRUPTED, Record, ToolCall, ToolResult};
 
 /// The `prefix` record: what every start of Claude Code gives it.
 #[derive(Serialize, Deserialize, Clone)]
@@ -39,9 +41,20 @@ struct Config {
     /// The thread runs in this Claude Code session from here on.
     #[serde(skip_serializing_if = "Option::is_none")]
     claude_session: Option<String>,
-    /// `true` before a turn's first frame, `false` once Claude Code let go of every frame.
+    /// That session is a fork, so the lines to go back to in the earlier ones stay good.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fork: bool,
+    /// `true` before a turn's first frame, `false` once Claude Code exited with a session that
+    /// holds what the log does.
     #[serde(skip_serializing_if = "Option::is_none")]
     unsettled: Option<bool>,
+    /// The uuid of a line in the Claude Code session. Up to that line the session holds what the
+    /// log holds before this record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_at: Option<String>,
+    /// The user knows that requests are billed as extra usage in this window of a plan limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_usage: Option<String>,
 }
 
 /// The settings and the Claude Code session a thread's log holds.
@@ -52,40 +65,72 @@ pub struct Logged {
     pub effort: Option<String>,
     pub mode: Mode,
     pub claude_session: Option<String>,
-    /// The uuid of the last `assistant` line of the thread's last settled turn that has one, in
-    /// that session.
-    pub last_assistant: Option<String>,
-    /// Claude Code or cielR stopped in the middle of the last turn. The transcript then ends
-    /// anywhere: it can hold a prompt cielR never saw taken up, and lack the last messages and
-    /// calls the log holds.
+    /// The last `CLAUDE_CODE_RESUME_POINTS` lines to go back to, the newest at the end.
+    pub resume_points: Vec<ResumePoint>,
+    /// The transcript may end anywhere: it can hold a prompt cielR never saw taken up, and lack
+    /// the last messages and calls the log holds. So it is from a turn's start until Claude Code
+    /// exits by itself.
     pub unsettled: bool,
+    pub extra_usage: Option<String>,
+}
+
+/// A line of a Claude Code session, and how much of the log the session holds up to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumePoint {
+    pub session: String,
+    pub line: String,
+    /// The sequence number of the last log entry it covers.
+    pub through: u64,
 }
 
 impl Logged {
     pub fn read(history: &History) -> Logged {
         let mut logged = Logged::default();
         for entry in history.entries() {
-            match &entry.record {
-                Record::Config(body) => {
-                    let config: Config = serde_json::from_str(body.get()).unwrap_or_default();
-                    logged.model = config.model.or(logged.model);
-                    logged.effort = config.effort.or(logged.effort);
-                    logged.mode = config.mode.unwrap_or(logged.mode);
-                    if config.claude_session.is_some() {
-                        logged.claude_session = config.claude_session;
-                        logged.last_assistant = None;
-                    }
-                    logged.unsettled = config.unsettled.unwrap_or(logged.unsettled);
+            let Record::Config(body) = &entry.record else {
+                continue;
+            };
+            let config: Config = serde_json::from_str(body.get()).unwrap_or_default();
+            logged.model = config.model.or(logged.model);
+            logged.effort = config.effort.or(logged.effort);
+            logged.mode = config.mode.unwrap_or(logged.mode);
+            if config.claude_session.is_some() {
+                logged.claude_session = config.claude_session;
+                if !config.fork {
+                    logged.resume_points.clear();
                 }
-                Record::TurnEnd(end) => {
-                    if let Some(claude) = &end.claude {
-                        logged.last_assistant = Some(claude.last_assistant_uuid.clone());
-                    }
-                }
-                _ => {}
+            }
+            logged.unsettled = config.unsettled.unwrap_or(logged.unsettled);
+            logged.extra_usage = config.extra_usage.or(logged.extra_usage);
+            if let Some(line) = config.resume_at {
+                logged.push_point(line, entry.seq);
             }
         }
         logged
+    }
+
+    /// Adds the line of a `resume_at` record with this sequence number.
+    pub fn push_point(&mut self, line: String, seq: u64) {
+        self.resume_points.push(ResumePoint {
+            session: self.claude_session.clone().unwrap_or_default(),
+            line,
+            through: seq,
+        });
+        let excess = (self.resume_points.len()).saturating_sub(CLAUDE_CODE_RESUME_POINTS);
+        self.resume_points.drain(..excess);
+    }
+
+    /// The `config` record of a window of a plan limit whose extra usage the user was told of,
+    /// and marks it logged. `None` when it was before.
+    pub fn told_extra_usage(&mut self, window: String) -> Option<Record> {
+        if self.extra_usage.as_ref() == Some(&window) {
+            return None;
+        }
+        self.extra_usage = Some(window.clone());
+        Some(Record::Config(raw(&Config {
+            extra_usage: Some(window),
+            ..Config::default()
+        })))
     }
 
     /// The `config` record of what `want` changed, if anything, and marks it logged.
@@ -106,17 +151,20 @@ impl Logged {
     }
 
     /// The `config` record of a new Claude Code session, and marks it logged.
-    pub fn move_to(&mut self, session: &str) -> Record {
+    pub fn move_to(&mut self, session: &str, fork: bool) -> Record {
         self.claude_session = Some(session.to_owned());
-        self.last_assistant = None;
+        if !fork {
+            self.resume_points.clear();
+        }
         Record::Config(raw(&Config {
             claude_session: Some(session.to_owned()),
+            fork,
             ..Config::default()
         }))
     }
 
-    /// The `config` record that a turn starts, or that Claude Code let go of all its frames, and
-    /// marks it logged.
+    /// The `config` record that a turn starts, or that Claude Code exited in step with the log,
+    /// and marks it logged.
     pub fn settle(&mut self, settled: bool) -> Record {
         self.unsettled = !settled;
         Record::Config(raw(&Config {
@@ -124,6 +172,15 @@ impl Logged {
             ..Config::default()
         }))
     }
+}
+
+/// The `config` record of a line to go back to. It goes to the log right after the records of what
+/// the session holds up to that line.
+pub fn resume_at(line: &str) -> Record {
+    Record::Config(raw(&Config {
+        resume_at: Some(line.to_owned()),
+        ..Config::default()
+    }))
 }
 
 /// The body of a `user` and an `assistant` record.
@@ -193,11 +250,11 @@ pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
 }
 
 /// The logged messages and calls as text for a Claude Code session that lacks them: all of
-/// them, or with `since` those after the assistant line of that uuid. The oldest are left out
+/// them, or with `since` those after the entry of that sequence number. The oldest are left out
 /// past `CLAUDE_RECOVERED_MAX_BYTES`. `None` when there are none.
-pub fn recovered(history: &History, since: Option<&str>) -> Option<String> {
+pub fn recovered(history: &History, since: Option<u64>) -> Option<String> {
     let entries = history.entries();
-    let entries = &entries[since.map_or(0, |uuid| after_answer(entries, uuid))..];
+    let entries = &entries[entries.partition_point(|entry| Some(entry.seq) <= since)..];
     let outcome = |call: &ToolCall| {
         let result = entries.iter().find_map(|entry| match &entry.record {
             Record::ToolResult(result) if result.call_id == call.call_id => Some(result),
@@ -246,31 +303,13 @@ pub fn recovered(history: &History, since: Option<&str>) -> Option<String> {
             "The history of this thread was lost. These are its earlier messages and tool calls"
         }
         Some(_) => {
-            "The end of this thread was lost. These are the messages and tool calls after your last answer above"
+            "The end of this thread was lost. These are the messages and tool calls after the history above"
         }
     };
     Some(format!(
         "<recovered_thread>\n{lost}, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{}\n</recovered_thread>",
         lines.join("\n\n")
     ))
-}
-
-/// The index of the first entry after the answer whose last `assistant` line has this uuid.
-fn after_answer(entries: &[Entry], uuid: &str) -> usize {
-    let ends_in = |entry: &Entry| {
-        matches!(&entry.record, Record::TurnEnd(TurnEnd { claude: Some(claude), .. })
-            if claude.last_assistant_uuid == uuid)
-    };
-    let of_model = |entry: &Entry| {
-        matches!(
-            entry.record,
-            Record::Assistant(_) | Record::ToolCall(_) | Record::ToolResult(_)
-        )
-    };
-    // The first turn end with it is the answer's own. Messages may have come after the answer.
-    let end = entries.iter().position(ends_in).unwrap_or(0);
-    let answer = entries[..end].iter().rposition(of_model);
-    answer.map_or(end, |index| index + 1)
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

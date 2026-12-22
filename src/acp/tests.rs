@@ -2255,7 +2255,7 @@ impl Acp {
 
     async fn initialize(&mut self) {
         let capabilities = match self.forms {
-            true => json!({"elicitation": {"form": {}}}),
+            true => json!({"elicitation": {"form": {}}, "session": {"notices": {}}}),
             false => json!({}),
         };
         self.send(&[
