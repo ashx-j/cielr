@@ -179,8 +179,8 @@ pub struct Answers {
     /// An `allow_always` in mode `ask` for an ordinary workspace file. In `ask` it covers all
     /// of them.
     workspace: bool,
-    /// The `ToolCall::grant` of each tool of the user's MCP servers they allowed, with any
-    /// arguments. It counts only in mode `ask`: a review reads the arguments.
+    /// The `ToolCall::grant` of each tool of the user's MCP servers they allowed in mode `ask`,
+    /// with any arguments. It counts only in that mode: a review reads the arguments.
     tools: HashSet<String>,
 }
 
@@ -238,7 +238,9 @@ impl Answers {
     pub fn allow_always(&mut self, mode: Mode, call: &ToolCall<'_>) {
         let subject = Subject::of(call);
         if matches!(subject, Subject::Other(_)) {
-            self.tools.extend(call.grant.map(str::to_owned));
+            // In another mode the option's name does not say that it covers any arguments.
+            let grant = call.grant.filter(|_| mode == Mode::Ask);
+            self.tools.extend(grant.map(str::to_owned));
             return;
         }
         self.allowed.insert(subject, call.writes);

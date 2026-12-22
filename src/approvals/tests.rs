@@ -689,11 +689,15 @@ fn an_allow_of_a_users_mcp_tool_covers_any_arguments_in_ask_and_never_skips_a_re
         })
     };
     let mut answers = Answers::default();
-    with_call("create_issue", json!({}), Path::new("/project"), |call| {
-        let grant = Some("this tool");
-        answers.allow_always(Mode::Ask, &ToolCall { grant, ..*call })
-    });
-    let covered = decide(&answers, Mode::Ask, "this tool", false);
+    let mut allow = |mode| {
+        with_call("create_issue", json!({}), Path::new("/project"), |call| {
+            let grant = Some("this tool");
+            answers.allow_always(mode, &ToolCall { grant, ..*call });
+            decide(&answers, Mode::Ask, "this tool", false)
+        })
+    };
+    assert_eq!(allow(Mode::Auto), Decision::Ask);
+    let covered = allow(Mode::Ask);
     assert_eq!(covered, Decision::Covered);
     for (mode, grant, rejected) in [
         (Mode::Ask, "another tool", false),

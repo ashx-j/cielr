@@ -753,12 +753,16 @@ impl<T: Thread + 'static> Session<T> {
             Some(reason) => format!("{REJECTED} The reviewer did not approve it: {reason}."),
             None => REJECTED.to_owned(),
         };
+        let always = match call.grant {
+            Some(_) if mode == Mode::Ask => "Allow this tool with any input for this session",
+            _ => "Allow for this session",
+        };
         let request = RequestPermissionRequest {
             session_id: SessionId(Cow::Borrowed(&self.id)),
             tool_call,
             options: vec![
                 option(PermissionOptionKind::AllowOnce, "Allow once"),
-                option(PermissionOptionKind::AllowAlways, "Allow for this session"),
+                option(PermissionOptionKind::AllowAlways, always),
                 option(PermissionOptionKind::RejectOnce, "Reject"),
             ],
         };

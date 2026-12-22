@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde::Deserialize;
+use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -63,9 +64,12 @@ pub struct UserServer {
     list: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
-    /// The hash of each tool's definition as last listed. Of a tool of an earlier session, as the
-    /// thread was offered it, until there is a list.
+    /// The hash of each tool's definition as last listed, empty for one no longer listed. Of a tool
+    /// of an earlier session, as the thread was offered it, until there is a list.
     definitions: RefCell<HashMap<String, String>>,
+    /// Held while a call starts the child and lists its tools, so that calls at once all wait for
+    /// the list.
+    starting: Mutex<()>,
     /// Held while the user is asked, since calls that run at once would each ask.
     asking: Mutex<()>,
 }
@@ -111,6 +115,7 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
             }),
             question,
             definitions: RefCell::default(),
+            starting: Mutex::default(),
             asking: Mutex::default(),
         })
     });
@@ -218,10 +223,13 @@ impl UserServer {
         if let Some(refusal) = self.refusal() {
             return Err(refusal);
         }
-        if self.client.is_stopped_child() {
-            let stop = StopOnDrop(&self.client);
-            self.list().await?;
-            std::mem::forget(stop);
+        {
+            let _starting = self.starting.lock().await;
+            if self.client.is_stopped_child() {
+                let stop = StopOnDrop(&self.client);
+                self.list().await?;
+                std::mem::forget(stop);
+            }
         }
         // The start above may have listed a new definition.
         if call
@@ -247,14 +255,16 @@ impl UserServer {
     fn grant_of(&self, name: &str) -> String {
         let definitions = self.definitions.borrow();
         let definition = definitions.get(name).map_or("", String::as_str);
-        format!("{} {definition}", self.key)
+        format!("{} {name} {definition}", self.key)
     }
 
     fn keep_definitions(&self, tools: &[Tool]) {
         let hashes = tools
             .iter()
             .map(|tool| (tool.name.clone(), definition(tool)));
-        self.definitions.replace(hashes.collect());
+        let mut definitions = self.definitions.borrow_mut();
+        definitions.values_mut().for_each(String::clear);
+        definitions.extend(hashes);
     }
 
     pub fn end_session(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -318,11 +328,13 @@ impl UserServer {
     }
 }
 
-/// The hash of all a tool says about itself, its name too. Spaces and the order of keys do not
-/// count, since the session log may write those in another way than the server.
+/// The hash of what a model reads of a tool, and of its read-only mark. The schema is the
+/// rewritten one, since the session log keeps only that.
 fn definition(tool: &Tool) -> String {
-    let value = serde_json::to_value(tool).expect("a tool has only string keys");
-    hash(&value.to_string())
+    let description = tool.description.as_deref().unwrap_or_default();
+    let schema = schema::parameters(&tool.input_schema);
+    let read_only = tool.annotations.read_only_hint;
+    hash(&json!([description, schema, read_only]).to_string())
 }
 
 /// Stops a child that was only started to list, or whose start failed or was cancelled.

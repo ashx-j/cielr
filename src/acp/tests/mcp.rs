@@ -125,6 +125,8 @@ fn an_allow_for_the_session_covers_one_tool_of_a_users_server_and_auto_still_rev
             .await;
         let asked = acp.next_where(asks_permission).await;
         assert_eq!(asked["params"]["toolCall"]["title"], "files.echo");
+        let always = &asked["params"]["options"][1]["name"];
+        assert_eq!(always, "Allow this tool with any input for this session");
         acp.send(&[permission_answer(&asked, "allow_always")]).await;
         let asked = acp.next_where(asks_permission).await;
         assert_eq!(asked["params"]["toolCall"]["title"], "files.leak");
@@ -154,6 +156,89 @@ fn an_allow_for_the_session_covers_one_tool_of_a_users_server_and_auto_still_rev
                     .any(|line| line.to_string().contains("Plan mode does not allow"))
             );
         }
+        acp.end().await;
+    });
+}
+
+#[test]
+fn a_tool_the_started_server_no_longer_lists_asks_again() {
+    let scratch = Scratch::new();
+    let servers = json!({"mcpServers": {"files": stdio_entry(&scratch.dir.join("starts"))}});
+    scratch.write("home/mcp.json", &servers.to_string());
+    let ghost = |n: u32| json!({"namespace": "files", "name": "ghost", "arguments": {"sql": n}});
+    run(LIMIT, async {
+        let mut find_all = find();
+        find_all["arguments"]["query"] = json!("files");
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find_all.clone()])),
+            text_reply("Done."),
+            calls_reply(2, json!([find_all])),
+            calls_reply(3, json!([ghost(1), ghost(2)])),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Find.")])
+            .await;
+        acp.lines_until(|line| line["id"] == 1073741826).await;
+        // What an earlier version of the server listed.
+        let lists = std::fs::read_dir(scratch.dir.join("home/mcp-tools")).unwrap();
+        let list = lists.last().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(&list).unwrap();
+        let text = text.replace(r#""name":"echo""#, r#""name":"ghost""#);
+        std::fs::write(&list, text).unwrap();
+
+        acp.send(&[prompt_request(1073741827, &session, "Ghost.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["rawInput"], json!({"sql": 1}));
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        let lines =
+            (acp.lines_until(|line| asks_permission(line) || line["id"] == 1073741827)).await;
+        assert!(asks_permission(lines.last().unwrap()), "{lines:#?}");
+        acp.send(&[permission_answer(lines.last().unwrap(), "reject_once")])
+            .await;
+        acp.lines_until(|line| line["id"] == 1073741827).await;
+        acp.end().await;
+    });
+}
+
+#[test]
+fn an_allow_given_after_a_resume_covers_the_next_call_too() {
+    let scratch = Scratch::new();
+    let servers = json!({"mcpServers": {"files": stdio_entry(&scratch.dir.join("starts"))}});
+    scratch.write("home/mcp.json", &servers.to_string());
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            calls_reply(0, json!([find()])),
+            text_reply("Done."),
+            calls_reply(2, json!([echo(), echo()])),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(1073741826, &session, "Find.")])
+            .await;
+        acp.lines_until(|line| line["id"] == 1073741826).await;
+        acp.close_session(1073741827, &session).await;
+        acp.send(&[
+            json!({"jsonrpc": "2.0", "id": 1073741828, "method": "session/resume",
+            "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": []}}),
+        ])
+        .await;
+        let resumed = acp.next_where(|line| line["id"] == 1073741828).await;
+        assert!(resumed.get("result").is_some(), "{resumed}");
+
+        acp.send(&[prompt_request(1073741829, &session, "Echo.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        let lines =
+            (acp.lines_until(|line| asks_permission(line) || line["id"] == 1073741829)).await;
+        assert!(!asks_permission(lines.last().unwrap()), "{lines:#?}");
+        assert_eq!(status_of_last_call(&lines), "completed");
         acp.end().await;
     });
 }

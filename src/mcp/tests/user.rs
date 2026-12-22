@@ -241,6 +241,70 @@ fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_start
     });
 }
 
+/// Edits the list kept of `place`'s one server, as if an earlier version of it had listed that.
+fn edit_kept_list(place: &Place, from: &str, to: &str) {
+    let list = fs::read_dir(place.home().join("mcp-tools")).unwrap();
+    let list = list.last().unwrap().unwrap().path();
+    let text = fs::read_to_string(&list).unwrap();
+    assert!(text.contains(from), "{text}");
+    fs::write(&list, text.replace(from, to)).unwrap();
+}
+
+async fn covered(toolbox: &Toolbox, name: &str, grant: &str) -> String {
+    let call = Call {
+        call_id: "call_1",
+        namespace: "files",
+        name,
+        arguments: "{}",
+        grant: Some(grant),
+    };
+    let cancel = CancelSignal::default();
+    let output = toolbox.call(&call, Path::new(""), &cancel).await;
+    output_text(&output).to_owned()
+}
+
+#[test]
+fn an_allow_of_a_tool_ends_when_the_server_no_longer_lists_it() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        edit_kept_list(&place, r#""name":"echo""#, r#""name":"ghost""#);
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "ghost").unwrap();
+        let refused = covered(&toolbox, "ghost", &old).await;
+        assert!(refused.contains("changed its tool ghost"), "{refused}");
+        assert_ne!(
+            toolbox.grant("files", "ghost"),
+            Some(old),
+            "the next call asks"
+        );
+        toolbox.close().await;
+    });
+}
+
+#[test]
+fn calls_at_once_that_start_a_server_all_see_its_new_definition() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        edit_kept_list(&place, "Does echo.", "Did echo.");
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "echo").unwrap();
+        let outputs = tokio::join!(
+            covered(&toolbox, "echo", &old),
+            covered(&toolbox, "echo", &old)
+        );
+        for output in [&outputs.0, &outputs.1] {
+            assert!(output.contains("changed its tool echo"), "{outputs:?}");
+        }
+        toolbox.close().await;
+    });
+}
+
 #[test]
 fn a_projects_server_starts_only_after_the_user_approved_this_very_entry() {
     run(LIMIT, async {
