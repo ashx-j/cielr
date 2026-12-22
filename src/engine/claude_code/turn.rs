@@ -134,7 +134,7 @@ pub(super) struct Turn<'t, S> {
 pub(super) struct Frame {
     pub uuid: String,
     /// The prompt it brings. `None` for `/compact` and for a notice of cielR's own.
-    pub prompt: Option<u64>,
+    prompt: Option<u64>,
     /// The size of a steering message as `steer` counted it.
     steered: Option<usize>,
     /// The log records of what it brings, until Claude Code took it into the history. `None` for
@@ -143,13 +143,29 @@ pub(super) struct Frame {
     /// The instruction blocks its text holds.
     pub held: Vec<HeldBlock>,
     /// A notice right before the frame of a prompt, which brings what the session lacks.
-    pub with_prompt: bool,
+    with_prompt: bool,
     /// Claude Code took it up, by itself or into the running turn.
     pub started: bool,
     /// A `result` came after the echo, or Claude Code dropped the frame.
     done: bool,
     /// Claude Code let go of it.
     over: bool,
+}
+
+impl Frame {
+    pub fn notice(uuid: String, records: Vec<Record>, with_prompt: bool) -> Frame {
+        Frame {
+            uuid,
+            unlogged: Some(records),
+            with_prompt,
+            ..Frame::default()
+        }
+    }
+
+    /// Whether it is a notice Claude Code has not taken into the history, as far as is known.
+    pub fn is_untaken_notice(&self) -> bool {
+        self.prompt.is_none() && self.unlogged.is_some()
+    }
 }
 
 /// The model's answer while it streams.
@@ -452,11 +468,7 @@ impl<S: Sink> Turn<'_, S> {
                 }
             }
         }
-        if live
-            .frames
-            .iter()
-            .any(|frame| frame.prompt.is_none() && frame.unlogged.is_some())
-        {
+        if live.frames.iter().any(Frame::is_untaken_notice) {
             // The dropped notice may have named the commands that run.
             self.thread.forgot_running.set(true);
         }

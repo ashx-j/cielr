@@ -772,9 +772,8 @@ fn frame_of<C>(uuid: &str, content: C) -> Frame<'_, C> {
     }
 }
 
-/// A user frame with text of cielR's own. Claude Code marks it for the model, and for its own
-/// safety check, as not from the user. With `silent` it asks the model nothing and waits in the
-/// history for the next frame.
+/// A user frame with text of cielR's own. Claude Code marks it for the model as not from the user.
+/// With `silent` it asks the model nothing and waits in the history for the next frame.
 pub fn notice_frame(uuid: &str, text: &str, silent: bool) -> Vec<u8> {
     line(&Frame {
         synthetic: true,

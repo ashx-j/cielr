@@ -462,7 +462,6 @@ cielR offers the model its own tools, web search, the tools of Ciel's MCP server
 - An id the thread does not have, or whose final update was already sent, fails with `-32602`. A client that gets this for a command it shows as running got its final update before the error, or the command belonged to an earlier cielR process. It does not run in either case.
 - 2 stops of one running command at once are both answered `{}`, after 1 update. When the command had already ended, the first sends the update, and the second fails with `-32602`.
 - A session that is not open fails like any other request for it.
-- On the Claude route no background command runs yet, so every id fails with `-32602`.
 
 ## Extension: prewarm
 

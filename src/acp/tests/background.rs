@@ -33,7 +33,7 @@ fn background(command: &str) -> Value {
 }
 
 /// Shell text that waits until the test releases `holds/<name>`.
-fn wait_for(name: &str) -> String {
+pub(super) fn wait_for(name: &str) -> String {
     match cfg!(windows) {
         true => {
             format!(": > ../holds/{name}.waits; while [ -e ../holds/{name} ]; do sleep 0.05; done")
@@ -68,13 +68,13 @@ async fn session(
     (server, acp, session)
 }
 
-fn stop_request(id: u64, session: &str, task: &str) -> Value {
+pub(super) fn stop_request(id: u64, session: &str, task: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "_cielr/background_stop",
         "params": {"sessionId": session, "taskId": task}})
 }
 
 /// The task id of the next command that starts.
-async fn next_task(acp: &mut Acp) -> String {
+pub(super) async fn next_task(acp: &mut Acp) -> String {
     let line = acp
         .next_where(|line| background_kind(line) == "background_started")
         .await;
@@ -84,7 +84,7 @@ async fn next_task(acp: &mut Acp) -> String {
 
 /// Waits until the log of `session` holds the exits of `count` commands that ended between turns.
 /// The wake for one comes 1 s after its exit or later.
-async fn wait_for_exits(scratch: &Scratch, session: &str, count: usize) {
+pub(super) async fn wait_for_exits(scratch: &Scratch, session: &str, count: usize) {
     let log = scratch.home().join(format!("sessions/{session}.jsonl"));
     let untold =
         |line: &&str| line.contains("\"background_exit\"") && line.contains("\"told\":false");
@@ -100,16 +100,16 @@ async fn wait_for_exits(scratch: &Scratch, session: &str, count: usize) {
 }
 
 /// The `rawOutput` type of an update line, or "".
-fn background_kind(line: &Value) -> &str {
+pub(super) fn background_kind(line: &Value) -> &str {
     let kind = &line["params"]["update"]["rawOutput"]["type"];
     kind.as_str().unwrap_or_default()
 }
 
-fn exited(line: &Value) -> bool {
+pub(super) fn exited(line: &Value) -> bool {
     background_kind(line) == "background_exited"
 }
 
-fn turn_end(line: &Value) -> bool {
+pub(super) fn turn_end(line: &Value) -> bool {
     line["params"]["_meta"]["cielr"]["turnEnd"] == true
 }
 
@@ -122,7 +122,7 @@ fn turn_id(line: &Value) -> &Value {
 }
 
 /// Checks that cielR sends nothing for `NO_WAKE`.
-async fn stays_quiet(acp: &mut Acp) {
+pub(super) async fn stays_quiet(acp: &mut Acp) {
     let line = tokio::time::timeout(NO_WAKE, acp.stdout.next_line()).await;
     assert!(line.is_err(), "a line came: {line:?}");
 }

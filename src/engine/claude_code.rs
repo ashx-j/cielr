@@ -727,7 +727,10 @@ impl Inner {
         };
         let moved = self.lock_log().await?;
         if matches!(work, Work::Wake) && turn.ends_silently(wake).await? {
-            return Ok(Stop::EndTurn);
+            return Ok(match turn.cancel.is_cancelled() {
+                true => Stop::Cancelled,
+                false => Stop::EndTurn,
+            });
         }
         let empty = self.state.borrow().logged.claude_session.is_none();
         if empty && matches!(work, Work::Compact(_)) {
@@ -804,10 +807,6 @@ impl Inner {
         let stop = tokio::select! {
             stop = self.run(&turn, work) => stop,
             never = turn.follow_exits() => match never {},
-        };
-        let stop = match turn.cancel.is_cancelled() {
-            true => stop.and(Ok(Stop::Cancelled)),
-            false => stop,
         };
         if !matches!(stop, Ok(stop) if stop != Stop::Cancelled) {
             self.context.commands.quiet();

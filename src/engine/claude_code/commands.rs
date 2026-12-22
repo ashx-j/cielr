@@ -202,12 +202,7 @@ impl<S: Sink> Turn<'_, S> {
     ) {
         let uuid = new_id();
         process.send(wire::notice_frame(&uuid, text, with_prompt));
-        live.frames.push(Frame {
-            uuid,
-            unlogged: Some(records),
-            with_prompt,
-            ..Frame::default()
-        });
+        live.frames.push(Frame::notice(uuid, records, with_prompt));
     }
 
     /// Notes each notice that started a turn of Claude Code's as taken into the history. Claude
@@ -218,8 +213,7 @@ impl<S: Sink> Turn<'_, S> {
         live: &mut Live,
         process: &mut Process,
     ) -> Result<(), Failure> {
-        let started =
-            |frame: &&Frame| frame.started && frame.prompt.is_none() && frame.unlogged.is_some();
+        let started = |frame: &&Frame| frame.started && frame.is_untaken_notice();
         while let Some(uuid) = live.frames.iter().find(started).map(|f| f.uuid.clone()) {
             self.taken(&uuid, live, process).await?;
         }
@@ -264,4 +258,112 @@ pub(super) fn told_in<'r>(
         Record::BackgroundExit(exit) if exit.told => Some(exit.command_id.as_str()),
         _ => None,
     })
+}
+
+/// Wakes that send no request, so they need no Claude Code.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::super::{ClaudeCode, ClaudeThread, Config, Timing};
+    use super::*;
+    use crate::approvals::Mode;
+    use crate::engine::{Engine, Listen, NewThread, Settings, Stop, Thread, ToolSet};
+    use crate::limits::BACKGROUND_WAKES_IN_A_ROW;
+    use crate::prompt::instructions::Homes;
+    use crate::tools::{self, CancelSignal};
+
+    /// A thread of a cielR whose files are in `dir`, and the id of its background command, which
+    /// fails after half a second.
+    async fn thread(dir: &Path) -> (ClaudeThread, String) {
+        let engine = ClaudeCode::new(Config {
+            home: dir.join("home"),
+            homes: Homes {
+                cielr: dir.join("home"),
+                user: None,
+            },
+            timing: Timing::default(),
+            status: None,
+            transcripts: true,
+        });
+        let settings = Settings {
+            model: "claude-opus-5-5".to_owned(),
+            effort: None,
+            tools: ToolSet::All,
+            mode: Mode::Full,
+        };
+        let new = NewThread {
+            id: new_id(),
+            cwd: dir.to_string_lossy().into_owned(),
+            registration: None,
+            settings,
+        };
+        let thread = engine.create(new).await.unwrap();
+        let context = &thread.0.context;
+        let start = r#"{"command": "sleep 0.5; exit 7", "background": true}"#;
+        let input = Input::parse(tools::find("bash"), start);
+        tools::run(input, "call_1", context, &CancelSignal::default()).await;
+        let task = context.commands.running().remove(0).0;
+        let started = Record::BackgroundStart(context.commands.started(&task).unwrap());
+        thread.0.lock_log().await.unwrap();
+        let logged = thread.0.with_log(|log| log.append(vec![started], false));
+        logged.await.unwrap();
+        (thread, task)
+    }
+
+    /// Runs `test` in an empty folder.
+    fn run(name: &str, test: impl AsyncFnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("cielr-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, test(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs a wake that must start no Claude Code, and returns its exits and its text.
+    async fn wake(thread: &ClaudeThread) -> (usize, String) {
+        let (mut exits, mut text) = (0, String::new());
+        let ended = thread
+            .wake(&Listen::new(|event| match event {
+                Event::BackgroundExited(_) => exits += 1,
+                Event::Text(new) => text.push_str(new),
+                _ => {}
+            }))
+            .await;
+        assert_eq!(ended.result.unwrap(), Stop::EndTurn);
+        assert!(thread.0.process.lock().await.is_none());
+        assert!(!thread.wakes());
+        (exits, text)
+    }
+
+    #[test]
+    fn past_the_last_turn_in_a_row_the_user_reads_why_and_no_request_goes_out() {
+        run("last-wake", async |dir| {
+            let (thread, _) = thread(dir).await;
+            thread.0.wakes.set_row(BACKGROUND_WAKES_IN_A_ROW);
+            thread.wake_due().await;
+            let (exits, text) = wake(&thread).await;
+            assert!(exits == 1 && text.contains("50 times"), "{exits}: {text}");
+            assert_eq!(thread.0.untold().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_command_the_user_stops_as_its_turn_starts_gets_no_request() {
+        for stops_turn_too in [false, true] {
+            run("called-off", async |dir| {
+                let (thread, task) = thread(dir).await;
+                thread.wake_due().await;
+                if stops_turn_too {
+                    thread.interrupt();
+                }
+                assert!(thread.stop_command(&task).await.unwrap().is_some());
+                assert_eq!(wake(&thread).await, (0, String::new()));
+                assert_eq!(thread.0.untold().len(), 1);
+            });
+        }
+    }
 }
