@@ -4,7 +4,7 @@
 //!
 //! Each step runs a turn with some rounds of calls that ends as `End` says, then a plain turn
 //! whose request is checked, and cielR's log too. Compactions run in between, by request and
-//! because an answer fills the context. `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads
+//! because an answer fills the context, and a requested one can break off too. `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads
 //! than the suite's, and a failure prints its seed and steps.
 
 use std::mem;
@@ -26,6 +26,9 @@ const BETWEEN_COMPACTIONS: usize = 5;
 
 /// A context with room for a prompt of these tests, and none for a recovered thread.
 const NEARLY_FULL: u64 = COMPACTION_CEILING_TOKENS - 60;
+
+/// Records in a log that a debug build of cielR takes longer to read than Claude Code to exit.
+const LONG_LOG: u64 = 400_000;
 
 /// The text of the summary number `n`.
 fn summary(n: usize) -> String {
@@ -189,6 +192,23 @@ impl Thread {
         assert!(answer.get("result").is_some(), "{answer}");
     }
 
+    /// Goes on in a fork of the thread, in a new cielR.
+    async fn fork(&mut self) {
+        let mut new = Cielr::start(&self.scratch, &self.server, &self.binary, None).await;
+        let work = self.scratch.work();
+        let fork = new
+            .acp
+            .fork(&self.scratch, &self.session, &work, None)
+            .await;
+        self.session = fork["result"]["sessionId"].as_str().unwrap().to_owned();
+        mem::replace(&mut self.cielr, new).end().await;
+        let (id, session) = (self.id(), self.session.clone());
+        self.cielr
+            .acp
+            .set_option(id, &session, "mode", "full")
+            .await;
+    }
+
     /// Kills Claude Code, and gives cielR the time to see it when no turn runs.
     async fn kill_claude(&self) {
         self.cielr.processes().into_iter().for_each(kill);
@@ -206,6 +226,8 @@ impl Thread {
             "compact",
             "compact",
             "lose the transcripts",
+            "fork",
+            "fork",
         ]);
         println!("  idle: {what}");
         match what {
@@ -213,14 +235,15 @@ impl Thread {
             "restart cielR" => self.restart(false).await,
             "compact" => self.compact().await,
             "lose the transcripts" => self.restart(true).await,
+            "fork" => self.fork().await,
             "another model" => {
                 let model = self.random.pick(&["claude-fable-5-2", "claude-haiku-5-5"]);
-                let id = self.id();
-                let session = self.session.clone();
-                self.cielr
-                    .acp
-                    .set_option(id, &session, "model", model)
-                    .await;
+                let (id, session) = (self.id(), self.session.clone());
+                // Not every version of Claude Code offers both, and then the model stays.
+                let set = json!({"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                    "params": {"sessionId": session, "configId": "model", "value": model}});
+                self.cielr.acp.send(&[set]).await;
+                self.cielr.acp.next_where(answers(id)).await;
             }
             _ => {}
         }
@@ -231,15 +254,35 @@ impl Thread {
         let (id, session) = (self.id(), self.session.clone());
         let compact = prompt_request(id, &session, "/compact");
         self.cielr.acp.send(&[compact]).await;
-        if self.random.below(3) == 0 {
-            let delay = self.random.pick(&[1, 30, 100, 400]);
-            println!("  killed after {delay} ms");
+        let what = (self.random).pick(&["", "", "kill Claude Code", "cancel", "kill cielR"]);
+        if !what.is_empty() {
+            let delay = self.random.pick(&[1, 30, 100, 300, 500, 800]);
+            println!("  {what} after {delay} ms");
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            self.kill_claude().await;
+        }
+        match what {
+            "kill Claude Code" => self.kill_claude().await,
+            "cancel" => self.cielr.acp.send(&[cancel(&session)]).await,
+            "kill cielR" => {
+                let claude = self.cielr.processes();
+                self.cielr.acp.child.kill().await.unwrap();
+                for process in claude {
+                    wait_until_gone(process).await;
+                }
+                self.restart(false).await;
+                self.since_full = 0;
+                return;
+            }
+            _ => {}
         }
         let lines = self.cielr.acp.lines_until(answers(id)).await;
+        let states: Vec<&str> = (lines.iter())
+            .filter(|line| kind(line) == "compaction_update")
+            .filter_map(|line| line["params"]["update"]["status"].as_str())
+            .collect();
+        assert!(matches!(states[..], [] | ["in_progress", _]), "{states:?}");
         let answer = lines.last().unwrap();
-        println!("  {}", answer["error"]["message"]);
+        println!("  {states:?} {}", answer["error"]["message"]);
         self.since_full = 0;
     }
 
@@ -537,7 +580,7 @@ fn the_history_survives_random_crashes_and_cancels() {
         Err(_) => SEEDS.into(),
     };
     for seed in seeds {
-        with_claude(1, async |binary| {
+        with_claude(2, async |binary| {
             let mut thread = Thread::start(seed, &binary).await;
             println!("seed {seed}");
             thread.check().await;
@@ -550,4 +593,161 @@ fn the_history_survives_random_crashes_and_cancels() {
             thread.cielr.end().await;
         });
     }
+}
+
+/// The transcript of the newest Claude Code session.
+fn transcript(scratch: &Scratch) -> PathBuf {
+    let projects = fs::read_dir(scratch.dir.join("claude/projects")).unwrap();
+    let files = projects.flat_map(|project| fs::read_dir(project.unwrap().path()).unwrap());
+    let files = files.map(|file| file.unwrap().path());
+    let files = files.filter(|file| file.extension().is_some_and(|end| end == "jsonl"));
+    let changed = |file: &PathBuf| fs::metadata(file).unwrap().modified().unwrap();
+    files.max_by_key(changed).unwrap()
+}
+
+/// Makes the transcript what a kill right after the start of the bash call `call` leaves: the
+/// call's `call-started` line without its message, and without the lines `lost` names.
+fn cut_at_the_start_of(call: &str, lost: &[&str], scratch: &Scratch) {
+    let file = transcript(scratch);
+    let text = fs::read_to_string(&file).unwrap();
+    let mut rows: Vec<Value> = (text.lines())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let holds = |row: &Value, text: &str| row["message"].to_string().contains(text);
+    let is_user = |row: &&Value| row["type"] == "user";
+    let result = |row: &&Value| is_user(row) && holds(row, "tool_result");
+    let last = rows.iter().rfind(result).unwrap()["uuid"].clone();
+    let prompt = rows
+        .iter()
+        .rfind(|row| is_user(row) && !result(row))
+        .unwrap();
+    let started = json!({"type": "call-started", "sessionId": prompt["sessionId"],
+        "timestamp": prompt["timestamp"], "toolUseId": call, "name": "mcp__cielr__bash",
+        "input": {"command": "sleep 60"}, "promptUuid": prompt["uuid"], "lastRowUuid": last});
+    rows.retain(|row| {
+        let gone = |text: &&str| row["uuid"].is_string() && holds(row, text);
+        row["toolUseId"] != call && !gone(&call) && !lost.iter().any(gone)
+    });
+    rows.push(started);
+    let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(file, lines).unwrap();
+}
+
+/// Kills Claude Code during the turn's third round, cuts its transcript there without the lines
+/// `lost` names, and returns the next request. With `full` the second answer fills the context.
+async fn after_a_cut(binary: &Path, full: bool, lost: &[&str]) -> Value {
+    let scratch = Scratch::new();
+    let bash = |cached: u64, id: &str, command: &str| {
+        call_at(cached, &[(id, "bash", json!({"command": command}))])
+    };
+    let second = if full { COMPACTION_CEILING_TOKENS } else { 0 };
+    let replies = vec![
+        say("Noted."),
+        bash(0, "toolu_1", "echo first"),
+        bash(second, "toolu_2", "echo second"),
+        bash(0, "toolu_3", "echo third"),
+        bash(0, "toolu_4", "sleep 60"),
+        say("Done."),
+    ];
+    let server = FakeServer::start(replies).await;
+    server.answer_first(summarize);
+    let mut cielr = Cielr::start(&scratch, &server, binary, None).await;
+    let session = cielr.acp.new_session(&scratch).await;
+    cielr.acp.set_option(1, &session, "mode", "full").await;
+    cielr.turn(2, &session, "One.").await;
+    let prompt = prompt_request(3, &session, "Two.");
+    cielr.acp.send(&[prompt]).await;
+    let running = has_status("toolu_4", "in_progress");
+    cielr.acp.lines_until(running).await;
+    // Longer than Claude Code takes to write its lines.
+    tokio::time::sleep(WRITTEN).await;
+    kill(cielr.process());
+    cielr.acp.next_where(answers(3)).await;
+    cut_at_the_start_of("toolu_4", lost, &scratch);
+    cielr.turn(4, &session, "Three.").await;
+    let last = requests(&server).pop().unwrap();
+    cielr.end().await;
+    last
+}
+
+/// Checks that `request` holds each of `texts` once, in this order.
+fn assert_in_order(request: &Value, texts: &[&str]) {
+    let all = request["messages"].to_string();
+    let places = texts.iter().map(|text| {
+        assert_eq!(count(request, text), 1, "{text}: {all}");
+        all.find(text)
+    });
+    let places: Vec<_> = places.collect();
+    assert!(places.is_sorted(), "{places:?}: {all}");
+}
+
+#[test]
+fn a_call_claude_code_only_noted_the_start_of_reaches_the_model_once() {
+    with_claude(1, async |binary| {
+        // The fork starts one round earlier, so the results before it stay.
+        let request = after_a_cut(&binary, false, &[]).await;
+        let calls = ["echo first", "echo second", "echo third", "sleep 60"];
+        assert_in_order(&request, &[&["Two."], &calls[..], &["Three."]].concat());
+        assert_eq!(count(&request, "The end of this thread was lost"), 1);
+        assert_eq!(count(&request, "toolu_4"), 0);
+        assert!(count(&request, "toolu_2") > 0);
+
+        // Without the line before the call, only the end of the last turn is left.
+        let request = after_a_cut(&binary, false, &["toolu_3"]).await;
+        assert_in_order(&request, &[&["Noted.", "Two."], &calls[..]].concat());
+        assert_eq!(count(&request, "The end of this thread was lost"), 1);
+        assert_eq!(count(&request, "toolu_"), 0);
+
+        // A compaction took that place too, so the thread goes on in a new session.
+        let request = after_a_cut(&binary, true, &["toolu_3"]).await;
+        assert_in_order(
+            &request,
+            &["summary-0.", "echo third", "sleep 60", "Three."],
+        );
+        assert_eq!(count(&request, "The history of this thread was lost"), 1);
+        assert_eq!(count(&request, "toolu_"), 0);
+    });
+}
+
+/// The next turn starts while cielR stops the idle Claude Code. It reads a log so long that the
+/// record of a settled session comes after that.
+#[test]
+fn a_turn_that_starts_while_claude_code_stops_leaves_no_trace_when_it_dies() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let replies = vec![say("Alpha."), say("Beta."), Reply::Hang, say("Gamma.")];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "First.").await;
+        cielr.end().await;
+        let log = scratch.dir.join(format!("home/sessions/{session}.jsonl"));
+        let mut lines = fs::read_to_string(&log).unwrap();
+        let last: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        let next = last["seq"].as_u64().unwrap() + 1;
+        for seq in next..next + LONG_LOG {
+            lines += &format!("{{\"seq\":{seq},\"config\":{{}}}}\n");
+        }
+        fs::write(&log, lines).unwrap();
+
+        let warm = Duration::from_millis(500);
+        let mut cielr = Cielr::start(&scratch, &server, &binary, Some(warm)).await;
+        cielr.acp.resume(2, &session).await;
+        cielr.turn(3, &session, "Second.").await;
+        // The log's read takes some 160 ms, and the stop 30.
+        tokio::time::sleep(warm - Duration::from_millis(150)).await;
+        let prompt = prompt_request(4, &session, "Third.");
+        cielr.acp.send(&[prompt]).await;
+        wait_for_requests(&server, 3).await;
+        // By then the transcript holds the prompt.
+        tokio::time::sleep(WRITTEN).await;
+        kill(cielr.process());
+        let answer = cielr.acp.next_where(answers(4)).await;
+        assert!(!kept(&answer));
+        cielr.turn(5, &session, "Fourth.").await;
+        let last = requests(&server).pop().unwrap();
+        assert_in_order(&last, &["First.", "Alpha.", "Second.", "Beta.", "Fourth."]);
+        assert_eq!(count(&last, "Third."), 0);
+        cielr.end().await;
+    });
 }

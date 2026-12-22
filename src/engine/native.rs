@@ -58,7 +58,7 @@ mod images;
 mod review;
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
@@ -78,6 +78,7 @@ use self::bodies::{
     tools_offered,
 };
 use self::compact::{Fit, Room};
+use super::changed::{Changes, Granted};
 use super::compaction;
 use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
@@ -106,7 +107,7 @@ use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
-use crate::session::{self, Paths, prune};
+use crate::session::{self, Paths};
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
@@ -306,7 +307,7 @@ impl<C: Credentials> Engine for Native<C> {
                 registration: from.registration.or(registration),
                 parent: Some(source.clone()),
             };
-            let mut history = fork::fork(
+            let history = fork::fork(
                 &home,
                 &source,
                 header,
@@ -314,29 +315,8 @@ impl<C: Credentials> Engine for Native<C> {
                 ForkCopy::History,
                 interrupted_result,
             )?;
-            let written = fork_records(&history, mode, &homes).and_then(|records| {
-                if records.is_empty() {
-                    return Ok(());
-                }
-                let mut writer = history.lock()?;
-                writer.append_all(&mut history, records)?;
-                Ok(writer.sync()?)
-            });
-            match written {
-                Ok(()) => Ok(history),
-                Err(error) => {
-                    let log = history.paths().log();
-                    drop(history);
-                    let _ = prune::delete(&home, &id);
-                    Err(match error {
-                        session::Error::Io(error) => session::Error::Missing(format!(
-                            "cannot write the fork's log {}: {error}",
-                            log.display()
-                        )),
-                        other => other,
-                    })
-                }
-            }
+            let records = fork_records(&history, mode, &homes);
+            fork::finish(&home, history, records)
         })
         .await?;
         let logged = Logged::read(&history);
@@ -390,8 +370,7 @@ struct State {
     /// after it.
     used_seq: u64,
     turn: Option<Running>,
-    /// The file of each `write` and `edit` that ran without an approval of that very call since
-    /// the thread was opened, and whether an `allow_always` covered it.
+    /// See `Changes::writes`.
     writes: Vec<(PathBuf, bool)>,
 }
 
@@ -1033,31 +1012,30 @@ struct Call {
     input: Input,
 }
 
-/// A call that may run.
-#[derive(Default)]
-struct Granted {
-    /// Where a `write` or `edit` lands.
-    target: Option<Target>,
-    /// The user or a review saw this very call, so what it writes needs no other review.
-    approved: bool,
-    /// An `allow_always` of the user covers the call.
-    covered: bool,
-    /// The `Toolbox::grant` that `allow_always` was for.
-    grant: Option<String>,
-    /// The reviewer said that the background command loads no project file after its start.
-    loads_once: bool,
-    /// `Reviewed::judged`.
-    judged: Option<String>,
-    /// `Reviewed::unfit`.
-    unfit: Option<String>,
-}
-
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
     calls: Vec<Call>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
+}
+
+impl<C: Credentials, S: Sink> Changes for Turn<'_, C, S> {
+    fn log(&self) -> &Arc<Mutex<Log>> {
+        &self.thread.log
+    }
+
+    fn context(&self) -> &ToolContext {
+        &self.thread.context
+    }
+
+    fn writes(&self) -> RefMut<'_, Vec<(PathBuf, bool)>> {
+        RefMut::map(self.thread.state.borrow_mut(), |state| &mut state.writes)
+    }
+
+    async fn append(&self, records: Vec<Record>) -> Result<(), Failure> {
+        self.append(records, false).await
+    }
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
@@ -1862,52 +1840,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    /// Runs a call of one of cielR's own tools. The log says beforehand that a file will hold
-    /// changes no review saw, and afterwards that an approved `write` replaced them.
+    /// Runs a call of one of cielR's own tools.
     async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
         let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
             let Granted {
-                target,
-                approved,
-                covered,
-                loads_once,
-                judged,
-                unfit,
-                ..
-            } = granted;
+                loads_once, unfit, ..
+            } = &granted;
             if let Some(unfit) = unfit {
-                return error_output(unfit);
+                return error_output(unfit.clone());
             }
-            let mut earlier = None;
-            if let Some(target) = &target
-                && !approved
-            {
-                match self.log_unseen(&target.path, covered).await {
-                    Ok(state) => earlier = Some(state),
-                    Err(failure) => return error_output(failure.message),
-                }
-            }
-            let output = tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+            let loads_once = *loads_once;
+            let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
+            let output = self.run_changing(input, granted, run).await;
             if loads_once && let Some(Background::Started { task_id }) = &output.background {
                 self.thread.context.commands.loads_once(task_id);
-            }
-            if let (Some(target), Some(earlier)) = (&target, earlier)
-                && output.is_error
-            {
-                // Without the line the file counts as changed.
-                let _ = self.log_failed(&target.path, earlier).await;
-            }
-            // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
-            if let Some(target) = &target
-                && !output.is_error
-                && match approved {
-                    true => matches!(input, Input::Write(_)),
-                    false => judged.is_some() && self.hash(&target.path).await == judged,
-                }
-            {
-                // Without the line a later review shows the file once more.
-                let _ = self.log_seen(&target.path).await;
             }
             return output;
         }
@@ -1982,7 +1929,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let cwd = &self.thread.context.cwd;
         let target = lands_in(location, cwd).await?;
-        let changed = self.named_changes(call).await;
+        let changed = self.named_changes(&call.input).await;
         let namespace = call.namespace.as_deref().unwrap_or_default();
         let grant = self.thread.mcp.grant(namespace, &call.name);
         let stops = self.stopped_by(call);

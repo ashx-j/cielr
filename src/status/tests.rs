@@ -684,7 +684,11 @@ fn the_document_has_the_contracts_fields() {
         .map(|(example, _)| example)
         .expect("the contract has the status document's example");
     let mut expected: Value = serde_json::from_str(example).unwrap();
-    // The contract sets `externalUsage` on the ChatGPT route, and its example is the Claude route.
+    // The contract's example is the Claude route, and this document is the ChatGPT route's.
+    for only_claude in ["plan", "claudeVersion"] {
+        let given = expected.as_object_mut().unwrap().remove(only_claude);
+        assert!(given.is_some(), "{only_claude}");
+    }
     expected["usageLimits"]["externalUsage"] = json!({"label": "", "url": ""});
 
     let scratch = Scratch::new();

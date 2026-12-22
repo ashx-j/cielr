@@ -59,23 +59,6 @@ pub struct Endpoints {
     pub discovery: String,
 }
 
-impl Endpoints {
-    /// OpenAI's sign-in server. Test builds point every endpoint at a closed local port, so
-    /// no test reaches OpenAI, except `approvals::cases::live`, which someone starts by hand.
-    pub fn of_build() -> Endpoints {
-        if cfg!(test) {
-            let closed = "http://127.0.0.1:0/".to_owned();
-            Endpoints {
-                authorize: closed.clone(),
-                token: closed.clone(),
-                discovery: closed,
-            }
-        } else {
-            Endpoints::default()
-        }
-    }
-}
-
 impl Default for Endpoints {
     fn default() -> Self {
         Self {

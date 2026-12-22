@@ -64,9 +64,9 @@ Measured on Ash's server on 2026-12-01.
 
 ## Budgets
 
-Measure at the end of phases 2, 3, 5 and 6 with `scripts/measure.sh`, on a standalone cielR driven by a script, and report the numbers. If one is missed, report it with the cause. The budgets are Ash's to change. No budget assumes a prewarm notification, because nothing sends one yet.
+Measure at the end of phases 2, 3, 5 and 6 with `scripts/judge.sh --budgets`, on a standalone cielR driven by a script, and report the numbers. If one is missed, report it with the cause. The budgets are Ash's to change. No budget assumes a prewarm notification, because nothing sends one yet.
 
-The fixture thread is `tests/fixtures/thread-150k.jsonl`: 150,000 tokens since its last compaction, 400 items, tool results up to 50 KB, and 2 images of 1 MiB each.
+The fixture thread comes from `thread_150k` in `scripts/judge/chatgpt.py`: 150,000 tokens since its last compaction, 400 items, tool results up to 50 KB, and 2 images of 1 MiB each.
 
 Memory of the cielR process, read from `/proc/<pid>/smaps_rollup`, in MiB of private memory:
 
@@ -177,7 +177,7 @@ src/
 - **Write order for tools.** The tool call line is written and synced to disk before a tool that is not read-only runs. Its result line is written before the next model request is sent. The file is synced again at the end of each turn.
 - **Loading.** A partial last line is ignored when reading. Before the first append, under the session lock, it is cut off the file. A tool call without a result gets the result "interrupted, outcome unknown" and is never run again. A line whose sequence number repeats an earlier one is dropped. A bad line elsewhere fails the load with class `session_missing` and a message that names the file.
 - **The lock** is `~/.cielr/sessions/<session id>.lock`, taken with `File::try_lock` at a thread's first prompt and held until the session closes. If another process holds it, cielR waits up to 3 s, then fails the prompt with class `session_busy`.
-- **A fork reads its source without the lock.** It copies the source's lines up to the `turn end` it forks from, or up to the last `turn end` when none is named, so a half-written turn of a running source never enters the fork. Images are hard-linked into the fork's folder. On the Claude route the fork copies only the source's `turn end` records up to that point.
+- **A fork reads its source without the lock.** It copies the source's lines up to the `turn end` it forks from, or up to the last `turn end` when none is named, so a half-written turn of a running source never enters the fork. Images are hard-linked into the fork's folder. On the Claude route the `config` lines after that point stay out, and a compaction after it fails the fork.
 - On native routes the log is the model's history. An item is kept as the provider's finished JSON, bytes as they came, where a replay needs it (reasoning items, call ids, namespaces, thinking signatures).
 - In memory, a native thread keeps the items since the last compaction once, as raw JSON bytes (`Box<RawValue>`) and not as parsed trees. A request is written from them straight to the connection.
 - **Pruning.** At most once a day, when an `cielr acp` process starts, cielR deletes the log, images and output of every session not opened for 30 days, taking each session's lock first and skipping the ones it cannot take. `cielr sessions delete <id>` deletes one now. Claude Code's own transcripts are Claude Code's to clean up. A thread whose data is gone fails its resume with `session_missing`, and Ciel carries on with its own handoff.
@@ -362,7 +362,7 @@ Done when these tests pass with the real `claude` binary against a fake upstream
 - `/compact` from the client compacts, and the client sees `compaction_update` go from `in_progress` to `completed`. An ordinary turn sends no `compaction_update`.
 - A Ciel tool that is not in the first request is found through tool search and called. The always-loaded tools in the request are the same before and after, byte for byte.
 - The model's `ask_user`, `todo_write` and `propose_plan` calls work as in phase 2, and `propose_plan` ends the turn.
-- Mode `auto`: Claude Code is started with the auto flags, and a `can_use_tool` request from it becomes a permission request whose answer goes back to Claude Code.
+- Mode `auto`: a call Claude Code's safety check approves runs with no permission request, and one it flags becomes a permission request that carries the reason.
 - Release and resume in a new process. On `session/resume` Claude Code is started once, also when a model change follows within 100 ms. On `session/new` it is started at the first prompt.
 - A fork in a new process while the source's Claude Code is running a turn: the fork holds the history up to the source's last finished turn.
 - A fork from an earlier turn, and a fork of that fork from a turn it inherited.
@@ -380,7 +380,7 @@ And these live checks pass:
 - In a 3-turn thread, the cache-read tokens of each request are at least 90% of the previous request's total input tokens. The same holds for the first request after Claude Code was stopped and started again, and after a release and `--resume`. A thread that rewrites its history to the cache on every request costs about 25 times more for that history, and lunR lost caching this way once.
 - After the model loads a tool through tool search, the next request still reads the cache.
 - A web search runs and shows as a tool card.
-- In mode `auto`, an ordinary shell command runs with no prompt, and a command that deletes a folder outside the workspace reaches the user. If Claude Code's safety check does not run for cielR's tools, build the fallback in `reference/claude-route.md` and report it.
+- In mode `auto`, an ordinary shell command runs with no prompt, and a command that deletes a folder outside the workspace reaches the user.
 - Every item under "Unverified" in `reference/claude-route.md` is moved to "Verified" with what you saw, or reported to Ash.
 - The budgets are measured and reported.
 - `dist/cielr` is updated and you told Ash that the Ciel agent can start phase D.

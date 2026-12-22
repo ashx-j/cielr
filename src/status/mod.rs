@@ -8,6 +8,7 @@
 //!   and within `STATUS_REFRESH_DEADLINE`, so it ends before Ciel's 60 s limit. Each route's
 //!   builder fills it: `chatgpt::build` reads the sign-in and the model list, `key::build` does
 //!   the same for a key route, and `claude::build` asks Claude Code.
+//! - `refresh_changed` does the same after a sign-in or sign-out, and never reuses a cache.
 //! - `update` changes the cache from a running thread on the Claude route.
 //! - `read` and `Cache::model` are how the engine finds a model's effort levels, context
 //!   window and image input.
@@ -29,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::key::KeyRoute;
 use crate::auth::store::rename_retrying;
+use crate::endpoints;
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::catalog::{ANTHROPIC_MODELS_URL, MODELS_URL, ModelInfo};
@@ -171,8 +173,8 @@ pub struct Cache {
     route: String,
     claude: ClaudeEnv,
     /// When the last refresh ended, in Unix milliseconds, 0 without one. A refresh that waited for
-    /// the lock reuses a cache another one built after it started. A thread's `update` keeps it,
-    /// because it may leave the state as it was.
+    /// the lock reuses a cache another one built after it started, `refresh_changed` never. A
+    /// thread's `update` keeps it, because it may leave the state as it was.
     built_at_ms: u64,
     pub state: State,
     pub detail: String,
@@ -237,10 +239,10 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            chatgpt_models: MODELS_URL.to_owned(),
-            openai_models: MODELS_URL.to_owned(),
-            anthropic_models: ANTHROPIC_MODELS_URL.to_owned(),
-            oauth: Endpoints::default(),
+            chatgpt_models: endpoints::provider_url(MODELS_URL),
+            openai_models: endpoints::provider_url(MODELS_URL),
+            anthropic_models: endpoints::provider_url(ANTHROPIC_MODELS_URL),
+            oauth: Endpoints::of_build(),
         }
     }
 }

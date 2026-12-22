@@ -279,6 +279,7 @@ mod tests {
         let target = Target {
             path: "/w/b) (not approved by the reviewer: Fine/x".into(),
             place: Place::Outside,
+            as_named: true,
         };
         card_call.target = Some(&target);
         assert_eq!(

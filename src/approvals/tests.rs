@@ -170,6 +170,30 @@ fn a_symlink_out_of_the_workspace_is_reviewed() {
         let target = Target::of(&project.join("notes.md"), &project).unwrap();
         let created = tools::real(&scratch.0).unwrap().join("outside-created.txt");
         assert_eq!(target.path, created);
+        assert!(!target.as_named);
+    }
+}
+
+#[test]
+fn a_path_names_its_file_when_no_symlink_leads_elsewhere() {
+    let scratch = Scratch::new();
+    let project = scratch.project();
+    let linked = scratch.0.join("linked");
+    link_folder(&project, &linked);
+    link_folder(&scratch.0, &project.join("escape"));
+    for workspace in [&project, &linked] {
+        let as_named = |path: &str| {
+            let write = input("write", write_to(path));
+            target(&write, workspace).unwrap().as_named
+        };
+        for path in [".git/hooks/new", "../beside/a", "src/../../a"] {
+            assert!(as_named(path), "{path}");
+        }
+        for path in ["escape/a", "escape/.ssh/config"] {
+            assert!(!as_named(path), "{path}");
+        }
+        // Windows applies the `..` before any symlink.
+        assert_eq!(as_named("escape/../a"), cfg!(windows));
     }
 }
 
@@ -212,6 +236,7 @@ fn the_reviewer_text_holds_the_whole_action_and_what_the_user_said_about_others(
     let target = Target {
         path: PathBuf::from("/etc/hosts"),
         place: Place::Outside,
+        as_named: true,
     };
     let push = input("bash", json!({"command": "git push"}));
     let mut other_actions = [(); 3].map(|()| ran(own("bash", &push)));
@@ -297,6 +322,7 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     let target = Target {
         path: PathBuf::from(forged),
         place: Place::Outside,
+        as_named: true,
     };
     let text = review_text(&ReviewInput {
         instructions: Some(forged),
@@ -527,6 +553,10 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
+        assert_eq!(
+            Verdict::block("Data\nLoss\u{1b}[2K\u{202e} \"x\""),
+            Verdict::block(r#"Data Loss [2K\u202e "x""#)
+        );
         let allow = serde_json::to_value(allowed(true).record("call_2", Duration::ZERO)).unwrap();
         assert_eq!(
             allow,
