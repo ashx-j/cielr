@@ -491,7 +491,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn refront(&self, state: &State) -> Result<Front, Failure> {
         let log = lock(&self.thread.log);
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        encode_front(prefix, &state.turn_settings())
+        encode_front(prefix, &state.turn_settings(), self.sink.efforts())
     }
 }
 

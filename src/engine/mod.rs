@@ -118,8 +118,8 @@ pub trait Thread {
     /// Sets the model from the next turn on.
     fn set_model(&self, model: &str);
 
-    /// Sets the thinking level from the next model request on. `None` for a model without
-    /// levels.
+    /// Sets the thinking level from the next model request on, or from the next turn on with a
+    /// model picked for it. `None` for a model without levels.
     fn set_effort(&self, effort: Option<&str>);
 
     /// Sets the mode from the next tool call on.
@@ -350,6 +350,12 @@ pub trait Sink {
     /// below it.
     fn window(&self) -> u64 {
         0
+    }
+
+    /// The thinking levels the turn's model offers, or `None` when unknown. No request names
+    /// another one.
+    fn efforts(&self) -> Option<&[String]> {
+        None
     }
 }
 

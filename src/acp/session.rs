@@ -20,7 +20,7 @@
 //! turn when the cancel arrives is answered `cancelled` without reaching the engine.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -47,6 +47,7 @@ use crate::engine::{
 };
 use crate::limits::TITLE_FILES;
 use crate::model::Usage;
+use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
 use crate::tools::CancelSignal;
@@ -150,8 +151,8 @@ struct View {
     cancelled: Cell<bool>,
     started: Cell<bool>,
     on_start: Notify,
-    /// The model's context window, the `size` of each `usage_update`.
-    size: u64,
+    /// The turn's model, set when the turn starts.
+    model: OnceCell<ModelInfo>,
     /// Tokens of the requests since the last answer of the turn.
     usage: Cell<Tokens>,
     /// The turn's prompts not answered yet, in arrival order.
@@ -199,7 +200,7 @@ impl Tokens {
 }
 
 impl View {
-    fn new(size: u64) -> View {
+    fn new() -> View {
         View {
             id: RefCell::new(None),
             named: Cell::new(false),
@@ -207,11 +208,17 @@ impl View {
             cancelled: Cell::new(false),
             started: Cell::new(false),
             on_start: Notify::new(),
-            size,
+            model: OnceCell::new(),
             usage: Cell::new(Tokens::default()),
             open: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The model's context window, the `size` of each `usage_update`, or 0 when unknown.
+    fn size(&self) -> u64 {
+        let window = self.model.get().and_then(|model| model.context_window);
+        window.unwrap_or(0)
     }
 
     fn mark_started(&self) {
@@ -258,6 +265,12 @@ impl<T: Thread + 'static> Session<T> {
         } = activation;
         let settings = thread.settings();
         models.include(&settings.model);
+        // The model may not offer the level the thread's log holds any more.
+        if let (Some(model), Some(effort)) = (models.get(&settings.model), &settings.effort)
+            && model.efforts.is_some()
+        {
+            thread.set_effort(models::kept_effort(model, effort));
+        }
         Session {
             peer,
             id: thread.id().to_owned(),
@@ -361,11 +374,18 @@ impl<T: Thread + 'static> Session<T> {
             }
             "reasoningEffort" => {
                 let model = self.thread.settings().model;
-                let offered = self.models.get(&model).map(models::efforts);
-                if !offered.unwrap_or_default().iter().any(|e| e == value) {
+                let model = self.models.get(&model);
+                let effort = match catalog::sent_level(value) {
+                    sent if sent != value => model.and_then(|m| models::kept_effort(m, sent)),
+                    _ => Some(value).filter(|value| {
+                        let offered = model.map(models::efforts).unwrap_or_default();
+                        offered.iter().any(|effort| effort == value)
+                    }),
+                };
+                if effort.is_none() {
                     return offers_not("reasoning effort");
                 }
-                self.thread.set_effort(Some(value));
+                self.thread.set_effort(effort);
             }
             "mode" => {
                 let Some(mode) = Mode::parse(value) else {
@@ -499,10 +519,7 @@ impl<T: Thread + 'static> Session<T> {
     /// The view of a new turn, the one a later prompt steers into. `prompt` starts it, or none
     /// for a wake.
     fn open_view(&self, prompt: Option<(RequestId, u64)>) -> Rc<View> {
-        let size = (self.models.get(&self.thread.settings().model))
-            .and_then(|model| model.context_window)
-            .unwrap_or(0);
-        let view = Rc::new(View::new(size));
+        let view = Rc::new(View::new());
         (view.open.borrow_mut()).extend(prompt.map(|(request, prompt)| Open {
             request,
             prompt,
@@ -578,7 +595,7 @@ impl<T: Thread + 'static> Session<T> {
         if view.named.get() && !view.ended.get() {
             let marker = SessionUpdate::UsageUpdate {
                 used: self.thread.used(),
-                size: view.size,
+                size: view.size(),
             };
             self.update(view, marker, true);
         }
@@ -862,6 +879,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         match event {
             Event::TurnStarted { turn_id } => {
                 *view.id.borrow_mut() = Some(turn_id.to_owned());
+                if let Some(model) = session.models.get(&session.thread.settings().model) {
+                    let _ = view.model.set(model.clone());
+                }
                 view.mark_started();
                 // A cancel that came before the turn had started.
                 if view.cancelled.get() {
@@ -937,7 +957,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 view.ended.set(turn_end);
                 let update = SessionUpdate::UsageUpdate {
                     used,
-                    size: view.size,
+                    size: view.size(),
                 };
                 session.update(view, update, turn_end);
             }
@@ -983,7 +1003,11 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
     }
 
     fn window(&self) -> u64 {
-        self.view.size
+        self.view.size()
+    }
+
+    fn efforts(&self) -> Option<&[String]> {
+        self.view.model.get()?.efforts.as_deref()
     }
 }
 
