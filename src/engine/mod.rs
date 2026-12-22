@@ -157,8 +157,9 @@ pub trait Thread {
     fn prewarm(&self);
 
     /// Completes once an idle thread should wake: a background command ended by itself
-    /// `limits::BACKGROUND_WAKE_WAIT` ago, no turn runs, and no turn since told the model. An
-    /// exit wakes at most once. One that a cancelled or failed turn left untold wakes nobody, so
+    /// `limits::BACKGROUND_WAKE_WAIT` ago, no turn runs, no turn since told the model, and the
+    /// last wake began long enough ago (`limits::BACKGROUND_WAKE_GAP_MAX`). An exit wakes at
+    /// most once. One that a cancelled or failed turn left untold wakes nobody, so
     /// a stop stays a stop and a thread at its usage limit does not try again and again.
     async fn wake_due(&self);
 

@@ -49,6 +49,13 @@ pub const BACKGROUND_EXIT_OUTPUT_BYTES: usize = 2 * KIB;
 /// close together start 1 turn.
 pub const BACKGROUND_WAKE_WAIT: Duration = Duration::from_secs(1);
 
+/// The longest wait between 2 turns that cielR starts by itself. Turn number n in a row begins no
+/// sooner than 2^n seconds after the one before it began.
+pub const BACKGROUND_WAKE_GAP_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Turns in a row that cielR starts by itself. After them it waits for a message.
+pub const BACKGROUND_WAKES_IN_A_ROW: u32 = 50;
+
 /// Characters of a background command's text in a notice to the model. A longer one is cut.
 pub const BACKGROUND_NOTICE_COMMAND_MAX_CHARS: usize = 200;
 

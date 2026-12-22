@@ -215,6 +215,7 @@ impl<C: Credentials> Native<C> {
             })),
             log_order: Arc::default(),
             logging_exits: tokio::sync::Mutex::new(()),
+            wakes: background::Wakes::default(),
             state: RefCell::new(State {
                 want,
                 logged,
@@ -364,6 +365,7 @@ pub struct NativeThread<C> {
     log_order: Arc<tokio::sync::Mutex<()>>,
     /// Held while exits are logged, so 2 callers do not log the same one.
     logging_exits: tokio::sync::Mutex<()>,
+    pub(super) wakes: background::Wakes,
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
@@ -786,8 +788,8 @@ impl<C: Credentials> NativeThread<C> {
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let work = async {
             match work {
-                Work::Prompt(prompt) => turn.run(Some(prompt)).await,
-                Work::Wake => turn.run(None).await,
+                Work::Prompt(prompt) => turn.run(Some(prompt), None).await,
+                Work::Wake => turn.run(None, self.wakes.begin()).await,
                 Work::Compact(instructions) => turn.run_compact(instructions).await,
             }
         };
@@ -844,6 +846,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
+        self.wakes.reset();
         self.run_turn(Work::Prompt(prompt), sink).await
     }
 
@@ -862,6 +865,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
+        self.wakes.reset();
         Ok(turn.id.clone())
     }
 
@@ -935,6 +939,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
+        self.wakes.reset();
         self.run_turn(Work::Compact(instructions), sink).await
     }
 
@@ -965,7 +970,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
         // A log that takes no more lines fails the wake.
         let log_exits = async || drop(self.log_exits().await);
         let runs = || self.state.borrow().turn.is_some();
-        background::wake_due(&self.context.commands, runs, &self.turn_ended, log_exits).await;
+        let commands = &self.context.commands;
+        background::wake_due(commands, &self.wakes, runs, &self.turn_ended, log_exits).await;
     }
 
     fn wakes(&self) -> bool {
@@ -1116,8 +1122,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Adds a notice of the ended background commands the model has not been told of to the next
-    /// request's new input.
-    async fn stage_exits(&self) -> Result<(), Failure> {
+    /// request's new input. `wake` is the number of the turn when they started it.
+    async fn stage_exits(&self, wake: Option<u32>) -> Result<(), Failure> {
         self.show_exits().await?;
         let mut untold = {
             let log = lock(&self.thread.log);
@@ -1130,7 +1136,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if untold.is_empty() {
             return Ok(());
         }
-        let notice = background::notice(&untold);
+        let notice = background::notice(&untold, wake);
         let message = Record::User(message_body("user", &[PartBody::text(&notice)]));
         let told = untold.into_iter().map(background::Untold::told);
         pending.extend([message].into_iter().chain(told).map(|record| Pending {
@@ -1141,14 +1147,24 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    /// The loop of "The loop" in `reference/native-routes.md`. Without a prompt it is a wake's.
-    async fn run(&self, prompt: Option<Prompt>) -> Result<Stop, Failure> {
+    /// The loop of "The loop" in `reference/native-routes.md`. Without a prompt it is a wake's,
+    /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
+    async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
-        self.stage_exits().await?;
-        if prompt.is_none() && self.pending.borrow().is_empty() {
+        self.stage_exits(wake).await?;
+        let nothing = self.pending.borrow().is_empty();
+        if prompt.is_none() && (nothing || wake.is_none()) && self.close_if_no_steering() {
             thread.context.commands.quiet();
-            return Ok(Stop::EndTurn);
+            if !nothing {
+                self.emit(Event::Text(&background::paused()));
+                // So the log has the end of a turn the user saw.
+                self.wrote.set(true);
+            }
+            return Ok(match self.cancel.is_cancelled() {
+                true => Stop::Cancelled,
+                false => Stop::EndTurn,
+            });
         }
         self.repair_history().await?;
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
@@ -1177,7 +1193,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
-            self.stage_exits().await?;
+            self.stage_exits(None).await?;
             self.take_steering().await?;
             self.log_effort().await?;
             match self.make_room(&mut fit, refusal.take()).await? {

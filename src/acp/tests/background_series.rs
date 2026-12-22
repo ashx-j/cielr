@@ -602,7 +602,6 @@ fn random_series_tell_each_exit_once_and_leave_no_process_and_no_turn() {
     });
     let sum = |count: fn(&Coverage) -> usize| coverage.iter().map(count).sum::<usize>();
     let least = [
-        sum(|c| c.wakes),
         sum(|c| c.notices),
         sum(|c| c.stops),
         sum(|c| c.kills),
@@ -610,6 +609,11 @@ fn random_series_tell_each_exit_once_and_leave_no_process_and_no_turn() {
         sum(|c| c.compactions),
         sum(|c| c.cancels),
     ];
-    eprintln!("coverage {least:?}");
-    assert!(least.iter().all(|count| *count >= 3), "{coverage:?}");
+    // The wait between wakes in a row leaves time for few of them.
+    let wakes = sum(|c| c.wakes);
+    eprintln!("coverage {least:?}, {wakes} wakes");
+    assert!(
+        wakes > 0 && least.iter().all(|count| *count >= 3),
+        "{coverage:?}"
+    );
 }

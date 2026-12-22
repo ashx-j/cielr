@@ -547,3 +547,49 @@ fn a_shell_ended_by_a_signal_has_no_exit_code() {
         assert!(model_bodies(&server)[2].contains("was ended by a signal"));
     });
 }
+
+/// A model that starts a failing command again each time it hears of its end.
+#[test]
+fn turns_in_a_row_come_further_apart_until_the_user_writes() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let mut sent = 0;
+        let server = FakeServer::answering(move |_| {
+            sent += 1;
+            match sent % 2 {
+                1 => calls_reply(sent, json!([background("sleep 0.5; exit 1")])),
+                _ => text_reply("I started it again."),
+            }
+        })
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(2, &session, "mode", "full").await;
+        let near = |waited: Duration, seconds: u64| {
+            let least = Duration::from_secs(seconds);
+            assert!(waited + Duration::from_millis(500) > least, "{waited:?}");
+            assert!(waited < least + Duration::from_secs(3), "{waited:?}");
+        };
+        acp.prompt(3, &session, "Keep it up.").await;
+        acp.next_where(exited).await;
+        let first = Instant::now();
+        acp.next_where(turn_end).await;
+        acp.next_where(exited).await;
+        near(first.elapsed(), 4);
+        acp.next_where(turn_end).await;
+        assert!(!model_bodies(&server)[4].contains("in a row"));
+
+        // The third would come 8 s after the second. A message does not wait for it, and tells of
+        // the command that ended meanwhile.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        acp.send(&[prompt_request(4, &session, "How is it?")]).await;
+        let line = acp.next_where(exited).await;
+        let lines = acp.lines_until(|line| line["id"] == 4).await;
+        assert_eq!(turn_id(&line), turn_id(lines.last().unwrap()));
+        let answered = Instant::now();
+        acp.next_where(exited).await;
+        near(answered.elapsed(), 1);
+        acp.next_where(turn_end).await;
+        acp.end().await;
+    });
+}

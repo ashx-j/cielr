@@ -31,6 +31,7 @@ use crate::tools::Content;
 use crate::tools::test_support::{dead, in_shell, link_folder, os_pid};
 use crate::tools::user::{self, Question};
 
+mod background;
 mod compaction;
 mod mcp;
 mod recovery;
