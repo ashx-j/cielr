@@ -3,7 +3,7 @@
 
 pub mod client;
 mod output;
-mod sdk_server;
+pub mod sdk_server;
 #[cfg(test)]
 pub mod testkit;
 #[cfg(test)]

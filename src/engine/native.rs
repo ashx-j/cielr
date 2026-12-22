@@ -70,8 +70,8 @@ use self::bodies::{
 use self::compact::Compacted;
 use super::log::{LastUsed, Log, blocking, held_blocks, lock, log_failure, ordered};
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id, restore,
+    Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, lands_in, new_id, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, ReviewModel};
@@ -102,10 +102,6 @@ const CANCELLED: &str = "Cancelled by the user.";
 
 /// What a block says when the review's log line could not be written.
 const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
-
-/// The result of a write whose path led elsewhere once it was approved.
-const MOVED: &str =
-    "The path leads to another file than when this call was approved, so it did not run.";
 
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
@@ -651,9 +647,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
             || turn.queued_bytes + size > STEERING_QUEUE_MAX_BYTES
         {
-            return Err(Steer::QueueFull(Failure::internal(format!(
-                "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
-            ))));
+            return Err(Steer::queue_full());
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
@@ -1545,7 +1539,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             Target::Own { location, .. } => (Owner::Cielr, location.as_deref()),
             Target::Unknown => (Owner::Cielr, None),
         };
-        let lands = self.lands(location).await;
+        let cwd = &self.thread.context.cwd;
+        let lands = lands_in(location, cwd).await;
         let asked = ToolCall {
             target: lands.as_ref(),
             ..event_call(call, target)
@@ -1559,7 +1554,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             () = self.cancel.cancelled() => Permission::Cancel,
         };
         // A command still running in the background may have moved a symlink meanwhile.
-        if permission == Permission::Allow && self.lands(location).await != lands {
+        if permission == Permission::Allow && lands_in(location, cwd).await != lands {
             permission = Permission::Reject(MOVED.to_owned());
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.

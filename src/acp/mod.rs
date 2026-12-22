@@ -13,9 +13,6 @@
 //!   words in it for the Auto reviewer, `cards` turns tool calls
 //!   into tool cards, `questions` turns `ask_user` questions into a form and its answers back,
 //!   and `models` reads the route's models.
-//!
-//! Left for later slices of phase 2, each answering as the contract wants a missing feature
-//! to: the activation's MCP servers are not connected yet.
 
 mod agent;
 mod cards;
@@ -31,6 +28,7 @@ mod session;
 mod stdio;
 mod typed;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -38,7 +36,8 @@ pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
 use crate::auth::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
 use crate::auth::store::Store;
-use crate::engine::native::{Config, Native};
+use crate::engine::claude_code::{self, ClaudeCode};
+use crate::engine::native::{self, Native};
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::responses::{self, Timing, http_client};
@@ -65,11 +64,11 @@ pub fn main(args: &[&str]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if route != "chatgpt" {
+    let Some(route @ (Route::ChatGpt | Route::Claude)) = Route::parse(route) else {
         eprintln!("{NAME} acp: route {route} is not built yet");
         return ExitCode::FAILURE;
-    }
-    match serve() {
+    };
+    match serve(route) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{NAME} acp: {message}");
@@ -78,10 +77,9 @@ pub fn main(args: &[&str]) -> ExitCode {
     }
 }
 
-fn serve() -> Result<(), String> {
+fn serve(route: Route) -> Result<(), String> {
     let home = identity::home().map_err(|error| error.to_string())?;
     let homes = Homes::detect().map_err(|error| error.to_string())?;
-    let url = responses::url()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
@@ -89,25 +87,43 @@ fn serve() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
-        let http = http_client().map_err(|error| error.to_string())?;
-        let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), Endpoints::of_build());
-        let config = Config {
-            home: home.clone(),
-            homes: homes.clone(),
-            route: "chatgpt".to_owned(),
-            url,
-            timing: Timing::default(),
-        };
-        let signed_in = chatgpt.clone();
-        let engine = Native::new(config, http, move |registration| {
-            HeaderCredentials::of(&signed_in, registration)
-        });
-        let agent = Rc::new(Agent::new(engine, chatgpt, home, homes, Route::ChatGpt));
-        agent.serve().await;
+        match route {
+            Route::Claude => serve_claude(home, homes).await,
+            _ => serve_chatgpt(home, homes).await?,
+        }
         Ok::<_, String>(())
     })?;
     // A blocking task can outlive the sessions, such as a token refresh that waits for another
     // process's lock, and dropping the runtime would wait for it.
     runtime.shutdown_timeout(limits::ACP_EXIT_WAIT);
     Ok(())
+}
+
+async fn serve_chatgpt(home: PathBuf, homes: Homes) -> Result<(), String> {
+    let http = http_client().map_err(|error| error.to_string())?;
+    let chatgpt = ChatGpt::new(Store::new(&home), http.clone(), Endpoints::of_build());
+    let config = native::Config {
+        home: home.clone(),
+        homes: homes.clone(),
+        route: Route::ChatGpt.id().to_owned(),
+        url: responses::url()?,
+        timing: Timing::default(),
+    };
+    let signed_in = chatgpt.clone();
+    let engine = Native::new(config, http, move |registration| {
+        HeaderCredentials::of(&signed_in, registration)
+    });
+    let agent = Agent::new(engine, Some(chatgpt), home, homes, Route::ChatGpt);
+    Rc::new(agent).serve().await;
+    Ok(())
+}
+
+async fn serve_claude(home: PathBuf, homes: Homes) {
+    let engine = ClaudeCode::new(claude_code::Config {
+        home: home.clone(),
+        homes: homes.clone(),
+        timing: claude_code::Timing::of_build(),
+    });
+    let agent = Agent::new(engine, None, home, homes, Route::Claude);
+    Rc::new(agent).serve().await;
 }

@@ -1,0 +1,498 @@
+//! The lines cielR and Claude Code exchange on stdio, one JSON object each ("The control
+//! channel" and "Verified" in `reference/claude-route.md`). `read` keeps only the fields cielR
+//! uses, and a line of a type it does not know is `Line::Other`.
+
+use std::borrow::Cow;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::engine::Part;
+use crate::mcp::sdk_server::{self, Reply};
+
+/// A line of Claude Code's stdout.
+#[derive(Debug)]
+pub enum Line {
+    /// An event of the model's answer.
+    Stream(StreamEvent),
+    Assistant(AssistantLine),
+    /// The echo of a user frame, or a tool's result.
+    User(UserLine),
+    /// The end of one of Claude Code's own turns.
+    Result(ResultLine),
+    /// What became of a user frame.
+    Lifecycle {
+        frame: String,
+        state: Lifecycle,
+    },
+    RateLimit(RateLimit),
+    /// A message for cielR's MCP server.
+    Mcp {
+        request_id: String,
+        message: sdk_server::Message,
+    },
+    /// A call of one of cielR's tools, read from `Mcp`.
+    Call {
+        request_id: String,
+        call: sdk_server::Call,
+    },
+    /// Claude Code gave up on the call with this JSON-RPC id, read from `Mcp`.
+    CallCancelled {
+        rpc_id: String,
+    },
+    /// A control request cielR has no answer for.
+    UnknownRequest {
+        request_id: String,
+    },
+    /// The answer to a control request of cielR's.
+    ControlAnswer {
+        error: Option<String>,
+    },
+    Other,
+}
+
+/// The states of a user frame. `Completed` and `Cancelled` are final, and every frame Claude
+/// Code read reaches one of them.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Completed,
+    /// Its turn was interrupted, or an interrupt dropped it before its turn started.
+    Cancelled,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    MessageStart {
+        message: MessageStart,
+    },
+    ContentBlockStart {
+        content_block: BlockStart,
+    },
+    ContentBlockDelta {
+        delta: Delta,
+    },
+    ContentBlockStop,
+    MessageDelta {
+        delta: StopDelta,
+        #[serde(default)]
+        usage: MessageUsage,
+    },
+    /// `cut` when the connection broke off: Claude Code drops the unfinished blocks and asks
+    /// the model again.
+    MessageStop {
+        #[serde(skip)]
+        cut: bool,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct MessageStart {
+    #[serde(default)]
+    pub usage: MessageUsage,
+}
+
+/// Token counts of one model request. `message_delta` repeats those that changed.
+#[derive(Deserialize, Debug, Default, Clone, Copy)]
+#[serde(default)]
+pub struct MessageUsage {
+    pub input_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub output_tokens_details: Option<OutputDetails>,
+}
+
+#[derive(Deserialize, Debug, Default, Clone, Copy)]
+#[serde(default)]
+pub struct OutputDetails {
+    pub thinking_tokens: Option<u64>,
+}
+
+impl MessageUsage {
+    /// Takes over each count `later` has.
+    pub fn update(&mut self, later: MessageUsage) {
+        self.input_tokens = later.input_tokens.or(self.input_tokens);
+        self.cache_read_input_tokens =
+            (later.cache_read_input_tokens).or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens =
+            (later.cache_creation_input_tokens).or(self.cache_creation_input_tokens);
+        self.output_tokens = later.output_tokens.or(self.output_tokens);
+        self.output_tokens_details = later.output_tokens_details.or(self.output_tokens_details);
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockStart {
+    ToolUse {
+        id: String,
+        name: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type")]
+pub enum Delta {
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "input_json_delta")]
+    Input { partial_json: String },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct StopDelta {
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+}
+
+/// A finished block of an assistant message, or Claude Code's own text about a failure.
+#[derive(Deserialize, Debug)]
+pub struct AssistantLine {
+    pub uuid: String,
+    /// The kind of a failure, such as `authentication_failed`. Then the message is Claude
+    /// Code's, not the model's.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLine {
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub is_replay: bool,
+    pub message: UserMessage,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct UserMessage {
+    pub content: UserContent,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(untagged)]
+pub enum UserContent {
+    Blocks(Vec<UserBlock>),
+    Text(serde::de::IgnoredAny),
+}
+
+/// A block of a user line. Only tool results are kept: an echoed image is megabytes long.
+#[derive(Deserialize, Debug)]
+pub struct UserBlock {
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// The result: a text, or a list of blocks.
+    #[serde(default)]
+    pub content: Option<Box<RawValue>>,
+}
+
+impl UserBlock {
+    /// The text of the result. A tool that a search loaded shows as its name.
+    pub fn text(&self) -> String {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Content<'a> {
+            Text(#[serde(borrow)] Cow<'a, str>),
+            Blocks(Vec<Block>),
+        }
+        #[derive(Deserialize)]
+        struct Block {
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            tool_name: Option<String>,
+        }
+        let content = self.content.as_deref().map_or("\"\"", RawValue::get);
+        match serde_json::from_str(content) {
+            Ok(Content::Text(text)) => text.into_owned(),
+            Ok(Content::Blocks(blocks)) => {
+                let texts = blocks.into_iter().filter_map(|b| b.text.or(b.tool_name));
+                texts.collect::<Vec<_>>().join("\n")
+            }
+            Err(_) => String::new(),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ResultLine {
+    pub subtype: String,
+    #[serde(default)]
+    pub is_error: bool,
+    /// What Claude Code says about a failure.
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    /// The provider's HTTP status of a failure.
+    #[serde(default)]
+    pub api_error_status: Option<u16>,
+    /// Why the turn ended, such as `prompt_too_long`.
+    #[serde(default)]
+    pub terminal_reason: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    /// `rejected` when the plan's limit is reached.
+    pub status: String,
+    /// The limit's window, such as `five_hour`. Absent for a refusal that is no plan limit.
+    #[serde(default)]
+    pub rate_limit_type: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub resets_at: Option<i64>,
+}
+
+/// Reads one line of stdout. A line that is not JSON, or lacks a field cielR needs, is `Other`.
+pub fn read(line: &[u8]) -> Line {
+    try_read(line).unwrap_or(Line::Other)
+}
+
+fn try_read(line: &[u8]) -> serde_json::Result<Line> {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+        /// Set on a line of a tool that runs a model of its own, such as `WebFetch`.
+        #[serde(borrow, default)]
+        parent_tool_use_id: Option<Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct Stream {
+        event: StreamEvent,
+        #[serde(default)]
+        abandoned_blocks: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct CommandLifecycle {
+        command_uuid: String,
+        state: Lifecycle,
+    }
+    #[derive(Deserialize)]
+    struct RateLimitEvent {
+        rate_limit_info: RateLimit,
+    }
+    #[derive(Deserialize)]
+    struct ControlRequest {
+        request_id: String,
+        request: Request,
+    }
+    #[derive(Deserialize)]
+    struct Request {
+        #[serde(default)]
+        message: Option<sdk_server::Message>,
+    }
+    #[derive(Deserialize)]
+    struct ControlResponse {
+        response: Response,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let kind: Kind = serde_json::from_slice(line)?;
+    if kind.parent_tool_use_id.is_some() {
+        return Ok(Line::Other);
+    }
+    Ok(match &*kind.kind {
+        "stream_event" => {
+            let line: Stream = serde_json::from_slice(line)?;
+            Line::Stream(match line.event {
+                StreamEvent::MessageStop { .. } => StreamEvent::MessageStop {
+                    cut: line.abandoned_blocks.is_some(),
+                },
+                event => event,
+            })
+        }
+        "assistant" => Line::Assistant(serde_json::from_slice(line)?),
+        "user" => Line::User(serde_json::from_slice(line)?),
+        "result" => Line::Result(serde_json::from_slice(line)?),
+        "command_lifecycle" => {
+            let line: CommandLifecycle = serde_json::from_slice(line)?;
+            Line::Lifecycle {
+                frame: line.command_uuid,
+                state: line.state,
+            }
+        }
+        "rate_limit_event" => {
+            Line::RateLimit(serde_json::from_slice::<RateLimitEvent>(line)?.rate_limit_info)
+        }
+        "control_request" => {
+            let ControlRequest {
+                request_id,
+                request,
+            } = serde_json::from_slice(line)?;
+            match request.message {
+                Some(message) => Line::Mcp {
+                    request_id,
+                    message,
+                },
+                None => Line::UnknownRequest { request_id },
+            }
+        }
+        "control_response" => {
+            let line: ControlResponse = serde_json::from_slice(line)?;
+            Line::ControlAnswer {
+                error: line.response.error,
+            }
+        }
+        _ => Line::Other,
+    })
+}
+
+/// A control request of cielR's.
+#[derive(Serialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+pub enum Control<'a> {
+    #[serde(rename_all = "camelCase")]
+    Initialize {
+        sdk_mcp_servers: [&'a str; 1],
+        system_prompt: &'a str,
+    },
+    /// Ends the running turn. `cancel_queued` also drops the frames whose turn has not
+    /// started, which Claude Code would run next otherwise.
+    Interrupt {
+        cancel_queued: bool,
+    },
+    ApplyFlagSettings {
+        settings: FlagSettings<'a>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlagSettings<'a> {
+    pub effort_level: &'a str,
+}
+
+/// A control request as a line.
+pub fn control(request_id: &str, request: &Control<'_>) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct ControlRequest<'a> {
+        r#type: &'static str,
+        request_id: &'a str,
+        request: &'a Control<'a>,
+    }
+    line(&ControlRequest {
+        r#type: "control_request",
+        request_id,
+        request,
+    })
+}
+
+/// The answer to Claude Code's MCP message `request_id`, as a line.
+pub fn mcp_answer(request_id: &str, reply: &Reply) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Answer<'a> {
+        mcp_response: &'a Reply,
+    }
+    control_answer(
+        request_id,
+        &Answer {
+            mcp_response: reply,
+        },
+    )
+}
+
+/// An empty answer to a control request cielR does not know, as a line.
+pub fn empty_answer(request_id: &str) -> Vec<u8> {
+    control_answer(request_id, &serde_json::json!({}))
+}
+
+fn control_answer(request_id: &str, response: &impl Serialize) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct ControlResponse<'a, R> {
+        r#type: &'static str,
+        response: Response<'a, R>,
+    }
+    #[derive(Serialize)]
+    struct Response<'a, R> {
+        subtype: &'static str,
+        request_id: &'a str,
+        response: &'a R,
+    }
+    line(&ControlResponse {
+        r#type: "control_response",
+        response: Response {
+            subtype: "success",
+            request_id,
+            response,
+        },
+    })
+}
+
+/// A user frame as a line. `before` is text of cielR's own that goes in front of the prompt's
+/// `parts`. A text that starts with `/` gets a space in front, because Claude Code would run it
+/// as one of its own commands: `/clear` wipes the thread.
+pub fn user_frame(uuid: &str, before: Option<&str>, parts: &[Part]) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Frame<'a> {
+        r#type: &'static str,
+        uuid: &'a str,
+        message: Message<'a>,
+    }
+    #[derive(Serialize)]
+    struct Message<'a> {
+        role: &'static str,
+        content: Vec<Block<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Block<'a> {
+        Text { text: Cow<'a, str> },
+        Image { source: Source<'a> },
+    }
+    #[derive(Serialize)]
+    struct Source<'a> {
+        r#type: &'static str,
+        media_type: &'a str,
+        data: String,
+    }
+    let before = before.map(|text| Block::Text { text: text.into() });
+    let parts = parts.iter().map(|part| match part {
+        Part::Text(text) if text.starts_with('/') => Block::Text {
+            text: format!(" {text}").into(),
+        },
+        Part::Text(text) => Block::Text { text: text.into() },
+        Part::Image { data, mime } => Block::Image {
+            source: Source {
+                r#type: "base64",
+                media_type: mime,
+                data: base64::engine::general_purpose::STANDARD.encode(data),
+            },
+        },
+    });
+    line(&Frame {
+        r#type: "user",
+        uuid,
+        message: Message {
+            role: "user",
+            content: before.into_iter().chain(parts).collect(),
+        },
+    })
+}
+
+fn line(message: &impl Serialize) -> Vec<u8> {
+    let mut line = serde_json::to_vec(message).expect("cielR's messages serialize");
+    line.push(b'\n');
+    line
+}

@@ -38,6 +38,16 @@ pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 #[cfg(test)]
 pub const TEST_RESPONSES_URL_ENV: &str = "CIELR_TEST_RESPONSES_URL";
 
+/// Test builds only: a fake Anthropic server for the Claude Code that tests start, which gets
+/// it as `ANTHROPIC_BASE_URL`. Release builds never read it.
+#[cfg(test)]
+pub const TEST_ANTHROPIC_URL_ENV: &str = "CIELR_TEST_ANTHROPIC_URL";
+
+/// Test builds only: how long a warm Claude Code waits for a prompt, in milliseconds. Release
+/// builds never read it.
+#[cfg(test)]
+pub const TEST_CLAUDE_WARM_ENV: &str = "CIELR_TEST_CLAUDE_WARM_MS";
+
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.
 pub fn home() -> io::Result<PathBuf> {

@@ -31,8 +31,7 @@ use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
 use crate::approvals::Mode;
-use crate::auth::chatgpt::{ChatGpt, HeaderCredentials};
-use crate::engine::native::{Native, NativeThread};
+use crate::auth::chatgpt::ChatGpt;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
@@ -42,31 +41,31 @@ use crate::prompt::instructions::Homes;
 use crate::session::prune;
 use crate::status::Route;
 
-type ThreadOf = NativeThread<HeaderCredentials>;
-
 /// The process's state: its engine, the client, and the open sessions by id.
-pub struct Agent {
-    engine: Native<HeaderCredentials>,
-    chatgpt: ChatGpt,
+pub struct Agent<E: Engine> {
+    engine: E,
+    /// The sign-in new threads are registered under, on the route `chatgpt`. Claude Code keeps
+    /// its own.
+    chatgpt: Option<ChatGpt>,
     peer: Rc<Peer>,
     home: PathBuf,
     homes: Homes,
     route: Route,
-    sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
+    sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
     /// The sessions `session/new` made that have had no prompt yet. A fork drops them.
     unprompted: RefCell<HashSet<String>>,
 }
 
-impl Agent {
+impl<E: Engine + 'static> Agent<E> {
     pub fn new(
-        engine: Native<HeaderCredentials>,
-        chatgpt: ChatGpt,
+        engine: E,
+        chatgpt: Option<ChatGpt>,
         home: PathBuf,
         homes: Homes,
         route: Route,
-    ) -> Agent {
+    ) -> Agent<E> {
         Agent {
             engine,
             chatgpt,
@@ -102,7 +101,9 @@ impl Agent {
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
-        self.chatgpt.finish_refreshes().await;
+        if let Some(chatgpt) = &self.chatgpt {
+            chatgpt.finish_refreshes().await;
+        }
         self.peer.finish(ACP_EXIT_WAIT);
     }
 
@@ -207,7 +208,7 @@ impl Agent {
     }
 
     /// The open session `id` names, or `None` after failing request `request` for it.
-    fn session(&self, request: &RequestId, id: &SessionId) -> Option<Rc<Session<ThreadOf>>> {
+    fn session(&self, request: &RequestId, id: &SessionId) -> Option<Rc<Session<E::Thread>>> {
         let session = self.sessions.borrow().get(id.0.as_ref()).cloned();
         if session.is_none() {
             let failure = Failure::internal(format!(
@@ -244,12 +245,10 @@ impl Agent {
             tools: ToolSet::All,
             mode: Mode::default(),
         };
-        // A thread made while the route is signed out fails its prompts with class `auth`.
-        let registration = self.chatgpt.current_registration().await.ok();
         let thread = NewThread {
             id: new_id(),
             cwd: cwd.to_string_lossy().into_owned(),
-            registration: registration.map(|id| id.to_string()),
+            registration: self.registration().await,
             settings,
         };
         match self.engine.create(thread).await {
@@ -269,11 +268,10 @@ impl Agent {
     /// unprompted sessions are dropped first, whether the fork succeeds or not.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
-        let registration = self.chatgpt.current_registration().await.ok();
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration: registration.map(|id| id.to_string()),
+            registration: self.registration().await,
             settings: fallback_settings(&models),
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
@@ -292,7 +290,7 @@ impl Agent {
     }
 
     /// Answers `session/new` or `session/fork` with the session, then sends its commands.
-    fn answer_new(&self, request: RequestId, session: &Session<ThreadOf>) {
+    fn answer_new(&self, request: RequestId, session: &Session<E::Thread>) {
         let answer = NewSessionResponse {
             session_id: SessionId(session.id().into()),
             config_options: session.config_options(),
@@ -364,6 +362,13 @@ impl Agent {
         self.peer.answer(request, Empty {});
     }
 
+    /// The registration a new thread uses. A thread made while the route is signed out has none
+    /// and fails its prompts with class `auth`.
+    async fn registration(&self) -> Option<String> {
+        let id = self.chatgpt.as_ref()?.current_registration().await.ok()?;
+        Some(id.to_string())
+    }
+
     /// The route's models and the catalog of a thread in `cwd`.
     async fn read_route(&self, cwd: PathBuf) -> (Models, Arc<Catalog>) {
         let (home, homes, route) = (self.home.clone(), self.homes.clone(), self.route);
@@ -376,10 +381,10 @@ impl Agent {
 
     fn open(
         &self,
-        thread: ThreadOf,
+        thread: E::Thread,
         models: Models,
         catalog: Arc<Catalog>,
-    ) -> Rc<Session<ThreadOf>> {
+    ) -> Rc<Session<E::Thread>> {
         let session = Rc::new(Session::new(Activation {
             peer: self.peer.clone(),
             thread,

@@ -151,6 +151,11 @@ impl FakeServer {
         format!("http://{}/v1/responses", self.addr)
     }
 
+    /// The server's own address, for a client that adds the path itself.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
     /// Every request read so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         self.shared.lock().expect("no test panicked").seen.clone()

@@ -1,5 +1,5 @@
 //! The engines that run a thread's turns. `--route` picks one: `native::Native` on the routes
-//! where cielR runs the model loop itself, and (phase 3) `claude_code` where Claude Code runs it.
+//! where cielR runs the model loop itself, and `claude_code` where Claude Code runs it.
 //! Tools, approvals, MCP, the prompt builder, the session log and ACP are shared.
 //!
 //! The ACP layer and `cielr run` drive an engine the same way:
@@ -31,7 +31,7 @@
 //! Compaction: a native turn compacts its history when the context grows past its limit or the
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
-mod claude_code;
+pub mod claude_code;
 mod compaction;
 mod log;
 pub mod native;
@@ -47,6 +47,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
@@ -306,6 +307,14 @@ pub enum Steer {
     QueueFull(Failure),
 }
 
+impl Steer {
+    fn queue_full() -> Steer {
+        Steer::QueueFull(Failure::internal(format!(
+            "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
+        )))
+    }
+}
+
 /// Where a turn reports its events and asks whether a call may run. The ACP layer sends each
 /// event as a `session/update` and asks the user with `session/request_permission`.
 pub trait Sink {
@@ -380,7 +389,8 @@ pub enum Event<'a> {
     Text(&'a str),
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
-    /// session log and the model's answer to the request it went in began.
+    /// session log and the model's answer to the request it went in began. On route `claude`,
+    /// Claude Code took it into its own history.
     Kept {
         prompt: u64,
     },
@@ -506,6 +516,18 @@ impl From<session::Error> for Failure {
             reset_at: None,
         }
     }
+}
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
+/// Where a `write` or `edit` of `location` in a thread of `cwd` lands as the file system is now.
+/// `None` for a call without a location, such as `bash`.
+async fn lands_in(location: Option<&Path>, cwd: &Path) -> Option<Target> {
+    let (path, cwd) = (location?.to_owned(), cwd.to_owned());
+    let target = log::blocking(move || Ok(Target::of(&path, &cwd))).await;
+    target.ok()
 }
 
 /// A random UUID (version 4), for session and turn ids.

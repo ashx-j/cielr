@@ -7,6 +7,11 @@
 //! match its pattern. A case's sidecar, `reference/wire/<case>.model.json`, holds what the wire
 //! does not show (`Sidecar`): the fake model's answers, what the model requests must hold, and
 //! the files and held commands the case needs.
+//!
+//! The tests of route `claude` are in `claude`.
+
+#[cfg(target_os = "linux")]
+mod claude;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -2110,10 +2115,17 @@ struct Acp {
 
 impl Acp {
     async fn start(scratch: &Scratch, server: &FakeServer) -> Acp {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        Acp::launch(scratch, "chatgpt", command).await
+    }
+
+    /// Runs `command`, this test binary with the environment of `route`, as `cielr acp`.
+    async fn launch(scratch: &Scratch, route: &str, mut command: tokio::process::Command) -> Acp {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = command
             .args([
                 "acp::tests::acp_child",
                 "--exact",
@@ -2121,11 +2133,10 @@ impl Acp {
                 "--quiet",
                 "--nocapture",
             ])
-            .env(ARGS_ENV, json!(["--route", "chatgpt"]).to_string())
+            .env(ARGS_ENV, json!(["--route", route]).to_string())
             .env(HOME_ENV, scratch.home())
             .env("HOME", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
-            .env(TEST_RESPONSES_URL_ENV, server.url())
             .current_dir(scratch.work())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

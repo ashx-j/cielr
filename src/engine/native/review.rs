@@ -3,11 +3,10 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::path::Path;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock};
+use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, lock};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
@@ -85,14 +84,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             };
         }
-    }
-
-    /// Where a `write` or `edit` of `location` lands as the file system is now. `None` for a
-    /// call without a location, such as `bash`.
-    pub(super) async fn lands(&self, location: Option<&Path>) -> Option<Target> {
-        let (path, cwd) = (location?.to_owned(), self.thread.context.cwd.clone());
-        let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
-        target.ok()
     }
 }
 

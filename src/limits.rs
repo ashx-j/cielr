@@ -52,6 +52,41 @@ pub const COLD_CLAUDE_CODE_STOP_AFTER: Duration = Duration::from_secs(5);
 /// How long an idle Claude Code process stays warm before it stops ("Decisions" in `PLAN.md`).
 pub const WARM_CLAUDE_CODE_IDLE: Duration = Duration::from_secs(120);
 
+/// How long after `session/resume` Claude Code starts by itself. A prompt or a model change
+/// that comes first starts it then, so a model the client sets right after the activation
+/// costs no second start.
+pub const CLAUDE_CODE_START_AFTER_RESUME: Duration = Duration::from_millis(100);
+
+/// How long a Claude Code process started ahead of a prompt waits for one before it stops.
+pub const UNUSED_CLAUDE_CODE_STOP_AFTER: Duration = Duration::from_secs(10);
+
+/// How long Claude Code may take to exit once its stdin closed. Past it its group is killed.
+pub const CLAUDE_CODE_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// How long Claude Code may take from its spawn to its `initialize` answer. Past it the prompt
+/// fails with class `claude_unavailable`.
+pub const CLAUDE_CODE_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long Claude Code may take to end a turn cielR interrupted. Past it the process is
+/// killed, and the next prompt starts another.
+pub const CLAUDE_CODE_INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+
+/// One line of Claude Code's stdout. Past it the turn fails. A line that echoes a prompt with
+/// images can be over 13 MB.
+pub const CLAUDE_CODE_LINE_MAX_BYTES: usize = 64 * MIB;
+
+/// The end of Claude Code's stderr cielR keeps, which holds the reason when it exits.
+pub const CLAUDE_CODE_STDERR_MAX_BYTES: usize = 4 * KIB;
+
+/// The longest result of a cielR tool that Claude Code gives the model whole, in characters
+/// and in tokens. Above every result cielR makes (`TOOL_RESULT_MAX_BYTES` and its notices), so
+/// Claude Code never cuts one a second time.
+pub const CLAUDE_TOOL_RESULT_MAX_CHARS: usize = 2 * TOOL_RESULT_MAX_BYTES;
+
+/// Bytes of a thread's logged messages and calls that a fresh Claude Code session gets when
+/// Claude Code lost the thread's transcript. Past it the oldest are left out.
+pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
+
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
