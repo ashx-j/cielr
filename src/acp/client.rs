@@ -265,6 +265,42 @@ pub struct HttpHeader {
 pub struct PromptRequest {
     pub session_id: SessionId<'static>,
     pub prompt: Vec<ContentBlock<'static>>,
+    #[serde(rename = "_meta", default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    meta: Option<CielrMeta<Option<PromptMeta>>>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct PromptMeta {
+    request: Option<Request>,
+}
+
+/// `_meta.cielr.request` of a prompt: the message as its sender wrote it, before the client put
+/// anything around it. cielR believes it completely.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct Request {
+    pub from: Sender,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "lowercase")]
+pub enum Sender {
+    User,
+    /// An agent, a schedule or the client itself: the prompt holds no words of the user.
+    #[serde(other)]
+    Other,
+}
+
+impl PromptRequest {
+    pub fn into_parts(self) -> (Vec<ContentBlock<'static>>, Option<Request>) {
+        let request = (self.meta.and_then(|meta| meta.cielr)).and_then(|cielr| cielr.request);
+        (self.prompt, request)
+    }
 }
 
 /// `session/set_config_option`.

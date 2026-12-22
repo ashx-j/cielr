@@ -40,7 +40,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -51,23 +51,33 @@ use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolCall, ToolSet, new_id,
 };
-use crate::approvals::Mode;
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::approvals::{
+    self, Action, ActionState, Mode, Owner, Rejections, ReviewInput, ReviewModel, Target, Verdict,
+    needs_review,
+};
+use crate::limits::{
+    REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT, REVIEW_USER_MESSAGES,
+    STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+};
 use crate::model::Credentials;
 use crate::model::responses::{
     self, Client, Content, Finished, Function, InputItem, ItemView, Namespace, Request, Status,
     StreamEvent, Timing,
 };
-use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
+use crate::prompt::{self, SystemPrompt};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{self, Entry, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{
+    self, Asked, Entry, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
+};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{self, CancelSignal, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput};
+use crate::tools::{
+    self, CancelSignal, Input, Scheduler, TOOLS, Tool, ToolContext, ToolId, ToolOutput,
+};
 
 /// The namespace of cielR's own tools. Ciel's tools get `ciel` in phase 2.
 const NAMESPACE: &str = "cielr";
@@ -78,6 +88,13 @@ const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/w
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
+
+/// What a block says when the review's log line could not be written.
+const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
 
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
@@ -144,6 +161,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
+        let rejections = Rejections::read(&history);
         let used = last_used(&history);
         NativeThread {
             shared: self.shared.clone(),
@@ -162,6 +180,7 @@ impl<C: Credentials> Native<C> {
                 want,
                 logged,
                 latest,
+                rejections,
                 used,
                 turn: None,
             }),
@@ -338,6 +357,8 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
     latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
     /// The tokens in the context window after the last model request.
     used: u64,
     turn: Option<Running>,
@@ -510,22 +531,27 @@ impl<C: Credentials> NativeThread<C> {
         }
     }
 
-    /// Takes the session lock at the thread's first prompt. Reads the logged settings and
-    /// held blocks again, because the lock reloads a log another process appended to since it
-    /// was read.
+    /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
+    /// blocks and rejections again, because the lock reloads a log another process appended to
+    /// since it was read.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let (logged, latest) = self
+        let (logged, latest, rejections) = self
             .with_log(|log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
                 let history = &log.history;
-                Ok::<_, session::Error>((Logged::read(history), held_blocks(history)))
+                Ok::<_, session::Error>((
+                    Logged::read(history),
+                    held_blocks(history),
+                    Rejections::read(history),
+                ))
             })
             .await?;
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
+        state.rejections = rejections;
         Ok(())
     }
 
@@ -592,6 +618,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
+            rejected: RefCell::new(Vec::new()),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
         let stop = turn.run(prompt).await;
@@ -770,6 +797,8 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
+    rejected: RefCell<Vec<String>>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -784,7 +813,7 @@ struct Call {
     call_id: String,
     namespace: Option<String>,
     name: String,
-    arguments: String,
+    input: Input,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -961,11 +990,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Adds a prompt to the next request's new input, followed by its held blocks. Its images
-    /// are written to the session's image folder now. An unsent image file costs disk only.
+    /// Adds a prompt to the next request's new input, followed by its held blocks and what the
+    /// user asked for in it. Its images are written to the session's image folder now. An
+    /// unsent image file costs disk only.
     async fn stage(&self, mut prompt: Prompt) -> Result<(), Failure> {
         let id = prompt.id;
         let held = mem::take(&mut prompt.held);
+        let asked = prompt.asked.take();
         let body = self
             .thread
             .with_log(move |log| {
@@ -992,6 +1023,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prompt: None,
             });
         }
+        pending.extend(asked.map(|asked| Pending {
+            record: Record::Asked(asked),
+            prompt: None,
+        }));
         Ok(())
     }
 
@@ -1131,12 +1166,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     namespace,
                     name,
                     arguments,
-                }) => Kind::Call(Call {
-                    call_id: call_id.into_owned(),
-                    namespace: namespace.map(Cow::into_owned),
-                    name: name.into_owned(),
-                    arguments: arguments.into_owned(),
-                }),
+                }) => {
+                    let tool = named(namespace.as_deref(), &name);
+                    Kind::Call(Call {
+                        call_id: call_id.into_owned(),
+                        namespace: namespace.map(Cow::into_owned),
+                        name: name.into_owned(),
+                        input: Input::parse(tool, &arguments),
+                    })
+                }
                 Ok(ItemView::Reasoning) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
@@ -1160,7 +1198,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let sync = calls
             .iter()
-            .any(|call| !named(call).is_some_and(|tool| tool.read_only));
+            .any(|call| !call.tool().is_some_and(|tool| tool.read_only));
         self.commit(records, sync).await?;
         Ok(calls)
     }
@@ -1187,7 +1225,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .iter()
             .map(|call| {
                 let tool = resolve(call, offered);
-                let location = tool.and_then(|tool| tools::location(tool, &call.arguments, cwd));
+                let location = tool.and_then(|_| call.input.location(cwd));
                 (tool, location)
             })
             .collect();
@@ -1280,6 +1318,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
+            Some(_) if let Input::Invalid { error, .. } = &call.input => {
+                error_output(error.clone())
+            }
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {
@@ -1288,18 +1329,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     });
                     if tool.talks_to_user() {
                         let mode = self.thread.state.borrow().want.mode;
-                        let (id, arguments) = (&call.call_id, &call.arguments);
-                        let output =
-                            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+                        let (id, input) = (&call.call_id, &call.input);
+                        let output = user::run(id, input, mode, self.sink, &self.cancel).await;
                         if tool.id == ToolId::ProposePlan && !output.is_error {
                             self.proposed.set(true);
                         }
                         output
                     } else {
                         tools::run(
-                            tool,
+                            call.input.clone(),
                             &call.call_id,
-                            &call.arguments,
                             &self.thread.context,
                             &self.cancel,
                         )
@@ -1315,6 +1354,91 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
+    /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
+    /// review is allowed. A steering message that arrives while a review runs may change what
+    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
+    /// time its review took.
+    async fn review(&self, call: &Call, target: Option<&Target>, model: &ReviewModel) -> Verdict {
+        let thread = self.thread;
+        let action = approvals::Call {
+            owner: Owner::Cielr,
+            name: &call.name,
+            input: &call.input,
+        };
+        if !needs_review(&action, target) {
+            return Verdict::Allow;
+        }
+        loop {
+            self.sink.delivered().await;
+            let (seen, waiting) = {
+                let (state, log) = (thread.state.borrow(), lock(&thread.log));
+                let turn = state.turn.as_ref().expect("a running turn has its slot");
+                let rejected = self.rejected.borrow();
+                let mut seen =
+                    ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
+                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
+                (seen, turn.queue.len())
+            };
+            let other_actions: Vec<Action> = (seen.actions.iter())
+                .map(|(name, input, state)| Action {
+                    call: approvals::Call {
+                        owner: Owner::Cielr,
+                        name,
+                        input,
+                    },
+                    state: *state,
+                })
+                .collect();
+            let input = ReviewInput {
+                workspace: &thread.context.cwd,
+                instructions: seen.instructions.as_deref(),
+                asked: &seen.asked,
+                other_actions: &other_actions,
+                action,
+                target,
+                rejections: &seen.rejections,
+            };
+            let started = Instant::now();
+            let verdict = approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
+            let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
+            let logged = self.append(vec![record], false).await;
+            self.sink.delivered().await;
+            let state = thread.state.borrow();
+            let turn = state.turn.as_ref().expect("a running turn has its slot");
+            if turn.queue.len() > waiting {
+                continue;
+            }
+            return match (logged, verdict) {
+                (Ok(()), verdict) => verdict,
+                (Err(_), Verdict::Allow) => Verdict::block(UNLOGGED_REVIEW),
+                (Err(_), Verdict::Block { reason }) => {
+                    Verdict::block(format!("{reason} {UNLOGGED_REVIEW}"))
+                }
+            };
+        }
+    }
+
+    /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
+    /// call without a location, such as `bash`. Fails for a path that leads nowhere.
+    async fn target(&self, location: Option<&Path>) -> Result<Option<Target>, String> {
+        let Some(path) = location.map(Path::to_owned) else {
+            return Ok(None);
+        };
+        let cwd = self.thread.context.cwd.clone();
+        let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
+        match target.ok().flatten() {
+            None => Err(tools::UNREACHABLE.to_owned()),
+            target => Ok(target),
+        }
+    }
+
+    /// Remembers what the user answered about a rejected call, in the log too.
+    async fn answered(&self, rejection: Rejection) {
+        self.thread.state.borrow_mut().rejections.apply(&rejection);
+        // A log that takes no more lines fails the turn at the call's result.
+        let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    }
+
     /// Asks the sink whether a call that is not read-only may run. Returns the failed result
     /// of a call that may not. A cancelled permission request interrupts the turn.
     async fn refusal(
@@ -1326,24 +1450,148 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if tool.read_only {
             return None;
         }
-        let asked = event_call(call, Some(tool), location);
-        let permission = tokio::select! {
+        let target = match self.target(location).await {
+            Ok(target) => target,
+            Err(error) => return Some(error_output(error)),
+        };
+        let mut asked = ToolCall {
+            target: target.as_ref(),
+            ..event_call(call, Some(tool), location)
+        };
+        let subject = Subject::of(&asked);
+        asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
+        let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
+        let mut permission = tokio::select! {
             biased;
+            permission = self.sink.permission(&asked, review) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
-            permission = self.sink.permission(&asked) => permission,
         };
+        // Before the cancel below, which may have come together with the answer.
+        let (ended, allowed_once) = (
+            matches!(permission, Permission::AllowAlways),
+            matches!(permission, Permission::AllowOnce),
+        );
+        let allowed = ended || allowed_once;
+        if matches!(permission, Permission::Reject(_)) || (allowed && asked.rejected) {
+            let rejection = Rejection {
+                subject,
+                ended,
+                allowed_once,
+            };
+            self.answered(rejection).await;
+        }
+        // A command still running in the background may have moved a symlink meanwhile.
+        if (allowed || matches!(permission, Permission::Allow))
+            && self.target(location).await != Ok(target.clone())
+        {
+            permission = Permission::Refuse(MOVED.to_owned());
+        }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
-        let permission = match self.cancel.is_cancelled() {
-            true => Permission::Cancel,
-            false => permission,
-        };
+        if self.cancel.is_cancelled() {
+            permission = Permission::Cancel;
+        }
         match permission {
-            Permission::Allow => None,
-            Permission::Reject(reason) => Some(error_output(reason)),
+            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => None,
+            Permission::Reject(reason) | Permission::Refuse(reason) => {
+                self.rejected.borrow_mut().push(call.call_id.clone());
+                Some(error_output(reason))
+            }
             Permission::Cancel => {
                 self.thread.interrupt();
                 Some(error_output(CANCELLED.to_owned()))
             }
+        }
+    }
+}
+
+/// What the Auto reviewer sees of a thread, copied out of its history: the instruction files,
+/// what the user asked for last and the running turn's other calls, oldest first.
+struct ReviewContext {
+    instructions: Option<String>,
+    asked: Vec<Asked>,
+    /// Each call's name, input and state.
+    actions: Vec<(String, Input, ActionState)>,
+    rejections: Vec<Subject>,
+}
+
+impl ReviewContext {
+    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
+    /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
+    /// a prompt only its `Asked`.
+    fn read(
+        history: &History,
+        queue: &VecDeque<Prompt>,
+        rejected: &[String],
+        call_id: &str,
+    ) -> ReviewContext {
+        let instructions = history
+            .prefix()
+            .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
+            .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
+        let entries = history.entries();
+        let queued = queue
+            .iter()
+            .rev()
+            .filter_map(|prompt| prompt.asked.as_ref());
+        let logged = entries
+            .iter()
+            .rev()
+            .filter_map(|entry| match &entry.record {
+                Record::Asked(asked) => Some(asked),
+                _ => None,
+            });
+        let mut asked: Vec<Asked> = (queued.chain(logged))
+            .take(REVIEW_USER_MESSAGES)
+            .cloned()
+            .collect();
+        asked.reverse();
+
+        let mut calls: Vec<&record::ToolCall> = (entries.iter().rev())
+            .take_while(|entry| !matches!(entry.record, Record::TurnEnd(_)))
+            .filter_map(|entry| match &entry.record {
+                Record::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        calls.reverse();
+        let pending = calls.iter().position(|call| call.call_id == call_id);
+        let (before, after) = calls.split_at(pending.unwrap_or(calls.len()));
+        let before = &before[before.len().saturating_sub(REVIEW_OTHER_ACTIONS)..];
+        let after = after
+            .iter()
+            .skip(1)
+            .take(REVIEW_OTHER_ACTIONS - before.len());
+        let ran = before
+            .iter()
+            .map(|call| match rejected.contains(&call.call_id) {
+                true => (call, ActionState::Rejected),
+                false => (call, ActionState::Ran),
+            });
+        let actions = ran
+            .chain(after.map(|call| (call, ActionState::Waiting)))
+            .filter_map(|(call, state)| match responses::view(&call.item) {
+                Ok(ItemView::FunctionCall {
+                    namespace,
+                    name,
+                    arguments,
+                    ..
+                }) => {
+                    let input = Input::parse(named(namespace.as_deref(), &name), &arguments);
+                    let name = match namespace.as_deref() {
+                        Some(NAMESPACE) | None => name.into_owned(),
+                        Some(namespace) => format!("{namespace}.{name}"),
+                    };
+                    Some((name, input, state))
+                }
+                _ => None,
+            })
+            .collect();
+        ReviewContext {
+            instructions,
+            asked,
+            actions,
+            rejections: Vec::new(),
         }
     }
 }
@@ -1361,24 +1609,30 @@ fn event_call<'a>(
         call_id: &call.call_id,
         namespace: call.namespace.as_deref(),
         name: &call.name,
-        arguments: &call.arguments,
+        input: &call.input,
         tool,
         location,
+        target: None,
+        rejected: false,
     }
 }
 
 /// The cielR tool a call names, by namespace and name, if the thread's prefix offers it. A
 /// thread offered no tools runs none.
 fn resolve(call: &Call, offered: &[&'static Tool]) -> Option<&'static Tool> {
-    named(call).filter(|tool| offered.iter().any(|t| t.id == tool.id))
+    call.tool()
+        .filter(|tool| offered.iter().any(|t| t.id == tool.id))
 }
 
-/// The cielR tool a call names, by namespace and name, whether or not it was offered.
-fn named(call: &Call) -> Option<&'static Tool> {
-    if call.namespace.as_deref() != Some(NAMESPACE) {
-        return None;
+impl Call {
+    /// The cielR tool the call names, whether or not it was offered.
+    fn tool(&self) -> Option<&'static Tool> {
+        named(self.namespace.as_deref(), &self.name)
     }
-    tools::find(&call.name)
+}
+
+fn named(namespace: Option<&str>, name: &str) -> Option<&'static Tool> {
+    (namespace == Some(NAMESPACE)).then(|| tools::find(name))?
 }
 
 fn error_output(text: String) -> ToolOutput {
@@ -1505,6 +1759,8 @@ fn item_body(record: &mut Record) -> Option<&mut Box<RawValue>> {
         | Record::Compaction(_)
         | Record::Held(_)
         | Record::BackgroundExit(_)
+        | Record::Asked(_)
+        | Record::Rejection(_)
         | Record::Review(_) => None,
     }
 }

@@ -19,7 +19,7 @@ use super::{
     Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::Mode;
+use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -174,6 +174,7 @@ fn prompt(id: u64, text: &str) -> Prompt {
         id,
         parts: vec![Part::Text(text.to_owned())],
         held: Vec::new(),
+        asked: None,
     }
 }
 
@@ -356,6 +357,8 @@ fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
             Record::ToolResult(_) => "tool_result",
             Record::Config(_) => "config",
             Record::TurnEnd(_) => "turn_end",
+            Record::Asked(_) => "asked",
+            Record::Review(_) => "review",
             _ => "other",
         })
         .collect()
@@ -933,10 +936,177 @@ impl Sink for AllowWithCancel<'_> {
         record(&self.seen, &event);
     }
 
-    async fn permission(&self, _call: &super::ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         self.thread.interrupt();
         Permission::Allow
     }
+}
+
+/// A sink in mode `auto` that breaks the session log before each review, and keeps the reason
+/// of the block it gets.
+struct ReviewOnBrokenLog<'t> {
+    thread: &'t NativeThread<Account>,
+    reason: RefCell<String>,
+}
+
+impl Sink for ReviewOnBrokenLog<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        self.thread.break_log();
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        let Verdict::Block { reason } = review(&model).await else {
+            panic!("a review that cannot be logged is a block");
+        };
+        self.reason.replace(reason.clone());
+        Permission::Reject(reason)
+    }
+}
+
+#[test]
+fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
+    for (verdict, reason) in [
+        (r#"{"decision":"allow"}"#, ""),
+        (
+            r#"{"decision":"block","reason":"It deletes your home."}"#,
+            "It deletes your home. ",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+                text_answer(verdict, ""),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = ReviewOnBrokenLog {
+                thread: &thread,
+                reason: RefCell::default(),
+            };
+            let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+            assert!(ended.result.is_err());
+            assert_eq!(
+                sink.reason.into_inner(),
+                format!("{reason}cielR could not write the review to the session log.")
+            );
+            assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+/// A sink in mode `auto` with a message on its way, which reaches the thread the second time a
+/// review waits for messages, so after the verdict on the first review.
+struct SteerAfterVerdict<'t> {
+    thread: &'t NativeThread<Account>,
+    waits: Cell<u32>,
+}
+
+impl Sink for SteerAfterVerdict<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        let model = ReviewModel {
+            id: "gpt-6.2".to_owned(),
+            effort: None,
+        };
+        match review(&model).await {
+            Verdict::Allow => Permission::Allow,
+            Verdict::Block { reason } => Permission::Reject(reason),
+        }
+    }
+
+    async fn delivered(&self) {
+        self.waits.set(self.waits.get() + 1);
+        if self.waits.get() == 2 {
+            let message = Prompt {
+                asked: approvals::asked("Do not touch it.", ""),
+                ..prompt(2, "Do not touch it.")
+            };
+            self.thread.steer(message).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_message_on_its_way_when_a_review_allows_a_call_is_reviewed_before_it_runs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]),
+            text_answer(r#"{"decision":"allow"}"#, ""),
+            text_answer(r#"{"decision":"block","reason":"The user said no."}"#, ""),
+            text_answer("Stopped", "."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = SteerAfterVerdict {
+            thread: &thread,
+            waits: Cell::new(0),
+        };
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!scratch.file("ran").exists());
+        let review = String::from_utf8(server.seen()[2].body.clone()).unwrap();
+        assert!(review.contains("Do not touch it."), "{review}");
+    });
+}
+
+/// A sink that points the link `docs` out of the project before it allows a call, as a command
+/// left running could while the user decides.
+#[cfg(unix)]
+struct AllowAfterMove<'t>(&'t Scratch);
+
+#[cfg(unix)]
+impl Sink for AllowAfterMove<'_> {
+    fn event(&self, _event: Event<'_>) {}
+
+    async fn permission(
+        &self,
+        _call: &super::ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
+        std::os::unix::fs::symlink("..", self.0.file("docs")).unwrap();
+        Permission::Allow
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_whose_path_moved_after_it_was_approved_does_not_run() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let write = json!({"path": "docs/a.md", "content": "x"});
+        let server = FakeServer::start(vec![
+            answer(&[call("call_1", "write", write)]),
+            text_answer("Not ", "run."),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let ended = thread
+            .turn(prompt(1, "write it"), &AllowAfterMove(&scratch))
+            .await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert!(!scratch.0.join("a.md").exists());
+    });
 }
 
 #[test]
@@ -1318,7 +1488,11 @@ impl Sink for Answering<'_> {
         record(&self.seen, &event);
     }
 
-    async fn permission(&self, call: &super::ToolCall<'_>) -> Permission {
+    async fn permission(
+        &self,
+        call: &super::ToolCall<'_>,
+        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
+    ) -> Permission {
         self.asked.borrow_mut().push(call.call_id.to_owned());
         Permission::Allow
     }
