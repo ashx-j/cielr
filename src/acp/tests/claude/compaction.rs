@@ -23,7 +23,7 @@ fn summary() -> Reply {
     answer_at(40, &blocks, "end_turn", Duration::ZERO)
 }
 
-fn asks_for_summary(request: &Value) -> bool {
+pub(super) fn asks_for_summary(request: &Value) -> bool {
     count(request, "Your task is to create a detailed summary") > 0
 }
 
@@ -55,7 +55,7 @@ fn compacting(line: &Value) -> bool {
 
 /// A request as the prompt cache compares it: without the markers, and a text as the one block
 /// it stands for.
-fn cached_parts(request: &Value) -> (Value, Value, Vec<Value>) {
+pub(super) fn cached_parts(request: &Value) -> (Value, Value, Vec<Value>) {
     fn unmarked(mut value: Value) -> Value {
         match &mut value {
             Value::Object(map) => {
@@ -452,11 +452,13 @@ fn claude_code_killed_around_a_compaction_leaves_a_thread_that_goes_on() {
     });
 }
 
-/// Goes back to the last settled answer, which the first compaction kept and the second did not.
+/// Goes back to a line the compaction kept: an answer after the first one, a tool's result after
+/// the second.
 #[test]
 fn claude_code_killed_in_a_turn_after_a_compaction_loses_nothing() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
+        scratch.write("work/teal.txt", "");
         let list = [("toolu_1", "ls", json!({"path": "."}))];
         let replies = vec![
             say("1"),
@@ -499,9 +501,201 @@ fn claude_code_killed_in_a_turn_after_a_compaction_loses_nothing() {
         cielr.acp.next_where(answers(7)).await;
         cielr.turn(8, &session, "Fifth prompt.").await;
         let last = requests(&server).pop().unwrap();
-        for text in [SUMMARY, "You called ls", "sleep 60", "Fifth prompt."] {
+        for text in [SUMMARY, "teal.txt", "sleep 60", "Fifth prompt."] {
             assert_eq!(count(&last, text), 1, "{text}");
         }
+        cielr.end().await;
+    });
+}
+
+/// Claude Code goes on from the token counts of the session's earlier process.
+#[test]
+fn a_compaction_after_a_pause_reports_only_what_its_turn_used() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let replies = vec![say("1"), say_full("2"), summary(), say("3")];
+        let server = FakeServer::start(replies).await;
+        let warm = Some(Duration::from_millis(300));
+        let mut cielr = Cielr::start(&scratch, &server, &binary, warm).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "First prompt.").await;
+        cielr.turn(2, &session, "Second prompt.").await;
+        cielr.wait_for(0, SOON).await;
+        let lines = cielr.turn(3, &session, "Third prompt.").await;
+        update(&lines, "completed");
+        let usage = &lines.last().unwrap()["result"]["usage"];
+        assert_eq!(usage["totalTokens"], 184, "{usage}");
+        cielr.end().await;
+    });
+}
+
+/// The prompt that brings back a lost message is the one Claude Code compacts for.
+#[test]
+fn a_compaction_during_a_recovery_keeps_the_recovered_messages_in_the_log() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let sleep = |id| call(&[(id, "bash", json!({"command": "sleep 60"}))]);
+        let nearly_full = [json!({"type": "text", "text": "2"})];
+        let nearly_full = answer_at(
+            COMPACTION_CEILING_TOKENS - 1_000,
+            &nearly_full,
+            "end_turn",
+            Duration::ZERO,
+        );
+        let replies = vec![
+            say("1"),
+            nearly_full,
+            sleep("toolu_1"),
+            summary(),
+            say("4"),
+            say("5"),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.turn(2, &session, "First prompt.").await;
+        cielr.turn(3, &session, "Second prompt.").await;
+        let third = prompt_request(4, &session, "Third prompt.");
+        cielr.acp.send(&[third]).await;
+        let running = has_status("toolu_1", "in_progress");
+        cielr.acp.lines_until(running).await;
+        kill(cielr.process());
+        cielr.acp.next_where(answers(4)).await;
+        let fourth = format!("Fourth prompt. {}", "word ".repeat(3000));
+        let lines = cielr.turn(5, &session, &fourth).await;
+        update(&lines, "completed");
+        cielr.end().await;
+
+        fs::remove_dir_all(scratch.dir.join("claude/projects")).unwrap();
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(6, &session).await;
+        cielr.turn(7, &session, "Fifth prompt.").await;
+        let last = requests(&server).pop().unwrap();
+        for (text, times) in [
+            (SUMMARY, 1),
+            ("First prompt.", 0),
+            ("Third prompt.", 1),
+            ("sleep 60", 1),
+            ("Fourth prompt.", 1),
+        ] {
+            assert_eq!(count(&last, text), times, "{text}");
+        }
+        cielr.end().await;
+    });
+}
+
+/// The tool's output fills the context, so the summary replaces the prompt with the instructions.
+#[test]
+fn a_steer_sent_while_a_tool_runs_keeps_its_instructions() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        scratch.fifo("holds/tool");
+        let hold = format!("cat {}", scratch.dir.join("holds/tool").display());
+        let replies = vec![
+            say("1"),
+            call_at(
+                COMPACTION_CEILING_TOKENS,
+                &[("toolu_1", "bash", json!({"command": hold}))],
+            ),
+            summary(),
+            say("2"),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        let block = format!("<rules>Be brief. {}</rules>", "x".repeat(1100));
+        let prompt = |text: &str| format!("{block}\n<user_request>{text}</user_request>");
+        cielr.turn(2, &session, &prompt("One.")).await;
+        let two = prompt_request(3, &session, &prompt("Two."));
+        cielr.acp.send(&[two]).await;
+        let running = has_status("toolu_1", "in_progress");
+        cielr.acp.lines_until(running).await;
+        let steer = prompt_request(4, &session, &prompt("Steer."));
+        cielr.acp.send(&[steer]).await;
+        cielr.acp.next_where(answers(3)).await;
+        scratch.release("holds/tool").await;
+        cielr.acp.lines_until(answers(4)).await;
+        let last = requests(&server).pop().unwrap();
+        for (text, times) in [("Two.", 0), ("Steer.", 1), ("Be brief.", 1)] {
+            assert_eq!(count(&last, text), times, "{text}");
+        }
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn the_env_of_claude_codes_own_configuration_does_not_move_the_limit() {
+    with_claude(1, async |binary| {
+        for (name, value) in [
+            ("DISABLE_AUTO_COMPACT", "1"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "900000"),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "95"),
+            ("DISABLE_COMPACT", "1"),
+        ] {
+            let scratch = Scratch::new();
+            let configuration = json!({"env": {name: value}}).to_string();
+            scratch.write("claude/.claude.json", &configuration);
+            let replies = vec![say("1"), say_full("2"), summary(), say("3")];
+            let server = FakeServer::start(replies).await;
+            let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+            let session = cielr.acp.new_session(&scratch).await;
+            cielr.turn(1, &session, "First prompt.").await;
+            cielr.turn(2, &session, "Second prompt.").await;
+            if name == "DISABLE_COMPACT" {
+                // Nothing in `--settings` wins over this one.
+                let lines = cielr.turn(3, &session, "/compact").await;
+                let message = lines.last().unwrap()["error"]["message"].clone();
+                assert!(message.as_str().unwrap().contains(name), "{message}");
+            } else {
+                let lines = cielr.turn(3, &session, "Third prompt.").await;
+                update(&lines, "completed");
+            }
+            cielr.end().await;
+        }
+    });
+}
+
+#[test]
+fn compact_on_a_session_that_lacks_messages_asks_for_one_first() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![say("1")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "First prompt.").await;
+        cielr.end().await;
+        fs::remove_dir_all(scratch.dir.join("claude/projects")).unwrap();
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(2, &session).await;
+        let lines = cielr.turn(3, &session, "/compact").await;
+        assert_eq!(
+            lines.last().unwrap()["error"]["message"],
+            "Claude Code no longer has all of this thread. Send a message first, then compact it."
+        );
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn a_context_that_fills_after_each_compaction_ends_the_turn_with_advice_for_cielr() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let mut replies = vec![say("1"), say_full("2")];
+        for id in ["toolu_1", "toolu_2", "toolu_3"] {
+            let list = [(id, "ls", json!({"path": "."}))];
+            replies.extend([summary(), call_at(COMPACTION_CEILING_TOKENS, &list)]);
+        }
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "First prompt.").await;
+        cielr.turn(2, &session, "Second prompt.").await;
+        let lines = cielr.turn(3, &session, "Third prompt.").await;
+        let message = lines.last().unwrap()["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with("or go on in a new thread."), "{message}");
+        assert!(!message.contains("/clear"), "{message}");
         cielr.end().await;
     });
 }

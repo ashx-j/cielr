@@ -11,7 +11,7 @@
 
 use std::mem;
 
-use super::record::{self, CompactionInfo};
+use super::record::{self, CompactionInfo, Logged, Remains};
 use super::turn::{Live, Turn};
 use super::wire::Compacted;
 use crate::engine::log::log_failure;
@@ -26,11 +26,16 @@ use crate::session::record::HeldBlock;
 /// to keep.
 const TOO_FEW_GROUPS: &str = "too_few_groups";
 
+/// The start of Claude Code's answer to a `/compact` it does not know, as with `DISABLE_COMPACT`.
+pub(super) const NOT_AVAILABLE: &str = "/compact isn't available";
+
 /// A turn's compactions.
 #[derive(Default)]
 pub(super) struct Compactions {
     /// The turn is one of `/compact`.
     pub requested: bool,
+    /// Claude Code answered that it has no `/compact`.
+    pub off: bool,
     instructions: Option<String>,
     running: Option<Running>,
     /// One started since the last `take_started`.
@@ -128,6 +133,7 @@ impl<S: Sink> Turn<'_, S> {
     /// the compaction is complete.
     pub async fn summarized(
         &self,
+        line: Option<String>,
         text: &str,
         live: &mut Live,
         process: &super::process::Process,
@@ -143,14 +149,12 @@ impl<S: Sink> Turn<'_, S> {
         else {
             return Ok(());
         };
-        let kept = compacted.kept.map(|kept| {
-            let frames = live
-                .frames
-                .iter()
-                .filter(|frame| frame.unlogged.is_none() && kept.uuids.contains(&frame.uuid));
-            let blocks = frames.flat_map(|frame| frame.held.iter().cloned());
-            blocks.collect::<Vec<HeldBlock>>()
-        });
+        let kept = compacted.kept.map_or_else(Vec::new, |kept| kept.uuids);
+        let frames = live
+            .frames
+            .iter()
+            .filter(|frame| frame.unlogged.is_none() && kept.contains(&frame.uuid));
+        let blocks: Vec<HeldBlock> = frames.flat_map(|frame| frame.held.clone()).collect();
         let prefix = process.prefix.clone();
         let front = prefix.system_prompt.len() + prefix.tools.get().len();
         let used = compacted.post_tokens + front as u64 / 4;
@@ -167,19 +171,31 @@ impl<S: Sink> Turn<'_, S> {
         };
         let logged = {
             let state = &mut *self.thread.state.borrow_mut();
-            let blocks = kept.iter().flatten();
-            state.latest = blocks
+            state.latest = (blocks.iter())
                 .map(|block| (block.name.clone(), block.hash.clone()))
                 .collect();
             state.used = used;
             state.logged.clone()
         };
-        let (info, written) = (self.thread)
+        let in_step = live.in_step;
+        let (info, logged, written) = (self.thread)
             .with_log(move |log| {
-                let record = record::compaction(&log.history, &info, &prefix, &logged, kept);
-                (info, log.append(vec![record], true))
+                let from = logged.resume_points.last();
+                let remains = Remains {
+                    covered: match in_step {
+                        true => log.history.entries().len(),
+                        false => from.map_or(0, |point| point.through),
+                    },
+                    summary: line,
+                    kept,
+                    blocks,
+                };
+                let record = record::compaction(&log.history, &info, &prefix, &logged, remains);
+                let written = log.append(vec![record], true);
+                (info, Logged::read(&log.history), written)
             })
             .await;
+        self.thread.state.borrow_mut().logged = logged;
         // The summary request's own usage comes with the next `result`.
         self.emit(Event::Usage {
             usage: Usage::default(),
@@ -211,6 +227,14 @@ fn summary(message: &str) -> &str {
 pub(super) fn status(error: &str) -> Option<u16> {
     let (_, status) = error.split_once("API Error: ")?;
     status.split(' ').next()?.parse().ok()
+}
+
+/// The failure of `/compact` with `DISABLE_COMPACT` in the `env` of Claude Code's `.claude.json`,
+/// which its `--settings` cannot take back.
+pub(super) fn off() -> Failure {
+    Failure::internal(
+        "Compaction is turned off in Claude Code. Remove DISABLE_COMPACT from `env` in its .claude.json.",
+    )
 }
 
 pub(super) fn nothing() -> Failure {

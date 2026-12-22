@@ -54,6 +54,8 @@ pub struct Agent<E: Engine> {
     sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
+    /// The client offered the `session.notices` capability in `initialize`.
+    notices: Cell<bool>,
     /// The sessions `session/new` made that have had no prompt yet. A fork drops them.
     unprompted: RefCell<HashSet<String>>,
 }
@@ -75,6 +77,7 @@ impl<E: Engine + 'static> Agent<E> {
             route,
             sessions: RefCell::new(HashMap::new()),
             compaction: Cell::new(false),
+            notices: Cell::new(false),
             unprompted: RefCell::new(HashSet::new()),
         }
     }
@@ -146,6 +149,7 @@ impl<E: Engine + 'static> Agent<E> {
         match request {
             ClientRequest::Initialize(initialize) => {
                 (self.compaction).set(initialize.client_capabilities.compaction());
+                (self.notices).set(initialize.client_capabilities.notices());
                 (self.peer.forms).set(initialize.client_capabilities.forms());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
@@ -391,6 +395,7 @@ impl<E: Engine + 'static> Agent<E> {
             catalog,
             models,
             compaction: self.compaction.get(),
+            notices: self.notices.get(),
         }));
         self.sessions
             .borrow_mut()

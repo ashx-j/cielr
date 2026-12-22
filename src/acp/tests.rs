@@ -2259,10 +2259,10 @@ impl Acp {
     async fn initialize(&mut self) {
         let mut capabilities = json!({});
         if self.forms {
-            capabilities["elicitation"] = json!({"form": {}});
+            capabilities = json!({"elicitation": {"form": {}}, "session": {"notices": {}}});
         }
         if self.compactions {
-            capabilities["session"] = json!({"compaction": {}});
+            capabilities["session"]["compaction"] = json!({});
         }
         self.send(&[
             json!({"jsonrpc": "2.0", "id": 1073741824, "method": "initialize",

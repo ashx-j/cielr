@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use super::record::Prefix;
-use super::wire::{self, Control, FlagSettings, Line};
+use super::record::{Prefix, ResumePoint};
+use super::wire::{self, Account, Control, EffectiveSettings, FlagSettings, Line};
 use crate::acp::ErrorClass;
 use crate::engine::Failure;
 use crate::identity::{CLAUDE_PATH_ENV, NAME};
@@ -137,6 +137,17 @@ const PROVIDER_ENV: [&str; 34] = [
     "CLAUDE_CODE_EXTRA_BODY",
 ];
 
+/// Variables that turn automatic compactions off or move their limit, which `settings` empties too.
+const COMPACTION_ENV: [&str; 2] = ["DISABLE_AUTO_COMPACT", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"];
+
+/// Claude Code also takes a sign-in from the profiles of Anthropic's other tools, by default in
+/// `~/.config/anthropic`, and does not say so: `apiKeySource` stays `none`. This folder does not
+/// exist, so it finds none.
+const PROFILES_ENV: (&str, &str) = ("ANTHROPIC_CONFIG_DIR", "/nonexistent/anthropic");
+
+/// The `apiKeySource` of a key from a Console login, which Claude Code stores itself.
+const CONSOLE_KEY: &str = "/login managed key";
+
 /// Claude Code's own tools the thread keeps: its tool search, and web search and fetch.
 const BUILT_IN_TOOLS: &str = "ToolSearch,WebSearch,WebFetch";
 
@@ -150,16 +161,16 @@ pub enum SessionFlags {
     New(String),
     /// `--resume`: the session with this id.
     Resume(String),
-    /// `--resume` and `--resume-session-at`: that session up to the `assistant` line with this
-    /// uuid. What followed it is gone from the thread.
-    ResumeAt { session: String, answer: String },
+    /// `--fork-session`: a new session with this id that starts as another one up to a line. Going
+    /// back in the same session would leave 2 branches in its transcript, and Claude Code can
+    /// resume the wrong one, or bring back a steering message of the other.
+    Fork { id: String, from: ResumePoint },
 }
 
 impl SessionFlags {
     pub fn id(&self) -> &str {
         match self {
-            SessionFlags::New(id) | SessionFlags::Resume(id) => id,
-            SessionFlags::ResumeAt { session, .. } => session,
+            SessionFlags::New(id) | SessionFlags::Resume(id) | SessionFlags::Fork { id, .. } => id,
         }
     }
 }
@@ -172,13 +183,17 @@ pub struct Spec {
     pub cwd: PathBuf,
     pub session: SessionFlags,
     pub prefix: Prefix,
+    /// What `Process::used_so_far` starts from.
+    pub used_so_far: Usage,
 }
 
 /// Why a process did not start.
 #[derive(Debug)]
 pub enum StartError {
-    /// Claude Code has no transcript for the session, or none with the answer to go back to.
+    /// Claude Code has no transcript for the session.
     NoTranscript,
+    /// The transcript lacks the line to go back to.
+    NoLine,
     Failed(Failure),
 }
 
@@ -217,11 +232,16 @@ pub struct Process {
     /// Claude Code gives the model the system prompt of the thread's first request, and this
     /// one from the thread's next compaction on.
     pub prefix: Prefix,
-    /// The tokens `ResultLine::used_so_far` last gave.
+    /// The tokens `ResultLine::used_so_far` last gave. Claude Code goes on from the numbers of the
+    /// session's earlier process when that exited by itself.
     pub used_so_far: Usage,
     /// The session lacks messages the log holds, and no prompt has brought them yet: all of
-    /// them after `SessionFlags::New`, those after the answer after `ResumeAt`.
+    /// them after `SessionFlags::New`, those after the line after `Fork`.
     pub behind: bool,
+    /// `idle` found a turn of its own.
+    busy: bool,
+    /// `stop` saw it exit by itself, so its transcript is complete.
+    exited: bool,
     next_request: u32,
 }
 
@@ -277,7 +297,9 @@ impl Process {
             behind: !matches!(spec.session, SessionFlags::Resume(_)),
             session: spec.session,
             prefix: spec.prefix,
-            used_so_far: Usage::default(),
+            used_so_far: spec.used_so_far,
+            busy: false,
+            exited: false,
             next_request: 0,
         };
         let initialize = wire::Control::Initialize {
@@ -285,6 +307,7 @@ impl Process {
             system_prompt: &process.prefix.system_prompt.clone(),
         };
         process.control(&initialize);
+        process.control(&Control::GetSettings);
         match timeout(CLAUDE_CODE_START_TIMEOUT, process.initialized()).await {
             Ok(Ok(())) => Ok(process),
             Ok(Err(error)) => Err(error),
@@ -294,15 +317,30 @@ impl Process {
         }
     }
 
-    /// Waits for the answer to `initialize`, the first control request.
+    /// Waits for the answers to `initialize` and to the question for the settings, which comes
+    /// some 10 ms after it.
     async fn initialized(&mut self) -> Result<(), StartError> {
+        let mut account = None;
         loop {
             match self.next().await {
+                Output::Line(Line::ControlAnswer { error, answer }) if account.is_some() => {
+                    let settings = match error {
+                        None => answer.effective,
+                        Some(_) => EffectiveSettings::default(),
+                    };
+                    return (redirected(&settings).map_or(Ok(()), Err))
+                        .and_then(|()| check(&account.unwrap_or_default()))
+                        .map_err(StartError::Failed);
+                }
                 Output::Line(Line::ControlAnswer {
                     error: None,
-                    account,
+                    answer,
                 }) => {
-                    return check(&account.unwrap_or_default()).map_err(StartError::Failed);
+                    let known = answer.account.unwrap_or_default();
+                    if let Some(source) = &known.api_key_source {
+                        return Err(StartError::Failed(api_key_failure(Some(source))));
+                    }
+                    account = Some(known);
                 }
                 Output::Line(Line::ControlAnswer {
                     error: Some(error), ..
@@ -314,11 +352,13 @@ impl Process {
                 Output::Line(_) => {}
                 Output::Exited | Output::TooLong => {
                     let reason = self.exit_reason().await;
-                    let gone = ["No conversation found", "No message found"];
-                    if gone.iter().any(|gone| reason.contains(gone)) {
-                        return Err(StartError::NoTranscript);
-                    }
-                    return Err(StartError::Failed(exited(&reason)));
+                    return Err(if reason.contains("No conversation found") {
+                        StartError::NoTranscript
+                    } else if reason.contains("No message found") {
+                        StartError::NoLine
+                    } else {
+                        StartError::Failed(exited(&reason))
+                    });
                 }
             }
         }
@@ -330,17 +370,20 @@ impl Process {
     }
 
     /// Drops the lines that came while no turn ran, and says what the process did meanwhile.
-    pub fn drain(&mut self) -> Idle {
-        loop {
-            match self.output.try_recv() {
-                Ok(Output::Line(Line::Call { .. } | Line::Assistant(_) | Line::Stream(_))) => {
-                    return Idle::Busy;
-                }
-                Ok(Output::Line(_)) => {}
-                Ok(Output::Exited | Output::TooLong)
-                | Err(mpsc::error::TryRecvError::Disconnected) => return Idle::Exited,
-                Err(mpsc::error::TryRecvError::Empty) => return Idle::Ready,
+    pub fn idle(&mut self) -> Idle {
+        let mut state = match self.outbox.is_closed() {
+            true => Idle::Exited,
+            false => Idle::Ready,
+        };
+        while let Ok(output) = self.output.try_recv() {
+            match output {
+                Output::Line(line) => self.busy |= is_work(&line),
+                Output::Exited | Output::TooLong => state = Idle::Exited,
             }
+        }
+        match self.busy {
+            true => Idle::Busy,
+            false => state,
         }
     }
 
@@ -375,17 +418,27 @@ impl Process {
     }
 
     /// Closes stdin, waits for Claude Code to exit, and kills its group when it does not in
-    /// time.
-    pub async fn stop(mut self) {
+    /// time. `idle` then says whether it did something to the end.
+    pub async fn stop(&mut self) {
         // Replacing the sender drops the only strong one.
         self.outbox = mpsc::unbounded_channel().0;
-        if timeout(CLAUDE_CODE_EXIT_WAIT, self.child.wait())
-            .await
-            .is_err()
-        {
+        let exit = async {
+            while let Output::Line(line) = self.output.recv().await.unwrap_or(Output::Exited) {
+                self.busy |= is_work(&line);
+            }
+            self.child.wait().await
+        };
+        let exit = timeout(CLAUDE_CODE_EXIT_WAIT, exit).await;
+        self.exited = matches!(&exit, Ok(Ok(status)) if status.success());
+        if exit.is_err() {
             self.child.kill_group();
             let _ = self.child.wait().await;
         }
+    }
+
+    /// Whether `stop` saw it exit by itself after its last turn.
+    pub fn ended_well(&mut self) -> bool {
+        self.exited && self.idle() != Idle::Busy
     }
 
     /// The failure of a process that exited by itself.
@@ -407,11 +460,38 @@ impl Process {
     }
 }
 
+/// Whether a line belongs to a turn.
+fn is_work(line: &Line) -> bool {
+    matches!(
+        line,
+        Line::Call { .. } | Line::Assistant(_) | Line::Stream(_)
+    )
+}
+
+/// The failure of a Claude Code whose settings still decide where a request goes or who pays for
+/// it. Those of the machine's administrator win over the ones cielR gives.
+fn redirected(settings: &EffectiveSettings) -> Option<Failure> {
+    let given = |name: &&str| match settings.env.get(*name) {
+        None | Some(serde_json::Value::Null) => false,
+        #[cfg(test)]
+        Some(serde_json::Value::String(value))
+            if std::env::var(crate::identity::TEST_ANTHROPIC_URL_ENV).as_ref() == Ok(value) =>
+        {
+            false
+        }
+        Some(value) => value != "",
+    };
+    let names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    (!names.is_empty()).then(|| {
+        unavailable(format!(
+            "The Claude Code settings an administrator put on this machine set {}, which would move this subscription's requests elsewhere.",
+            names.join(", ")
+        ))
+    })
+}
+
 /// Refuses a sign-in that is not a Claude subscription's, whose requests cost API money.
-fn check(account: &wire::Account) -> Result<(), Failure> {
-    if let Some(source) = &account.api_key_source {
-        return Err(api_key_failure(source));
-    }
+fn check(account: &Account) -> Result<(), Failure> {
     match (account.api_provider.as_deref(), &account.subscription_type) {
         (Some("firstParty"), Some(_)) => Ok(()),
         (Some("firstParty"), None) => Err(signed_out(format!(
@@ -425,11 +505,18 @@ fn check(account: &wire::Account) -> Result<(), Failure> {
 }
 
 /// The failure of a Claude Code that has an API key. It uses one also next to a subscription's
-/// sign-in, as soon as that is gone.
-pub fn api_key_failure(source: &str) -> Failure {
-    signed_out(format!(
-        "Claude Code has an API key ({source}), whose use Anthropic bills on top of your subscription. Run `claude auth logout`, then `{NAME} login claude`."
-    ))
+/// sign-in, as soon as that is gone. `source` is where the key comes from, `None` when Claude Code
+/// did not say.
+pub fn api_key_failure(source: Option<&str>) -> Failure {
+    signed_out(match source {
+        Some(CONSOLE_KEY) => format!(
+            "Claude Code has an API key from a Console login, whose use Anthropic bills on top of your subscription. Run `claude auth logout`, then `{NAME} login claude`."
+        ),
+        Some(source) => format!(
+            "Claude Code has an API key from {source}, whose use Anthropic bills on top of your subscription. Remove it from Claude Code's settings."
+        ),
+        None => "Claude Code did not say whether it uses an API key, so it may not run.".to_owned(),
+    })
 }
 
 fn signed_out(message: String) -> Failure {
@@ -523,6 +610,11 @@ fn settings() -> String {
     let mut env: HashMap<&str, String> = (PROVIDER_ENV.iter())
         .map(|name| (*name, String::new()))
         .collect();
+    env.insert(PROFILES_ENV.0, PROFILES_ENV.1.to_owned());
+    env.extend(COMPACTION_ENV.map(|name| (name, String::new())));
+    // Its default compacts at 967,000 tokens on a 1,000,000 token window.
+    let window = COMPACTION_CEILING_TOKENS + CLAUDE_COMPACTION_RESERVE_TOKENS;
+    env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string());
     #[cfg(test)]
     if let Ok(url) = std::env::var(crate::identity::TEST_ANTHROPIC_URL_ENV) {
         env.insert("ANTHROPIC_BASE_URL", url);
@@ -565,9 +657,9 @@ fn command(spec: &Spec) -> Result<Command, Failure> {
     match &spec.session {
         SessionFlags::New(id) => command.args(["--session-id", id]),
         SessionFlags::Resume(id) => command.args(["--resume", id]),
-        SessionFlags::ResumeAt { session, answer } => {
-            command.args(["--resume", session, "--resume-session-at", answer])
-        }
+        SessionFlags::Fork { id, from } => command
+            .args(["--resume", &from.session, "--resume-session-at", &from.line])
+            .args(["--fork-session", "--session-id", id]),
     };
     environment(&mut command)?;
     command
@@ -606,6 +698,7 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
     command
+        .env(PROFILES_ENV.0, PROFILES_ENV.1)
         // Tools without the always-load mark are deferred.
         .env("ENABLE_TOOL_SEARCH", "true")
         // Keeps the user's Claude Code memory file out.
@@ -619,11 +712,6 @@ fn environment(command: &mut Command) -> Result<(), Failure> {
         .env(
             "MAX_MCP_OUTPUT_TOKENS",
             CLAUDE_TOOL_RESULT_MAX_CHARS.to_string(),
-        )
-        // Its default compacts at 967,000 tokens on a 1,000,000 token window.
-        .env(
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-            (COMPACTION_CEILING_TOKENS + CLAUDE_COMPACTION_RESERVE_TOKENS).to_string(),
         )
         // Labels the thread as cielR's. Ciel's session importer skips labelled threads.
         .env("CLAUDE_CODE_ENTRYPOINT", "cielr");

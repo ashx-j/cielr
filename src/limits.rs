@@ -67,6 +67,10 @@ pub const CLAUDE_CODE_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// fails with class `claude_unavailable`.
 pub const CLAUDE_CODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many lines of a thread's Claude Code session cielR tries to go back to after a crash, from
+/// the newest on. Claude Code writes its transcript up to 100 ms late, so the newest can be missing.
+pub const CLAUDE_CODE_RESUME_POINTS: usize = 4;
+
 /// How long Claude Code may take to end a turn cielR interrupted. Past it the process is
 /// killed, and the next prompt starts another.
 pub const CLAUDE_CODE_INTERRUPT_WAIT: Duration = Duration::from_secs(5);
@@ -348,7 +352,7 @@ pub const CLAUDE_COMPACTION_RESERVE_TOKENS: u64 = 33_000;
 
 /// A prompt that brings a Claude thread this close to a compaction is sent with every
 /// instruction block it came with. Claude Code decides by an estimate of its own.
-pub const CLAUDE_COMPACTION_NEAR_TOKENS: u64 = 5_000;
+pub const CLAUDE_COMPACTION_NEAR_TOKENS: u64 = 50_000;
 
 /// Tokens the context grows after a failed summary before a thread past the ceiling, but not
 /// past its model's window, tries one again.

@@ -51,6 +51,7 @@ use crate::approvals::Mode;
 use crate::limits;
 use crate::mcp::sdk_server;
 use crate::mcp::toolbox::HttpServer;
+use crate::model::Usage;
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
@@ -139,6 +140,7 @@ impl ClaudeCode {
             logged: Logged::read(&history),
             latest: held_blocks(&history),
             used: record::used(&history),
+            in_step: false,
             resumed,
             turn: None,
         };
@@ -250,6 +252,8 @@ struct State {
     latest: Latest,
     /// The tokens in the context window after the last model request or compaction.
     used: u64,
+    /// The running Claude Code's session holds what the log does, since the last turn's end.
+    in_step: bool,
     /// A `session/resume` opened the thread, and nothing has started its Claude Code since.
     resumed: bool,
     turn: Option<Running>,
@@ -350,13 +354,17 @@ impl Inner {
         .await
     }
 
-    /// Starts Claude Code with the thread's model, in its Claude Code session. When the last turn
-    /// did not settle, the session goes back to the last answer it surely has, and the next
-    /// prompt brings what the log holds since. A session whose transcript Claude Code does not
-    /// have is given up for a new one, because an id that was started once may not start again.
+    /// Starts Claude Code with the thread's model, in its Claude Code session. When that is not
+    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has, and
+    /// the next prompt brings what the log holds since. Without any, it starts in a new session,
+    /// because an id that was started once may not start again.
     async fn start(&self) -> Result<Process, Failure> {
         let prefix = self.prefix().await?;
-        self.state.borrow_mut().resumed = false;
+        let mut settled = {
+            let state = &mut *self.state.borrow_mut();
+            state.resumed = false;
+            !state.logged.unsettled
+        };
         loop {
             let spec = {
                 let state = self.state.borrow();
@@ -365,23 +373,34 @@ impl Inner {
                     model: state.want.model.clone(),
                     effort: state.want.effort.clone(),
                     cwd: self.context.cwd.clone(),
-                    session: match (&logged.claude_session, &logged.last_assistant) {
-                        (Some(session), _) if !logged.unsettled => {
-                            SessionFlags::Resume(session.clone())
-                        }
-                        (Some(session), Some(answer)) => SessionFlags::ResumeAt {
-                            session: session.clone(),
-                            answer: answer.clone(),
+                    session: match (&logged.claude_session, logged.resume_points.last()) {
+                        (Some(session), _) if settled => SessionFlags::Resume(session.clone()),
+                        (_, Some(point)) => SessionFlags::Fork {
+                            id: new_id(),
+                            from: point.clone(),
                         },
                         _ => SessionFlags::New(new_id()),
                     },
                     prefix: prefix.clone(),
+                    used_so_far: match settled {
+                        true => logged.used_so_far,
+                        false => Usage::default(),
+                    },
                 }
+            };
+            let source = match &spec.session {
+                SessionFlags::Fork { from, .. } => from.session.clone(),
+                session => session.id().to_owned(),
             };
             match Process::start(spec).await {
                 Ok(process) => return Ok(process),
                 Err(StartError::NoTranscript) => {
-                    self.state.borrow_mut().logged.claude_session = None;
+                    settled = false;
+                    let logged = &mut self.state.borrow_mut().logged;
+                    logged.resume_points.retain(|point| point.session != source);
+                }
+                Err(StartError::NoLine) => {
+                    self.state.borrow_mut().logged.resume_points.pop();
                 }
                 Err(StartError::Failed(failure)) => return Err(failure),
             }
@@ -451,10 +470,37 @@ impl Inner {
     }
 
     async fn stop_process(&self) {
-        let process = self.process.lock().await.take();
-        if let Some(process) = process {
+        let mut slot = self.process.lock().await;
+        self.retire(&mut slot).await;
+    }
+
+    /// Stops the process in `slot`, and logs when its session then holds what the log does. The
+    /// session of one that ran something no prompt of cielR's started does not. The process stays
+    /// in `slot` until that is logged, so the next caller goes on when this future is dropped.
+    async fn retire(&self, slot: &mut Option<Process>) {
+        let Some(process) = slot else {
+            return;
+        };
+        if process.idle() != Idle::Busy {
+            // Also one another call began to stop: a kill before its exit loses transcript lines.
             process.stop().await;
         }
+        let (busy, ended_well) = (process.idle() == Idle::Busy, process.ended_well());
+        let mark = {
+            let state = &mut *self.state.borrow_mut();
+            let in_step = mem::take(&mut state.in_step);
+            match state.logged.unsettled {
+                true if in_step && ended_well => Some(state.logged.settle(process.used_so_far)),
+                false if busy => Some(state.logged.unsettle()),
+                _ => None,
+            }
+        };
+        if let Some(mark) = mark {
+            // Without it, the next start goes back to a line, or finds the log unwritable too.
+            let _ = self.with_log(|log| log.append(vec![mark], false)).await;
+        }
+        // Dropping a process kills it.
+        *slot = None;
     }
 
     /// The process for a turn: the running one when it fits, else a new one. `moved` says that
@@ -466,19 +512,11 @@ impl Inner {
         let mut slot: MutexGuard<'_, _> = self.process.lock().await;
         self.set_upkeep(None);
         let want = self.state.borrow().want.clone();
-        let idle = slot.as_mut().map(Process::drain);
-        if idle == Some(Idle::Busy) {
-            // Dropping it kills it.
-            *slot = None;
-            self.state.borrow_mut().logged.unsettled = true;
-        }
-        let fits = slot.as_ref().is_some_and(|process| {
-            idle == Some(Idle::Ready) && process.model == want.model && !moved
+        let fits = slot.as_mut().is_some_and(|process| {
+            process.idle() == Idle::Ready && process.model == want.model && !moved
         });
         if !fits {
-            if let Some(process) = slot.take() {
-                process.stop().await;
-            }
+            self.retire(&mut slot).await;
             *slot = Some(self.start().await?);
         }
         if let Some(process) = slot.as_mut() {

@@ -110,7 +110,11 @@ impl Seen {
 struct Shared {
     replies: VecDeque<Reply>,
     seen: Vec<Seen>,
+    first: Option<Box<First>>,
 }
+
+/// See `FakeServer::answer_first`.
+type First = dyn Fn(&[Seen]) -> Option<Reply> + Send;
 
 /// The scripted server. It runs on the test's runtime until the runtime ends.
 pub struct FakeServer {
@@ -133,6 +137,7 @@ impl FakeServer {
         let shared = Arc::new(Mutex::new(Shared {
             replies: replies.into(),
             seen: Vec::new(),
+            first: None,
         }));
         let accepting = shared.clone();
         tokio::spawn(async move {
@@ -156,6 +161,17 @@ impl FakeServer {
         format!("http://{}", self.addr)
     }
 
+    /// Replaces the replies not sent yet.
+    pub fn script(&self, replies: Vec<Reply>) {
+        self.shared.lock().expect("no test panicked").replies = replies.into();
+    }
+
+    /// Lets `answer` reply to a request in place of the script. It gets the requests read so far,
+    /// the last of which is the one to answer.
+    pub fn answer_first(&self, answer: impl Fn(&[Seen]) -> Option<Reply> + Send + 'static) {
+        self.shared.lock().expect("no test panicked").first = Some(Box::new(answer));
+    }
+
     /// Every request read so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         self.shared.lock().expect("no test panicked").seen.clone()
@@ -176,7 +192,9 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                 headers,
                 body,
             });
-            (!head).then(|| shared.replies.pop_front()).flatten()
+            let first = shared.first.as_ref().filter(|_| !head);
+            let first = first.and_then(|answer| answer(&shared.seen));
+            first.or_else(|| (!head).then(|| shared.replies.pop_front()).flatten())
         };
         if head {
             if write

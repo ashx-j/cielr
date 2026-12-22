@@ -142,8 +142,9 @@ pub struct TurnEnd {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeTurn {
-    /// The uuid of the turn's last `assistant` line.
-    pub last_assistant_uuid: String,
+    /// The uuid of the last line of the turn, in that Claude Code session, that a resume or a fork
+    /// can start from.
+    pub resume_at: String,
     pub claude_session_id: String,
 }
 

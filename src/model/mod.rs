@@ -11,6 +11,8 @@
 use std::fmt;
 use std::ops::Add;
 
+use serde::{Deserialize, Serialize};
+
 use crate::acp::ErrorClass;
 
 mod anthropic;
@@ -88,7 +90,8 @@ impl fmt::Display for ModelError {
 
 /// Token counts of one model request. Input and output are kept apart from their cached and
 /// reasoning parts, so the engine can sum them into the contract's `usage`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Usage {
     /// Input tokens the cache did not cover.
     pub uncached_input: u64,
