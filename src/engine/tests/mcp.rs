@@ -41,6 +41,19 @@ fn calls(id: &str, name: &str) -> crate::model::testkit::Reply {
     answer(&[call_in("ciel", id, name, json!({}))])
 }
 
+fn open_twice(first: &str, second: &str) -> crate::model::testkit::Reply {
+    answer(&[first, second].map(|id| call_in("ciel", id, "open_pr", json!({}))))
+}
+
+/// Whether every call of a turn started before one of them ended.
+fn side_by_side(seen: &[Seen]) -> bool {
+    let first_done = seen.iter().position(|seen| matches!(seen, Seen::Done(_)));
+    let last_start = seen
+        .iter()
+        .rposition(|seen| matches!(seen, Seen::Running(_)));
+    last_start < first_done
+}
+
 /// The names in the namespace `ciel` of a request's `tools`, or of an `additional_tools` item.
 fn offered(item: &Value) -> Vec<String> {
     let namespaces = item["tools"].as_array().unwrap().iter();
@@ -70,10 +83,7 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
             calls("call_1", "tool_search"),
             calls("call_2", "open_pr"),
             text_answer("Do", "ne"),
-            answer(&[
-                call_in("ciel", "call_3", "open_pr", json!({})),
-                call_in("ciel", "call_4", "open_pr", json!({})),
-            ]),
+            open_twice("call_3", "call_4"),
             text_answer("Ag", "ain"),
         ])
         .await;
@@ -108,11 +118,7 @@ fn a_found_tool_is_callable_in_the_same_turn_and_after_a_resume_without_it_liste
         connect(&thread, &restarted);
         let (result, seen) = turn(&thread, "another").await;
         assert_eq!(result, Ok(Stop::EndTurn));
-        let first_done = seen.iter().position(|seen| matches!(seen, Seen::Done(_)));
-        let last_start = seen
-            .iter()
-            .rposition(|seen| matches!(seen, Seen::Running(_)));
-        assert!(last_start < first_done, "it is still read-only: {seen:?}");
+        assert!(side_by_side(&seen), "it is still read-only: {seen:?}");
         assert_eq!(front(&server, 3), ["tool_search"]);
         assert_eq!(additional(&server, 3), [["open_pr"]]);
         let result = output_of(&input(&server, 4), "call_3");
@@ -175,7 +181,7 @@ fn offered_tools_stay_after_a_compaction_and_in_a_fork() {
             calls("call_1", "tool_search"),
             text_answer("Fo", "und"),
             answer(&[message("SUMMARY")]),
-            calls("call_2", "open_pr"),
+            open_twice("call_2", "call_3"),
             text_answer("Do", "ne"),
             text_answer("For", "ked"),
         ])
@@ -187,8 +193,16 @@ fn offered_tools_stay_after_a_compaction_and_in_a_fork() {
         assert_eq!(turn(&thread, "find it").await.0, Ok(Stop::EndTurn));
         let compacted = thread.compact(None, &Listen::new(|_| {})).await;
         assert_eq!(compacted.result, Ok(Stop::EndTurn));
+        let id = thread.id().to_owned();
+        thread.close().await.unwrap();
 
-        assert_eq!(turn(&thread, "open a PR").await.0, Ok(Stop::EndTurn));
+        // Only the compaction's record names `open_pr` now.
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        let restarted = FakeMcp::start(|seen| standard(seen, "s2", START)).await;
+        connect(&thread, &restarted);
+        let (result, seen) = turn(&thread, "open a PR").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        assert!(side_by_side(&seen), "it is still read-only: {seen:?}");
         assert_eq!(front(&server, 3), ["tool_search"]);
         assert_eq!(additional(&server, 3), [["open_pr"]]);
         let result = output_of(&input(&server, 4), "call_2");
@@ -204,5 +218,34 @@ fn offered_tools_stay_after_a_compaction_and_in_a_fork() {
         assert_eq!(turn(&fork, "go on").await.0, Ok(Stop::EndTurn));
         assert_eq!(front(&server, 5), ["tool_search"]);
         assert_eq!(additional(&server, 5), [["open_pr"]]);
+    });
+}
+
+#[test]
+fn arguments_that_are_not_an_object_never_reach_the_server_and_blank_ones_are_an_empty_object() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let list = call_in("ciel", "call_1", "tool_search", json!(["x"]));
+        let filled = call_in("ciel", "call_2", "tool_search", json!({}));
+        let blank = filled.replace(r#""arguments":"{}""#, r#""arguments":"""#);
+        assert_ne!(blank, filled);
+        let server = FakeServer::start(vec![answer(&[list, blank]), text_answer("O", "K")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let mcp = ciel().await;
+        connect(&thread, &mcp);
+        assert_eq!(turn(&thread, "search").await.0, Ok(Stop::EndTurn));
+
+        let sent = input(&server, 1);
+        assert_eq!(
+            output_of(&sent, "call_1")["output"],
+            "Invalid arguments: expected a JSON object"
+        );
+        assert_eq!(output_of(&sent, "call_2")["output"], "ran tool_search");
+        let seen = mcp.seen();
+        let calls: Vec<_> = (seen.iter().filter(|seen| seen.method() == "tools/call"))
+            .map(|seen| &seen.message["params"]["arguments"])
+            .collect();
+        assert_eq!(calls, [&json!({})]);
     });
 }
