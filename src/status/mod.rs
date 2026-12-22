@@ -47,9 +47,6 @@ const FORMAT: u32 = 1;
 /// The folder under cielR's home that holds each route's cache and lock.
 const DIR: &str = "status";
 
-/// The number in `reference/wire/VERSION`, which Ciel compares with the one it was built for.
-const WIRE_VERSION: &str = include_str!("../../reference/wire/VERSION");
-
 /// A route of the contract ("Routes"). One cielR process serves one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -341,16 +338,29 @@ pub fn refresh(
     sources: &Sources,
 ) -> Result<Cache, String> {
     let deadline = Instant::now() + limits::STATUS_REFRESH_DEADLINE;
-    refresh_by(home, route, claude, sources, deadline)
+    refresh_by(home, route, claude, sources, deadline, true)
 }
 
-/// `refresh`, ending by `deadline`.
+/// `refresh` right after the sign-in of `route` changed. It never reuses the cache of a refresh it
+/// waited for, which may have asked before the change.
+pub fn refresh_changed(
+    home: &Path,
+    route: Route,
+    claude: &ClaudeEnv,
+    sources: &Sources,
+) -> Result<Cache, String> {
+    let deadline = Instant::now() + limits::STATUS_REFRESH_DEADLINE;
+    refresh_by(home, route, claude, sources, deadline, false)
+}
+
+/// `refresh`, ending by `deadline`. With `reuse` it takes the cache of a refresh it waited for.
 fn refresh_by(
     home: &Path,
     route: Route,
     claude: &ClaudeEnv,
     sources: &Sources,
     deadline: Instant,
+    reuse: bool,
 ) -> Result<Cache, String> {
     let started = now_ms();
     let failed = |error: io::Error| format!("cielR could not use its status cache: {error}");
@@ -379,7 +389,7 @@ fn refresh_by(
     let previous = read(home, route, claude);
     if let Some(cache) = previous
         .as_ref()
-        .filter(|c| waited && c.built_at_ms >= started)
+        .filter(|c| reuse && waited && c.built_at_ms >= started)
     {
         return Ok(cache.clone());
     }
@@ -517,10 +527,7 @@ fn render(route: Route, cache: Option<&Cache>) -> String {
     let document = Document {
         name: NAME,
         version: identity::VERSION,
-        wire_version: WIRE_VERSION
-            .trim()
-            .parse()
-            .expect("reference/wire/VERSION holds a number"),
+        wire_version: identity::WIRE_VERSION,
         route: route.id(),
         label: route.label(),
         state,

@@ -1,4 +1,4 @@
-//! Random series of prompts, steers, cancels, compactions, closes, kills, resumes and forks
+//! Random series of prompts, steers, cancels, stops of a command, compactions, closes, kills, resumes and forks
 //! while background commands end at random moments. The fake model starts, reads and stops them
 //! and fails at random. After each step and at the end the rules of `reference/contract.md`,
 //! "ACP: background commands", are checked:
@@ -6,6 +6,7 @@
 //! - no request holds 2 notices of one command, or a notice after a result that told of its end,
 //! - the log says of each command once that the model was told, and at the end of all,
 //! - each command gets 1 final update, and nothing it started is left,
+//! - a stop of a command is answered after its final update,
 //! - each prompt is answered once, each turn ends with 1 marker and sends nothing after it.
 
 use std::collections::{HashMap, HashSet};
@@ -197,6 +198,7 @@ struct Coverage {
     forks: usize,
     compactions: usize,
     cancels: usize,
+    user_stops: usize,
 }
 
 /// The client's side of one cielR process: what it still waits for.
@@ -206,6 +208,8 @@ struct Client {
     next_id: u64,
     /// The prompts not answered yet.
     open: HashSet<u64>,
+    /// The commands the user stopped, by request, until each is answered.
+    stopping: HashMap<u64, String>,
     /// The turns that sent an update and no marker yet, and those that ended.
     turns: HashSet<String>,
     ended: HashSet<String>,
@@ -223,6 +227,7 @@ impl Client {
             session,
             next_id: 100,
             open: HashSet::new(),
+            stopping: HashMap::new(),
             turns: HashSet::new(),
             ended: HashSet::new(),
             prompted: HashSet::new(),
@@ -247,6 +252,22 @@ impl Client {
         self.acp.send(&[cancel(&self.session)]).await;
     }
 
+    /// Stops one of the commands that run. Returns whether there is one.
+    async fn stop_command(&mut self, random: &mut Random) -> bool {
+        let mut tasks: Vec<String> = self.running.keys().cloned().collect();
+        tasks.sort();
+        if tasks.is_empty() {
+            return false;
+        }
+        let task = tasks.swap_remove(random.below(tasks.len() as u64) as usize);
+        let id = self.id();
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "_cielr/background_stop",
+            "params": {"sessionId": self.session, "taskId": task}});
+        self.stopping.insert(id, task);
+        self.acp.send(&[request]).await;
+        true
+    }
+
     /// Reads a line that comes within `wait`, and checks it.
     async fn read(&mut self, wait: Duration, scratch: &Scratch) -> Option<Value> {
         let line = tokio::time::timeout(wait, self.acp.stdout.next_line()).await;
@@ -259,6 +280,12 @@ impl Client {
     async fn take(&mut self, line: &Value, scratch: &Scratch) {
         if let Some(id) = line["id"].as_u64() {
             self.open.remove(&id);
+            if let Some(task) = self.stopping.remove(&id) {
+                assert!(!self.running.contains_key(&task), "{task} runs: {line}");
+                // It may have ended by itself before the stop came.
+                let answered = line["result"] == json!({}) || line["error"]["code"] == -32602;
+                assert!(answered, "{line}");
+            }
             let meta = [&line["result"]["_meta"]["cielr"], &line["error"]["data"]];
             let turns = meta.iter().filter_map(|meta| meta["turnId"].as_str());
             self.prompted.extend(turns.map(str::to_owned));
@@ -304,7 +331,7 @@ impl Client {
     /// Reads until no prompt is open and no turn runs. Cancels a turn whose request hangs.
     async fn settle(&mut self, model: &Mutex<Model>, scratch: &Scratch) {
         let started = Instant::now();
-        while !(self.open.is_empty() && self.turns.is_empty()) {
+        while !(self.open.is_empty() && self.turns.is_empty() && self.stopping.is_empty()) {
             if self
                 .read(Duration::from_millis(50), scratch)
                 .await
@@ -342,7 +369,7 @@ impl Client {
             "params": {"sessionId": self.session}}),
             ])
             .await;
-        while self.open.contains(&id) {
+        while self.open.contains(&id) || !self.stopping.is_empty() {
             let line = self.read(LINE_WAIT, scratch).await;
             assert!(line.is_some(), "the close is not answered");
         }
@@ -487,7 +514,7 @@ async fn series(seed: u64) -> Coverage {
 
     for step in 0..STEPS {
         match random.below(100) {
-            0..45 => client.prompt(&format!("Prompt {step}.")).await,
+            0..40 => client.prompt(&format!("Prompt {step}.")).await,
             45..55 => {
                 coverage.cancels += 1;
                 client.cancel().await;
@@ -521,13 +548,17 @@ async fn series(seed: u64) -> Coverage {
                 client = Client::new(acp, fork);
                 client.set_full().await;
             }
-            // Long enough for a wake to start, or almost.
+            // Long enough for a wake to start, if a command ended before.
             79..95 => {
                 client.settle(&model, &scratch).await;
-                let wait = Duration::from_millis(600 + random.below(1000));
+                let wait = Duration::from_millis(1100 + random.below(700));
                 client.drain(wait, &scratch).await;
             }
-            _ => {}
+            // 40..45 and 95..100.
+            _ => {
+                let stopped = client.stop_command(&mut random).await;
+                coverage.user_stops += usize::from(stopped);
+            }
         }
         let wait = Duration::from_millis(random.below(200));
         client.drain(wait, &scratch).await;
@@ -546,6 +577,8 @@ async fn series(seed: u64) -> Coverage {
     client.settle(&model, &scratch).await;
     client.drain(Duration::from_secs(2), &scratch).await;
     client.settle(&model, &scratch).await;
+    // It stays set after a kill, and `settle` would cancel this prompt if its request is slow.
+    model.lock().unwrap().hangs = false;
     client.prompt("And now?").await;
     client.settle(&model, &scratch).await;
     for (id, times) in told(&scratch, &client.session) {
@@ -596,9 +629,11 @@ fn random_series_tell_each_exit_once_and_leave_no_process_and_no_turn() {
     ];
     // The wait between wakes in a row leaves time for few of them.
     let wakes = sum(|c| c.wakes);
-    eprintln!("coverage {least:?}, {wakes} wakes");
+    // Few steps find a command that runs.
+    let user_stops = sum(|c| c.user_stops);
+    eprintln!("coverage {least:?}, {wakes} wakes, {user_stops} stops by the user");
     assert!(
-        wakes > 0 && least.iter().all(|count| *count >= 3),
+        wakes > 0 && user_stops > 0 && least.iter().all(|count| *count >= 3),
         "{coverage:?}"
     );
 }

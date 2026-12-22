@@ -142,6 +142,15 @@ impl Out {
         }
     }
 
+    /// Sends the lines to a test.
+    #[cfg(test)]
+    pub fn to(sender: mpsc::Sender<Vec<u8>>) -> Out {
+        Out {
+            sender: RefCell::new(Some(sender)),
+            done: mpsc::channel().1,
+        }
+    }
+
     /// Queues one line. `line` ends with its line break.
     pub fn send(&self, line: Vec<u8>) {
         if let Some(sender) = &*self.sender.borrow() {

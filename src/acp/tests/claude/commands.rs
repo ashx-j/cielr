@@ -531,6 +531,8 @@ fn a_refresh_that_waited_for_a_threads_note_still_asks_claude_code() {
     let mut out = says("2.1.322");
     out["about"]["account"] = json!({"apiProvider": "firstParty"});
     stand_in(&scratch, &out);
+    // A refresh that starts in the millisecond the last one ended would reuse it.
+    std::thread::sleep(Duration::from_millis(2));
     let lock = fs::File::options()
         .read(true)
         .write(true)
