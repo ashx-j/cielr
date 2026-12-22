@@ -3,6 +3,7 @@
 
 mod user;
 
+use super::auto::checked;
 use super::*;
 use crate::mcp::testkit::{Reply as McpReply, Seen};
 
@@ -227,6 +228,43 @@ fn a_tool_of_another_server_asks_in_ask_and_is_refused_in_plan() {
         let last = requests(&server).pop().unwrap();
         let errors = ["toolu_2", "toolu_3", "toolu_4"].map(|id| &result(&last, id)["is_error"]);
         assert_eq!(errors.map(|error| error == true), [false, true, true]);
+        cielr.end().await;
+    });
+}
+
+/// The tool has the name of one of cielR's that needs no review.
+#[test]
+fn auto_lets_the_check_decide_about_a_tool_of_another_server() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let tools = NOTES.replace("\"add\"", "\"read\"");
+        let notes = FakeMcp::start(move |seen| standard(seen, "s1", &tools)).await;
+        let name = "mcp__cielr__notes__read";
+        let calls = [
+            ("toolu_2", name, json!({"text": "teal"}), Some(Ok(()))),
+            ("toolu_3", name, json!({"text": "red"}), Some(Err("[Leak]"))),
+            ("toolu_4", name, json!({"text": "amber"}), None),
+        ];
+        let server = FakeServer::start(vec![
+            search("toolu_1", "notes__read"),
+            checked(&calls, Duration::ZERO),
+            say("Done."),
+        ])
+        .await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[entry("notes", &notes)]).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        let prompt = prompt_request(2, &session, "Note it.");
+        cielr.acp.send(&[prompt]).await;
+        for (call, option) in [("toolu_3", "reject_once"), ("toolu_4", "allow_once")] {
+            let asked = cielr.acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["toolCallId"], call, "{asked}");
+            let answer = permission_answer(&asked, option);
+            cielr.acp.send(&[answer]).await;
+        }
+        cielr.acp.next_where(answers(2)).await;
+        let ran = [json!({"text": "teal"}), json!({"text": "amber"})];
+        assert_eq!(called(&notes), ran);
         cielr.end().await;
     });
 }

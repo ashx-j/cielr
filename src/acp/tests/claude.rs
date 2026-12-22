@@ -9,6 +9,7 @@
 //! At most `AT_ONCE` Claude Code processes run at a time. Tests find them as the children of
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
+mod auto;
 mod commands;
 mod compaction;
 
@@ -245,6 +246,11 @@ fn answer(blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
 
 /// `answer` to a request that read `cached` tokens from the cache.
 fn answer_at(cached: u64, blocks: &[Value], stop_reason: &str, pause: Duration) -> Reply {
+    answer_ending(cached, blocks, json!({"stop_reason": stop_reason}), pause)
+}
+
+/// `answer_at` with this `delta` in its last `message_delta`.
+fn answer_ending(cached: u64, blocks: &[Value], delta: Value, pause: Duration) -> Reply {
     let mut events = vec![json!({"type": "message_start", "message": {
         "id": message_id(), "type": "message", "role": "assistant", "model": "claude-opus-5-5",
         "content": [], "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1,
@@ -267,8 +273,7 @@ fn answer_at(cached: u64, blocks: &[Value], stop_reason: &str, pause: Duration) 
         ]);
     }
     let end = [
-        json!({"type": "message_delta", "delta": {"stop_reason": stop_reason},
-            "usage": {"output_tokens": 7}}),
+        json!({"type": "message_delta", "delta": delta, "usage": {"output_tokens": 7}}),
         json!({"type": "message_stop"}),
     ];
     let body = |events: &[Value]| {

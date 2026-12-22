@@ -35,7 +35,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ use crate::session::record::{
     Answer, Answered, Asked, Entry, Record, Rejection, Review, ReviewDecision, Subject, arrived,
 };
 use crate::tools::user::{Choice, Question, Reply, takes_typed};
-use crate::tools::{self, Input, Tool, ToolId};
+use crate::tools::{self, Input, Tool, ToolId, same_path};
 
 #[cfg(test)]
 mod cases;
@@ -120,8 +120,9 @@ impl Subject {
             (Some(target), _) => Subject::File(tools::file_key(&target.path)),
             (None, Input::Bash(args)) => Subject::Command(args.command.clone()),
             (None, input) => {
-                let namespace = call.namespace.unwrap_or_default();
-                Subject::Other(format!("{namespace}.{} {}", call.name, input.json()))
+                let namespace = call.namespace.map(|name| format!("{name}."));
+                let namespace = namespace.unwrap_or_default();
+                Subject::Other(format!("{namespace}{} {}", call.name, input.json()))
             }
         }
     }
@@ -306,6 +307,9 @@ pub struct Target {
     /// From `tools::real`.
     pub path: PathBuf,
     pub place: Place,
+    /// The call's path names this file by itself. False when a symlink inside it leads here, one
+    /// in the workspace's own path left out.
+    pub as_named: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,8 +327,14 @@ impl Target {
     /// The target of a `write` or `edit` of `path` (`Input::location`), or `None` when it leads
     /// nowhere (`tools::real`). It reads the file system.
     pub fn of(path: &Path, workspace: &Path) -> Option<Target> {
+        let real_workspace = tools::real(workspace)?;
+        let named = match path.strip_prefix(workspace) {
+            Ok(inside) => real_workspace.join(inside),
+            Err(_) => path.to_owned(),
+        };
         let path = tools::real(path)?;
-        let place = match path.strip_prefix(tools::real(workspace)?) {
+        let as_named = same_path(&without_parents(&named), &path);
+        let place = match path.strip_prefix(&real_workspace) {
             Ok(inside) if inside.as_os_str().is_empty() => Place::Outside,
             Ok(inside) => {
                 let mut parts = inside.iter();
@@ -335,12 +345,30 @@ impl Target {
             }
             Err(_) => Place::Outside,
         };
-        Some(Target { path, place })
+        Some(Target {
+            path,
+            place,
+            as_named,
+        })
     }
 
     pub fn is_ordinary(&self) -> bool {
         self.place == Place::Workspace
     }
+}
+
+/// `path` with its `..` parts applied by name, as someone reads it who knows no symlinks.
+fn without_parents(path: &Path) -> PathBuf {
+    let mut read = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                read.pop();
+            }
+            part => read.push(part),
+        }
+    }
+    read
 }
 
 impl Place {
@@ -410,6 +438,14 @@ pub fn asked(typed: &str, added: &str) -> Option<Asked> {
         typed,
         added,
         ..Asked::default()
+    })
+}
+
+/// Whether the user typed a prompt with this record, or sent it as images alone. One without a
+/// record holds nothing the user typed.
+pub fn by_user(asked: Option<&Asked>) -> bool {
+    asked.is_some_and(|asked| {
+        asked.typed.is_some() || (asked.added.is_none() && asked.opening.is_none())
     })
 }
 
@@ -584,15 +620,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
     }
     if !input.rejections.is_empty() {
         let lines: Vec<String> = (input.rejections.iter())
-            .map(|subject| {
-                let (what, text) = match subject {
-                    Subject::File(path) => ("change the file", path_text(path).into()),
-                    Subject::Command(command) => ("run", Cow::Borrowed(command.as_str())),
-                    Subject::Other(call) => ("call", Cow::Borrowed(call.as_str())),
-                };
-                let text = json_string(&clip(&text, REVIEW_OTHER_ACTION_MAX_CHARS));
-                format!("- {what} {text}")
-            })
+            .map(|subject| format!("- {}", rejected_text(subject)))
             .collect();
         sections.push(format!(
             "Actions the user rejected in this session, oldest first:\n{}",
@@ -616,6 +644,17 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
     }
     sections.push(pending);
     Some(sections.join("\n\n"))
+}
+
+/// A rejected call as a reviewer reads it.
+pub fn rejected_text(subject: &Subject) -> String {
+    let (what, text) = match subject {
+        Subject::File(path) => ("change the file", path_text(path).into()),
+        Subject::Command(command) => ("run", Cow::Borrowed(command.as_str())),
+        Subject::Other(call) => ("call", Cow::Borrowed(call.as_str())),
+    };
+    let text = json_string(&clip(&text, REVIEW_OTHER_ACTION_MAX_CHARS));
+    format!("{what} {text}")
 }
 
 /// A question of the model's and its answer, with who wrote which text. In a delegated thread
@@ -664,10 +703,10 @@ pub fn json_string(text: &str) -> String {
     escape_invisible(serde_json::to_string(text).expect("a string always serializes"))
 }
 
-/// `json` with escapes for characters that end a line, change the text direction or show nothing,
+/// `text` with JSON escapes for characters that end a line, change the text direction or show nothing,
 /// so a person and the reviewer see that they are there. These are the C1 controls, the line
 /// separators and Unicode's `Default_Ignorable_Code_Point`.
-fn escape_invisible(json: String) -> String {
+fn escape_invisible(text: String) -> String {
     let hides = |c: char| {
         matches!(c,
             '\u{80}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
@@ -676,11 +715,11 @@ fn escape_invisible(json: String) -> String {
             | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
             | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
     };
-    if !json.contains(hides) {
-        return json;
+    if !text.contains(hides) {
+        return text;
     }
-    let mut escaped = String::with_capacity(json.len());
-    for c in json.chars() {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
         if hides(c) {
             for unit in c.encode_utf16(&mut [0; 2]) {
                 escaped.push_str(&format!("\\u{unit:04x}"));
@@ -745,9 +784,11 @@ impl Verdict {
         }
     }
 
-    /// A block whose reason is cut to `REVIEW_REASON_MAX_CHARS`.
-    pub fn block(reason: impl Into<String>) -> Self {
-        let mut reason = reason.into();
+    /// A block whose reason is 1 line of `REVIEW_REASON_MAX_CHARS` at most, without characters
+    /// that hide or turn text.
+    pub fn block(reason: impl AsRef<str>) -> Self {
+        let shown = |c: char| if c.is_control() { ' ' } else { c };
+        let mut reason = escape_invisible(reason.as_ref().chars().map(shown).collect());
         if let Some((at, _)) = reason.char_indices().nth(REVIEW_REASON_MAX_CHARS) {
             reason.truncate(at);
         }

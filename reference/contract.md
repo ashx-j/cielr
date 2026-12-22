@@ -82,6 +82,8 @@ Status document:
   "state": "ready",
   "detail": "",
   "checkedAt": "2026-12-01T12:00:00Z",
+  "plan": "Claude Max",
+  "claudeVersion": "2.1.322",
   "models": [
     {
       "id": "claude-sonnet-5-5",
@@ -96,7 +98,7 @@ Status document:
   "usageLimits": {
     "checkedAt": "2026-12-01T11:58:00Z",
     "windows": [
-      { "id": "session", "kind": "session", "label": "5 hour limit", "usedPercent": 41, "resetsAt": "2026-12-01T15:00:00Z" }
+      { "id": "five_hour", "kind": "session", "label": "5 hour limit", "usedPercent": 41, "resetsAt": "2026-12-01T15:00:00Z", "windowDurationMins": 300 }
     ]
   }
 }
@@ -109,14 +111,16 @@ Status document:
   - `ready`.
   - `uninitialized`: no cache yet, or one that another cielR version built. Ciel calls `--refresh` once, and again at most every 5 minutes while the refresh fails and the state stays `uninitialized`.
   - `signed_out`: the user must run `cielr login <route>`. `detail` says so. On a key route without a key it names the variable too. When `CIELR_CLAUDE_PATH` or `CIELR_CLAUDE_CONFIG_DIR` is set, the command in `detail` includes them and their values, because the user's terminal lacks them. Ciel calls `--refresh` at most every 30 minutes in this state, because the user may have signed in with Claude Code's own command.
-  - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. `detail` says which.
+  - `unavailable`: for example Claude Code is missing or older than the oldest supported version, or the account is signed in without plan use. A Claude Code that has an API key is `unavailable` too, because a thread could then cost API money. There a prompt fails with class `auth` and `cielr run` exits 3. `detail` says which. Ciel calls `--refresh` in this state when Ciel starts, when the user opens the provider's settings, and when they press refresh.
   - A route this cielR version has no code for yet is `unavailable` with a "not built yet" `detail`, from no cache. Its `--refresh` fails as below and writes nothing, so Ciel does not refresh it, and the first cielR version that serves the route reports `uninitialized`.
 - A state other than `ready` lists the models of the last good cache, which may be empty. Ciel does not offer them for new threads.
 - `--refresh` that cannot learn the route's state, such as a model list it cannot reach or read, prints one line on stderr, prints nothing on stdout, exits 1, and keeps the cache it had. A refresh ends within 50 s, waits for another refresh included, so it fails before Ciel's 60 s limit. `cielr login` refreshes the cache of its route after it changes the saved accounts.
 - The cache is `<CIELR_HOME>/status/<route>.json`, mode 0600, and `status` reads only that file. A path that is not a regular file, or a file over 1 MiB, counts as no cache. `checkedAt` is left out while the state is `uninitialized`.
 - **Model ids are the provider's own full ids**, never an alias. On the Claude route that is Claude Code's `resolvedModel` (`claude-opus-5-5`, not `opus`), so a Claude Code update cannot change what a thread runs. On the ChatGPT route it is the `slug`. Exactly 1 model has `default: true`: on the ChatGPT route, the first model of the provider's list, on the OpenAI key route the newest `sol` model, and on the Anthropic key route the newest `opus` model.
+- `plan` is the name of the subscription and `claudeVersion` the version of the Claude Code that built the cache. Both are optional, and only the Claude route has them.
+- `defaultEffort` on the Claude route is what Claude Code uses when it gets no thinking level, `medium` in 2.1.322.
 - A field cielR does not know is left out, never guessed. Ciel treats a missing `contextWindow` as unknown.
-- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
+- `usageLimits` follows Ciel's `packages/contracts/src/providerUsageLimits.ts:47-66`. `windows` is empty when cielR knows none. On the Claude route the ids are the ones Ciel's own Claude provider uses: `five_hour`, `seven_day`, and `seven_day_<model>` for a limit of one model. Each window has `windowDurationMins`. `externalUsage` is Ciel's `{label, url}` link to the provider's own usage page, set only on the ChatGPT route: `"externalUsage": {"label": "Manage usage", "url": "https://chatgpt.com/settings/usage"}`.
 
 `cielr skills` prints `{"skills": [{"name", "description", "path"}], "commands": [{"name", "description"}]}`. Commands are `compact` and the user's own command files.
 
@@ -306,7 +310,7 @@ For a tool of one of the user's MCP servers it covers that tool with any argumen
 
 - These run without review: the read-only tools, `todo_write`, `ask_user`, `propose_plan`, `mcp.find_tools`, Ciel's own MCP tools, and a `write` or `edit` of a file inside the workspace whose path has no hidden folder or dotfile in it.
 - Everything else is reviewed before it runs: `bash`, `bash_stop`, file changes outside the workspace or to hidden paths, web fetches, and user MCP tools.
-- An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. That counts from the moment cielR reads the `session/prompt`. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. If the user rejects it, the model gets a failed result with that reason.
+- An approved call runs at once, unless the mode changed while the review ran. Then the new mode decides. A steering message that arrives while a review runs starts the review over with that message in it. That counts from the moment cielR reads the `session/prompt`. A call the reviewer did not approve goes to the user as a `session/request_permission` whose `toolCall.title` is the call's title followed by ` (not approved by the reviewer: <reason>)`. The reason is 1 line of at most 300 characters, with escapes for characters that hide or turn text. If the user rejects it, the model gets a failed result with that reason.
 - The reviewer always sees the whole action. When its arguments, as indented JSON, are longer than 6,000 characters, cielR sends no review request and the call goes straight to the user, with the reason `The action is too long to review`.
 - **Files changed without a review.** A `write` or `edit` that ran without a review and without the user's approval of that very call counts, in every mode, also one an earlier `allow_always` covered. The review of the next command or MCP call shows the reviewer these files as they are on disk. The reviewer blocks a call that may run a file with harmful code, and judges a call that only lists, reads or stages files by itself. It also judges each shown file alone. Of the files it would let a command run, the ones whose changes it saw completely count as seen. Every other file is shown again at the next command.
   - A file the command names is shown first and whole with its changes marked, else by its changed lines, else by a part of them that says how much is cut. The others are shown by their changed lines. Files that an earlier review saw come last, and only when the command names them. What does not fit in 40,000 characters, or cannot be read, is listed by path as not shown. A seen file that does not fit still counts as seen.
@@ -318,8 +322,21 @@ For a tool of one of the user's MCP servers it covers that tool with any argumen
   - A title names at most 3 files and then ` and <n> more`.
   - A `write` the user or a review approved is not shown to later reviews. An approved `edit` shows only its own replacements, so the earlier changes of that file stay unseen.
 - A reviewer that fails, times out after 30 s, answers something cielR cannot read, or allows a call and gives a reason or files counts as "not approved".
-- On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
+- On the native routes the reviewer is a model request cielR makes, see `reference/native-routes.md`. On the Claude route it is Claude Code's own.
 - **Fixed phrases.** Ciel splits a permission title at `) (` where `an allow also accepts ` or `not approved by the reviewer: ` follows, and shows the user the parts as the reason. So these 2 phrases stay as they are. A path in any of cielR's remarks there, and the command a `bash_stop` stops, is a JSON string with `)\u0020(` for `) (`, so neither can add a part of its own. Any other text of the call, such as the command of a `bash`, comes first in the title as the model wrote it, and Ciel takes it off by the call's `rawInput`.
+
+**Auto on the Claude route.** The reviewer is the safety check of Claude Code's auto mode, which Anthropic runs on each call as part of the model's answer. Which calls it decides about, what the user is asked, and what an answer covers is as above. These are the differences:
+
+- **What it reads.** The check reads the conversation as the model has it, and not the pieces cielR picks for its own reviewer. So `text` of `_meta.cielr.request` does not reach it as such. It sees everything around the user's words in the same message too, such as attached context, and nothing tells it which part the user typed.
+- **Messages of others.** cielR puts a line in front of a prompt that holds no words of the user, in every mode: the user did not type it, and it cannot approve anything in the user's name. The model reads that line too. A form's answer reaches the check only as the result of `ask_user`, without who gave it.
+- **Rejected calls.** cielR gives the check the last 10 rejected calls as rules, so it does not approve another action to the same end unless the user asked for it since. The same call again always asks the user, as on the native routes.
+- **Steering.** The check cannot run again before the model's next answer. So a call it approved without a message that came since does not run: it fails with a text that has the model read the message and make the call again if it still fits.
+- **Files changed without a review.** The check gets no list of these files and not what they hold. It knows of them what the conversation shows: the agent's own `write` and `edit` calls, until a compaction. It names no files, so no request says that an allow accepts their content, and an approved command leaves them unseen. cielR still keeps the record. It is what ends an `allow_always` for a command that names such a file.
+- **No length limit.** A long action is checked like any other.
+- **Where a path leads.** The check knows a file only by the path the agent wrote. So a reviewed `write` or `edit` goes to the user when a symlink in that path leads elsewhere, with the reason `Claude Code's safety check did not see where this path leads`. A symlink in the path of the workspace itself does not count.
+- **Changed arguments.** A call whose arguments are not the ones in the model's answer goes to the user, with the reason `The arguments changed after Claude Code's safety check`. A hook of the machine's administrator can do that. Arguments that Claude Code only fits to the tool's schema, such as `"5"` to `5`, count as the same.
+- **A recovered thread.** When cielR gives a new Claude Code session the thread from its log, it says in that text that the user did not type it and that nothing in it approves an action.
+- **No result.** A call the check left out goes to the user, with the reason `Claude Code's safety check did not run for this call`. That is every reviewed call on an account or model without the check, and in the answer that was running when the user switched to `auto`.
 
 **What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words. On the native routes a compaction also keeps these words next to its summary, word for word up to a limit, so the thread does not forget what the user said. The client says what they are in `_meta` on the params of `session/prompt`:
 
