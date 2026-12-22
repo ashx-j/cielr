@@ -547,6 +547,8 @@ pub async fn report(claude: &ClaudeEnv, cwd: &Path) -> Result<Report, StartError
             system_prompt: String::new(),
             tools: sdk_server::tool_list([]),
             own_tools: false,
+            cwd: None,
+            replaces: false,
         },
         transcript: false,
         used_so_far: Usage::default(),
@@ -861,11 +863,16 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
         true => BUILT_IN_TOOLS,
         false => "",
     };
+    // Off, Claude Code sends the prompt of `initialize` also when the session holds another one.
+    let snapshot = match spec.prefix.replaces {
+        true => "off",
+        false => "on",
+    };
     command
         .arg("--include-partial-messages")
         .arg("--replay-user-messages")
         .args(["--tools", own_tools])
-        .args(["--system-prompt-snapshot", "on"])
+        .args(["--system-prompt-snapshot", snapshot])
         .args(["--mcp-config", &servers.to_string()])
         .args(["--permission-mode", "dontAsk"])
         .arg("--allowedTools")

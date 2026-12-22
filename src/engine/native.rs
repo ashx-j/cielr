@@ -97,7 +97,7 @@ use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
-use crate::session::{self, Paths, prune};
+use crate::session::{self, Paths};
 use crate::tools::user;
 use crate::tools::{
     self, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
@@ -293,7 +293,7 @@ impl<C: Credentials> Engine for Native<C> {
                 registration: from.registration.or(registration),
                 parent: Some(source.clone()),
             };
-            let mut history = fork::fork(
+            let history = fork::fork(
                 &home,
                 &source,
                 header,
@@ -301,29 +301,8 @@ impl<C: Credentials> Engine for Native<C> {
                 ForkCopy::History,
                 interrupted_result,
             )?;
-            let written = fork_records(&history, mode, &homes).and_then(|records| {
-                if records.is_empty() {
-                    return Ok(());
-                }
-                let mut writer = history.lock()?;
-                writer.append_all(&mut history, records)?;
-                Ok(writer.sync()?)
-            });
-            match written {
-                Ok(()) => Ok(history),
-                Err(error) => {
-                    let log = history.paths().log();
-                    drop(history);
-                    let _ = prune::delete(&home, &id);
-                    Err(match error {
-                        session::Error::Io(error) => session::Error::Missing(format!(
-                            "cannot write the fork's log {}: {error}",
-                            log.display()
-                        )),
-                        other => other,
-                    })
-                }
-            }
+            let records = fork_records(&history, mode, &homes);
+            fork::finish(&home, history, records)
         })
         .await?;
         let logged = Logged::read(&history);

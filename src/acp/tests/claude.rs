@@ -24,6 +24,7 @@ use crate::identity::{
 };
 
 mod faults;
+mod forks;
 mod recovery;
 
 const LIMIT: Duration = Duration::from_secs(90);

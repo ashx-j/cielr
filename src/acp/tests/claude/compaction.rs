@@ -82,7 +82,7 @@ pub(super) fn cached_parts(request: &Value) -> (Value, Value, Vec<Value>) {
 }
 
 /// Checks that each request starts with the whole of the one before it.
-fn assert_share_their_prefix(requests: &[Value]) {
+pub(super) fn assert_share_their_prefix(requests: &[Value]) {
     for pair in requests.windows(2) {
         let (system, tools, messages) = cached_parts(&pair[0]);
         let (next_system, next_tools, next_messages) = cached_parts(&pair[1]);
