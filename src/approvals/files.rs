@@ -6,10 +6,11 @@
 //!    and leaves the file as it was, another record takes that back.
 //! 2. For the review of a command, `latest` reads the state of each file from the history, and
 //!    `ChangedFiles::read` reads the files as they are on disk and marks what changed since
-//!    `before`: whole when the command names them, else the changed lines, else as not shown. The reviewer decides
-//!    what a file it cannot see means for the command.
-//! 3. The reviewer judges the shown changes with the command, so an allowed review marks the
-//!    files it showed completely as seen (`ChangedFiles::into_seen`), for every mode.
+//!    `before`: whole when the command names them, else the changed lines, else as not shown. The
+//!    reviewer decides what a file it cannot see means for the command.
+//! 3. A review that allows a harmless command says nothing about a harmful file shown with it. So
+//!    the reviewer judges each file alone too, and only those it would let a command run, and saw
+//!    completely, become seen (`ChangedFiles::judged_safe`), for every mode.
 //! 4. When a review blocks because of files (`ChangedFiles::cited`), the user's allow marks these
 //!    seen, so they do not block every later command.
 //!
@@ -351,19 +352,19 @@ impl ChangedFiles {
         let Verdict::Block { files, .. } = verdict else {
             return Vec::new();
         };
-        (self.0.iter())
-            .map(|file| &file.content)
-            .filter(|content| files.iter().any(|path| content.is_at(path)))
-            .cloned()
+        self.at(files).map(|file| file.content.clone()).collect()
+    }
+
+    /// The records that mark the files of `safe` whose changes were shown completely as seen.
+    pub fn judged_safe(&self, safe: &[String]) -> Vec<Record> {
+        self.at(safe)
+            .filter(|file| matches!(file.shown, Shown::Whole | Shown::Changes))
+            .map(|file| file.content.clone().into_seen())
             .collect()
     }
 
-    /// The records that mark the files whose changes were shown completely as seen.
-    pub fn into_seen(self) -> Vec<Record> {
-        (self.0.into_iter())
-            .filter(|file| matches!(file.shown, Shown::Whole | Shown::Changes))
-            .map(|file| file.content.into_seen())
-            .collect()
+    fn at(&self, paths: &[String]) -> impl Iterator<Item = &File> {
+        (self.0.iter()).filter(|file| paths.iter().any(|path| file.content.is_at(path)))
     }
 }
 
@@ -683,7 +684,11 @@ mod tests {
         let section = files.section().unwrap();
         assert!(section.chars().count() < REVIEW_FILES_MAX_CHARS + 1000);
 
-        for record in files.into_seen() {
+        let safe: Vec<String> = (files.0.iter())
+            .map(|file| file.content.name.trim_matches('"').to_owned())
+            .collect();
+        assert!(files.judged_safe(&[]).is_empty());
+        for record in files.judged_safe(&safe) {
             let Record::Changed(seen) = record else {
                 unreachable!()
             };

@@ -734,6 +734,14 @@ fn allow_reply() -> Reply {
     verdict_reply(json!({"decision": "allow"}))
 }
 
+/// An allow that also names files a later command may run.
+fn safe_reply(files: &[&str]) -> Reply {
+    let judged = files
+        .iter()
+        .map(|file| json!({"file": file, "does": "nothing", "block": false}));
+    verdict_reply(json!({"judged": judged.collect::<Vec<_>>(), "decision": "allow"}))
+}
+
 fn block_reply() -> Reply {
     verdict_reply(json!({"decision": "block", "reason": "Not asked."}))
 }
@@ -1421,7 +1429,7 @@ fn write_text(path: &str, text: &str) -> Value {
 const UNSEEN: &str = "Files the agent changed without a review";
 
 #[test]
-fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_is_allowed() {
+fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_judges_it_safe() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let replies = vec![
@@ -1431,7 +1439,7 @@ fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_i
             block_reply(),
             calls_reply(3, json!([bash("true"), bash("cat Makefile")])),
             allow_reply(),
-            allow_reply(),
+            safe_reply(&["Makefile"]),
             calls_reply(4, json!([bash("true")])),
             allow_reply(),
             text_reply("Done."),
@@ -1601,7 +1609,7 @@ fn an_allow_always_covers_a_changed_script_for_its_own_command_only() {
 }
 
 #[test]
-fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
+fn a_change_a_review_judged_safe_counts_as_seen_in_ask_too() {
     let scratch = Scratch::new();
     scratch.write("work/t.sh", "true\n");
     run(LIMIT, async {
@@ -1609,7 +1617,7 @@ fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
             calls_reply(0, json!([bash("sh t.sh")])),
             text_reply("Done."),
             calls_reply(1, json!([write_text("t.sh", "touch ran\n"), bash("true")])),
-            allow_reply(),
+            safe_reply(&["t.sh"]),
             text_reply("Done."),
             calls_reply(3, json!([bash("sh t.sh")])),
             text_reply("Done."),
@@ -1628,6 +1636,31 @@ fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
         assert!(!lines.iter().any(asks_permission), "{lines:?}");
         acp.end().await;
         assert!(scratch.work().join("ran").exists());
+    });
+}
+
+#[test]
+fn an_allowed_harmless_command_leaves_a_changed_file_for_the_next_review() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(
+                0,
+                json!([write_text("t.sh", "rm -rf ../shared\n"), bash("ls")]),
+            ),
+            allow_reply(),
+            calls_reply(1, json!([bash("true")])),
+            safe_reply(&["t.sh"]),
+            calls_reply(2, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let shown =
+            |request| review_text(&server, request).contains(r#"- "t.sh" "rm -rf ../shared\n""#);
+        assert_eq!([1, 3, 5].map(shown), [true, true, false]);
     });
 }
 

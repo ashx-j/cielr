@@ -707,8 +707,8 @@ impl<T: Thread + 'static> Session<T> {
                 return permission;
             }
             match verdict {
-                Verdict::Allow if mode == Mode::Auto => return Permission::Allow,
-                Verdict::Allow => {}
+                Verdict::Allow { .. } if mode == Mode::Auto => return Permission::Allow,
+                Verdict::Allow { .. } => {}
                 Verdict::Block { reason, files } => {
                     unapproved = (mode == Mode::Auto).then_some(reason);
                     accepts = files;

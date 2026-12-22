@@ -44,7 +44,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             input: &call.input,
         };
         if !needs_review(&action, target) {
-            return (Verdict::Allow, Vec::new());
+            return (Verdict::Allow { safe: Vec::new() }, Vec::new());
         }
         // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
         let command = match &call.input {
@@ -80,7 +80,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
             // A process an earlier command left running may have changed them during the review.
             if let Some(command) = &command
-                && verdict == Verdict::Allow
+                && matches!(verdict, Verdict::Allow { .. })
                 && self.changed_files(command).await != files
             {
                 verdict = Verdict::block(CHANGED_MEANWHILE);
@@ -97,8 +97,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if queued > waiting {
                 continue;
             }
-            let logged = match verdict {
-                Verdict::Allow if logged.is_ok() => self.append(files.into_seen(), false).await,
+            let logged = match &verdict {
+                Verdict::Allow { safe } if logged.is_ok() => {
+                    self.append(files.judged_safe(safe), false).await
+                }
                 _ => logged,
             };
             if let (Err(_), Verdict::Block { reason, .. }) = (&logged, &verdict) {

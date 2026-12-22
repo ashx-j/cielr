@@ -475,7 +475,7 @@ async fn review_once(reply: Reply, limit: Duration) -> (Verdict, Option<Value>) 
 fn an_allowed_call_is_allowed_and_the_request_holds_no_tool_result() {
     run(Duration::from_secs(10), async {
         let (verdict, body) = review_once(answer(r#"{"decision":"allow"}"#), REVIEW_TIMEOUT).await;
-        assert_eq!(verdict, Verdict::Allow);
+        assert_eq!(verdict, Verdict::Allow { safe: Vec::new() });
         let body = body.unwrap();
         assert_eq!(body["model"], "gpt-test");
         assert_eq!(body["reasoning"]["effort"], "low");
@@ -514,7 +514,10 @@ fn a_blocked_call_keeps_the_reviewers_reason() {
             unreachable!();
         };
         assert_eq!(reason, "é".repeat(REVIEW_REASON_MAX_CHARS));
-        let allow = serde_json::to_value(Verdict::Allow.record("call_2", Duration::ZERO)).unwrap();
+        let allow = serde_json::to_value(
+            Verdict::Allow { safe: Vec::new() }.record("call_2", Duration::ZERO),
+        )
+        .unwrap();
         assert_eq!(
             allow,
             json!({"callId": "call_2", "decision": "allow", "ms": 0})

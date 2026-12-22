@@ -1753,7 +1753,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(files);
             reviewed.set(
-                verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
+                matches!(verdict, Verdict::Allow { .. })
+                    && !target.as_ref().is_some_and(Target::is_ordinary),
             );
             verdict
         };
