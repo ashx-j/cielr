@@ -658,6 +658,8 @@ fn a_proposed_plan_ends_the_turn_and_the_thread_goes_on_from_it() {
                 ("toolu_3", "write", write),
             ]),
             say("Checked."),
+            call(&[("toolu_4", "propose_plan", json!({"plan": "Check thrice."}))]),
+            say("Resumed."),
         ])
         .await;
         let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
@@ -682,9 +684,20 @@ fn a_proposed_plan_ends_the_turn_and_the_thread_goes_on_from_it() {
         let lines = cielr.turn(5, &session, "Do it.").await;
         assert_eq!(text(&lines), "Checked.");
         assert_eq!(cielr.process(), process);
+        cielr.acp.set_option(6, &session, "mode", "plan").await;
+        cielr.turn(7, &session, "Plan again.").await;
+        cielr.end().await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.resume(8, &session).await;
+        let lines = cielr.turn(9, &session, "Go on.").await;
+        assert_eq!(text(&lines), "Resumed.");
         cielr.end().await;
         let requests = requests(&server);
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 5);
+        let cached: Vec<Value> = requests.iter().cloned().map(as_cached).collect();
+        for pair in cached.windows(2) {
+            assert_extends(&pair[0], &pair[1]);
+        }
         let last = &requests[2];
         assert_eq!(count(last, "The plan is shown to the user."), 2);
         assert_eq!(
@@ -1018,6 +1031,16 @@ fn as_cached(mut value: Value) -> Value {
     value
 }
 
+/// Checks that the provider's cache of request `before` serves the front of `after`.
+fn assert_extends(before: &Value, after: &Value) {
+    for part in ["system", "tools"] {
+        assert_eq!(before[part], after[part]);
+    }
+    let messages = |request: &Value| request["messages"].as_array().unwrap().clone();
+    let sent = messages(before);
+    assert_eq!(messages(after)[..sent.len()], sent);
+}
+
 #[test]
 fn a_resume_sends_what_the_last_request_of_the_earlier_process_did_so_the_cache_holds() {
     with_claude(1, async |binary| {
@@ -1038,12 +1061,37 @@ fn a_resume_sends_what_the_last_request_of_the_earlier_process_did_so_the_cache_
         let [.., before, after] = &requests.collect::<Vec<_>>()[..] else {
             panic!("no 2 requests");
         };
-        for part in ["system", "tools"] {
-            assert_eq!(before[part], after[part]);
+        assert_extends(before, after);
+    });
+}
+
+#[test]
+fn a_turn_another_process_ran_reaches_the_model_after_a_mode_change_took_the_lock() {
+    with_claude(2, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![say("Yes."), say("Fine."), say("Both.")]).await;
+        let mut first = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = first.acp.new_session(&scratch).await;
+        first.turn(1, &session, "Remember 4711.").await;
+        first.end().await;
+
+        let mut waiting = Cielr::start(&scratch, &server, &binary, None).await;
+        waiting.acp.resume(2, &session).await;
+        // Claude Code starts ahead of the prompt and reads the transcript as it is now.
+        waiting.wait_for(1, SOON).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut other = Cielr::start(&scratch, &server, &binary, None).await;
+        other.acp.resume(3, &session).await;
+        other.turn(4, &session, "Remember teal.").await;
+        other.end().await;
+
+        waiting.acp.set_option(5, &session, "mode", "full").await;
+        waiting.turn(6, &session, "Which two?").await;
+        let last = requests(&server).pop().unwrap();
+        for prompt in ["Remember 4711.", "Remember teal.", "Which two?"] {
+            assert_eq!(count(&last, prompt), 1, "{prompt}");
         }
-        let messages = |request: &Value| request["messages"].as_array().unwrap().clone();
-        let sent = messages(before);
-        assert_eq!(messages(after)[..sent.len()], sent);
+        waiting.end().await;
     });
 }
 

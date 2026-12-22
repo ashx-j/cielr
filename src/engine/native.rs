@@ -213,6 +213,7 @@ impl<C: Credentials> Native<C> {
                 history,
                 writer: None,
                 order_base: 0,
+                moved: false,
             })),
             log_order: Arc::default(),
             logging_exits: tokio::sync::Mutex::new(()),
