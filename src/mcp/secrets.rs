@@ -58,6 +58,16 @@ const SCHEMA_TEXTS: [&str; 6] = [
     "title",
 ];
 
+/// The parts of a schema whose properties are names of parameters or schemas, such as a parameter
+/// `title`, and not the schema's own.
+const SCHEMA_NAMES: [&str; 5] = [
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+
 const BETWEEN_PARTS: &str = "=&?/@:,;";
 
 /// What JavaScript's `encodeURIComponent` encodes.
@@ -131,8 +141,10 @@ impl Secrets {
         let bytes = text.as_bytes();
         let (mut clean, mut copied) = (String::new(), 0);
         let (mut name, mut at) = ("", 0);
-        // The depth of the outermost object or list under a property that `is_text`.
-        let (mut depth, mut text_depth) = (0, None);
+        // Of each open object or list, whether it is one of `SCHEMA_NAMES`.
+        let mut open = Vec::new();
+        // How many were open with the outermost one under a property that `is_text`.
+        let mut text_depth = None;
         while at < bytes.len() {
             let start = at;
             at += 1;
@@ -143,7 +155,12 @@ impl Secrets {
                 }
                 at += 1;
                 if text[at..].trim_start().starts_with(':') {
-                    name = &text[start + 1..at - 1];
+                    let of_names = open.last().is_some_and(|names| *names);
+                    name = if of_names {
+                        ""
+                    } else {
+                        &text[start + 1..at - 1]
+                    };
                     continue;
                 }
             } else if matches!(bytes[start], b'-' | b'0'..=b'9') {
@@ -154,14 +171,14 @@ impl Secrets {
             } else {
                 match bytes[start] {
                     b'{' | b'[' => {
-                        depth += 1;
+                        open.push(SCHEMA_NAMES.contains(&name));
                         if text_depth.is_none() && is_text(name) {
-                            text_depth = Some(depth);
+                            text_depth = Some(open.len());
                         }
                     }
                     b'}' | b']' => {
-                        text_depth = text_depth.filter(|text| *text != depth);
-                        depth -= 1;
+                        text_depth = text_depth.filter(|text| *text != open.len());
+                        open.pop();
                         name = "";
                     }
                     _ => {}
@@ -480,6 +497,10 @@ mod tests {
                     {"const": "password", "title": text},
                     {"enum": [["password"], "password"]},
                 ],
+                "properties": {
+                    "default": {"required": ["password"], "default": text},
+                    "properties": {"title": text, "enum": ["password"]},
+                },
             })
         };
         let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
