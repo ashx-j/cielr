@@ -593,3 +593,40 @@ fn turns_in_a_row_come_further_apart_until_the_user_writes() {
         acp.end().await;
     });
 }
+
+#[test]
+fn a_stop_names_its_command_to_the_reviewer_and_the_user() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let mut sent = 0;
+        let server = FakeServer::answering(move |seen| {
+            sent += 1;
+            let body = String::from_utf8_lossy(&seen.body);
+            match (sent, started_tasks(&body).next()) {
+                (1, _) => calls_reply(0, json!([background("sleep 300")])),
+                (2, _) => allow_reply(),
+                (4, Some(task)) => {
+                    let stop = json!({"name": "bash_stop", "arguments": {"taskId": task}});
+                    calls_reply(1, json!([stop]))
+                }
+                (5, _) => block_reply(),
+                _ => text_reply("Ok."),
+            }
+        })
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(2, &session, "mode", "auto").await;
+        acp.prompt(3, &session, "Start it.").await;
+        acp.send(&[prompt_request(4, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        let expected = "Stop background command sleep 300 (not approved by the reviewer: ";
+        assert!(title.starts_with(expected), "{title}");
+        let review = review_text(&server, 4);
+        assert!(review.contains(") sleep 300"), "{review}");
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.end().await;
+    });
+}

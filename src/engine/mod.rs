@@ -489,6 +489,8 @@ pub struct ToolCall<'a> {
     /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
     /// them, `Event::ToolCall` does not.
     pub changed: &'a [NamedChange],
+    /// The command a `bash_stop` stops. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub stops: Option<&'a str>,
     /// How many `write` and `edit` calls ran without an approval of that very call so far.
     pub writes: usize,
 }

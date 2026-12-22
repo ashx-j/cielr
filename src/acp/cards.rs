@@ -165,7 +165,7 @@ fn title(call: &engine::ToolCall<'_>) -> String {
         Input::Edit(_) => joined("Edit", path),
         Input::Bash(args) => args.command.clone(),
         Input::BashOutput(_) => "Read background output".to_owned(),
-        Input::BashStop(_) => "Stop background command".to_owned(),
+        Input::BashStop(_) => joined("Stop background command", call.stops.unwrap_or_default()),
         Input::Ls(_) => joined("ls", path),
         Input::Grep(args) => joined("grep", &args.pattern),
         Input::Find(args) => joined("find", &args.pattern),
@@ -217,6 +217,7 @@ mod tests {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
         }
     }

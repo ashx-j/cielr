@@ -1940,7 +1940,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let target = self.target(location).await?;
         let changed = self.named_changes(call).await;
+        let stops = self.stopped_by(call);
         let mut asked = ToolCall {
+            stops: stops.as_deref(),
             target: target.as_ref(),
             changed: &changed,
             writes: self.thread.state.borrow().writes.len(),
@@ -2059,6 +2061,7 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         target: None,
         rejected: false,
         changed: &[],
+        stops: None,
         writes: 0,
     }
 }
