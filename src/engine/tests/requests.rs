@@ -10,6 +10,7 @@ use super::{
 };
 use crate::engine::{Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
+use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
 use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::SystemPrompt;
@@ -196,6 +197,51 @@ fn an_anthropic_thread_only_adds_to_its_request_until_a_compaction() {
         assert_eq!(after[0]["role"], "user");
         assert!(after[0].to_string().contains("A summary."), "{after:?}");
         assert_eq!(after.last().unwrap()["content"], json!([text("and now?")]));
+    });
+}
+
+#[test]
+fn an_anthropic_thread_sees_a_users_tools_without_the_apis_own_search() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let web = FakeMcp::start(|seen| {
+            standard(
+                seen,
+                "s1",
+                r#"[{"name":"echo","inputSchema":{"type":"object"}}]"#,
+            )
+        })
+        .await;
+        // The API's name for a tool of the 2nd would lead back to a server `my`.
+        let servers = json!({"web": {"url": web.url()}, "my__web": {"url": web.url()}});
+        std::fs::create_dir_all(scratch.home()).unwrap();
+        let file = scratch.home().join("mcp.json");
+        std::fs::write(file, json!({"mcpServers": servers}).to_string()).unwrap();
+        let find = json!({"type": "tool_use", "id": "toolu_1", "name": "mcp__mcp__find_tools",
+            "input": {"query": "echo"}});
+        let server = FakeServer::start(vec![
+            Reply::blocks(&[find], "tool_use"),
+            Reply::blocks(&[text("Found.")], "end_turn"),
+        ])
+        .await;
+        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
+        let thread = new_thread_with(&engine, &scratch, None, claude("medium")).await;
+        connect(&thread, &ciel().await);
+        assert_eq!(turn(&thread, "echo").await.0, Ok(Stop::EndTurn));
+
+        let front: Value = serde_json::from_slice(&body(&server, 1)).unwrap();
+        let deferred = |name: &str| {
+            let mut tools = front["tools"].as_array().unwrap().iter();
+            tools.find(|tool| tool["name"] == name).unwrap()["defer_loading"] == true
+        };
+        assert!(deferred("mcp__ciel__tool_search"));
+        assert!(!deferred("mcp__mcp__find_tools"));
+        let sent = messages(&server, 1);
+        let added = sent.last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(added.len(), 1, "{added:?}");
+        let tool = &added[0]["tool"]["definition"];
+        assert_eq!(tool["name"], "mcp__web__echo");
+        assert!(tool["defer_loading"].is_null());
     });
 }
 

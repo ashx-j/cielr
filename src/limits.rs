@@ -227,8 +227,9 @@ pub const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// The longest API key `cielr login` takes. The providers' keys are under 200 bytes.
 pub const API_KEY_MAX_BYTES: usize = KIB;
 
-/// How long a write of `auth.json`, a status cache or a new session log retries its rename while
-/// Windows refuses it because another process has the file open.
+/// How long a write of `auth.json`, a status cache, a new session log or an MCP server's
+/// approval or tool list retries its rename while Windows refuses it because another process has
+/// the file open.
 pub const AUTH_RENAME_RETRY: Duration = Duration::from_secs(1);
 
 /// One instruction file (`AGENTS.md`, `CLAUDE.md`) in the system prompt. Past it the file is
@@ -298,6 +299,18 @@ pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 /// the turn runs without that server's new tools, and a later list tries again.
 pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// All a search or a first call waits for one of the user's MCP servers to list its tools: the
+/// start of its child, the handshake and every page. A child may first download itself.
+pub const MCP_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a stdio MCP server has to end by itself once its stdin closed, before cielR kills it
+/// with everything it started. It is part of `MCP_CLOSE_TIMEOUT`.
+pub const MCP_STOP_WAIT: Duration = Duration::from_millis(100);
+
+/// Answers to an MCP server's own requests cielR posts at once. Further ones are left out, so a
+/// server that pings without end opens no more connections.
+pub const MCP_ANSWERS_AT_ONCE: usize = 8;
+
 /// Lists tried after one `tool_search`, one after each round of calls, until one works. After
 /// that the next turn tries.
 pub const MCP_LIST_TRIES: u32 = 3;
@@ -330,7 +343,31 @@ pub const SCHEMA_MAX_STEPS: usize = 1_000;
 /// cannot hold a turn.
 pub const MCP_LIST_MAX_PAGES: usize = 100;
 
-/// One JSON answer from an MCP server. Past it the request fails, and a `tools/call` reports
+/// Bytes of tool definitions one MCP server lists. Past it the list fails.
+pub const MCP_LIST_MAX_BYTES: usize = 4 * MIB;
+
+/// One `mcp.json`. A larger one is left out.
+pub const MCP_CONFIG_MAX_BYTES: usize = MIB;
+
+/// Servers of the user's a thread has. The rest are left out.
+pub const MCP_SERVERS_MAX: usize = 32;
+
+/// Characters of the question whether a project's MCP server may start. A server that needs a
+/// longer one is left out, since the user could not see all of it.
+pub const MCP_QUESTION_MAX_CHARS: usize = 2_000;
+
+/// Tools one `find_tools` call gives the thread. The result only names the other matches, since
+/// a tool stays in every later request.
+pub const MCP_SEARCH_MAX_TOOLS: usize = 10;
+
+/// Further matches, or tools without a match, a `find_tools` result names.
+pub const MCP_SEARCH_MAX_NAMES: usize = 100;
+
+/// Characters of a tool's description in a `find_tools` result. The definition has all of it.
+pub const MCP_SEARCH_DESCRIPTION_MAX_CHARS: usize = 200;
+
+/// One JSON answer from an MCP server, one line of a stdio server, and what a stdio server
+/// writes between 2 answers. Past it the request fails, and a `tools/call` reports
 /// its outcome as unknown. An event-stream answer is held to `SSE_EVENT_MAX_BYTES` per event
 /// instead, and the events before the answer do not count.
 pub const MCP_ANSWER_MAX_BYTES: usize = 16 * MIB;

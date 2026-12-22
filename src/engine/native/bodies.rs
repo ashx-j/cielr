@@ -16,7 +16,7 @@ use super::{Call, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
-use crate::mcp::toolbox::{CIEL, Offers};
+use crate::mcp::toolbox::{CIEL, Offers, SEARCH};
 use crate::model::Api;
 use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
@@ -481,6 +481,7 @@ pub(super) fn stored_offers(
             name: Cow::Borrowed(&namespace.name),
             description: Cow::Borrowed(match &*namespace.name {
                 CIEL => "Ciel's tools.",
+                SEARCH => "The user's MCP servers.",
                 _ => "An MCP server's tools.",
             }),
             tools: (namespace.tools.iter())

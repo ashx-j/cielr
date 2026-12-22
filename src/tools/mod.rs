@@ -43,7 +43,7 @@ use serde_json::Number;
 use tokio::sync::watch;
 
 pub use read::{has_image_end, image_type};
-pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
+pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 
 #[cfg(windows)]
 pub use shell::remove_command_files;
@@ -192,7 +192,7 @@ pub fn failure(message: String) -> ToolOutput {
 }
 
 /// A successful result with `text` as its only content.
-fn text_output(text: String) -> ToolOutput {
+pub fn text_output(text: String) -> ToolOutput {
     ToolOutput {
         content: vec![Content::Text(text)],
         ..ToolOutput::default()

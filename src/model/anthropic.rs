@@ -28,6 +28,7 @@ use super::responses::{
 };
 use crate::identity;
 use crate::limits::ANTHROPIC_MAX_TOKENS;
+use crate::mcp::toolbox::CIEL;
 
 pub const URL: &str = "https://api.anthropic.com/v1/messages";
 
@@ -133,13 +134,13 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     let (own, found): (Vec<_>, Vec<_>) =
         (prefix.tools.iter()).partition(|namespace| namespace.name == identity::NAME);
     let mut tools: Vec<Entry> = definitions(own, true).map(Entry::Tool).collect();
-    if !found.is_empty() {
+    if found.iter().any(|namespace| is_deferred(namespace.name)) {
         tools.push(Entry::Search {
             r#type: SEARCH_TOOL,
             name: SEARCH_TOOL_NAME,
         });
-        tools.extend(definitions(found, false).map(Entry::Tool));
     }
+    tools.extend(definitions(found, false).map(Entry::Tool));
     let cache_control = (!prefix.uncached).then_some(EPHEMERAL);
     let mut out = to_json(&Head {
         model: prefix.model,
@@ -166,7 +167,13 @@ pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     out
 }
 
-/// The definitions of cielR's `own` tools, which are strict, or of MCP tools, which are deferred.
+/// Whether the API's own search finds the tools of an MCP server. The user's servers have
+/// `find_tools` for that, so the model sees it at once, and what it found too.
+fn is_deferred(namespace: &str) -> bool {
+    namespace == CIEL
+}
+
+/// The definitions of cielR's `own` tools, which are strict, or of MCP tools.
 fn definitions<'a>(
     namespaces: Vec<&'a Namespace<'a>>,
     own: bool,
@@ -180,7 +187,7 @@ fn definitions<'a>(
                 false => Cow::Borrowed(tool.parameters),
             },
             strict: own,
-            defer_loading: !own,
+            defer_loading: is_deferred(namespace.name),
         })
     })
 }
@@ -572,7 +579,7 @@ async fn write_system(
                     description: &tool.description,
                     input_schema: Cow::Borrowed(tool.parameters),
                     strict: false,
-                    defer_loading,
+                    defer_loading: defer_loading && is_deferred(&namespace.name),
                 },
             },
         })

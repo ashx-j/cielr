@@ -128,8 +128,9 @@ pub trait Thread {
     /// Sets the mode from the next tool call on.
     fn set_mode(&self, mode: Mode);
 
-    /// Replaces the MCP servers the thread's tools come from with those of an activation. Sends
-    /// nothing: the next turn lists their tools. The thread keeps every tool it was offered.
+    /// Replaces the MCP servers the thread's tools come from with those of an activation, and
+    /// lets the next turn read the user's own (`mcp::user`). Sends nothing: the next turn lists
+    /// their tools. The thread keeps every tool it was offered.
     fn set_mcp_servers(&self, servers: Vec<HttpServer>);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a

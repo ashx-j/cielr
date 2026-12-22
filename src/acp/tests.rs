@@ -39,6 +39,7 @@ use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
 
 mod background;
 mod background_series;
+mod mcp;
 
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long a line from cielR may take.

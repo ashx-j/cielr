@@ -111,7 +111,7 @@ impl Mode {
 }
 
 /// The result of a call that mode `plan` refuses.
-const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
+pub const PLAN_REFUSAL: &str = "Plan mode does not allow this tool. Propose a plan instead.";
 
 impl Subject {
     pub fn of(call: &ToolCall<'_>) -> Subject {
@@ -247,8 +247,10 @@ pub enum Owner {
     Cielr,
     /// A tool of Ciel's MCP server. Never reviewed.
     Ciel,
-    /// A tool of one of the user's MCP servers. Always reviewed.
+    /// A tool of an MCP server the user set up. Always reviewed.
     UserMcp,
+    /// A tool of an MCP server the project's file brought. Always reviewed.
+    ProjectMcp,
 }
 
 /// A tool call, as `needs_review` and the reviewer read it.
@@ -268,7 +270,7 @@ pub struct Call<'a> {
 pub fn needs_review(call: &Call<'_>, target: Option<&Target>) -> bool {
     match call.owner {
         Owner::Ciel => false,
-        Owner::UserMcp => true,
+        Owner::UserMcp | Owner::ProjectMcp => true,
         Owner::Cielr => match tools::find(call.name) {
             None => true,
             Some(tool) if tool.talks_to_user() => false,
