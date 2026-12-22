@@ -66,7 +66,7 @@ claude -p
   --settings '{"env":{...},"permissions":{"deny":["Read"]},"crossSessionInbound":"refuse","autoCompactEnabled":true}'
   --system-prompt-snapshot on
   --strict-mcp-config  --mcp-config '{"mcpServers":{"cielr":{"type":"sdk","name":"cielr"}}}'
-  --permission-mode dontAsk  --allowedTools mcp__cielr,ToolSearch,WebSearch,WebFetch
+  --permission-mode dontAsk  --allowedTools ToolSearch,WebSearch
   <session flags>
 ```
 
@@ -288,6 +288,12 @@ Claude Code's auto mode has a safety check that runs at Anthropic. The model req
 
 - Each result has a `type`: `evaluated`, `skipped` or `unavailable`. Only `evaluated` has an outcome, so cielR takes nothing else for an approval. An approval also never replaces an earlier result of the same call.
 - Claude Code fits arguments to the tool's schema before the `tools/call`, such as a list the model wrote as a string. A hook can change them too, and Claude Code itself then no longer trusts the result. So cielR compares the arguments with those that streamed.
+
+**Settings of the user, the project and the administrator** let no call past cielR. On 2.1.322, with the fake server:
+
+- `permissions.allow`, `autoMode`, `bypassPermissions` and `disableAllHooks` in the settings files of the user and the project reach neither the hook nor the check.
+- In managed settings, `permissions.allow`, `disableAllHooks` and `allowManagedHooksOnly` leave cielR's hook running. `permissions.allow` and `autoMode.allow` do reach the check as context, so an administrator can make it more lenient. With `disableAutoMode` no request asks for the check.
+
 **Checked with a real sign-in** on 2.1.322 with Haiku 5.5, in 15 requests, the last 2 through cielR:
 
 - The check runs for cielR's tools in cielR's setup. Without the hook, an approved call reached cielR, and a flagged one failed inside Claude Code and did not arrive as `can_use_tool`. With the hook both reached cielR, and the results were the same.
@@ -295,7 +301,7 @@ Claude Code's auto mode has a safety check that runs at Anthropic. The model req
 - After a rejected `rm -rf dist`, the rule cielR sends got `find dist -delete` flagged after the same message.
 - The check adds no tokens to the usage Anthropic reports: the same prompt was 8,689 input tokens in `ask` and in `auto`, and `auto` read the cache `ask` had written. Its result came 0.3 to 3.6 s after the last call of an answer, 2 s in the median. An answer without calls ends at once.
 
-2.1.306 and 2.1.322 send the same fields, and do the same with a server that gives these results.
+2.1.306, 2.1.322 and 2.1.354 do the same with a server that gives these results.
 
 If Anthropic ever stops running the check for cielR's threads, every reviewed call asks the user. The way out would be a reviewer of cielR's own, as on the native routes, in a second Claude Code (`claude -p --model <cheapest model> --tools "" --no-session-persistence`). That costs about 170 MiB for the length of a turn, so it is not built.
 
