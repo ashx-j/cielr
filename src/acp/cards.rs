@@ -4,8 +4,7 @@
 
 use std::borrow::Cow;
 
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::value::to_raw_value;
 
 use super::agent::{
     CommandOutput, RawOutput, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
@@ -13,7 +12,7 @@ use super::agent::{
 };
 use super::common::{ContentBlock, ToolCallId};
 use crate::engine;
-use crate::tools::{Content, ToolId, ToolOutput};
+use crate::tools::{Content, Input, ToolOutput};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
 /// request. With the call's `target`, the title says when it is outside the project or hidden.
@@ -28,7 +27,7 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
             .map(ToolCallLocation::new)
             .into_iter()
             .collect(),
-        raw_input: raw_input(call.arguments),
+        raw_input: Cow::Owned(to_raw_value(call.input).expect("arguments always serialize")),
     }
 }
 
@@ -100,53 +99,33 @@ fn kind(kind: &str) -> ToolKind {
     }
 }
 
-/// The model's arguments as they came. Arguments that are not JSON become a JSON string.
-fn raw_input(arguments: &str) -> Cow<'_, RawValue> {
-    match serde_json::from_str::<&RawValue>(arguments) {
-        Ok(raw) => Cow::Borrowed(raw),
-        Err(_) => Cow::Owned(serde_json::value::to_raw_value(arguments).expect("a string is JSON")),
-    }
-}
-
 /// What a card says the call does: `Read <path>`, `Write <path>`, `Edit <path>`, the command
 /// of `bash`, `<tool> <path or pattern>` for the search tools, a fixed title for the tools that
-/// talk to the user, and the name of a tool cielR does not offer.
+/// talk to the user, and the name of a tool cielR does not offer or cannot read the arguments of.
 fn title(call: &engine::ToolCall<'_>) -> String {
-    #[derive(Deserialize, Default)]
-    #[serde(default)]
-    struct Args {
-        path: Option<String>,
-        pattern: Option<String>,
-        command: Option<String>,
-    }
-    let Some(tool) = call.tool else {
+    if call.tool.is_none() {
         return match call.namespace {
             Some(namespace) => format!("{namespace}.{}", call.name),
             None => call.name.to_owned(),
         };
+    }
+    let path = call.input.path().unwrap_or_default();
+    let joined = |tool: &str, what: &str| match what {
+        "" => tool.to_owned(),
+        what => format!("{tool} {what}"),
     };
-    let args: Args = serde_json::from_str(call.arguments).unwrap_or_default();
-    let path = args.path.unwrap_or_default();
-    let joined = |words: &[&str]| {
-        words
-            .iter()
-            .filter(|w| !w.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    match tool.id {
-        ToolId::Read => joined(&["Read", &path]),
-        ToolId::Write => joined(&["Write", &path]),
-        ToolId::Edit => joined(&["Edit", &path]),
-        ToolId::Bash => args.command.unwrap_or_else(|| tool.name.to_owned()),
-        ToolId::Ls => joined(&["ls", &path]),
-        ToolId::AskUser => "Ask the user".to_owned(),
-        ToolId::TodoWrite => "Update the todo list".to_owned(),
-        ToolId::ProposePlan => "Propose plan".to_owned(),
-        ToolId::Grep | ToolId::Find => {
-            joined(&[tool.name, args.pattern.as_deref().unwrap_or_default()])
-        }
+    match call.input {
+        Input::Read(_) => joined("Read", path),
+        Input::Write(_) => joined("Write", path),
+        Input::Edit(_) => joined("Edit", path),
+        Input::Bash(args) => args.command.clone(),
+        Input::Ls(_) => joined("ls", path),
+        Input::Grep(args) => joined("grep", &args.pattern),
+        Input::Find(args) => joined("find", &args.pattern),
+        Input::AskUser(_) => "Ask the user".to_owned(),
+        Input::TodoWrite(_) => "Update the todo list".to_owned(),
+        Input::ProposePlan(_) => "Propose plan".to_owned(),
+        Input::Other(_) | Input::Invalid { .. } => call.name.to_owned(),
     }
 }
 
@@ -168,38 +147,41 @@ mod tests {
 
     use super::{title, tool_call};
     use crate::engine::ToolCall;
-    use crate::tools::find;
+    use crate::tools::{Input, find};
 
-    fn call<'a>(name: &'a str, arguments: &'a str) -> ToolCall<'a> {
+    fn title_of(name: &str, arguments: &str) -> String {
+        title(&call(name, &Input::parse(find(name), arguments)))
+    }
+
+    fn call<'a>(name: &'a str, input: &'a Input) -> ToolCall<'a> {
         ToolCall {
             call_id: "call_1",
             namespace: Some("cielr"),
             name,
-            arguments,
+            input,
             tool: find(name),
             location: None,
             target: None,
+            rejected: false,
         }
     }
 
     #[test]
     fn titles_name_what_the_call_does() {
-        assert_eq!(title(&call("read", r#"{"path":"a.rs"}"#)), "Read a.rs");
-        assert_eq!(title(&call("ls", "{}")), "ls");
+        assert_eq!(title_of("read", r#"{"path":"a.rs"}"#), "Read a.rs");
+        assert_eq!(title_of("ls", "{}"), "ls");
         assert_eq!(
-            title(&call("bash", r#"{"command":"cargo test"}"#)),
+            title_of("bash", r#"{"command":"cargo test"}"#),
             "cargo test"
         );
-        assert_eq!(
-            title(&call("grep", r#"{"pattern":"fn main"}"#)),
-            "grep fn main"
-        );
-        assert_eq!(title(&call("web", "{}")), "cielr.web");
+        assert_eq!(title_of("grep", r#"{"pattern":"fn main"}"#), "grep fn main");
+        assert_eq!(title_of("web", "{}"), "cielr.web");
     }
 
     #[test]
     fn arguments_that_are_not_json_become_a_string() {
-        let mut card_call = call("read", "{\"path\":");
+        let input = Input::parse(find("read"), "{\"path\":");
+        let mut card_call = call("read", &input);
         let path = Path::new("/w/a.rs");
         card_call.location = Some(path);
         let card = serde_json::to_value(tool_call(&card_call)).unwrap();

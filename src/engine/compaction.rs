@@ -5,16 +5,18 @@
 //! writes the compaction.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
-    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
+    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
 };
 use crate::model::responses::{self, ItemView};
-use crate::session::record::{Entry, Record};
+use crate::session::record::{Entry, Record, Recovery};
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -32,7 +34,7 @@ Use this EXACT format:
 [What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
+- [Any constraints, preferences, or requirements mentioned by user, each with the reason the user gave, in the user's own words where they are short]
 - [Or "(none)" if none were mentioned]
 
 ## Progress
@@ -46,7 +48,7 @@ Use this EXACT format:
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected]
 
 ## Next Steps
 1. [Ordered list of what should happen next]
@@ -73,7 +75,7 @@ Use this EXACT format:
 [Preserve existing goals, add new ones if the task expanded]
 
 ## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+- [Preserve existing, add new ones discovered, each with the reason the user gave, in the user's own words where they are short]
 
 ## Progress
 ### Done
@@ -86,7 +88,7 @@ Use this EXACT format:
 - [Current blockers - remove if resolved]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected] (preserve all previous with their reasons, add new)
 
 ## Next Steps
 1. [Update based on current state]
@@ -119,21 +121,93 @@ pub fn budget(window: u64) -> Budget {
     }
 }
 
-/// Which limit a context passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Due {
-    /// Only the ceiling: the next request still fits the model's window.
-    Ceiling,
-    /// The model's window less the reserve.
-    Window,
+/// The size of the next request, for `Attempts::due`.
+#[derive(Debug, Clone, Copy)]
+pub struct Size<'a> {
+    pub model: &'a str,
+    /// The model's window, 0 when cielR does not know it.
+    pub window: u64,
+    /// Its tokens: `used` and an estimate of what came since.
+    pub context: u64,
+    /// The size the provider reported last, and the last record it counts.
+    pub used: u64,
+    pub used_seq: u64,
 }
 
-/// Whether a context of `context` tokens on a model with `window` must compact.
-pub fn due(context: u64, window: u64) -> Option<Due> {
-    if window != 0 && context > window - budget(window).reserve {
-        Some(Due::Window)
+/// What a thread's log says about making room, from the `Recovery` records since its last
+/// compaction. It is all a turn knows about earlier tries, its own included.
+#[derive(Debug, Default)]
+pub struct Attempts<'a> {
+    /// The model and size of a request the provider refused, until it answers another one.
+    refused: Option<(&'a str, u64)>,
+    /// The summary requests that must not go out again.
+    requested: HashSet<&'a str>,
+    /// Those the provider turned away unpaid in a turn that has not ended.
+    unpaid: Vec<&'a str>,
+    /// The sequence number of the last summary request, and the size of the thread then.
+    last: Option<(u64, u64)>,
+}
+
+impl<'a> Attempts<'a> {
+    pub fn read(entries: &'a [Entry]) -> Attempts<'a> {
+        let mut attempts = Attempts::default();
+        for entry in entries {
+            match &entry.record {
+                Record::Recovery(Recovery::Overflow { model, context }) => {
+                    attempts.refused = Some((model, *context));
+                }
+                Record::Recovery(Recovery::Summary { request, context }) => {
+                    attempts.requested.insert(request);
+                    attempts.last = Some((entry.seq, *context));
+                }
+                Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::TurnEnd(_) => {
+                    for request in attempts.unpaid.drain(..) {
+                        attempts.requested.remove(request);
+                    }
+                }
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_) => {
+                    attempts.refused = None;
+                }
+                _ => {}
+            }
+        }
+        attempts
+    }
+
+    /// Whether the thread already sent this summary request, so it must ask another way.
+    pub fn requested(&self, request: &str) -> bool {
+        self.requested.contains(request)
+    }
+
+    /// Whether to compact before a request of `size`: the provider refused one that was no
+    /// larger, or the size passes a limit and, after a summary that failed, grew since.
+    pub fn due(&self, size: &Size<'_>) -> bool {
+        if (self.refused).is_some_and(|(model, at)| model == size.model && size.context >= at) {
+            return true;
+        }
+        let Some(growth) = growth_to_retry(size.context, size.window) else {
+            return false;
+        };
+        self.last.is_none_or(|(seq, at)| {
+            // The provider may since have reported that the estimate was too high.
+            let at = match size.used_seq > seq {
+                true => at.min(size.used),
+                false => at,
+            };
+            size.context >= at + growth
+        })
+    }
+}
+
+/// How much a context of `context` tokens must grow after a failed summary before the next try,
+/// when it passes a limit: the window less the reserve, or the ceiling.
+fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
+    let reserve = budget(window).reserve;
+    if window != 0 && context > window.saturating_sub(reserve) {
+        Some(reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100)
     } else {
-        (context > COMPACTION_CEILING_TOKENS).then_some(Due::Ceiling)
+        (context > COMPACTION_CEILING_TOKENS).then_some(COMPACTION_RETRY_TOKENS)
     }
 }
 
@@ -162,7 +236,9 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Held(_)
         | Record::BackgroundExit(_)
         | Record::Asked(_)
-        | Record::Review(_) => None,
+        | Record::Rejection(_)
+        | Record::Review(_)
+        | Record::Recovery(_) => None,
     }
 }
 
@@ -424,10 +500,10 @@ pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, Due, budget, cut_middle, cut_points, due, plan};
+    use super::{Budget, budget, cut_middle, cut_points, growth_to_retry, plan, request_text};
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
-        COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     };
     use crate::session::record::{Entry, Record, ToolCall, ToolResult};
 
@@ -496,15 +572,27 @@ mod tests {
 
     #[test]
     fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
-        assert_eq!(due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
-        assert_eq!(
-            due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000),
-            Some(Due::Window)
-        );
-        assert_eq!(due(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let reserve = COMPACTION_RESERVE_TOKENS;
+        assert_eq!(growth_to_retry(272_000 - reserve, 272_000), None);
+        let half = Some(reserve / 2);
+        assert_eq!(growth_to_retry(272_000 - reserve + 1, 272_000), half);
+        assert_eq!(growth_to_retry(COMPACTION_CEILING_TOKENS, 1_000_000), None);
         let past = COMPACTION_CEILING_TOKENS + 1;
-        assert_eq!(due(past, 1_000_000), Some(Due::Ceiling));
-        assert_eq!(due(past, 0), Some(Due::Ceiling));
+        let retry = Some(COMPACTION_RETRY_TOKENS);
+        assert_eq!(growth_to_retry(past, 1_000_000), retry);
+        assert_eq!(growth_to_retry(past, 0), retry);
+    }
+
+    #[test]
+    fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
+        for previous in [None, Some("OLD")] {
+            let text = request_text(&["[User]: hi".into()], previous, None);
+            let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
+            assert!(line("- **[Decision]**").contains("reason"), "{text}");
+            let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
+            let first = constraints.lines().next().unwrap();
+            assert!(first.contains("reason the user gave"), "{text}");
+        }
     }
 
     #[test]

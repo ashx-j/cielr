@@ -7,24 +7,24 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock};
+use super::{Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
     needs_review,
 };
 use crate::engine::{Prompt, Sink};
-use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_TIMEOUT};
+use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
-use crate::session::history::History;
-use crate::session::record::{self, Asked, Record};
+use crate::session::record::{self, Asked, Record, Subject};
+use crate::tools::{self, Input};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call that needs no
-    /// review is allowed. A steering message that arrives while a review runs may change what
-    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
-    /// time its review took.
+    /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
+    /// that needs no review is allowed. A steering message that arrives while a review runs may
+    /// change what the user wants, so the call is reviewed again with it. Each decision is
+    /// logged with the time its review took.
     pub(super) async fn review(
         &self,
         call: &Call,
@@ -37,25 +37,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let action = approvals::Call {
             owner,
             name: &name,
-            arguments: &call.arguments,
+            input: &call.input,
         };
         if !needs_review(&action, target) {
             return Verdict::Allow;
         }
         loop {
+            self.sink.delivered().await;
             let (seen, waiting) = {
                 let (state, log) = (thread.state.borrow(), lock(&thread.log));
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
                 let rejected = self.rejected.borrow();
-                let seen = ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
+                let mut seen = ReviewContext::read(&log, &turn.queue, &rejected, &call.call_id);
+                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
             let other_actions: Vec<Action> = (seen.actions.iter())
-                .map(|(name, arguments, state)| Action {
+                .map(|(name, input, state)| Action {
                     call: approvals::Call {
                         owner: Owner::Cielr,
                         name,
-                        arguments,
+                        input,
                     },
                     state: *state,
                 })
@@ -67,11 +69,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 other_actions: &other_actions,
                 action,
                 target,
+                rejections: &seen.rejections,
             };
             let started = Instant::now();
             let verdict = approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
             let record = Record::Review(verdict.record(&call.call_id, started.elapsed()));
             let logged = self.append(vec![record], false).await;
+            self.sink.delivered().await;
             let state = thread.state.borrow();
             let turn = state.turn.as_ref().expect("a running turn has its slot");
             if turn.queue.len() > waiting {
@@ -87,12 +91,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Where a `write` or `edit` of `location` lands as the file system is now. `None` for a
-    /// call without a location, such as `bash`.
-    pub(super) async fn lands(&self, location: Option<&Path>) -> Option<Target> {
-        let (path, cwd) = (location?.to_owned(), self.thread.context.cwd.clone());
+    /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
+    /// call without a location, such as `bash`. Fails for a path that leads nowhere.
+    pub(super) async fn target(&self, location: Option<&Path>) -> Result<Option<Target>, String> {
+        let Some(path) = location.map(Path::to_owned) else {
+            return Ok(None);
+        };
+        let cwd = self.thread.context.cwd.clone();
         let target = blocking(move || Ok(Target::of(&path, &cwd))).await;
-        target.ok()
+        match target.ok().flatten() {
+            None => Err(tools::UNREACHABLE.to_owned()),
+            target => Ok(target),
+        }
     }
 }
 
@@ -109,38 +119,37 @@ fn tool_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
 struct ReviewContext {
     instructions: Option<String>,
     asked: Vec<Asked>,
-    /// Each call's name, arguments and state.
-    actions: Vec<(String, String, ActionState)>,
+    /// Each call's name, input and state.
+    actions: Vec<(String, Input, ActionState)>,
+    rejections: Vec<Subject>,
 }
 
 impl ReviewContext {
-    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
+    /// Reads the log and the steering messages in `queue` for a review of call `call_id`.
     /// `rejected` are the ids of the turn's rejected calls. Tool results are never read, and of
     /// a prompt only its `Asked`.
     fn read(
-        history: &History,
+        log: &Log,
         queue: &VecDeque<Prompt>,
         rejected: &[String],
         call_id: &str,
     ) -> ReviewContext {
-        let instructions = history
-            .prefix()
+        let instructions = (log.history.prefix())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = history.entries();
-        let queued = queue
-            .iter()
-            .rev()
-            .filter_map(|prompt| prompt.asked.as_ref());
-        let logged = entries
-            .iter()
-            .rev()
-            .filter_map(|entry| match &entry.record {
-                Record::Asked(asked) => Some(asked),
-                _ => None,
-            });
+        let entries = log.history.entries();
+        let logged = entries.iter().filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some((asked.order, asked)),
+            _ => None,
+        });
+        let queued = (queue.iter())
+            .filter_map(|prompt| prompt.asked.as_ref())
+            .map(|asked| (log.order_base + asked.order, asked));
+        let mut asked: Vec<(u64, &Asked)> = logged.chain(queued).collect();
+        asked.sort_by_key(|(order, _)| *order);
         let mut last = LastAsked::default();
-        let mut asked: Vec<Asked> = (queued.chain(logged))
+        let mut asked: Vec<Asked> = (asked.into_iter().rev())
+            .map(|(_, asked)| asked)
             .filter(|asked| last.takes(asked))
             .cloned()
             .collect();
@@ -176,8 +185,9 @@ impl ReviewContext {
                     arguments,
                     ..
                 }) => {
+                    let input = Input::parse(named(namespace.as_deref(), &name), &arguments);
                     let name = tool_name(namespace.as_deref(), &name).into_owned();
-                    Some((name, arguments.into_owned(), state))
+                    Some((name, input, state))
                 }
                 _ => None,
             })
@@ -186,6 +196,7 @@ impl ReviewContext {
             instructions,
             asked,
             actions,
+            rejections: Vec::new(),
         }
     }
 }

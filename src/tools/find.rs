@@ -7,7 +7,8 @@
 use std::path::Path;
 
 use globset::GlobBuilder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::{
@@ -16,11 +17,13 @@ use super::{
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    pattern: String,
-    path: Option<String>,
-    limit: Option<f64>,
+    pub pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -44,7 +47,9 @@ fn find(
     if !root.exists() {
         return Err(format!("Path not found: {}", root.display()));
     }
-    let limit = count(args.limit).unwrap_or(FIND_DEFAULT_RESULTS).max(1);
+    let limit = count(args.limit.as_ref())
+        .unwrap_or(FIND_DEFAULT_RESULTS)
+        .max(1);
     let pattern = args.pattern.as_str();
     let whole_path = pattern.contains('/');
     let pattern = if whole_path

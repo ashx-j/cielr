@@ -168,7 +168,8 @@ impl Agent {
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
                     self.unprompted.borrow_mut().remove(session.id());
-                    spawn(session.prompt(id, prompt.prompt));
+                    let (content, sent) = prompt.into_parts();
+                    spawn(session.prompt(id, content, sent));
                 }
             }
             ClientRequest::SetConfigOption(set) => {

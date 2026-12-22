@@ -273,7 +273,9 @@ fn provider_items_keep_their_bytes() {
         let home = TempHome::new();
         let item = r#"{"type":"reasoning", "encrypted_content":"xéy" ,"summary":[ ]}"#;
         let record = Record::Thinking(RawValue::from_string(item.to_owned()).unwrap());
-        drop(session(&home, "s1", vec![record]));
+        // Loading drops a reasoning item that no answer follows.
+        let answer = Record::Assistant(raw(json!({"type": "message"})));
+        drop(session(&home, "s1", vec![record, answer]));
 
         let history = History::load(&home, "s1", interrupted).unwrap();
         let Record::Thinking(loaded) = &history.entries()[0].record else {

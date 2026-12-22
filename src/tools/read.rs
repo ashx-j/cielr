@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::format_size;
 use super::{
@@ -18,11 +19,13 @@ use super::{
 };
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    path: String,
-    offset: Option<f64>,
-    limit: Option<f64>,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -116,8 +119,8 @@ enum Stop {
 }
 
 fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
-    let start = count(args.offset).unwrap_or(1).max(1);
-    let user_limit = count(args.limit).unwrap_or(usize::MAX);
+    let start = count(args.offset.as_ref()).unwrap_or(1).max(1);
+    let user_limit = count(args.limit.as_ref()).unwrap_or(usize::MAX);
     let mut lines = Lines::new(file, cancel);
     while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
 

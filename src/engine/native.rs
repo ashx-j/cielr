@@ -33,11 +33,11 @@
 //! `tools_offered` record, so the front of the requests stays the same.
 //!
 //! Compaction ("Compaction" in `reference/native-routes.md`, `compact` for the work and
-//! `engine::compaction` for its decisions): a turn compacts before its first request, and
-//! before each later one, when the context passes the model's window less the reserve or the
-//! ceiling, and once when the provider reports an overflow, which it then retries. `/compact`
-//! runs a turn that only compacts. The summary request goes out first, and only a written
-//! `compaction` record replaces the history, so a failure leaves the old one.
+//! `engine::compaction` for its decisions): `Turn::make_room` decides before each request, and
+//! again when the provider refuses it as too large. It compacts at most once for each, and only
+//! the provider's refusal can end the turn. What earlier tries did is in `recovery` records.
+//! `/compact` runs a turn that only compacts. The summary request goes out first, and only a
+//! written `compaction` record replaces the history, so a failure leaves the old one.
 //!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
@@ -67,13 +67,13 @@ use self::bodies::{
     logged_offers, message_body, output_record, prefix_body, result_record, stored_offers,
     tools_offered,
 };
-use self::compact::Compacted;
+use self::compact::{Fit, Room};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
     Stop, Thread, ToolCall, ToolSet, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, ReviewModel};
+use crate::approvals::{Mode, Owner, Rejections, ReviewModel};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
@@ -88,10 +88,14 @@ use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
-use crate::session::record::{self, Header, Held, LOG_VERSION, Record, ToolResult, TurnEnd};
+use crate::session::record::{
+    self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
+};
 use crate::session::{self, Paths, prune};
 use crate::tools::user;
-use crate::tools::{self, CancelSignal, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput};
+use crate::tools::{
+    self, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+};
 
 /// The namespace of cielR's own tools. MCP tools have the toolbox's.
 const NAMESPACE: &str = "cielr";
@@ -174,7 +178,8 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -187,15 +192,16 @@ impl<C: Credentials> Native<C> {
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
+                order_base: 0,
             })),
             log_order: Arc::default(),
             state: RefCell::new(State {
                 want,
                 logged,
                 latest,
+                rejections,
                 used,
                 used_seq,
-                summary_failed: None,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -346,17 +352,38 @@ pub struct NativeThread<C> {
 struct Log {
     history: History,
     writer: Option<LogWriter>,
+    /// The highest `Asked::order` the log held when this process took its lock. What the client
+    /// sent comes after it in the order it arrived.
+    order_base: u64,
 }
 
 impl Log {
+    /// Takes the session lock, unless this process holds it.
+    fn lock(&mut self) -> Result<(), session::Error> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        self.writer = Some(self.history.lock()?);
+        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some(asked.order),
+            _ => None,
+        });
+        self.order_base = orders.max().unwrap_or(0);
+        Ok(())
+    }
+
     fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }
 
-    /// Appends `records` in order, then syncs when `sync` is set.
+    /// Appends `records` in order, then syncs when `sync` is set. Gives each `Asked` its place
+    /// in the thread.
     fn append(&mut self, records: Vec<Record>, sync: bool) -> io::Result<()> {
         let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in records {
+        for mut record in records {
+            if let Record::Asked(asked) = &mut record {
+                asked.order += self.order_base;
+            }
             writer.append(&mut self.history, record)?;
         }
         if sync {
@@ -373,13 +400,13 @@ struct State {
     logged: Logged,
     /// The latest instruction block of each name in the kept messages, from `Held` records.
     latest: Latest,
+    /// From the `Rejection` records.
+    rejections: Rejections,
     /// The tokens in the context window after the last model request.
     used: u64,
     /// The sequence number of the last record `used` counts. Compaction estimates the records
     /// after it.
     used_seq: u64,
-    /// The context size at which the last summary failed, until a compaction succeeds.
-    summary_failed: Option<u64>,
     turn: Option<Running>,
 }
 
@@ -477,10 +504,11 @@ impl Logged {
     }
 }
 
-/// The context size a history's last `turn_end` with one gives.
+/// The context size a history's last `turn_end` with one gives, or an estimate of the whole
+/// history, as after a first turn that was interrupted or a crash after a compaction.
 struct LastUsed {
-    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
-    /// history, or 0.
+    /// The sequence number of the last `turn_end`, or of the compaction that starts the history,
+    /// or 0.
     at: u64,
     used: u64,
     /// The last record `used` counts.
@@ -488,24 +516,35 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History) -> LastUsed {
-        let entries = history.entries();
-        (entries.iter().rev())
-            .find_map(|entry| match &entry.record {
-                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
-                    at: entry.seq,
-                    used,
-                    used_seq: end.used_seq.unwrap_or(entry.seq),
-                }),
-                _ => None,
+    fn read(history: &History, want: &Settings) -> LastUsed {
+        let reported = history.entries().iter().rev().find_map(|entry| {
+            let Record::TurnEnd(end) = &entry.record else {
+                return None;
+            };
+            // 0 is a turn that ended before its first answer.
+            end.used.filter(|used| *used > 0).map(|used| LastUsed {
+                at: entry.seq,
+                used,
+                used_seq: end.used_seq.unwrap_or(entry.seq),
             })
-            .unwrap_or(LastUsed {
-                at: (entries.first())
-                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
-                    .map_or(0, |entry| entry.seq),
-                used: 0,
-                used_seq: 0,
-            })
+        });
+        reported.unwrap_or_else(|| {
+            let marks =
+                |record: &Record| matches!(record, Record::TurnEnd(_) | Record::Compaction(_));
+            let last = history
+                .entries()
+                .iter()
+                .rev()
+                .find(|entry| marks(&entry.record));
+            let front = history
+                .prefix()
+                .and_then(|prefix| encode_front(prefix, want).ok());
+            LastUsed {
+                at: last.map_or(0, |entry| entry.seq),
+                used: front.map_or(0, |front| compact::estimated(history, &front)),
+                used_seq: last_seq(history),
+            }
+        })
     }
 }
 
@@ -588,20 +627,20 @@ impl<C: Credentials> NativeThread<C> {
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
-    /// blocks and offered tools again, because the lock reloads a log another process appended
-    /// to since it was read. The same goes for `used`, when the log holds a newer one.
+    /// blocks, rejections and offered tools again, because the lock reloads a log another process
+    /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let (logged, latest, offers, used) = self
-            .with_log(|log| {
-                if log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
-                }
+        let want = self.settings();
+        let (logged, latest, offers, rejections, last) = self
+            .with_log(move |log| {
+                log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
                     logged_offers(history),
-                    LastUsed::read(history),
+                    Rejections::read(history.entries()),
+                    LastUsed::read(history, &want),
                 ))
             })
             .await?;
@@ -609,8 +648,9 @@ impl<C: Credentials> NativeThread<C> {
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        if used.at > state.used_seq {
-            (state.used, state.used_seq) = (used.used, used.used_seq);
+        state.rejections = rejections;
+        if last.at > state.used_seq {
+            (state.used, state.used_seq) = (last.used, last.used_seq);
         }
         Ok(())
     }
@@ -785,7 +825,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
                 let mut logged = Logged::read(&log.history);
                 let mut changes = records(&mut logged);
                 if !changes.is_empty() && log.writer.is_none() {
-                    log.writer = Some(log.history.lock()?);
+                    log.lock()?;
                     logged = Logged::read(&log.history);
                     changes = records(&mut logged);
                 }
@@ -910,7 +950,7 @@ struct Call {
     call_id: String,
     namespace: Option<String>,
     name: String,
-    arguments: String,
+    input: Input,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -930,7 +970,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run(&self, prompt: Prompt) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
-        self.answer_open_calls().await?;
+        self.repair_history().await?;
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
@@ -940,12 +980,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .entries()
             .iter()
             .any(|entry| matches!(entry.record, Record::User(_)));
-        // Before the prompt is staged, so its repeat check sees the compacted thread.
-        match self.compact_if_due(prompt.estimate()).await? {
-            Compacted::Done(compacted) => front = compacted,
-            Compacted::Cancelled => return Ok(Stop::Cancelled),
-            Compacted::Nothing | Compacted::Failed(_) => {}
-        }
         self.stage(prompt).await?;
         if first {
             let cwd = thread.context.cwd.clone();
@@ -957,46 +991,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 dropped: Vec::new(),
             });
         }
-        let mut retried = false;
-        // Set by a compaction before a request, also a failed one, so a request compacts at most
-        // once before it goes out.
-        let mut compacted = false;
+        let mut fit = Fit::Unchecked;
+        let mut refusal = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
             self.take_steering().await?;
             self.log_effort().await?;
-            if !compacted {
-                // Each `continue` takes the steering messages that came while the summary was
-                // made.
-                match self.compact_if_due(0).await? {
-                    Compacted::Done(new) => {
-                        front = new;
-                        compacted = true;
-                        continue;
-                    }
-                    Compacted::Failed(_) => {
-                        compacted = true;
-                        continue;
-                    }
-                    Compacted::Cancelled => return Ok(Stop::Cancelled),
-                    Compacted::Nothing => {}
+            match self.make_room(&mut fit, refusal.take()).await? {
+                Room::Send => {}
+                Room::Again(new) => {
+                    front = new.unwrap_or(front);
+                    continue;
                 }
+                Room::Cancelled => return Ok(Stop::Cancelled),
             }
             let finished = match self.request(&front.bytes).await {
                 Err(failure)
-                    if failure.class == ErrorClass::ContextOverflow
-                        && !retried
-                        && !self.answered.get() =>
+                    if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
                 {
-                    retried = true;
-                    match self.compact("overflow", None).await? {
-                        Compacted::Done(compacted) => front = compacted,
-                        Compacted::Cancelled => return Ok(Stop::Cancelled),
-                        Compacted::Nothing => return Err(failure),
-                        Compacted::Failed(failure) => return Err(failure),
-                    }
+                    refusal = Some(failure);
                     continue;
                 }
                 result => result?,
@@ -1004,7 +1019,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
             };
-            (retried, compacted) = (false, false);
+            fit = Fit::Unchecked;
             let Finished {
                 items,
                 usage,
@@ -1014,7 +1029,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // The one place a turn decides whether a waiting steering message joins it.
             let complete = status == Status::Completed;
             let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
-            let targets = match complete {
+            let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
             };
@@ -1046,7 +1061,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                self.run_tools(calls, targets).await?;
+                self.run_tools(calls, callees).await?;
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -1284,11 +1299,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         !turn.open
     }
 
-    /// Gives each call the history holds without a result the result "interrupted", in memory
-    /// and in the log, so no request sends a call without its output.
-    async fn answer_open_calls(&self) -> Result<(), Failure> {
+    /// Repairs the answer a dropped or failed turn left half written: gives each call without a
+    /// result the result "interrupted", in memory and in the log, and drops the reasoning items
+    /// nothing follows, so the provider takes the next request.
+    async fn repair_history(&self) -> Result<(), Failure> {
         let results = {
-            let log = lock(&self.thread.log);
+            let mut log = lock(&self.thread.log);
+            log.history.drop_cut_reasoning();
             let mut open: Vec<&record::ToolCall> = Vec::new();
             for entry in log.history.entries() {
                 match &entry.record {
@@ -1406,12 +1423,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     namespace,
                     name,
                     arguments,
-                }) => Kind::Call(Call {
-                    call_id: call_id.into_owned(),
-                    namespace: namespace.map(Cow::into_owned),
-                    name: name.into_owned(),
-                    arguments: arguments.into_owned(),
-                }),
+                }) => {
+                    let tool = named(namespace.as_deref(), &name);
+                    Kind::Call(Call {
+                        call_id: call_id.into_owned(),
+                        namespace: namespace.map(Cow::into_owned),
+                        name: name.into_owned(),
+                        input: Input::parse(tool, &arguments),
+                    })
+                }
                 Ok(ItemView::Reasoning) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
@@ -1433,9 +1453,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Kind::Other => Record::Assistant(item),
             });
         }
+        // An answer that broke off after its reasoning. The next request must not hold it.
+        while matches!(records.last(), Some(Record::Thinking(_))) {
+            records.pop();
+        }
         let sync = calls.iter().any(|call| match self.thread.found(call) {
             Some(found) => !found.read_only,
-            None => !named(call).is_some_and(|tool| tool.read_only),
+            None => !call.tool().is_some_and(|tool| tool.read_only),
         });
         self.commit(records, sync).await?;
         Ok(calls)
@@ -1457,25 +1481,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Finds the tool of each of an answer's calls, and reports each call with
     /// `Event::ToolCall`.
-    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Target> {
+    fn announce(&self, calls: &[Call], offered: &[&'static Tool]) -> Vec<Callee> {
         let cwd = &self.thread.context.cwd;
-        let targets: Vec<Target> = calls
+        let callees: Vec<Callee> = calls
             .iter()
             .map(
                 |call| match (resolve(call, offered), self.thread.found(call)) {
-                    (Some(tool), _) => Target::Own {
+                    (Some(tool), _) => Callee::Own {
                         tool,
-                        location: tools::location(tool, &call.arguments, cwd),
+                        location: call.input.location(cwd),
                     },
-                    (None, Some(found)) => Target::Mcp(found),
-                    (None, None) => Target::Unknown,
+                    (None, Some(found)) => Callee::Mcp(found),
+                    (None, None) => Callee::Unknown,
                 },
             )
             .collect();
-        for (call, target) in calls.iter().zip(&targets) {
-            self.emit(Event::ToolCall(event_call(call, target)));
+        for (call, callee) in calls.iter().zip(&callees) {
+            self.emit(Event::ToolCall(event_call(call, callee)));
         }
-        targets
+        callees
     }
 
     /// Runs one answer's calls: read-only ones at once, every other one alone, in the model's
@@ -1483,23 +1507,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
     /// the rest once all have ended. When that first append fails, the turn interrupts itself,
     /// so no later call runs, and fails.
-    async fn run_tools(&self, calls: Vec<Call>, targets: Vec<Target>) -> Result<(), Failure> {
+    async fn run_tools(&self, calls: Vec<Call>, callees: Vec<Callee>) -> Result<(), Failure> {
         let round = Round {
             calls,
-            outputs: RefCell::new(targets.iter().map(|_| None).collect()),
+            outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
         };
         let failed = RefCell::new(None);
         let runs = round
             .calls
             .iter()
-            .zip(&targets)
+            .zip(&callees)
             .enumerate()
-            .map(|(index, (call, target))| {
-                let lane = target.lane();
+            .map(|(index, (call, callee))| {
+                let lane = callee.lane();
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, target).await;
+                    let output = self.run_call(call, callee).await;
                     round.outputs.borrow_mut()[index] = Some(output);
                     // The scheduler ran this call alone, after every earlier one ended.
                     if lane == Lane::Alone
@@ -1547,27 +1571,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    async fn run_call(&self, call: &Call, target: &Target) -> ToolOutput {
-        let output = match target {
-            Target::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
+    async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+        let output = match callee {
+            Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never
             // `in_progress`.
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
-            Target::Own { tool, .. } if !tools::is_object(&call.arguments) => {
-                error_output(format!(
-                    "Invalid arguments for {}: expected a JSON object",
-                    tool.name
-                ))
-            }
-            _ => match self.refusal(call, target).await {
+            _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
+            _ => match self.refusal(call, callee).await {
                 Some(refused) => refused,
                 None => {
                     self.emit(Event::ToolRunning {
                         call_id: &call.call_id,
                     });
-                    match target {
-                        Target::Own { tool, .. } => self.run_own(call, tool).await,
+                    match callee {
+                        Callee::Own { tool, .. } => self.run_own(call, tool).await,
                         _ => self.run_mcp(call).await,
                     }
                 }
@@ -1581,13 +1600,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     async fn run_own(&self, call: &Call, tool: &'static Tool) -> ToolOutput {
-        let (id, arguments) = (&call.call_id, &call.arguments);
+        let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
-            return tools::run(tool, id, arguments, &self.thread.context, &self.cancel).await;
+            return tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
         }
         let mode = self.thread.state.borrow().want.mode;
-        let (mut output, asked) =
-            user::run(tool, id, arguments, mode, self.sink, &self.cancel).await;
+        let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
         // Before the answer's later calls, whose review reads it.
         if let Some(asked) = asked
             && let Err(failure) = self.append(vec![Record::Asked(asked)], false).await
@@ -1605,53 +1623,76 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             call_id: &call.call_id,
             namespace: call.namespace.as_deref().unwrap_or_default(),
             name: &call.name,
-            arguments: &call.arguments,
+            arguments: &call.input.json(),
         };
         let output_dir = &self.thread.context.output_dir;
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
+    /// Remembers what the user answered about a rejected call, in the log too.
+    async fn answered(&self, rejection: Rejection) {
+        self.thread.state.borrow_mut().rejections.apply(&rejection);
+        // A log that takes no more lines fails the turn at the call's result.
+        let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    }
+
     /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
     /// cielR's, and every one of Ciel's in every mode. Returns the failed result of a call that
     /// may not. A cancelled permission request interrupts the turn.
-    async fn refusal(&self, call: &Call, target: &Target) -> Option<ToolOutput> {
-        let free = match target {
-            Target::Own { tool, .. } => tool.read_only,
-            Target::Mcp(found) => found.owner == Owner::Ciel,
-            Target::Unknown => false,
+    async fn refusal(&self, call: &Call, callee: &Callee) -> Option<ToolOutput> {
+        let (owner, free, location) = match callee {
+            Callee::Own { tool, location } => (Owner::Cielr, tool.read_only, location.as_deref()),
+            Callee::Mcp(found) => (found.owner, found.owner == Owner::Ciel, None),
+            Callee::Unknown => (Owner::Cielr, false, None),
         };
         if free {
             return None;
         }
-        let (owner, location) = match target {
-            Target::Mcp(found) => (found.owner, None),
-            Target::Own { location, .. } => (Owner::Cielr, location.as_deref()),
-            Target::Unknown => (Owner::Cielr, None),
+        let target = match self.target(location).await {
+            Ok(target) => target,
+            Err(error) => return Some(error_output(error)),
         };
-        let lands = self.lands(location).await;
-        let asked = ToolCall {
-            target: lands.as_ref(),
-            ..event_call(call, target)
+        let mut asked = ToolCall {
+            target: target.as_ref(),
+            ..event_call(call, callee)
         };
+        let subject = Subject::of(&asked);
+        asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let review =
-            async |model: &ReviewModel| self.review(call, owner, lands.as_ref(), model).await;
+            async |model: &ReviewModel| self.review(call, owner, target.as_ref(), model).await;
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
             permission = self.sink.permission(&asked, review) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
         };
+        // Before the cancel below, which may have come together with the answer.
+        let (ended, allowed_once) = (
+            matches!(permission, Permission::AllowAlways),
+            matches!(permission, Permission::AllowOnce),
+        );
+        let allowed = ended || allowed_once;
+        if matches!(permission, Permission::Reject(_)) || (allowed && asked.rejected) {
+            let rejection = Rejection {
+                subject,
+                ended,
+                allowed_once,
+            };
+            self.answered(rejection).await;
+        }
         // A command still running in the background may have moved a symlink meanwhile.
-        if permission == Permission::Allow && self.lands(location).await != lands {
-            permission = Permission::Reject(MOVED.to_owned());
+        if (allowed || matches!(permission, Permission::Allow))
+            && self.target(location).await != Ok(target.clone())
+        {
+            permission = Permission::Refuse(MOVED.to_owned());
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
         if self.cancel.is_cancelled() {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow => None,
-            Permission::Reject(reason) => {
+            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => None,
+            Permission::Reject(reason) | Permission::Refuse(reason) => {
                 self.rejected.borrow_mut().push(call.call_id.clone());
                 Some(error_output(reason))
             }
@@ -1669,7 +1710,7 @@ fn last_seq(history: &History) -> u64 {
 }
 
 /// The tool a call names.
-enum Target {
+enum Callee {
     /// One of cielR's own, with the path the call works on.
     Own {
         tool: &'static Tool,
@@ -1680,46 +1721,51 @@ enum Target {
     Unknown,
 }
 
-impl Target {
+impl Callee {
     fn lane(&self) -> Lane {
         match self {
-            Target::Own { tool, .. } if !tool.read_only => Lane::Alone,
-            Target::Mcp(found) if !found.read_only => Lane::Alone,
-            Target::Mcp(_) => Lane::Remote,
-            Target::Own { .. } | Target::Unknown => Lane::Read,
+            Callee::Own { tool, .. } if !tool.read_only => Lane::Alone,
+            Callee::Mcp(found) if !found.read_only => Lane::Alone,
+            Callee::Mcp(_) => Lane::Remote,
+            Callee::Own { .. } | Callee::Unknown => Lane::Read,
         }
     }
 }
 
 /// A call as `Event::ToolCall` and `Sink::permission` show it.
-fn event_call<'a>(call: &'a Call, target: &'a Target) -> ToolCall<'a> {
-    let (tool, location) = match target {
-        Target::Own { tool, location } => (Some(*tool), location.as_deref()),
-        Target::Mcp(_) | Target::Unknown => (None, None),
+fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
+    let (tool, location) = match callee {
+        Callee::Own { tool, location } => (Some(*tool), location.as_deref()),
+        Callee::Mcp(_) | Callee::Unknown => (None, None),
     };
     ToolCall {
         call_id: &call.call_id,
         namespace: call.namespace.as_deref(),
         name: &call.name,
-        arguments: &call.arguments,
+        input: &call.input,
         tool,
         location,
         target: None,
+        rejected: false,
     }
 }
 
 /// The cielR tool a call names, by namespace and name, if the thread's prefix offers it. A
 /// thread offered no tools runs none.
 fn resolve(call: &Call, offered: &[&'static Tool]) -> Option<&'static Tool> {
-    named(call).filter(|tool| offered.iter().any(|t| t.id == tool.id))
+    call.tool()
+        .filter(|tool| offered.iter().any(|t| t.id == tool.id))
 }
 
-/// The cielR tool a call names, by namespace and name, whether or not it was offered.
-fn named(call: &Call) -> Option<&'static Tool> {
-    if call.namespace.as_deref() != Some(NAMESPACE) {
-        return None;
+impl Call {
+    /// The cielR tool the call names, whether or not it was offered.
+    fn tool(&self) -> Option<&'static Tool> {
+        named(self.namespace.as_deref(), &self.name)
     }
-    tools::find(&call.name)
+}
+
+fn named(namespace: Option<&str>, name: &str) -> Option<&'static Tool> {
+    (namespace == Some(NAMESPACE)).then(|| tools::find(name))?
 }
 
 fn error_output(text: String) -> ToolOutput {

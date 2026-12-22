@@ -7,10 +7,12 @@
 //! too.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -62,10 +64,14 @@ pub enum Record {
     Held(Held),
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
-    /// their answers to an `ask_user` call, written when they come.
+    /// the answers to an `ask_user` call, written when they come.
     Asked(Asked),
+    /// The user rejected a call, or allowed that call later.
+    Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
+    /// A request that did not fit, or a summary request.
+    Recovery(Recovery),
 }
 
 /// A compaction and the whole start of the history after it, in one line. A kill while the
@@ -81,8 +87,11 @@ pub enum Record {
 /// - those of the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records of prompts, and
 ///   as many of answers, that come before the tail, as they are, since the Auto reviewer reads
 ///   the user's words from nothing else,
+/// - the latest `Rejection` of each call the user rejected before the tail and had not allowed
+///   for the session there, in order, since a rejected call asks the user again,
 /// - the kept tail, with the `Held` records of its messages, so the repeat check still sees
-///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history,
+///   their blocks, and its `TurnEnd` records without their `used`, which counts the old history.
+///   Its `Recovery` records go, since they are about the old history,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
 /// Never a `Compaction` in `start`. On the Claude route Claude Code keeps the history, and
@@ -177,11 +186,16 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-/// The part of a prompt the Auto reviewer reads, or the user's answers to an `ask_user` call,
+/// The part of a prompt the Auto reviewer reads, or the answers to an `ask_user` call,
 /// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
 /// the model reads it, with text the user did not type, so the reviewer never reads that.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
+    /// Its place among what the client sent, from `arrived` until the log gives it a place after
+    /// every record it held when the process took its lock. The records of a thread are not
+    /// always in this order: a prompt sent while a form is open is kept after the form's answer.
+    #[serde(default, alias = "sent_at")]
+    pub order: u64,
     /// The user's own words, a command such as `/fix the parser` as they typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
@@ -189,13 +203,22 @@ pub struct Asked {
     /// message another agent or a scheduled task sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
+    /// The client said that the user gave `answers`. Without it another agent may have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
     /// The answered questions of one `ask_user` call. A record holds these or a prompt's text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answered>,
 }
 
-/// A question the model asked and what the user answered. The model wrote `question` and
-/// `options`, and only `typed` is the user's own text.
+/// The number of the next message the client sent to this process, counted from 1.
+pub fn arrived() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// A question the model asked and how it was answered. The model wrote `question` and
+/// `options`, and `typed` is what the user, or another agent that answered for them, wrote.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Answered {
     pub question: String,
@@ -212,6 +235,38 @@ pub struct Answer {
     pub typed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+}
+
+/// What the user answered about one call, for later calls that match `subject`. The latest one
+/// about a subject counts.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Rejection {
+    pub subject: Subject,
+    /// The user allowed the call for the session, which ends its rejection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// The user allowed the call once since. The same call still asks the user again, but the
+    /// reviewer no longer takes the action for an unwanted one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed_once: bool,
+}
+
+/// What a later call must match for the user's answer to an earlier one to count.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// The file a `write` or `edit` lands in, symlinks followed.
+    File(#[serde(serialize_with = "as_text")] PathBuf),
+    /// The command text of a `bash` call.
+    Command(String),
+    /// Any other call, as its tool's name and its arguments.
+    Other(String),
+}
+
+/// A log line is UTF-8, so a path that is not loses the bytes that are not.
+fn as_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -231,6 +286,23 @@ pub struct Review {
 pub enum ReviewDecision {
     Allow,
     Block,
+}
+
+/// What a native route's thread learned while it made room for a request. A compaction that
+/// succeeds drops these records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// The provider refused a request to `model` because it does not fit the window. `context` is
+    /// its size as cielR counts it.
+    Overflow { model: String, context: u64 },
+    /// A summary request, written before it goes out, so a crash cannot make the thread pay for
+    /// it twice. `request` is a hash of all that sets its answer, and `context` the size of the
+    /// thread.
+    Summary { request: String, context: u64 },
+    /// The provider turned that summary request away before it wrote anything, which costs
+    /// nothing, so a later turn may send it again.
+    Unpaid { request: String },
 }
 
 /// A record with its sequence number, as loading reads it and `History` keeps it.
@@ -289,7 +361,9 @@ impl Record {
             | Record::Held(_)
             | Record::BackgroundExit(_)
             | Record::Asked(_)
-            | Record::Review(_) => {}
+            | Record::Rejection(_)
+            | Record::Review(_)
+            | Record::Recovery(_) => {}
         }
     }
 }

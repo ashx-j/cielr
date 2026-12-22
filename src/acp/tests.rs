@@ -868,6 +868,183 @@ fn a_rejected_call_asks_again_and_the_reviewer_sees_that_it_did_not_run() {
 }
 
 #[test]
+fn a_rejection_holds_after_a_resume_until_the_user_allows_the_call() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = |turn, commands: &[&str]| {
+            calls_reply(turn, commands.iter().map(|command| bash(command)).collect())
+        };
+        let replies = vec![
+            calls(0, &["touch a"]),
+            block_reply(),
+            text_reply("Stopped."),
+            calls(1, &["touch a", "touch ./a"]),
+            allow_reply(),
+            text_reply("Done."),
+            calls(2, &["touch a"]),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.close_session(4, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(5, &session).await;
+        acp.send(&[prompt_request(6, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "touch a");
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        acp.next_where(|line| line["id"] == 6).await;
+        acp.close_session(7, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(8, &session).await;
+        acp.send(&[prompt_request(9, &session, "Again.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 9).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        acp.end().await;
+        assert_eq!(server.seen().len(), 9);
+        let ended = review_text(&server, 4);
+        assert!(!ended.contains("rejected in this session"), "{ended}");
+    });
+}
+
+#[test]
+fn a_call_allowed_once_still_asks_but_the_reviewer_no_longer_sees_it_as_rejected() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = |turn, command| calls_reply(turn, json!([bash(command)]));
+        let replies = vec![
+            calls(0, "touch a"),
+            block_reply(),
+            text_reply("Stopped."),
+            calls(1, "touch a"),
+            text_reply("Done."),
+            calls(2, "touch ./a"),
+            allow_reply(),
+            calls(3, "touch a"),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        for (id, option) in [(3, "reject_once"), (4, "allow_once")] {
+            acp.send(&[prompt_request(id, &session, "Go.")]).await;
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, option)]).await;
+            acp.next_where(|line| line["id"] == id).await;
+        }
+        acp.send(&[prompt_request(5, &session, "Again.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "touch a");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 5).await;
+        acp.end().await;
+        let later = review_text(&server, 6);
+        assert!(!later.contains("rejected in this session"), "{later}");
+    });
+}
+
+#[test]
+fn a_permission_request_the_client_fails_is_no_rejection() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("touch a")])),
+            block_reply(),
+            text_reply("Stopped."),
+            calls_reply(1, json!([bash("touch a")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let error = json!({"code": -32603, "message": "The window closed."});
+        acp.send(&[json!({"jsonrpc": "2.0", "id": asked["id"], "error": error})])
+            .await;
+        acp.next_where(|line| line["id"] == 3).await;
+        assert!(!scratch.work().join("a").exists());
+        acp.send(&[prompt_request(4, &session, "Go on.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 4).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        acp.end().await;
+        let later = review_text(&server, 4);
+        assert!(!later.contains("rejected in this session"), "{later}");
+    });
+}
+
+#[test]
+fn a_fork_keeps_the_rejections_and_drops_the_allows() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = json!([bash("touch no"), bash("touch yes")]);
+        let replies = vec![
+            calls_reply(0, calls.clone()),
+            block_reply(),
+            block_reply(),
+            text_reply("Done."),
+            calls_reply(1, calls),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        for answer in ["reject_once", "allow_always"] {
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, answer)]).await;
+        }
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.send(
+            &[json!({"jsonrpc": "2.0", "id": 4, "method": "session/fork",
+            "params": {"sessionId": session, "cwd": scratch.work(), "mcpServers": []}})],
+        )
+        .await;
+        let forked = acp.next_where(|line| line["id"] == 4).await;
+        let fork = forked["result"]["sessionId"].as_str().unwrap();
+        acp.next().await;
+        acp.set_option(6, fork, "mode", "auto").await;
+        acp.send(&[prompt_request(5, fork, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "touch no");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 5).await;
+        acp.end().await;
+        let review = review_text(&server, 5);
+        let rejected = "rejected in this session, oldest first:\n- run \"touch no\"\n";
+        assert!(review.contains(rejected), "{review}");
+        assert!(review.contains(r#""command": "touch yes""#), "{review}");
+    });
+}
+
+#[test]
+fn a_command_too_long_to_review_whole_goes_to_the_user_without_a_review() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let command = format!("touch ran # {}", "x".repeat(6000));
+        let call =
+            json!([{"name": "bash", "arguments": {"path": "a", "command": command, "pattern": 1}}]);
+        let replies = vec![calls_reply(0, call), text_reply("Stopped.")];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let card = &asked["params"]["toolCall"];
+        let reason = "(not approved by the reviewer: The action is too long to review)";
+        assert_eq!(card["title"], format!("{command} {reason}"));
+        assert_eq!(card["rawInput"], json!({"command": command}));
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert_eq!(server.seen().len(), 2);
+        assert!(!scratch.work().join("ran").exists());
+    });
+}
+
+#[test]
 fn an_allow_given_after_a_switch_to_plan_does_not_write() {
     let scratch = Scratch::new();
     run(LIMIT, async {
@@ -1039,7 +1216,8 @@ fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
         let (server, mut acp, session) = auto_session(&scratch, replies).await;
         acp.send(&[prompt_request(3, &session, "Finish it.")]).await;
         let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
-        let answer = json!({"action": "accept", "content": {"q1": "no, don't push"}});
+        let answer = json!({"action": "accept", "content": {"q1": "no, don't push"},
+            "_meta": {"cielr": {"answer": {"from": "user"}}}});
         acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
             .await;
         acp.next_where(|line| line["id"] == 3).await;
@@ -1048,6 +1226,125 @@ fn the_reviewer_reads_the_answer_to_a_question_of_the_same_model_answer() {
         let asked = r#"1. "Finish it."
 2. [the agent asked, in its own words] "Push: Which Push?" [the user typed] "no, don't push""#;
         assert!(review.contains(asked), "{review}");
+    });
+}
+
+#[test]
+fn the_reviewer_reads_prompts_and_answers_in_the_order_they_were_sent() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let ask = json!({"name": "ask_user", "arguments": {
+            "questions": [question("Push", &["yes", "later"], false, true)]}});
+        let replies = vec![
+            calls_reply(0, json!([ask, bash("true")])),
+            allow_reply(),
+            calls_reply(2, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Finish it.")]).await;
+        let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+        let answer = json!({"action": "accept", "content": {"q1": "no"}});
+        acp.send(&[
+            prompt_request(4, &session, "Push it."),
+            json!({"jsonrpc": "2.0", "id": form["id"], "result": answer}),
+        ])
+        .await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.end().await;
+        // The prompt waits in the steering queue at the first review and is in the log at the
+        // second.
+        for index in [1, 3] {
+            let review = review_text(&server, index);
+            let asked = "1. \"Finish it.\"\n2. \"Push it.\"\n3. [the agent asked";
+            assert!(review.contains(asked), "{index}: {review}");
+        }
+    });
+}
+
+#[test]
+fn a_review_does_not_wait_for_a_prompt_behind_a_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            text_reply("Hello."),
+            calls_reply(1, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            text_reply("Next."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Hello.").await;
+        acp.send(&[
+            prompt_request(4, &session, "Go."),
+            prompt_request(5, &session, "/compact"),
+            prompt_request(6, &session, "And then."),
+        ])
+        .await;
+        acp.next_where(|line| line["id"] == 6).await;
+        acp.end().await;
+        assert_eq!(server.seen().len(), 6);
+    });
+}
+
+#[test]
+fn rejections_survive_compactions_with_what_the_user_allowed_since() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let calls = |turn, commands: &[&str]| {
+            calls_reply(turn, commands.iter().map(|command| bash(command)).collect())
+        };
+        let replies = vec![
+            calls(0, &["touch a", "touch b", "touch c"]),
+            block_reply(),
+            block_reply(),
+            block_reply(),
+            text_reply("Stopped."),
+            calls(1, &["touch b"]),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            calls(2, &["touch a"]),
+            text_reply("Done."),
+            text_reply("SUMMARY"),
+            calls(3, &["touch a", "touch b"]),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        for _ in 0..3 {
+            let asked = acp.next_where(asks_permission).await;
+            acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        }
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.send(&[prompt_request(10, &session, "Make b.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 10).await;
+        acp.prompt(4, &session, "/compact").await;
+        // Past the kept tail's budget, so the second compaction keeps this turn's records.
+        let long = format!("Make a. {}", "x".repeat(100_000));
+        acp.send(&[prompt_request(5, &session, &long)]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        acp.next_where(|line| line["id"] == 5).await;
+        acp.prompt(6, &session, "/compact").await;
+        acp.close_session(7, &session).await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        acp.resume(8, &session).await;
+        acp.send(&[prompt_request(9, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["title"], "touch b");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 9).await;
+        acp.end().await;
+        let review = review_text(&server, 12);
+        let rejected = "rejected in this session, oldest first:\n- run \"touch c\"\n\nPending";
+        assert!(review.contains(rejected), "{review}");
     });
 }
 

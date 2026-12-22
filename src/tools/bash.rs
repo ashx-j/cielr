@@ -19,7 +19,8 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -41,10 +42,11 @@ const PIPE_GRACE: Duration = Duration::from_millis(200);
 /// Output kept in memory to build the result from.
 const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    command: String,
-    timeout: Option<f64>,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Number>,
 }
 
 /// What stopped the reading of a command's output before its pipes closed.
@@ -60,7 +62,7 @@ pub async fn run(
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
-    let timeout = match args.timeout {
+    let timeout = match args.timeout.as_ref().and_then(Number::as_f64) {
         None => BASH_DEFAULT_TIMEOUT,
         Some(seconds) => Duration::try_from_secs_f64(seconds)
             .ok()
@@ -355,7 +357,7 @@ mod tests {
     use serde_json::json;
 
     use crate::tools::test_support::{Scratch, call, dead, run_test, text};
-    use crate::tools::{CancelSignal, find, run};
+    use crate::tools::{CancelSignal, Input, find, run};
 
     #[test]
     fn an_interrupt_kills_the_whole_process_group() {
@@ -365,9 +367,9 @@ mod tests {
             let pid_file = scratch.path("grandchild.pid");
             let command = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
             let cancel = CancelSignal::default();
-            let bash = find("bash").unwrap();
             let arguments = json!({ "command": command }).to_string();
-            let call = run(bash, "call_1", &arguments, &ctx, &cancel);
+            let input = Input::parse(find("bash"), &arguments);
+            let call = run(input, "call_1", &ctx, &cancel);
             let interrupt = async {
                 while std::fs::read_to_string(&pid_file).map_or(true, |s| !s.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -469,10 +471,10 @@ mod tests {
             let scratch = Scratch::new();
             let ctx = scratch.context();
             let cancel = CancelSignal::default();
-            let bash = find("bash").unwrap();
             let command = "(while true; do echo tick; sleep 0.05; done) & exit 3";
             let arguments = json!({ "command": command }).to_string();
-            let call = run(bash, "call_1", &arguments, &ctx, &cancel);
+            let input = Input::parse(find("bash"), &arguments);
+            let call = run(input, "call_1", &ctx, &cancel);
             let interrupt = async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 cancel.cancel();

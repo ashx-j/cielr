@@ -14,30 +14,56 @@ use super::bodies::{
 };
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode};
-use crate::engine::compaction::{self, Due, Plan};
+use crate::approvals::{LastAsked, Mode, Rejections};
+use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
-    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_ITEM_MIN_CHARS,
-    COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_TAIL_RESULT_MAX_BYTES,
+    COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_TAIL_RESULT_MAX_BYTES,
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
-use crate::model::{Credentials, Usage};
+use crate::model::{Credentials, ModelError, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
-use crate::session::record::{self, Entry, Record, ToolResult, TurnEnd};
+use crate::prompt::repeats::hash;
+use crate::session::history::History;
+use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
-/// How a compaction ended, when it did not fail.
-pub(super) enum Compacted {
-    /// The history is replaced. The turn's requests use this front from now on.
+/// What a turn did so far to make its next request fit. An answered request starts over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fit {
+    Unchecked,
+    /// The request may go out, compacted or not. Only the provider can say that it is too large.
+    Checked,
+    /// The provider refused it and the thread was compacted. A 2nd refusal is final.
+    Retried,
+}
+
+/// What `make_room` leaves a turn to do.
+pub(super) enum Room {
+    Send,
+    /// Take the steering messages that came meanwhile, and ask again. After a compaction with the
+    /// front that the turn's requests use from now on.
+    Again(Option<Front>),
+    Cancelled,
+}
+
+/// How a compaction ended, when the log could be written.
+enum Compacted {
     Done(Front),
     Cancelled,
-    /// The history holds nothing a summary could replace, or `compact_if_due` had no reason to.
-    Nothing,
     /// No summary could be had, so the thread keeps its old history.
     Failed(Failure),
+}
+
+/// What a compaction's summary requests did.
+#[derive(Default)]
+struct Requests {
+    /// At least one went out, so the client was told of the compaction.
+    sent: Cell<bool>,
+    usage: Cell<Option<Usage>>,
 }
 
 /// A history `replace_history` replaced.
@@ -74,43 +100,71 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if lock(&thread.log).history.prefix().is_none() {
             return Err(nothing_to_compact());
         }
-        self.answer_open_calls().await?;
+        self.repair_history().await?;
         self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
             Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
-            Compacted::Nothing => Err(nothing_to_compact()),
             Compacted::Failed(failure) => Err(failure),
         }
     }
 
-    /// Compacts when the context and `extra` pass a limit of the turn's model. `Failed` only
-    /// when the next request still fits the model's window. Then the next try waits until the
-    /// context grew by `COMPACTION_RETRY_TOKENS`.
-    pub(super) async fn compact_if_due(&self, extra: u64) -> Result<Compacted, Failure> {
-        let context = self.context(extra);
-        let due = compaction::due(context, self.sink.window());
-        let failed = self.thread.state.borrow().summary_failed;
-        let waits = failed.is_some_and(|at| context < at + COMPACTION_RETRY_TOKENS);
-        match due {
-            None => return Ok(Compacted::Nothing),
-            Some(Due::Ceiling) if waits => return Ok(Compacted::Nothing),
-            Some(_) => {}
-        }
-        let compacted = self.compact("auto", None).await?;
-        if let Compacted::Failed(failure) = compacted {
-            if due == Some(Due::Window) {
-                return Err(failure);
+    /// Decides whether the thread compacts before its next request, and does it. `refusal` is the
+    /// provider's answer that the last try of the request does not fit.
+    ///
+    /// An estimate compacts at most once per request, and the request goes out whatever came of
+    /// it. A refusal compacts once too. When that makes no room, the turn fails with the refusal.
+    pub(super) async fn make_room(
+        &self,
+        fit: &mut Fit,
+        refusal: Option<Failure>,
+    ) -> Result<Room, Failure> {
+        let thread = self.thread;
+        let model = thread.state.borrow().turn_settings().model;
+        let context = self.context();
+        let reason = match (&refusal, *fit) {
+            (Some(_), _) => {
+                let overflow = Recovery::Overflow { model, context };
+                self.recovery(overflow).await?;
+                "overflow"
             }
-            self.thread.state.borrow_mut().summary_failed = Some(context);
-            return Ok(Compacted::Failed(failure));
+            (None, Fit::Unchecked) => {
+                let (used, used_seq) = {
+                    let state = thread.state.borrow();
+                    (state.used, state.used_seq)
+                };
+                let size = Size {
+                    model: &model,
+                    window: self.sink.window(),
+                    context,
+                    used,
+                    used_seq,
+                };
+                if !Attempts::read(lock(&thread.log).history.entries()).due(&size) {
+                    return Ok(Room::Send);
+                }
+                "auto"
+            }
+            (None, _) => return Ok(Room::Send),
+        };
+        if let (Some(refusal), Fit::Retried) = (&refusal, *fit) {
+            return Err(refusal.clone());
         }
-        Ok(compacted)
+        *fit = match refusal {
+            Some(_) => Fit::Retried,
+            None => Fit::Checked,
+        };
+        match (self.compact(reason, None).await?, refusal) {
+            (Compacted::Done(front), _) => Ok(Room::Again(Some(front))),
+            (Compacted::Cancelled, _) => Ok(Room::Cancelled),
+            (Compacted::Failed(_), Some(refusal)) => Err(refusal),
+            (Compacted::Failed(_), None) => Ok(Room::Again(None)),
+        }
     }
 
-    /// The tokens of the next request: the last request's reported usage, the estimate of the
-    /// records written and staged since, and `extra`.
-    fn context(&self, extra: u64) -> u64 {
+    /// The tokens of the next request: the last request's reported usage and the estimate of the
+    /// records written and staged since.
+    fn context(&self) -> u64 {
         let (used, used_seq) = {
             let state = self.thread.state.borrow();
             (state.used, state.used_seq)
@@ -122,13 +176,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let staged: u64 = (self.pending.borrow().iter())
             .map(|pending| compaction::estimate(&pending.record))
             .sum();
-        used + since + staged + extra
+        used + since + staged
     }
 
     /// Replaces the history before a cut with a summary, and reports it with
     /// `Event::Compaction`. The new input the turn staged stays staged. `reason` goes into the
     /// record.
-    pub(super) async fn compact(
+    async fn compact(
         &self,
         reason: &str,
         instructions: Option<&str>,
@@ -136,19 +190,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let keep = compaction::budget(self.sink.window()).keep;
         let plan = compaction::plan(lock(&self.thread.log).history.entries(), keep);
         let Some(plan) = plan else {
-            return Ok(Compacted::Nothing);
+            return Ok(Compacted::Failed(nothing_to_compact()));
         };
         let id = new_id();
-        let state = CompactionState::InProgress;
-        self.emit(Event::Compaction { id: &id, state });
-        let usage = Cell::new(None);
+        let requests = Requests::default();
         let info = CompactionInfo {
             id: &id,
             reason,
             instructions,
         };
-        let result = self.replace_history(plan, info, &usage).await;
-        if let Some(usage) = usage.get() {
+        let result = self.replace_history(plan, info, &requests).await;
+        if let Some(usage) = requests.usage.get() {
             let used = self.thread.state.borrow().used;
             self.emit(Event::Usage {
                 usage,
@@ -165,7 +217,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             }
         };
-        self.emit(Event::Compaction { id: &id, state });
+        if requests.sent.get() {
+            self.emit(Event::Compaction { id: &id, state });
+        }
         match result {
             Ok(Some(replaced)) => {
                 replaced.synced?;
@@ -186,7 +240,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         &self,
         plan: Plan,
         info: CompactionInfo<'_>,
-        usage: &Cell<Option<Usage>>,
+        requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
         let thread = self.thread;
         let settings = {
@@ -198,7 +252,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let (mode, tools) = (settings.mode, settings.tools);
         let summary = self
-            .summarize(&plan, &settings, info.instructions, usage)
+            .summarize(&plan, &settings, &info, requests)
             .await
             .map_err(Unreplaced::NoSummary)?;
         let Some(summary) = summary else {
@@ -249,6 +303,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.push(Record::User(environment_item));
                 start.extend(mode_record);
                 start.extend(asked_before(entries, cut));
+                let rejections = Rejections::read(&entries[..cut]).into_records();
+                start.extend(rejections.into_iter().map(Record::Rejection));
                 start.extend(
                     entries[cut..]
                         .iter()
@@ -269,13 +325,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let state = &mut *thread.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        state.summary_failed = None;
         let front = self.refront(state).map_err(Unreplaced::Log)?;
         let log = lock(&thread.log);
-        let items: u64 = (log.history.entries().iter())
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
-        state.used = front.bytes.len() as u64 / 4 + items;
+        state.used = estimated(&log.history, &front);
         state.used_seq = last_seq(&log.history);
         Ok(Some(Replaced {
             summary,
@@ -284,27 +336,26 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }))
     }
 
-    /// The summary of `plan`'s items, in one request on the turn's model with no tools. When a
-    /// request overflows, its older half is summarized first and the newer half updates that
-    /// summary. An item that overflows alone is shortened by half, down to
-    /// `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. `None` when the user interrupted.
+    /// The summary of `plan`'s items, in one request on the turn's model with no tools. A request
+    /// that overflows, or that the thread already sent, is asked for in smaller parts: its older
+    /// half first, and the newer half updates that summary. An item alone is shortened by half,
+    /// down to `COMPACTION_SUMMARY_ITEM_MIN_CHARS`. `None` when the user interrupted.
     async fn summarize(
         &self,
         plan: &Plan,
         settings: &Settings,
-        instructions: Option<&str>,
-        usage: &Cell<Option<Usage>>,
+        info: &CompactionInfo<'_>,
+        requests: &Requests,
     ) -> Result<Option<String>, Failure> {
+        let effort = settings.effort.as_deref();
         let front = responses::encode_prefix(&responses::Prefix {
             model: &settings.model,
-            effort: settings.effort.as_deref(),
+            effort,
             prompt_cache_key: None,
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
         });
-        if !self.warmed().await {
-            return Ok(None);
-        }
+        let context = self.context();
         let mut previous = plan.previous.clone();
         // Each with the most characters its items may have. The next one to summarize is the last.
         let mut chunks = vec![(&plan.parts[..], usize::MAX)];
@@ -312,40 +363,72 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let parts: Vec<Cow<str>> = (chunk.iter())
                 .map(|part| compaction::cut_middle(part, max))
                 .collect();
-            let text = compaction::request_text(&parts, previous.as_deref(), instructions);
-            let items = [InputItem::Message {
-                role: responses::Role::User,
-                content: vec![Content::Text(text.into())],
-            }];
-            let request = Request {
-                prefix: &front,
-                items: &items,
-            };
-            let result = tokio::select! {
-                result = self.thread.client.send(&request, |_| {}) => result,
-                () = self.cancel.cancelled() => return Ok(None),
-            };
-            match result {
-                Ok(finished) => {
-                    usage.set(Some(add(usage.get().unwrap_or_default(), finished.usage)));
-                    previous = Some(answer_text(&finished)?);
+            let text = compaction::request_text(&parts, previous.as_deref(), info.instructions);
+            let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
+            let sent_before =
+                Attempts::read(lock(&self.thread.log).history.entries()).requested(&request);
+            let overflow = if sent_before {
+                None
+            } else {
+                if !self.warmed().await || self.cancel.is_cancelled() {
+                    return Ok(None);
                 }
-                Err(error) if error.class == ErrorClass::ContextOverflow && chunk.len() > 1 => {
-                    let (older, newer) = chunk.split_at(chunk.len() / 2);
-                    chunks.extend([(newer, max), (older, max)]);
+                self.recovery(Recovery::Summary {
+                    request: request.clone(),
+                    context,
+                })
+                .await?;
+                // After the record, so the log has a turn for every compaction the client saw.
+                if !requests.sent.replace(true) {
+                    let state = CompactionState::InProgress;
+                    self.emit(Event::Compaction { id: info.id, state });
                 }
-                Err(error) if error.class == ErrorClass::ContextOverflow => {
-                    let sent = max.min(chunk[0].chars().count());
-                    if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
+                let items = [InputItem::Message {
+                    role: responses::Role::User,
+                    content: vec![Content::Text(text.into())],
+                }];
+                let output_began = Cell::new(false);
+                let sent = Request {
+                    prefix: &front,
+                    items: &items,
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Ok(None),
+                    result = self.thread.client.send(&sent, |_| output_began.set(true)) => result,
+                };
+                match result {
+                    Ok(finished) => {
+                        let usage = requests.usage.get().unwrap_or_default();
+                        requests.usage.set(Some(add(usage, finished.usage)));
+                        previous = Some(answer_text(&finished)?);
+                        continue;
+                    }
+                    Err(error) if error.class == ErrorClass::ContextOverflow => Some(error),
+                    Err(error) => {
+                        if unpaid(&error, output_began.get()) {
+                            self.recovery(Recovery::Unpaid { request }).await?;
+                        }
                         return Err(error.into());
                     }
-                    let max = (sent / 2).max(COMPACTION_SUMMARY_ITEM_MIN_CHARS);
-                    chunks.push((chunk, max));
                 }
-                Err(error) => return Err(error.into()),
+            };
+            if chunk.len() > 1 {
+                let (older, newer) = chunk.split_at(chunk.len() / 2);
+                chunks.extend([(newer, max), (older, max)]);
+                continue;
             }
+            let sent = max.min(chunk[0].chars().count());
+            if sent <= COMPACTION_SUMMARY_ITEM_MIN_CHARS {
+                return Err(overflow.map_or_else(already_asked, Failure::from));
+            }
+            chunks.push((chunk, (sent / 2).max(COMPACTION_SUMMARY_ITEM_MIN_CHARS)));
         }
         Ok(previous)
+    }
+
+    async fn recovery(&self, recovery: Recovery) -> Result<(), Failure> {
+        self.append(vec![Record::Recovery(recovery)], false).await
     }
 
     /// The front of the turn's requests from the history's prefix, with the turn's model.
@@ -354,6 +437,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
         encode_front(prefix, &state.turn_settings())
     }
+}
+
+/// The tokens of a request with `front` and the whole `history`, for a history whose size no
+/// provider reported yet.
+pub(super) fn estimated(history: &History, front: &Front) -> u64 {
+    let items = history.entries().iter();
+    let items: u64 = items.map(|entry| compaction::estimate(&entry.record)).sum();
+    front.bytes.len() as u64 / 4 + items
 }
 
 /// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
@@ -376,9 +467,12 @@ fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
 /// environment item and offered tools are written anew in front of the tail.
 fn kept(record: &Record) -> Option<Record> {
     match record {
-        Record::Prefix(_) | Record::Compaction(_) | Record::ToolsOffered(_) => None,
-        // The Auto reviewer finds the turn's first call by it. Its `used` counts the history
-        // before the compaction.
+        Record::Prefix(_)
+        | Record::Compaction(_)
+        | Record::ToolsOffered(_)
+        | Record::Recovery(_) => None,
+        // The Auto reviewer finds the turn's first call by it. Its token counts are of the
+        // history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {
             used: None,
             used_seq: None,
@@ -471,6 +565,22 @@ fn add(a: Usage, b: Usage) -> Usage {
         output: a.output + b.output,
         reasoning: a.reasoning + b.reasoning,
     }
+}
+
+/// Whether a failed request cost nothing: the provider got no request, or turned it away before
+/// it wrote anything because of the account or its own load.
+fn unpaid(error: &ModelError, output_began: bool) -> bool {
+    let turned_away = matches!(
+        error.class,
+        ErrorClass::Auth | ErrorClass::UsageLimit | ErrorClass::RateLimit | ErrorClass::Overloaded
+    );
+    !output_began && (turned_away || (error.before_stream && error.retryable))
+}
+
+fn already_asked() -> Failure {
+    Failure::internal(
+        "Every way to summarize this thread was tried and failed. Run /compact with instructions for another summary.",
+    )
 }
 
 fn nothing_to_compact() -> Failure {

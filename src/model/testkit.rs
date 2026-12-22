@@ -14,7 +14,8 @@
 //!
 //! Each request the server reads, on any connection, takes the next `Reply` of the script,
 //! except a `HEAD`, which is answered 200 with no body. Connections are kept alive, so a
-//! client can reuse one. When the script runs out, the server answers 599.
+//! client can reuse one. When the script runs out, the server answers 599. A test that has to
+//! decide each answer from its request uses `FakeServer::answering`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -106,11 +107,12 @@ impl Seen {
     }
 }
 
-#[derive(Default)]
 struct Shared {
-    replies: VecDeque<Reply>,
+    answer: Answer,
     seen: Vec<Seen>,
 }
+
+type Answer = Box<dyn FnMut(&Seen) -> Reply + Send>;
 
 /// The scripted server. It runs on the test's runtime until the runtime ends.
 pub struct FakeServer {
@@ -126,12 +128,24 @@ impl FakeServer {
 
     /// Listens on `addr`, for a test that needs the port known before the server exists.
     pub async fn start_on(addr: SocketAddr, replies: Vec<Reply>) -> Self {
+        let mut replies = VecDeque::from(replies);
+        let ran_out = || Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+        let answer = move |_: &Seen| replies.pop_front().unwrap_or_else(ran_out);
+        Self::listen(addr, Box::new(answer)).await
+    }
+
+    /// Listens on a free local port and answers each request with what `answer` makes of it.
+    pub async fn answering(answer: impl FnMut(&Seen) -> Reply + Send + 'static) -> Self {
+        Self::listen(SocketAddr::from(([127, 0, 0, 1], 0)), Box::new(answer)).await
+    }
+
+    async fn listen(addr: SocketAddr, answer: Answer) -> Self {
         let listener = TcpListener::bind(addr).await.expect("the port is free");
         let addr = listener
             .local_addr()
             .expect("a bound listener has an address");
         let shared = Arc::new(Mutex::new(Shared {
-            replies: replies.into(),
+            answer,
             seen: Vec::new(),
         }));
         let accepting = shared.clone();
@@ -164,16 +178,18 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
         let head = method == "HEAD";
         let reply = {
             let mut shared = shared.lock().expect("no test panicked");
-            shared.seen.push(Seen {
+            let seen = Seen {
                 connection,
                 method,
                 path,
                 headers,
                 body,
-            });
-            (!head).then(|| shared.replies.pop_front()).flatten()
+            };
+            let reply = (!head).then(|| (shared.answer)(&seen));
+            shared.seen.push(seen);
+            reply
         };
-        if head {
+        let Some(reply) = reply else {
             if write
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
                 .await
@@ -182,9 +198,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                 return;
             }
             continue;
-        }
-        let reply =
-            reply.unwrap_or_else(|| Reply::status(599, &[], r#"{"detail":"the script ran out"}"#));
+        };
         match reply {
             Reply::Close => return,
             Reply::Hang => std::future::pending::<()>().await,

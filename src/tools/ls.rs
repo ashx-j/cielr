@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::{
@@ -12,10 +13,12 @@ use super::{
 };
 use crate::limits::{LS_DEFAULT_ENTRIES, TOOL_RESULT_MAX_BYTES};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
-    path: Option<String>,
-    limit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Number>,
 }
 
 pub async fn run(
@@ -42,7 +45,9 @@ fn ls(
         return Err(format!("Not a directory: {}", dir.display()));
     }
     std::fs::read_dir(dir).map_err(|e| format!("Cannot read directory: {e}"))?;
-    let limit = count(args.limit).unwrap_or(LS_DEFAULT_ENTRIES).max(1);
+    let limit = count(args.limit.as_ref())
+        .unwrap_or(LS_DEFAULT_ENTRIES)
+        .max(1);
 
     let mut walker = walk(dir, private, false);
     walker.max_depth(Some(1));

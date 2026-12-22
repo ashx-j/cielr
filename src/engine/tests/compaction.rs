@@ -19,7 +19,7 @@ use crate::prompt::repeats::drop_repeats;
 use super::Account;
 
 /// A sink that keeps each event as a line and tells the turn a context window.
-struct Recorder<'h> {
+pub(super) struct Recorder<'h> {
     window: u64,
     events: RefCell<Vec<String>>,
     /// Runs on each event before it is kept.
@@ -27,11 +27,11 @@ struct Recorder<'h> {
 }
 
 impl<'h> Recorder<'h> {
-    fn new(window: u64) -> Recorder<'h> {
+    pub(super) fn new(window: u64) -> Recorder<'h> {
         Recorder::with(window, |_| {})
     }
 
-    fn with(window: u64, hook: impl Fn(&Event<'_>) + 'h) -> Recorder<'h> {
+    pub(super) fn with(window: u64, hook: impl Fn(&Event<'_>) + 'h) -> Recorder<'h> {
         Recorder {
             window,
             events: RefCell::new(Vec::new()),
@@ -40,7 +40,7 @@ impl<'h> Recorder<'h> {
     }
 
     /// The events since the last call.
-    fn take(&self) -> Vec<String> {
+    pub(super) fn take(&self) -> Vec<String> {
         self.events.take()
     }
 }
@@ -84,7 +84,7 @@ impl Sink for Recorder<'_> {
 
 /// The states of the compactions among `events`, checking that each id goes from
 /// `in_progress` to its end.
-fn compactions(events: &[String]) -> Vec<String> {
+pub(super) fn compactions(events: &[String]) -> Vec<String> {
     let lines: Vec<(&str, &str)> = (events.iter())
         .filter_map(|line| line.strip_prefix("compaction "))
         .map(|rest| rest.split_once(' ').unwrap())
@@ -102,7 +102,7 @@ fn compactions(events: &[String]) -> Vec<String> {
 }
 
 /// An answer with `text` whose request read `input` tokens and wrote 5.
-fn answer(text: &str, input: u64) -> Reply {
+pub(super) fn answer(text: &str, input: u64) -> Reply {
     let completed = json!({"type": "response.completed", "response": {"id": "resp_1",
         "status": "completed", "usage": {"input_tokens": input,
         "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 5,
@@ -120,7 +120,7 @@ fn call_answer(call_id: &str, name: &str, arguments: Value, input: u64) -> Reply
     Reply::sse(&[CREATED, &done(&item), &completed])
 }
 
-fn overflow() -> Reply {
+pub(super) fn overflow() -> Reply {
     let body = r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window."}}"#;
     Reply::status(400, &[], body)
 }
@@ -133,7 +133,7 @@ async fn turn_with(
     thread.turn(prompt, sink).await.result
 }
 
-async fn say(
+pub(super) async fn say(
     thread: &NativeThread<Account>,
     text: &str,
     sink: &Recorder<'_>,
@@ -159,12 +159,12 @@ fn ruled(thread: &NativeThread<Account>, id: u64, request: &str) -> Prompt {
     }
 }
 
-fn text_of(server: &FakeServer, index: usize) -> String {
+pub(super) fn text_of(server: &FakeServer, index: usize) -> String {
     String::from_utf8(body(server, index)).unwrap()
 }
 
 /// The text of the summary request's user message.
-fn summary_request(server: &FakeServer, index: usize) -> String {
+pub(super) fn summary_request(server: &FakeServer, index: usize) -> String {
     let body: Value = serde_json::from_slice(&body(server, index)).unwrap();
     assert!(
         body.get("tools").is_none(),
@@ -340,7 +340,7 @@ fn a_failed_compaction_leaves_the_history() {
         assert!(
             super::kinds(&scratch, thread.id())
                 .iter()
-                .all(|kind| *kind != "other")
+                .all(|kind| *kind != "compaction")
         );
     });
 }
@@ -782,7 +782,16 @@ fn an_interrupt_during_a_compaction_keeps_the_history_and_ends_the_turn_cancelle
         let events = sink.take();
         assert_eq!(compactions(&events), ["cancelled"]);
         assert!(!events.iter().any(|e| e.starts_with("usage")), "{events:?}");
-        assert_eq!(fs::read(log_path(&scratch, thread.id())).unwrap(), before);
+        let log = fs::read_to_string(log_path(&scratch, thread.id())).unwrap();
+        let written: Vec<Value> = (log[before.len()..].lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert!(written[0]["recovery"]["summary"].is_object());
+        assert_eq!(
+            written[1]["turn_end"]["turnId"].as_str(),
+            ended.turn_id.as_deref()
+        );
 
         assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
         let after = text_of(&server, 3);
@@ -834,6 +843,7 @@ fn a_crash_after_a_compaction_counts_the_compacted_context_at_resume() {
         assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
         assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
         assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        let live = thread.used();
         thread.close().await.unwrap();
         // The process died before the compaction's turn wrote its `turn_end`.
         let path = log_path(&scratch, &id);
@@ -843,7 +853,8 @@ fn a_crash_after_a_compaction_counts_the_compacted_context_at_resume() {
         fs::write(&path, format!("{kept}\n")).unwrap();
 
         let thread = engine.resume(&id, settings(None)).await.unwrap();
-        assert!(thread.used() < 10_000, "{}", thread.used());
+        assert_eq!(thread.used(), live);
+        assert!(live < 10_000, "{live}");
         sink.take();
         assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
         assert!(compactions(&sink.take()).is_empty());
@@ -1255,6 +1266,102 @@ fn a_failed_summary_past_only_the_ceiling_lets_the_prompt_through_and_waits_to_r
     });
 }
 
+/// A failed summary at 255,700 tokens of 272,000, in the reserve but with room left.
+#[test]
+fn a_failed_summary_lets_requests_through_and_waits_for_the_thread_to_grow() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let bad = || {
+            let refusal = json!({"type": "message", "id": "msg_1", "role": "assistant",
+                "status": "completed", "content": [{"type": "refusal", "refusal": "No."}]});
+            super::answer(&[refusal.to_string()])
+        };
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            call_answer("call_1", "ls", json!({}), 255_700),
+            bad(),
+            answer("Two.", 255_900),
+            answer("Three.", 264_000),
+            bad(),
+            answer("Four.", 272_100),
+            answer("Five.", 272_200),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for (text, expected) in [
+            ("first", &[][..]),
+            ("second", &["failed"]),
+            ("third", &[]),
+            ("fourth", &["failed"]),
+            // Past the window by the count, but not 8,192 tokens past the last try.
+            ("fifth", &[]),
+        ] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn), "{text}");
+            assert_eq!(compactions(&sink.take()), expected, "{text}");
+        }
+        assert_eq!(server.seen().len(), 8);
+    });
+}
+
+#[test]
+fn the_wait_after_a_failed_summary_survives_a_resume() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let bad = Reply::status(
+            400,
+            &[],
+            r#"{"error":{"code":"invalid_value","message":"no"}}"#,
+        );
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 300_100),
+            bad,
+            answer("Three.", 300_200),
+            answer("Four.", 300_300),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(1_000_000);
+        for text in ["first", "second", "third"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        thread.close().await.unwrap();
+
+        let thread = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "fourth", &sink).await, Ok(Stop::EndTurn));
+        assert!(compactions(&sink.take()).is_empty());
+    });
+}
+
+#[test]
+fn an_interrupted_first_turn_counts_the_system_prompt_and_the_tools() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("AGENTS.md"), "x".repeat(60_000)).unwrap();
+    run(LIMIT, async {
+        let delta = r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"x"}"#;
+        let cut_off = Reply::Sse(vec![
+            super::Chunk::Bytes(super::sse_body(&[CREATED, delta])),
+            super::Chunk::Hang,
+        ]);
+        let server = FakeServer::start(vec![cut_off]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::with(272_000, |event| {
+            if let Event::Text("x") = event {
+                thread.interrupt();
+            }
+        });
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::Cancelled));
+        thread.close().await.unwrap();
+        let resumed = engine.resume(thread.id(), settings(None)).await.unwrap();
+        assert!(resumed.used() > 60_000 / 4, "{}", resumed.used());
+    });
+}
+
 #[test]
 fn a_thread_another_process_filled_compacts() {
     let scratch = Scratch::new();
@@ -1293,10 +1400,8 @@ fn a_resume_and_a_fork_count_what_an_interrupted_turn_left() {
             answer("One.", 100),
             cut_off,
             answer("SUMMARY-1", 100),
-            answer("SUMMARY-2", 100),
             answer("Resumed.", 100),
             answer("SUMMARY-1", 100),
-            answer("SUMMARY-2", 100),
             answer("Forked.", 100),
         ])
         .await;
@@ -1326,8 +1431,9 @@ fn a_resume_and_a_fork_count_what_an_interrupted_turn_left() {
             let sink = Recorder::new(272_000);
             let result = say(&thread, &"g".repeat(200_000), &sink).await;
             assert_eq!(result, Ok(Stop::EndTurn));
-            // The first keeps the large message, the newest one, and the second summarizes it.
-            assert_eq!(compactions(&sink.take()), ["completed", "completed"]);
+            // It keeps the large message, so the estimate stays past the limit. The prompt
+            // goes out all the same.
+            assert_eq!(compactions(&sink.take()), ["completed"]);
         }
     });
 }
@@ -1437,7 +1543,7 @@ fn a_model_without_levels_picked_during_a_turn_leaves_the_turn_its_level() {
     });
 }
 
-fn log_path(scratch: &Scratch, thread: &str) -> std::path::PathBuf {
+pub(super) fn log_path(scratch: &Scratch, thread: &str) -> std::path::PathBuf {
     scratch
         .home()
         .join("sessions")
@@ -1454,7 +1560,7 @@ fn assistant_item(text: &str) -> Value {
 }
 
 /// Appends records, each a kind and a body, to a closed thread's log.
-fn append_records(scratch: &Scratch, thread: &str, records: &[(&str, Value)]) -> usize {
+pub(super) fn append_records(scratch: &Scratch, thread: &str, records: &[(&str, Value)]) -> usize {
     let path = log_path(scratch, thread);
     let mut log = fs::read_to_string(&path).unwrap();
     let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
