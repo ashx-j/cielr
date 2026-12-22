@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -19,7 +20,8 @@ use crate::limits::{
     COMPACTION_WORDS_TOKENS,
 };
 use crate::model::responses::{self, ItemView};
-use crate::session::record::{Asked, Entry, Record, Recovery};
+use crate::session::history::History;
+use crate::session::record::{Asked, Body, Entry, Record, Recovery};
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -277,41 +279,18 @@ fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
 }
 
 /// Tokens a record adds to a request, estimated as 1 per 4 bytes and 1,200 per image.
-pub fn estimate(record: &Record) -> u64 {
-    let Some(body) = body(record) else {
+pub fn estimate<B: Body>(record: &Record<B>) -> u64 {
+    if let Record::Config(body) = record {
+        return body.get().len() as u64 / 4;
+    }
+    let Some(item) = record.item() else {
         return 0;
     };
-    let text = body.get();
     let images = match record {
-        Record::User(_) | Record::ToolResult(_) => text.matches("\"blob\":").count() as u64,
+        Record::User(_) | Record::ToolResult(_) => item.images() as u64,
         _ => 0,
     };
-    text.len() as u64 / 4 + images * IMAGE_TOKENS
-}
-
-fn body(record: &Record) -> Option<&RawValue> {
-    match record {
-        Record::User(body)
-        | Record::Assistant(body)
-        | Record::Thinking(body)
-        | Record::Config(body) => Some(body),
-        Record::ToolsOffered(offered) => Some(&offered.item),
-        Record::ToolCall(call) => Some(&call.item),
-        Record::ToolResult(result) => Some(&result.item),
-        Record::Prefix(_)
-        | Record::TurnEnd(_)
-        | Record::Compaction(_)
-        | Record::Held(_)
-        | Record::BackgroundStart(_)
-        | Record::BackgroundExit(_)
-        | Record::Asked(_)
-        | Record::Rejection(_)
-        | Record::Review(_)
-        | Record::Changed(_)
-        | Record::Acted(_)
-        | Record::Recovery(_)
-        | Record::ImagesLeftOut(_) => None,
-    }
+    item.bytes() as u64 / 4 + images * IMAGE_TOKENS
 }
 
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
@@ -327,7 +306,7 @@ pub struct Plan {
     pub words: String,
 }
 
-/// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
+/// Where to cut `history`, keeping about `keep` tokens. Reads what the summary request holds.
 /// `None` when nothing before a possible cut can be summarized.
 ///
 /// Walks back from the newest entry until the kept entries reach `keep`, then cuts at the next
@@ -336,14 +315,17 @@ pub struct Plan {
 /// instead of keeping everything, so the compaction still makes room. It does the same when
 /// nothing before its cut can be summarized, as when the history starts with a message larger
 /// than `keep`. A history that is only such a message is summarized whole.
-pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
-    let (start, previous, kept_words) = match previous_summary(entries) {
+pub fn plan(history: &History, keep: u64) -> io::Result<Option<Plan>> {
+    let entries = history.entries();
+    let (start, previous, kept_words) = match previous_summary(history)? {
         Some((index, summary, words)) => (index + 1, summary, words),
         None => (0, None, None),
     };
     let valid = cut_points(entries);
     let candidates: Vec<usize> = (start..entries.len()).filter(|&i| valid[i]).collect();
-    let last = *candidates.last()?;
+    let Some(&last) = candidates.last() else {
+        return Ok(None);
+    };
     let mut cut = last;
     let mut kept = 0;
     for index in (start..entries.len()).rev() {
@@ -357,14 +339,20 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
     }
     // No call waits for its result when a turn compacts, so the end is a possible cut too.
     let whole = (kept >= keep).then_some(entries.len());
-    let (cut, mut parts) = ([Some(cut), Some(last), whole].into_iter().flatten())
-        .map(|cut| {
-            let parts: Vec<String> = (entries[start..cut].iter())
-                .filter_map(|entry| serialize(&entry.record))
-                .collect();
-            (cut, parts)
-        })
-        .find(|(_, parts)| !parts.is_empty())?;
+    let mut found = None;
+    for cut in [Some(cut), Some(last), whole].into_iter().flatten() {
+        let mut parts = Vec::new();
+        for entry in &entries[start..cut] {
+            parts.extend(serialize(&history.read_record(entry)?));
+        }
+        if !parts.is_empty() {
+            found = Some((cut, parts));
+            break;
+        }
+    }
+    let Some((cut, mut parts)) = found else {
+        return Ok(None);
+    };
     // This compaction may leave some of them out, so the summary has to know them.
     parts.splice(0..0, kept_words);
     let messages = messages(&entries[..cut]);
@@ -373,12 +361,12 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
         (messages.iter().any(|(_, tag, _)| opening(tag))).then_some(OPENING_KEPT),
         (messages.iter().any(|(_, tag, _)| !opening(tag))).then_some(WORDS_KEPT),
     ];
-    Some(Plan {
+    Ok(Some(Plan {
         cut,
         previous,
         parts,
         words: kept.into_iter().flatten().collect::<Vec<_>>().join("\n"),
-    })
+    }))
 }
 
 /// The user's own messages from before a cut, and a first message another agent or a feature
@@ -539,20 +527,21 @@ fn json_tokens(text: &str) -> u64 {
 
 /// A plan that keeps everything since the last summary and summarizes nothing, for a compaction
 /// that only takes images out.
-pub fn keep_all(entries: &[Entry]) -> Plan {
-    let (start, previous) = match previous_summary(entries) {
+pub fn keep_all(history: &History) -> io::Result<Plan> {
+    let entries = history.entries();
+    let (start, previous) = match previous_summary(history)? {
         Some((index, summary, _)) => (index + 1, summary),
         None => (0, None),
     };
     // What stands between is written anew from before the cut, such as the user's messages.
     let valid = cut_points(entries);
-    Plan {
+    Ok(Plan {
         cut: (start..entries.len())
             .find(|&index| valid[index])
             .unwrap_or(entries.len()),
         previous,
         ..Plan::default()
-    }
+    })
 }
 
 /// Which entries a kept tail may start at: a user message, or the first item of a model
@@ -570,7 +559,7 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
                 Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_)
             );
             let starts = match entry.record {
-                Record::User(ref body) => !is_environment(body),
+                Record::User(ref item) => !item.environment,
                 _ => output && !after_output,
             };
             let valid = starts && open.is_empty();
@@ -585,30 +574,37 @@ fn cut_points(entries: &[Entry]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether a message is an environment item (`prompt::environment`).
-pub fn is_environment(message: &RawValue) -> bool {
-    let Ok(item) = serde_json::from_str::<TextItem>(message.get()) else {
-        return false;
-    };
-    let text = item.content.as_deref().and_then(|parts| parts.first());
-    item.role.as_deref() == Some("developer")
-        && text
-            .and_then(|part| part.text.as_deref())
-            .is_some_and(|text| text.starts_with("<environment>"))
-}
+/// The summary item's index, its summary if it made one, and the messages it keeps
+/// (`UserWords::text`).
+type PreviousSummary = (usize, Option<String>, Option<String>);
 
-/// The summary item of the compaction that starts `entries`, by its index, its summary if
-/// it made one, and the messages it keeps (`UserWords::text`).
-fn previous_summary(entries: &[Entry]) -> Option<(usize, Option<String>, Option<String>)> {
-    let first = entries
-        .first()
-        .filter(|entry| matches!(entry.record, Record::Compaction(_)))?;
-    let (index, body) = (entries.iter().enumerate().skip(1))
+/// The summary item of the compaction that starts `history`.
+fn previous_summary(history: &History) -> io::Result<Option<PreviousSummary>> {
+    let entries = history.entries();
+    let Some(
+        first @ Entry {
+            record: Record::Compaction(_),
+            ..
+        },
+    ) = entries.first()
+    else {
+        return Ok(None);
+    };
+    let message = (entries.iter().enumerate().skip(1))
         .take_while(|(_, entry)| entry.seq == first.seq)
         .find_map(|(index, entry)| match &entry.record {
-            Record::User(body) => Some((index, body)),
+            Record::User(item) => Some((index, item)),
             _ => None,
-        })?;
+        });
+    let Some((index, item)) = message else {
+        return Ok(None);
+    };
+    let body = history.read(item)?;
+    Ok(summary_in(&body).map(|(summary, words)| (index, summary, words)))
+}
+
+/// The summary and the kept messages in a history's summary item.
+fn summary_in(body: &RawValue) -> Option<(Option<String>, Option<String>)> {
     let item: TextItem = serde_json::from_str(body.get()).ok()?;
     let mut texts = item.content?.into_iter().filter_map(|part| part.text);
     let text = texts.next()?;
@@ -618,7 +614,7 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, Option<String>, Option<
         .strip_suffix("\n</summary>")?;
     let words = texts.next().map(Cow::into_owned);
     let summary = (summary != NO_SUMMARY).then(|| summary.to_owned());
-    Some((index, summary, words))
+    Some((summary, words))
 }
 
 /// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
@@ -784,19 +780,11 @@ mod tests {
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
         COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_WORDS_TOKENS,
     };
-    use crate::session::record::{Answer, Answered, Asked, Entry, Record, ToolCall, ToolResult};
+    use crate::session::record::{Answer, Answered, Asked, Record, ToolCall, ToolResult};
+    use crate::session::tests::history_of;
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_owned()).unwrap()
-    }
-
-    fn entries(records: Vec<Record>) -> Vec<Entry> {
-        (records.into_iter().enumerate())
-            .map(|(seq, record)| Entry {
-                seq: seq as u64 + 1,
-                record,
-            })
-            .collect()
     }
 
     fn user(text: &str) -> Record {
@@ -910,9 +898,11 @@ mod tests {
             answered,
             image,
         ];
-        let entries = entries(asked.into_iter().map(Record::Asked).collect());
+        let asked = asked.into_iter().map(Record::Asked).collect();
+        let (_home, history) = history_of(asked);
+        let entries = history.entries();
         let limit = 1_800;
-        let words = user_words(&entries, limit);
+        let words = user_words(entries, limit);
         let text = words.text.unwrap();
         assert!(json_tokens(&text) <= limit, "{text}");
         assert_eq!(words.kept, [0, 2, 4, 5]);
@@ -920,7 +910,7 @@ mod tests {
             "<answers>\nQuestion: \"Database: Which one?\"\nAnswer: \"SQLite\"\n</answers>\n<message>\n[An image came with this message.]\n</message>"
         ));
         assert!(!text.contains("From an agent.") && !text.contains("<first_message>"));
-        let no_room = user_words(&entries, 200);
+        let no_room = user_words(entries, 200);
         assert_eq!((no_room.text, no_room.kept), (None, vec![0]));
     }
 
@@ -948,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_cut_never_splits_a_call_from_its_result_or_an_answer_from_its_reasoning() {
-        let history = entries(vec![
+        let (_home, history) = history_of(vec![
             Record::Prefix(raw("{}")),
             user("hi"),
             call("a"),
@@ -959,30 +949,32 @@ mod tests {
             assistant("done"),
         ]);
         assert_eq!(
-            cut_points(&history),
+            cut_points(history.entries()),
             [false, true, true, false, false, false, true, false]
         );
         // The kept tokens pass the budget inside the calls' results, so the cut comes after them.
-        let plan = plan(&history, 1).unwrap();
+        let plan = plan(&history, 1).unwrap().unwrap();
         assert_eq!(plan.cut, 6);
         assert_eq!(plan.parts.len(), 5);
     }
 
     #[test]
     fn a_history_under_the_kept_budget_keeps_its_last_answer() {
-        let history = entries(vec![
+        let (_home, history) = history_of(vec![
             Record::Prefix(raw("{}")),
             user("hi"),
             assistant("hello"),
             user("again"),
             assistant("hello again"),
         ]);
-        let plan = plan(&history, COMPACTION_KEEP_TOKENS).unwrap();
+        let plan = plan(&history, COMPACTION_KEEP_TOKENS).unwrap().unwrap();
         assert_eq!(plan.cut, 4);
         assert_eq!(
             plan.parts,
             ["[User]: hi", "[Assistant]: hello", "[User]: again"]
         );
-        assert!(super::plan(&history[..2], COMPACTION_KEEP_TOKENS).is_none());
+        let (_home, unanswered) = history_of(vec![Record::Prefix(raw("{}")), user("hi")]);
+        let plan = super::plan(&unanswered, COMPACTION_KEEP_TOKENS).unwrap();
+        assert!(plan.is_none());
     }
 }

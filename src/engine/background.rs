@@ -301,7 +301,11 @@ pub fn carried(entries: &[Entry], cut: usize) -> Vec<Record> {
         .flat_map(|logged| [logged.start, logged.exit])
         .flatten()
         .filter(|index| *index < cut)
-        .map(|index| entries[index].record.clone())
+        .filter_map(|index| match &entries[index].record {
+            Record::BackgroundStart(start) => Some(Record::BackgroundStart(start.clone())),
+            Record::BackgroundExit(exit) => Some(Record::BackgroundExit(exit.clone())),
+            _ => None,
+        })
         .collect()
 }
 

@@ -1,15 +1,19 @@
-//! A thread's history in memory, read from its log, and the `LogWriter` that appends to it.
+//! A thread's history, read from its log, and the `LogWriter` that appends to it. Memory holds
+//! what the engine looks at between requests, and of each request item only its place in the log.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
-use super::record::{Entry, Header, Kind, LOG_VERSION, Line, Peek, Record, ToolCall, ToolResult};
+use super::record::{
+    Entry, Header, Kind, LOG_VERSION, Line, LogItem, Peek, Record, ToolCall, ToolResult,
+};
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
 use crate::limits;
@@ -19,12 +23,83 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's items since its last compaction, kept once, as the raw JSON the log holds.
-/// The engine writes requests from `entries`, and adds an item with `LogWriter::append` once
-/// it is finished.
+/// A thread's log, open to read any part of it from any thread. The bytes a `LogItem` names never
+/// change: a log only grows, and only a line that no history holds is ever cut off it.
+#[derive(Debug)]
+pub struct LogFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl LogFile {
+    fn open(path: PathBuf) -> io::Result<LogFile> {
+        let file = File::open(&path)?;
+        Ok(LogFile { path, file })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
+    /// bytes, 0 when there are none or the system or the file system has no such read.
+    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let part = libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: buffer.len(),
+            };
+            let (file, at) = (self.file.as_raw_fd(), at as libc::off_t);
+            // SAFETY: `part` describes `buffer`, which outlives the call.
+            let read = unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) };
+            usize::try_from(read).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buffer, at);
+            0
+        }
+    }
+
+    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
+    pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
+        #[cfg(windows)]
+        {
+            let (mut buffer, mut at) = (buffer, at);
+            while !buffer.is_empty() {
+                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(read) => {
+                        buffer = &mut buffer[read..];
+                        at += read as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A request item for `model::responses`, which reads it as the request goes out.
+#[derive(Debug)]
+pub struct LogSlice {
+    pub log: Arc<LogFile>,
+    pub at: u64,
+    pub len: usize,
+}
+
+/// A thread's items since its last compaction. The engine makes requests from `entries`, and
+/// adds an item with `LogWriter::append` once it is finished.
 pub struct History {
     paths: Paths,
     header: Header,
+    log: Arc<LogFile>,
     entries: Vec<Entry>,
     next_seq: u64,
     /// Lines loading made that are not on disk yet: results for interrupted calls. `lock`
@@ -48,6 +123,7 @@ impl History {
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
+            log: Arc::new(LogFile::open(paths.log())?),
             paths,
             header,
             entries: Vec::new(),
@@ -84,58 +160,117 @@ impl History {
             }
         }
         let whole_len = reader.position().offset;
-        let mut next_seq = reader.last_seq + 1;
+        let next_seq = reader.last_seq + 1;
         reader.rewind(start, whole_len)?;
         let mut entries = Vec::new();
         while reader.next()?.is_some() {
-            add(&mut entries, reader.entry()?);
+            let Entry { seq, record } = reader.entry()?;
+            add(&mut entries, seq, record, &reader.line, reader.start.offset);
         }
         drop_cut_reasoning(&mut entries);
 
-        let mut open: Vec<&ToolCall> = Vec::new();
-        for entry in &entries {
-            match &entry.record {
-                Record::ToolCall(call) => open.push(call),
-                Record::ToolResult(result) => open.retain(|call| call.call_id != result.call_id),
-                _ => {}
-            }
-        }
-        let made: Vec<Record> = open
-            .into_iter()
-            .map(|call| {
-                Record::ToolResult(ToolResult {
-                    call_id: call.call_id.clone(),
-                    item: interrupted(call),
-                    interrupted: true,
-                })
-            })
-            .collect();
-        let mut unwritten = Vec::new();
-        for mut record in made {
-            unwritten.extend_from_slice(&Line::encode(next_seq, &mut record).0);
-            entries.push(Entry {
-                seq: next_seq,
-                record,
-            });
-            next_seq += 1;
-        }
-
-        // Pruning reads the log's modified time as the session's last use. Best effort: a
-        // failure only makes the session look older.
-        if let Ok(file) = File::options().write(true).open(paths.log()) {
-            let _ = file.set_modified(SystemTime::now());
-        }
-
-        Ok(History {
+        let mut history = History {
             parent_outputs: parent_outputs(&paths, &header),
+            log: Arc::new(LogFile {
+                path: paths.log(),
+                file: reader.reader.into_inner(),
+            }),
             header,
             entries,
             next_seq,
-            unwritten,
+            unwritten: Vec::new(),
             whole_len,
             paths,
             interrupted,
-        })
+        };
+        let results = history.interrupted_results();
+        let mut results = results.map_err(|error| unreadable(&history.log.path, &error))?;
+        let lines = encode(next_seq, &mut results);
+        let read = read_back(&lines, results)?;
+        history.push(read, &lines, whole_len);
+        history.unwritten = lines;
+        history.entries.shrink_to_fit();
+
+        // Pruning reads the log's modified time as the session's last use. Best effort: a
+        // failure only makes the session look older.
+        if let Ok(file) = File::options().write(true).open(history.paths.log()) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Ok(history)
+    }
+
+    /// Adds the records `read_back` read from `lines`, which start at `at` in the log.
+    fn push(&mut self, records: Vec<Record<&RawValue>>, lines: &[u8], at: u64) {
+        for record in records {
+            add(&mut self.entries, self.next_seq, record, lines, at);
+            self.next_seq += 1;
+        }
+    }
+
+    pub fn has_open_calls(&self) -> bool {
+        !self.open_calls().is_empty()
+    }
+
+    /// The tool calls without a result.
+    fn open_calls(&self) -> Vec<&Entry> {
+        let mut open: Vec<&Entry> = Vec::new();
+        for entry in &self.entries {
+            match &entry.record {
+                Record::ToolCall(_) => open.push(entry),
+                Record::ToolResult(result) => open.retain(|entry| {
+                    !matches!(&entry.record, Record::ToolCall(call) if call.call_id == result.call_id)
+                }),
+                _ => {}
+            }
+        }
+        open
+    }
+
+    /// The result "interrupted" for each tool call that has none.
+    pub fn interrupted_results(&self) -> io::Result<Vec<Record>> {
+        let calls = self.open_calls().into_iter();
+        let calls = calls.map(|entry| self.read_record(entry));
+        calls
+            .map(|record| {
+                let Record::ToolCall(call) = record? else {
+                    unreachable!("only calls are open");
+                };
+                Ok(Record::ToolResult(ToolResult {
+                    item: (self.interrupted)(&call),
+                    call_id: call.call_id,
+                    interrupted: true,
+                }))
+            })
+            .collect()
+    }
+
+    /// Reads a request item from the log.
+    pub fn read(&self, item: &LogItem) -> io::Result<Box<RawValue>> {
+        let mut bytes = vec![0; item.len as usize];
+        match item.at.checked_sub(self.whole_len) {
+            // A result loading made, which `lock` has not written yet.
+            Some(at) if !self.unwritten.is_empty() => {
+                bytes.copy_from_slice(&self.unwritten[at as usize..][..item.len as usize]);
+            }
+            _ => self.log.read_exact_at(&mut bytes, item.at)?,
+        }
+        let json = String::from_utf8(bytes).map_err(io::Error::other)?;
+        Ok(RawValue::from_string(json)?)
+    }
+
+    /// A record with its request item read from the log.
+    pub fn read_record(&self, entry: &Entry) -> io::Result<Record> {
+        let record = entry.record.clone();
+        record.try_map(&mut |item| self.read(&item))
+    }
+
+    /// `item` for a request, which reads it as it goes out.
+    pub fn slice(&self, item: &LogItem) -> LogSlice {
+        LogSlice {
+            log: self.log.clone(),
+            at: item.at,
+            len: item.len as usize,
+        }
     }
 
     pub fn header(&self) -> &Header {
@@ -156,12 +291,6 @@ impl History {
     /// the compaction's `start` follow it as entries of their own, with its sequence number.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
-    }
-
-    /// The entries, for the engine to lend their raw bodies to a model request. It puts every
-    /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
-    pub fn entries_mut(&mut self) -> &mut [Entry] {
-        &mut self.entries
     }
 
     /// Drops from memory the reasoning items whose answer was cut off after them, as loading does.
@@ -252,10 +381,32 @@ fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
     outputs
 }
 
-/// Adds an entry to a history in memory. A compaction clears it first, and the records of its
-/// `start` follow it as entries of their own.
-fn add(entries: &mut Vec<Entry>, entry: Entry) {
-    let Entry { seq, mut record } = entry;
+/// The lines of `records`, numbered from `seq` on.
+fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for (seq, record) in (seq..).zip(records) {
+        lines.append(&mut Line::encode(seq, record).0);
+    }
+    lines
+}
+
+/// `records` with the request items they have in `lines`, which `encode` made from them.
+fn read_back(lines: &[u8], records: Vec<Record>) -> io::Result<Vec<Record<&RawValue>>> {
+    let mut read = serde_json::Deserializer::from_slice(lines).into_iter::<Entry<&RawValue>>();
+    (records.into_iter())
+        .map(|record| {
+            let mut items = Vec::new();
+            let line = read.next().expect("a line for each record")?;
+            line.record.map(|item| items.push(item));
+            let mut items = items.into_iter();
+            Ok(record.map(|_| items.next().expect("the line has the record's items")))
+        })
+        .collect()
+}
+
+/// Adds a record of `line`, which starts at `at` in the log, to a history in memory. A compaction
+/// clears it first, and the records of its `start` follow it as entries of their own.
+fn add(entries: &mut Vec<Entry>, seq: u64, mut record: Record<&RawValue>, line: &[u8], at: u64) {
     let start = match &mut record {
         Record::Compaction(compaction) => {
             entries.clear();
@@ -263,8 +414,10 @@ fn add(entries: &mut Vec<Entry>, entry: Entry) {
         }
         _ => Vec::new(),
     };
-    entries.push(Entry { seq, record });
-    entries.extend(start.into_iter().map(|record| Entry { seq, record }));
+    entries.extend([record].into_iter().chain(start).map(|record| Entry {
+        seq,
+        record: record.placed(line, at),
+    }));
 }
 
 /// Drops each run of reasoning items that no message or tool call follows, as a crash in the
@@ -376,22 +529,16 @@ impl LogWriter {
                 "an earlier write or sync of the session log failed",
             ));
         }
-        let mut lines = Vec::new();
-        for (seq, record) in (history.next_seq..).zip(&mut records) {
-            lines.append(&mut Line::encode(seq, record).0);
-        }
+        let lines = encode(history.next_seq, &mut records);
+        let read = read_back(&lines, records)?;
         if let Err(error) = write(&mut self.file, &lines) {
             let cut = self.file.set_len(self.committed);
             let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
             self.broken = cut.is_err();
             return Err(error);
         }
+        history.push(read, &lines, self.committed);
         self.committed += lines.len() as u64;
-        for record in records {
-            let seq = history.next_seq;
-            history.next_seq += 1;
-            add(&mut history.entries, Entry { seq, record });
-        }
         Ok(())
     }
 
@@ -538,7 +685,7 @@ impl LogReader {
     }
 
     /// The line `next` returned, read whole.
-    pub(super) fn entry(&self) -> Result<Entry, Error> {
+    pub(super) fn entry(&self) -> Result<Entry<&RawValue>, Error> {
         serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
     }
 

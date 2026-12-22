@@ -92,7 +92,7 @@ pub(super) fn blocks_in(entries: &[Entry]) -> Latest {
 }
 
 /// Makes the blocks of a `Held` record the latest of their names.
-pub(super) fn hold(latest: &mut Latest, record: &Record) {
+pub(super) fn hold<B>(latest: &mut Latest, record: &Record<B>) {
     if let Record::Held(held) = record {
         let blocks = held.blocks.iter();
         latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
@@ -109,6 +109,10 @@ pub(super) fn not_locked() -> io::Error {
 
 pub(super) fn log_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot write the session log: {error}"))
+}
+
+pub(super) fn read_failure(error: io::Error) -> Failure {
+    Failure::internal(format!("cannot read the session log: {error}"))
 }
 
 /// Runs file work on the blocking pool.

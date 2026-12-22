@@ -192,7 +192,7 @@ impl<S: Sink> Turn<'_, S> {
                     blocks,
                 };
                 let record = record::compaction(&log.history, &info, &prefix, &logged, remains);
-                let written = log.append(vec![record], true);
+                let written = record.and_then(|record| log.append(vec![record], true));
                 (info, Logged::read(&log.history), written)
             })
             .await;

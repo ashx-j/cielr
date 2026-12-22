@@ -6,10 +6,10 @@
 //! 1. At a thread's start (and after a compaction) it encodes the front of every request once
 //!    with `encode_prefix`: settings, tools in namespaces, and the system prompt as the first
 //!    input item, with role `developer`. It keeps those bytes and reuses them on resume.
-//! 2. It keeps the thread's history as `InputItem`s: the provider's finished items as raw JSON,
-//!    and its own messages and tool results, whose images stay in files.
+//! 2. It keeps the thread's history in the session log: the provider's finished items as raw JSON,
+//!    and its own messages and tool results, whose images stay in files of their own.
 //! 3. For each model request it calls `Client::send` with the prefix and the items. The body is
-//!    written to the connection as it is built, images read from their files in pieces. Stream
+//!    written to the connection as it is built, log and images read in pieces. Stream
 //!    events come back through a callback, and `send` returns the finished items and the usage.
 //!
 //! The request and stream rules are "Request and stream rules for every Responses route" in
@@ -45,6 +45,7 @@ use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
+use crate::session::history::{LogFile, LogSlice};
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -110,6 +111,12 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
+
+/// Bytes of the session log read at a time from the page cache.
+const LOG_PIECE: usize = 64 * 1024;
+
+/// The same on the blocking pool, where each read costs a trip to another thread.
+const POOLED_LOG_PIECE: usize = 256 * 1024;
 
 /// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
 /// on its own.
@@ -296,6 +303,8 @@ pub enum InputItem {
     /// Sent byte for byte: a finished item from `Finished::items` (reasoning items replay whole
     /// this way), or one made by `configuration_update` or `additional_tools`.
     Raw(Box<RawValue>),
+    /// The same in the session log, read when the request is sent.
+    Logged(LogSlice),
     /// A user message, or a developer one such as the environment item.
     Message { role: Role, content: Vec<Content> },
     /// A tool's result. It carries the call's `call_id`, `namespace` and `name`.
@@ -345,8 +354,73 @@ pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
 pub(super) enum Stop {
     /// The connection stopped reading. `send` reports why.
     Closed,
-    /// An image file could not be read. The request fails.
+    /// The session log or an image file could not be read. The request fails.
     Io(PathBuf, io::Error),
+}
+
+/// The part of the session log a request read last. Items mostly follow each other in the log, so
+/// a read brings the next ones along.
+pub(super) struct LogWindow {
+    log: Option<Arc<LogFile>>,
+    start: u64,
+    bytes: Vec<u8>,
+    /// Where the request's last item ends. Nothing past it is read ahead.
+    end: u64,
+}
+
+impl LogWindow {
+    fn over(items: &[InputItem]) -> LogWindow {
+        let ends = items.iter().filter_map(|item| match item {
+            InputItem::Logged(slice) => Some(slice.at + slice.len as u64),
+            _ => None,
+        });
+        LogWindow {
+            log: None,
+            start: 0,
+            bytes: Vec::new(),
+            end: ends.max().unwrap_or(0),
+        }
+    }
+
+    /// The log's bytes from `at` on, at least `need` of them.
+    async fn load(&mut self, log: &Arc<LogFile>, at: u64, need: usize) -> Result<&[u8], Stop> {
+        let end = self.start + self.bytes.len() as u64;
+        let same = self.log.as_ref().is_some_and(|held| Arc::ptr_eq(held, log));
+        if !same || at < self.start || at + need as u64 > end {
+            let ahead = usize::try_from(self.end.saturating_sub(at)).unwrap_or(usize::MAX);
+            let mut bytes = std::mem::take(&mut self.bytes);
+            bytes.resize(LOG_PIECE.min(ahead).max(need), 0);
+            let cached = log.read_cached(&mut bytes, at);
+            if cached >= need {
+                bytes.truncate(cached);
+            } else {
+                let from = log.clone();
+                let read = pooled(move || {
+                    bytes.resize(POOLED_LOG_PIECE.min(ahead).max(need), 0);
+                    from.read_exact_at(&mut bytes, at)?;
+                    Ok(bytes)
+                });
+                bytes = (read.await).map_err(|error| Stop::Io(log.path().to_owned(), error))?;
+            }
+            (self.log, self.start, self.bytes) = (Some(log.clone()), at, bytes);
+        }
+        Ok(&self.bytes[(at - self.start) as usize..])
+    }
+
+    /// The JSON of a stored item, `None` for one with `Content`.
+    pub(super) async fn json<'w>(
+        &'w mut self,
+        item: &'w InputItem,
+    ) -> Result<Option<&'w [u8]>, Stop> {
+        match item {
+            InputItem::Raw(raw) => Ok(Some(raw.get().as_bytes())),
+            InputItem::Logged(slice) => {
+                let bytes = self.load(&slice.log, slice.at, slice.len).await?;
+                Ok(Some(&bytes[..slice.len]))
+            }
+            InputItem::Message { .. } | InputItem::ToolOutput { .. } => Ok(None),
+        }
+    }
 }
 
 /// What `write_body` hands the HTTP body.
@@ -453,8 +527,31 @@ impl BodyWriter {
         }
     }
 
-    async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
+    /// Writes an item of the session log in pieces, so a large one never sits in memory whole.
+    async fn write_logged(&mut self, slice: &LogSlice, log: &mut LogWindow) -> Result<(), Stop> {
+        let mut written = 0;
+        while written < slice.len {
+            let bytes = log.load(&slice.log, slice.at + written as u64, 1).await?;
+            let bytes = &bytes[..bytes.len().min(slice.len - written)];
+            let last = written + bytes.len() == slice.len;
+            // Every item is a JSON object. A log that something else changed must not go out.
+            if (written == 0 && bytes[0] != b'{') || (last && !bytes.ends_with(b"}")) {
+                let changed = io::Error::new(io::ErrorKind::InvalidData, "it was changed");
+                return Err(Stop::Io(slice.log.path().to_owned(), changed));
+            }
+            self.write(bytes).await?;
+            written += bytes.len();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn write_item(
+        &mut self,
+        item: &InputItem,
+        log: &mut LogWindow,
+    ) -> Result<(), Stop> {
         match item {
+            InputItem::Logged(slice) => self.write_logged(slice, log).await,
             InputItem::Raw(raw) => self.write(raw.get().as_bytes()).await,
             InputItem::Message { role, content } => {
                 self.write(match role {
@@ -508,13 +605,14 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
         tx,
         buf: Vec::with_capacity(BODY_PIECE),
     };
+    let mut log = LogWindow::over(request.items);
     writer.write(request.prefix).await?;
     if api == Api::Anthropic {
-        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
+        anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
     } else {
         for item in request.items {
             writer.write(b",").await?;
-            writer.write_item(item).await?;
+            writer.write_item(item, &mut log).await?;
         }
     }
     writer.write(b"]}").await?;
@@ -1223,7 +1321,7 @@ pub struct Client<C> {
 
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
-    /// An image file could not be read.
+    /// The session log or an image file could not be read.
     Body(PathBuf, io::Error),
     Http(reqwest::Error),
     Deadline(&'static str),

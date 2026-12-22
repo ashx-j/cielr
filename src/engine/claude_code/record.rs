@@ -5,6 +5,7 @@
 //! it ended and not what it printed.
 
 use std::borrow::Cow;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -21,7 +22,7 @@ use crate::model::Usage;
 use crate::prompt::repeats::Latest;
 use crate::session::history::History;
 use crate::session::record::{
-    Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, TurnEnd,
+    Compaction, Entry, Held, HeldBlock, INTERRUPTED, LogItem, Record, ToolCall, ToolResult, TurnEnd,
 };
 
 /// The `prefix` record: the system prompt the thread runs with, and its tools.
@@ -263,7 +264,7 @@ pub fn compaction(
     prefix: &Prefix,
     logged: &Logged,
     remains: Remains,
-) -> Record {
+) -> io::Result<Record> {
     let entries = history.entries();
     let (held, lost) = entries.split_at(remains.covered);
     let kept_point = |entry: &Entry| match &entry.record {
@@ -294,23 +295,27 @@ pub fn compaction(
     let rejections = Rejections::read(&entries[..cut]).into_records();
     start.extend(rejections.into_iter().map(Record::Rejection));
     let still_there = |entry: &Entry| match &entry.record {
-        Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
-        Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) => None,
-        Record::TurnEnd(_) => ended(entry),
-        record => Some(record.clone()),
+        Record::Config(_) => Ok(kept_point(entry).map(|line| resume_at(&line))),
+        Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) => Ok(None),
+        Record::TurnEnd(_) => Ok(ended(entry)),
+        _ => history.read_record(entry).map(Some),
     };
-    start.extend(held[cut..].iter().filter_map(still_there));
+    for entry in &held[cut..] {
+        start.extend(still_there(entry)?);
+    }
     if !remains.blocks.is_empty() {
         let blocks = remains.blocks.clone();
         start.push(Record::Held(Held { blocks }));
     }
     let last = remains.kept.last().or(remains.summary.as_ref());
     start.extend(last.map(|line| resume_at(line)));
-    start.extend(lost.iter().filter_map(still_there));
-    Record::Compaction(Compaction {
+    for entry in lost {
+        start.extend(still_there(entry)?);
+    }
+    Ok(Record::Compaction(Compaction {
         info: raw(info),
         start,
-    })
+    }))
 }
 
 /// Where the thread's last exchange starts: the model's last answer with its calls, and the
@@ -432,19 +437,23 @@ pub fn interrupted_result(_call: &ToolCall) -> Box<RawValue> {
 /// compaction, and the messages and calls logged since. With `since` it is what follows that many
 /// entries of the log. The oldest messages are left out past `CLAUDE_RECOVERED_MAX_BYTES`. `None`
 /// when there is nothing.
-pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
+pub fn recovered(history: &History, since: Option<usize>) -> io::Result<Option<Recovered>> {
     let summary = match since {
         Some(_) => None,
         None => CompactionInfo::read(history).map(|info| info.summary),
     };
     let entries = &history.entries()[since.unwrap_or(0)..];
-    let outcome = |call: &ToolCall| {
+    let outcome = |call_id: &str| {
         let result = entries.iter().find_map(|entry| match &entry.record {
-            Record::ToolResult(result) if result.call_id == call.call_id => Some(result),
+            Record::ToolResult(result) if result.call_id == call_id => Some(&result.item),
             _ => None,
         });
-        let outcome = result.and_then(|r| serde_json::from_str::<Outcome>(r.item.get()).ok());
-        outcome.map_or(INTERRUPTED.into(), |outcome| outcome.outcome)
+        let body = result.map(|item| history.read(item)).transpose()?;
+        let outcome = body.and_then(|body| {
+            let outcome = serde_json::from_str::<Outcome>(body.get()).ok()?;
+            Some(outcome.outcome.into_owned())
+        });
+        Ok::<_, io::Error>(outcome.unwrap_or_else(|| INTERRUPTED.to_owned()))
     };
     let mut lines = Vec::new();
     let summary = summary.map_or(String::new(), |summary| {
@@ -453,18 +462,21 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
     let mut left = CLAUDE_RECOVERED_MAX_BYTES.saturating_sub(summary.len());
     let (mut cut, mut shortened) = (false, false);
     for entry in entries.iter().rev() {
-        let message = |body: &RawValue| {
-            serde_json::from_str::<Message>(body.get())
-                .map(|message| message.text.into_owned())
-                .unwrap_or_default()
+        let message = |item: &LogItem| {
+            let body = history.read(item)?;
+            let message = serde_json::from_str::<Message>(body.get());
+            let text = message.map(|message| message.text.into_owned());
+            Ok::<_, io::Error>(text.unwrap_or_default())
         };
         let line = match &entry.record {
-            Record::User(body) => format!("User: {}", message(body)),
-            Record::Assistant(body) => format!("You: {}", message(body)),
+            Record::User(item) => format!("User: {}", message(item)?),
+            Record::Assistant(item) => format!("You: {}", message(item)?),
             Record::ToolCall(call) => {
-                let arguments = serde_json::from_str::<Arguments>(call.item.get());
+                let body = history.read(&call.item)?;
+                let arguments = serde_json::from_str::<Arguments>(body.get());
                 let arguments = arguments.map(|a| a.arguments).unwrap_or_default();
-                format!("You called {} {arguments}: {}", call.name, outcome(call))
+                let outcome = outcome(&call.call_id)?;
+                format!("You called {} {arguments}: {outcome}", call.name)
             }
             _ => continue,
         };
@@ -479,7 +491,7 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
         lines.push(line);
     }
     if lines.is_empty() && summary.is_empty() {
-        return None;
+        return Ok(None);
     }
     lines.reverse();
     let note = match cut {
@@ -498,10 +510,10 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
         "<recovered_thread>\n{lost}, recovered from {DISPLAY_NAME}'s log.{note} Every call listed here was already made, so its changes are in place. What the calls returned is not recorded.\n\n{summary}{}\n</recovered_thread>",
         lines.join("\n\n")
     );
-    Some(Recovered {
+    Ok(Some(Recovered {
         text,
         shortened: cut || shortened,
-    })
+    }))
 }
 
 /// The end of the log as text for the model.

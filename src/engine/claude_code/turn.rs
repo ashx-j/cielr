@@ -40,7 +40,7 @@ use super::wire::{
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
 use crate::approvals::Verdict;
-use crate::engine::log::{Log, lock, log_failure};
+use crate::engine::log::{Log, log_failure, read_failure};
 use crate::engine::{
     Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
 };
@@ -256,21 +256,22 @@ impl<S: Sink> Turn<'_, S> {
             in_step: !lease.process().behind,
             ..Live::default()
         };
-        let recovered = self.recovered(lease.process());
+        let recovered = self.recovered(lease.process()).await?;
         self.send(prompt, recovered, &mut live, lease.process());
         self.follow(live, lease).await
     }
 
     /// What the log holds and the process's session lacks, as text for the next prompt.
-    fn recovered(&self, process: &Process) -> Option<Recovered> {
+    async fn recovered(&self, process: &Process) -> Result<Option<Recovered>, Failure> {
+        if !process.behind {
+            return Ok(None);
+        }
         let since = match &process.session {
             SessionFlags::Fork { from, .. } => Some(from.through),
             SessionFlags::New(_) | SessionFlags::Resume(_) => None,
         };
-        let log = lock(&self.thread.log);
-        (process.behind)
-            .then(|| record::recovered(&log.history, since))
-            .flatten()
+        let read = move |log: &mut Log| record::recovered(&log.history, since);
+        self.thread.with_log(read).await.map_err(read_failure)
     }
 
     /// The turn of `/compact`: Claude Code runs it as a command of its own.
@@ -281,7 +282,7 @@ impl<S: Sink> Turn<'_, S> {
     ) -> Result<Stop, Failure> {
         if lease.process().behind {
             let fresh = matches!(lease.process().session, SessionFlags::New(_));
-            match self.recovered(lease.process()) {
+            match self.recovered(lease.process()).await? {
                 Some(_) => return Err(Failure::internal(BEHIND)),
                 None if fresh => return Err(compact::nothing()),
                 None => lease.process().behind = false,

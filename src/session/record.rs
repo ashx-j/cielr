@@ -1,12 +1,14 @@
 //! The lines of a session log. Line 1 is a `Header`. Every later line is one finished item,
 //! `{"seq":<n>,"<kind>":<body>}`, read into an `Entry` and written with `Line::encode`.
 //!
-//! Provider items stay `Box<RawValue>`: the bytes on disk are the bytes in memory and the bytes
-//! a resume reads back, so a request can be written from them unchanged. The one change is
-//! that `Line::encode` turns line breaks between tokens into spaces, in the record it writes
-//! too.
+//! Provider items stay `Box<RawValue>` until they are written, and a request sends the bytes on
+//! disk. The one change is that `Line::encode` turns line breaks between tokens into spaces. A
+//! `History` keeps a request item as a `LogItem`, its place in the log.
 
+use std::borrow::Cow;
+use std::convert::Infallible;
 use std::fmt;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,24 +56,27 @@ impl Header {
 /// One finished item of a thread. The engine builds it and passes it to `LogWriter::append`.
 /// Bodies typed `Box<RawValue>` are the engine's own JSON: provider items as the provider sent
 /// them, or what the engine needs to restore a setting. Stream deltas are never records.
+///
+/// `B` is what stands for a request item: its JSON, or its `LogItem` in a `History`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case")]
-pub enum Record {
+pub enum Record<B = Box<RawValue>> {
     /// The exact system prompt and tool list. Written at the first prompt. After a compaction
     /// the rebuilt one is in the compaction's `start`. A resume sends it byte for byte.
     Prefix(Box<RawValue>),
-    User(Box<RawValue>),
-    Assistant(Box<RawValue>),
-    Thinking(Box<RawValue>),
-    ToolCall(ToolCall),
-    ToolResult(ToolResult),
+    User(B),
+    Assistant(B),
+    Thinking(B),
+    ToolCall(ToolCall<B>),
+    ToolResult(ToolResult<B>),
     TurnEnd(TurnEnd),
     /// Starts a new history. Loading keeps the last compaction and what follows it.
-    Compaction(Compaction),
-    /// A change of model, effort or mode, and the provider item that announces it, if any.
+    Compaction(Compaction<B>),
+    /// A change of model, effort or mode, or the provider item that announces it. A `History`
+    /// holds its JSON, which is small and read often.
     Config(Box<RawValue>),
     /// MCP tools the thread was offered after its prefix, such as tools found by `tool_search`.
-    ToolsOffered(ToolsOffered),
+    ToolsOffered(ToolsOffered<B>),
     /// The instruction blocks a kept message added to what the thread holds.
     Held(Held),
     BackgroundStart(BackgroundStart),
@@ -129,17 +134,17 @@ pub enum Record {
 /// its sequence number, and the compaction keeps an empty `start` (see `History::entries`).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct Compaction {
+pub struct Compaction<B = Box<RawValue>> {
     /// The engine's own JSON about the compaction, such as its id and what started it.
     pub info: Box<RawValue>,
-    pub start: Vec<Record>,
+    pub start: Vec<Record<B>>,
 }
 
 /// Offered MCP tools: the item that tells the model, and what else a resume needs of them.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolsOffered {
-    pub item: Box<RawValue>,
+pub struct ToolsOffered<B = Box<RawValue>> {
+    pub item: B,
     /// The namespace and name of each tool that changes nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only: Vec<(String, String)>,
@@ -149,19 +154,19 @@ pub struct ToolsOffered {
 /// before the tool runs.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolCall {
+pub struct ToolCall<B = Box<RawValue>> {
     pub call_id: String,
     pub name: String,
-    pub item: Box<RawValue>,
+    pub item: B,
 }
 
 /// A tool's result, written before the next model request. `interrupted` marks the result
 /// loading made for a call that had none (see `INTERRUPTED`).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolResult {
+pub struct ToolResult<B = Box<RawValue>> {
     pub call_id: String,
-    pub item: Box<RawValue>,
+    pub item: B,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
 }
@@ -477,11 +482,189 @@ pub enum Recovery {
     StartOver,
 }
 
-/// A record with its sequence number, as loading reads it and `History` keeps it.
+/// A record with its sequence number, as `History` keeps it.
 #[derive(Debug)]
-pub struct Entry {
+pub struct Entry<B = LogItem> {
     pub seq: u64,
-    pub record: Record,
+    pub record: Record<B>,
+}
+
+/// A request item in a `History`: where its JSON is in the log, and what the engine asks about it
+/// between requests. `History::read` reads it.
+#[derive(Debug, Clone)]
+pub struct LogItem {
+    pub(super) at: u64,
+    pub(super) len: u32,
+    /// The message is an environment item (`prompt::environment`).
+    pub environment: bool,
+    /// The image files a message or a tool result names, in order.
+    pub images: Box<[String]>,
+}
+
+/// What a request item's size is estimated from.
+pub trait Body {
+    fn bytes(&self) -> usize;
+    /// How many images a message or a tool result holds.
+    fn images(&self) -> usize;
+}
+
+impl Body for LogItem {
+    fn bytes(&self) -> usize {
+        self.len as usize
+    }
+
+    fn images(&self) -> usize {
+        self.images.len()
+    }
+}
+
+impl Body for Box<RawValue> {
+    fn bytes(&self) -> usize {
+        self.get().len()
+    }
+
+    fn images(&self) -> usize {
+        self.get().matches(IMAGE_KEY).count()
+    }
+}
+
+/// In the JSON of a message or a tool result, these quotes unescaped can only be the key of an
+/// image. An MCP tool's schema may have a parameter of that name.
+pub const IMAGE_KEY: &str = "\"blob\":";
+
+/// The image files a message or a tool result names, in order.
+pub fn image_names(body: &RawValue) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(alias = "output")]
+        content: Vec<Part>,
+    }
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(default)]
+        blob: Option<String>,
+    }
+    if !body.get().contains(IMAGE_KEY) {
+        return Vec::new();
+    }
+    let stored = serde_json::from_str::<Stored>(body.get());
+    let parts = stored.map(|stored| stored.content).unwrap_or_default();
+    parts.into_iter().filter_map(|part| part.blob).collect()
+}
+
+/// Whether a message is an environment item (`prompt::environment`).
+fn is_environment(message: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Message<'a> {
+        #[serde(borrow)]
+        role: Cow<'a, str>,
+        #[serde(borrow)]
+        content: Vec<Text<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Text<'a> {
+        #[serde(default, borrow)]
+        text: Cow<'a, str>,
+    }
+    serde_json::from_str::<Message>(message.get()).is_ok_and(|message| {
+        let first = message.content.first();
+        message.role == "developer"
+            && first.is_some_and(|part| part.text.starts_with("<environment>"))
+    })
+}
+
+impl Record<&RawValue> {
+    /// The record as a `History` keeps it. Its items are slices of `line`, which starts at `at` in
+    /// the log.
+    pub(super) fn placed(self, line: &[u8], at: u64) -> Record<LogItem> {
+        let environment = matches!(self, Record::User(body) if is_environment(body));
+        let has_images = matches!(self, Record::User(_) | Record::ToolResult(_));
+        self.map(|body| LogItem {
+            at: at + (body.get().as_ptr().addr() - line.as_ptr().addr()) as u64,
+            len: body.get().len().try_into().expect("an item is under 4 GiB"),
+            environment,
+            images: match has_images {
+                true => image_names(body).into(),
+                false => Box::default(),
+            },
+        })
+    }
+}
+
+impl<B> Record<B> {
+    /// The request item of a record that is one. A `config` record holds its own.
+    pub fn item(&self) -> Option<&B> {
+        match self {
+            Record::User(item) | Record::Assistant(item) | Record::Thinking(item) => Some(item),
+            Record::ToolsOffered(offered) => Some(&offered.item),
+            Record::ToolCall(call) => Some(&call.item),
+            Record::ToolResult(result) => Some(&result.item),
+            Record::Prefix(_)
+            | Record::Config(_)
+            | Record::TurnEnd(_)
+            | Record::Compaction(_)
+            | Record::Held(_)
+            | Record::BackgroundStart(_)
+            | Record::BackgroundExit(_)
+            | Record::Asked(_)
+            | Record::Rejection(_)
+            | Record::Review(_)
+            | Record::Changed(_)
+            | Record::Acted(_)
+            | Record::Recovery(_)
+            | Record::ImagesLeftOut(_) => None,
+        }
+    }
+
+    pub(super) fn map<C>(self, mut change: impl FnMut(B) -> C) -> Record<C> {
+        let Ok(record) = self.try_map(&mut |item| Ok::<_, Infallible>(change(item)));
+        record
+    }
+
+    /// The record with each of its request items changed, in the order the log has them.
+    pub(super) fn try_map<C, E>(
+        self,
+        change: &mut impl FnMut(B) -> Result<C, E>,
+    ) -> Result<Record<C>, E> {
+        Ok(match self {
+            Record::User(item) => Record::User(change(item)?),
+            Record::Assistant(item) => Record::Assistant(change(item)?),
+            Record::Thinking(item) => Record::Thinking(change(item)?),
+            Record::ToolCall(call) => Record::ToolCall(ToolCall {
+                call_id: call.call_id,
+                name: call.name,
+                item: change(call.item)?,
+            }),
+            Record::ToolResult(result) => Record::ToolResult(ToolResult {
+                call_id: result.call_id,
+                item: change(result.item)?,
+                interrupted: result.interrupted,
+            }),
+            Record::ToolsOffered(offered) => Record::ToolsOffered(ToolsOffered {
+                item: change(offered.item)?,
+                read_only: offered.read_only,
+            }),
+            Record::Compaction(compaction) => Record::Compaction(Compaction {
+                info: compaction.info,
+                start: (compaction.start.into_iter())
+                    .map(|record| record.try_map(change))
+                    .collect::<Result<_, E>>()?,
+            }),
+            Record::Prefix(body) => Record::Prefix(body),
+            Record::Config(body) => Record::Config(body),
+            Record::TurnEnd(end) => Record::TurnEnd(end),
+            Record::Held(held) => Record::Held(held),
+            Record::BackgroundStart(start) => Record::BackgroundStart(start),
+            Record::BackgroundExit(exit) => Record::BackgroundExit(exit),
+            Record::Asked(asked) => Record::Asked(asked),
+            Record::Rejection(rejection) => Record::Rejection(rejection),
+            Record::Review(review) => Record::Review(review),
+            Record::Changed(changed) => Record::Changed(changed),
+            Record::Acted(acted) => Record::Acted(acted),
+            Record::Recovery(recovery) => Record::Recovery(recovery),
+            Record::ImagesLeftOut(names) => Record::ImagesLeftOut(names),
+        })
+    }
 }
 
 /// One encoded log line, newline included.
@@ -489,9 +672,8 @@ pub struct Line(pub(super) Vec<u8>);
 
 impl Line {
     /// Writes `{"seq":<seq>,"<kind>":<body>}` and a newline. First it turns the line breaks of
-    /// the record's raw bodies into spaces, in `record` itself, so the log stays one record per
-    /// line and memory holds the bytes the log does. Valid JSON holds a raw line break only as
-    /// whitespace between tokens, and serde escapes the ones in strings.
+    /// the record's raw bodies into spaces, so the log stays one record per line. Valid JSON holds
+    /// a raw line break only as whitespace between tokens, and serde escapes the ones in strings.
     pub(super) fn encode(seq: u64, record: &mut Record) -> Line {
         record.flatten_line_breaks();
         let mut bytes = format!("{{\"seq\":{seq}").into_bytes();
@@ -605,18 +787,18 @@ impl<'de> Deserialize<'de> for Peek {
 
 /// Reads `{"seq":<n>,"<kind>":<body>}` with `seq` first. The record is read straight from the
 /// line's map, so its raw bodies keep their bytes. A derived reader would buffer them.
-impl<'de> Deserialize<'de> for Entry {
+impl<'de, B: Deserialize<'de>> Deserialize<'de> for Entry<B> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EntryVisitor;
+        struct EntryVisitor<B>(PhantomData<B>);
 
-        impl<'de> Visitor<'de> for EntryVisitor {
-            type Value = Entry;
+        impl<'de, B: Deserialize<'de>> Visitor<'de> for EntryVisitor<B> {
+            type Value = Entry<B>;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str(r#"{"seq":<n>,"<kind>":<body>}"#)
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entry, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entry<B>, A::Error> {
                 if map.next_key::<&str>()? != Some("seq") {
                     return Err(de::Error::missing_field("seq"));
                 }
@@ -626,6 +808,6 @@ impl<'de> Deserialize<'de> for Entry {
             }
         }
 
-        deserializer.deserialize_map(EntryVisitor)
+        deserializer.deserialize_map(EntryVisitor(PhantomData))
     }
 }

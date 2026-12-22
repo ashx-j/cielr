@@ -33,7 +33,7 @@ mod lock;
 pub mod prune;
 pub mod record;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::fmt;
 use std::fs::{DirBuilder, OpenOptions};

@@ -4,18 +4,15 @@
 //! log keeps the images, and an `images_left_out` record names the ones left out, so a resume or
 //! a fork sends the same bytes.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
 
-use serde::Deserialize;
-
-use super::bodies::{PartBody, has_images};
 use super::{Turn, lock, log_failure};
 use crate::engine::{Failure, Sink};
 use crate::limits::{HISTORY_IMAGES_KEEP_BYTES, HISTORY_IMAGES_MAX_BYTES};
 use crate::model::Credentials;
-use crate::session::record::{Entry, Record};
+use crate::session::history::History;
+use crate::session::record::{Entry, Record, image_names};
 
 /// What a request holds in place of an image it leaves out.
 pub(super) const LEFT_OUT: &str = "[An image was here. It is no longer sent, because the thread holds \
@@ -30,29 +27,22 @@ pub(super) fn left_out(entries: &[Entry]) -> HashSet<String> {
     records.flatten().cloned().collect()
 }
 
-/// The image files a record names, in order.
-pub(super) fn names(record: &Record) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct Stored<'a> {
-        #[serde(borrow, alias = "output")]
-        content: Vec<PartBody<'a>>,
+/// The image files a record of the new input names, in order.
+fn names(record: &Record) -> Vec<String> {
+    match record {
+        Record::User(body) => image_names(body),
+        Record::ToolResult(result) => image_names(&result.item),
+        _ => Vec::new(),
     }
-    let body = match record {
-        Record::User(body) => body,
-        Record::ToolResult(result) => &result.item,
-        _ => return Vec::new(),
-    };
-    if !has_images(record) {
-        return Vec::new();
-    }
-    let stored = serde_json::from_str::<Stored>(body.get());
-    let parts = stored.map(|stored| stored.content).unwrap_or_default();
-    (parts.into_iter())
-        .filter_map(|part| match part {
-            PartBody::InputImage { blob, .. } => Some(Cow::into_owned(blob)),
-            PartBody::InputText { .. } => None,
-        })
-        .collect()
+}
+
+/// The image files a record of the history names, in order.
+pub(super) fn images_of(entry: &Entry) -> &[String] {
+    entry.record.item().map_or(&[], |item| &item.images)
+}
+
+pub(super) fn history_has_images(history: &History) -> bool {
+    (history.entries().iter()).any(|entry| !images_of(entry).is_empty())
 }
 
 /// The images to leave out besides those left out already, oldest first. `size` gives the bytes
@@ -74,14 +64,14 @@ fn excess(entries: &[Entry], pending: u64, size: impl Fn(&str) -> u64) -> Vec<St
             Record::ToolResult(_) => Some(index) > answered,
             _ => Some(index) > turn_end,
         };
-        for name in names(&entry.record) {
-            if left_out.contains(&name) {
+        for name in images_of(entry) {
+            if left_out.contains(name) {
                 continue;
             }
-            let size = size(&name);
+            let size = size(name);
             total += size;
             if !stays {
-                old.push((name, size));
+                old.push((name.clone(), size));
             }
         }
     }
@@ -103,12 +93,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// together with those of the new input. Logged before the request goes out.
     pub(super) async fn limit_images(&self) -> Result<(), Failure> {
         let thread = self.thread;
-        let entries_have_images = {
-            let log = lock(&thread.log);
-            let mut entries = log.history.entries().iter();
-            entries.any(|entry| has_images(&entry.record))
-        };
-        if !entries_have_images {
+        if !history_has_images(&lock(&thread.log).history) {
             return Ok(());
         }
         let pending: Vec<String> = (self.pending.borrow().iter())
