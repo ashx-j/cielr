@@ -115,7 +115,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
 
 impl Child {
     /// The child's process id, which on Unix is also its process group id.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn id(&self) -> Option<u32> {
         self.inner.id()
     }
