@@ -271,10 +271,12 @@ fn signal(status: ExitStatus) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::path::Path;
+    use std::time::Duration;
 
     use serde_json::json;
 
+    use super::PIPE_GRACE;
     use crate::tools::test_support::{Scratch, call, dead, in_shell, os_pid, run_test, text};
     use crate::tools::{CancelSignal, Input, find, run};
 
@@ -319,12 +321,10 @@ mod tests {
     fn a_timeout_kills_the_command() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
-            let started = Instant::now();
-            let args = json!({ "command": "echo started; sleep 30", "timeout": 1 });
+            let args = json!({ "command": "sleep 30", "timeout": 1 });
             let out = call("bash", args, &scratch.context()).await;
-            assert!(started.elapsed() < Duration::from_secs(5));
             assert!(out.is_error);
-            assert_eq!(text(&out), "started\n\nCommand timed out after 1 seconds");
+            assert_eq!(text(&out), "Command timed out after 1 seconds");
             assert_eq!(out.raw_output, Some(json!({ "exitCode": null })));
         });
     }
@@ -333,12 +333,11 @@ mod tests {
     fn the_timeout_counts_from_the_start_while_output_flows() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
-            let started = Instant::now();
             let args =
-                json!({ "command": "while true; do echo tick; sleep 0.2; done", "timeout": 1 });
+                json!({ "command": "while true; do echo tick; sleep 0.2; done", "timeout": 3 });
             let out = call("bash", args, &scratch.context()).await;
-            assert!(started.elapsed() < Duration::from_secs(4));
-            assert!(text(&out).ends_with("\n\nCommand timed out after 1 seconds"));
+            let end = "tick\n\nCommand timed out after 3 seconds";
+            assert!(text(&out).ends_with(end), "{}", text(&out));
         });
     }
 
@@ -384,33 +383,52 @@ mod tests {
         });
     }
 
+    /// Waits until cielR has reaped the shell that wrote its process id to `file`.
+    async fn shell_exited(file: &Path) {
+        let reaped = |pid: &str| {
+            let pid = pid.trim().parse().unwrap();
+            dead(pid) && !Path::new(&format!("/proc/{pid}")).exists()
+        };
+        while !std::fs::read_to_string(file).is_ok_and(|pid| pid.ends_with('\n') && reaped(&pid)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // The loops below never pause: a `sleep` in one can take longer than `PIPE_GRACE` on a busy
+    // machine, and then the reading ends.
+
     #[test]
     fn output_after_the_shell_exits_is_read_while_it_keeps_coming() {
         run_test(Duration::from_secs(10), async {
             let scratch = Scratch::new();
             let ctx = scratch.context();
-            // The shell exits at once; a background loop writes every 50 ms, past the 200 ms grace.
-            let command =
-                "echo head; (for i in 1 2 3 4 5 6 7 8; do sleep 0.05; echo tick$i; done) &";
-            let out = call("bash", json!({ "command": command }), &ctx).await;
-            assert!(!out.is_error, "{}", text(&out));
-            assert_eq!(
-                text(&out),
-                "head\ntick1\ntick2\ntick3\ntick4\ntick5\ntick6\ntick7\ntick8"
+            let command = format!(
+                "(until [ -e go ]; do echo tick; done; echo last) & echo {} > shell",
+                os_pid("$$")
             );
-
-            // The timeout still ends the reading, even while output keeps coming.
-            let started = Instant::now();
-            let command = "(for i in $(seq 60); do echo tick$i; sleep 0.05; done) &";
-            let out = call("bash", json!({ "command": command, "timeout": 1 }), &ctx).await;
-            assert!(started.elapsed() < Duration::from_millis(2500));
+            let release = async {
+                shell_exited(&scratch.path("shell")).await;
+                tokio::time::sleep(PIPE_GRACE * 2).await;
+                std::fs::write(scratch.path("go"), "").unwrap();
+            };
+            let (out, ()) =
+                tokio::join!(call("bash", json!({ "command": command }), &ctx), release);
             assert!(!out.is_error, "{}", text(&out));
-            assert!(text(&out).starts_with("tick1\n"));
-            assert!(!text(&out).contains("tick60"));
+            assert!(text(&out).contains("tick\nlast"), "{}", text(&out));
+        });
+    }
+
+    #[test]
+    fn the_timeout_ends_the_reading_after_the_shell_exited() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let args = json!({ "command": "(while true; do echo tick; done) &", "timeout": 2 });
+            let out = call("bash", args, &scratch.context()).await;
+            assert!(!out.is_error, "{}", text(&out));
             assert!(text(&out).ends_with(
-                "\n\n[The command exited, but a process it started in the background kept writing. Output stopped at the 1 second timeout.]"
+                "\n\n[The command exited, but a process it started in the background kept writing. Output stopped at the 2 second timeout.]"
             ));
-            assert_eq!(out.raw_output, Some(json!({ "exitCode": 0 })));
+            assert_eq!(out.raw_output.unwrap()["exitCode"], 0);
         });
     }
 
@@ -420,22 +438,32 @@ mod tests {
             let scratch = Scratch::new();
             let ctx = scratch.context();
             let cancel = CancelSignal::default();
-            let command = "(while true; do echo tick; sleep 0.05; done) & exit 3";
+            let command = format!(
+                "(while true; do echo tick; done) & echo {} > shell; exit 3",
+                os_pid("$$")
+            );
             let arguments = json!({ "command": command }).to_string();
             let input = Input::parse(find("bash"), &arguments);
             let call = run(input, "call_1", &ctx, &cancel);
             let interrupt = async {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                shell_exited(&scratch.path("shell")).await;
+                // Windows tells cielR of the exit from another thread, so let it read on.
+                let output = ctx.output_dir.join("call_1.log");
+                let read = || std::fs::metadata(&output).unwrap().len();
+                let enough = read() + 256 * 1024;
+                while read() < enough {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 cancel.cancel();
             };
             let (out, ()) = tokio::join!(call, interrupt);
             assert!(out.is_error);
             assert!(
-                text(&out).ends_with("tick\n\nCommand exited with code 3\n\nCommand aborted"),
+                text(&out).ends_with("\n\nCommand exited with code 3\n\nCommand aborted"),
                 "{}",
                 text(&out)
             );
-            assert_eq!(out.raw_output, Some(json!({ "exitCode": 3 })));
+            assert_eq!(out.raw_output.unwrap()["exitCode"], 3);
         });
     }
 

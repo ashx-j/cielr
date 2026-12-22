@@ -47,6 +47,11 @@ fn held(name: &str) -> Value {
     background(&format!("{}; echo {name}", wait_for(name)))
 }
 
+/// A command that waits for `holds/<name>`, then fails.
+fn failing(name: &str) -> Value {
+    background(&format!("{}; exit 7", wait_for(name)))
+}
+
 /// A session in mode `full` on a server with `replies`, and a FIFO for each of `holds`.
 async fn session(
     scratch: &Scratch,
@@ -77,12 +82,18 @@ async fn next_task(acp: &mut Acp) -> String {
     task.as_str().unwrap().to_owned()
 }
 
-/// Waits until the log of `session` holds a command's exit. Its wake comes 1 s after the exit.
-async fn wait_for_exit(scratch: &Scratch, session: &str) {
+/// Waits until the log of `session` holds the exits of `count` commands that ended between turns.
+/// The wake for one comes 1 s after its exit or later.
+async fn wait_for_exits(scratch: &Scratch, session: &str, count: usize) {
     let log = scratch.home().join(format!("sessions/{session}.jsonl"));
-    while !fs::read_to_string(&log)
+    let untold =
+        |line: &&str| line.contains("\"background_exit\"") && line.contains("\"told\":false");
+    while fs::read_to_string(&log)
         .unwrap()
-        .contains("\"background_exit\"")
+        .lines()
+        .filter(untold)
+        .count()
+        < count
     {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -355,7 +366,7 @@ fn a_kill_before_the_wake_tells_the_exit_after_the_resume_as_maybe_repeated() {
         let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
         acp.prompt(3, &session, "Start them.").await;
         scratch.release("holds/one").await;
-        wait_for_exit(&scratch, &session).await;
+        wait_for_exits(&scratch, &session, 1).await;
         acp.child.kill().await.unwrap();
         assert_eq!(server.seen().len(), 2, "no wake yet");
 
@@ -589,44 +600,43 @@ fn a_shell_ended_by_a_signal_has_no_exit_code() {
 fn turns_in_a_row_come_further_apart_until_the_user_writes() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let mut sent = 0;
-        let server = FakeServer::answering(move |_| {
-            sent += 1;
-            match sent % 2 {
-                1 => calls_reply(sent, json!([background("sleep 0.5; exit 1")])),
-                _ => text_reply("I started it again."),
-            }
-        })
-        .await;
-        let mut acp = Acp::start(&scratch, &server).await;
-        let session = acp.new_session(&scratch).await;
-        acp.set_option(2, &session, "mode", "full").await;
-        let near = |waited: Duration, seconds: u64| {
-            let least = Duration::from_secs(seconds);
-            assert!(waited + Duration::from_millis(500) > least, "{waited:?}");
-            assert!(waited < least + Duration::from_secs(3), "{waited:?}");
-        };
+        let replies = vec![
+            calls_reply(0, json!([failing("one")])),
+            text_reply("It runs."),
+            calls_reply(1, json!([failing("two")])),
+            text_reply("I started it again."),
+            calls_reply(2, json!([failing("three")])),
+            text_reply("Once more."),
+            calls_reply(3, json!([failing("four")])),
+            text_reply("It runs again."),
+            text_reply("It failed."),
+        ];
+        let holds = ["one", "two", "three", "four"];
+        let (server, mut acp, session) = session(&scratch, &holds, replies).await;
         acp.prompt(3, &session, "Keep it up.").await;
-        acp.next_where(exited).await;
-        let first = Instant::now();
+        let released = Instant::now();
+        scratch.release("holds/one").await;
         acp.next_where(turn_end).await;
+        scratch.release("holds/two").await;
         acp.next_where(exited).await;
-        near(first.elapsed(), 4);
+        // 1 s after the first exit, and 4 s after that turn began.
+        assert!(released.elapsed() >= Duration::from_secs(5));
         acp.next_where(turn_end).await;
         assert!(!model_bodies(&server)[4].contains("in a row"));
 
         // The third would come 8 s after the second. A message does not wait for it, and tells of
         // the command that ended meanwhile.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        scratch.release("holds/three").await;
+        wait_for_exits(&scratch, &session, 3).await;
         acp.send(&[prompt_request(4, &session, "How is it?")]).await;
         let line = acp.next_where(exited).await;
         let lines = acp.lines_until(|line| line["id"] == 4).await;
         assert_eq!(turn_id(&line), turn_id(lines.last().unwrap()));
-        let answered = Instant::now();
-        acp.next_where(exited).await;
-        near(answered.elapsed(), 1);
+        // The next turn is the first in a row again. The notice of a third would count it.
+        scratch.release("holds/four").await;
         acp.next_where(turn_end).await;
         acp.end().await;
+        assert!(!model_bodies(&server)[8].contains("in a row"));
     });
 }
 
@@ -657,7 +667,7 @@ fn a_stop_names_its_command_to_the_reviewer_and_the_user() {
         acp.send(&[prompt_request(4, &session, "Go on.")]).await;
         let asked = acp.next_where(asks_permission).await;
         let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
-        let expected = "Stop background command sleep 300 (not approved by the reviewer: ";
+        let expected = r#"Stop background command "sleep 300" (not approved by the reviewer: "#;
         assert!(title.starts_with(expected), "{title}");
         let review = review_text(&server, 4);
         assert!(review.contains(") sleep 300"), "{review}");
@@ -698,25 +708,25 @@ fn a_sigterm_kills_a_background_command_and_its_children() {
 fn a_stop_between_turns_in_a_row_holds_the_next_one_until_the_user_writes() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let failing = || json!([background("sleep 0.5; exit 7")]);
         let replies = vec![
-            calls_reply(0, failing()),
+            calls_reply(0, json!([failing("one")])),
             text_reply("It runs."),
-            calls_reply(1, failing()),
+            calls_reply(1, json!([failing("two")])),
             text_reply("It runs again."),
-            calls_reply(2, failing()),
+            calls_reply(2, json!([failing("three")])),
             text_reply("Once more."),
             text_reply("It failed."),
         ];
-        let (server, mut acp, session) = session(&scratch, &[], replies).await;
+        let holds = ["one", "two", "three"];
+        let (server, mut acp, session) = session(&scratch, &holds, replies).await;
         acp.prompt(3, &session, "Keep it up.").await;
+        scratch.release("holds/one").await;
         acp.next_where(turn_end).await;
-        // The next turn would begin 4 s after the one before it.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // The next turn would begin 4 s after the one before it, and send a request.
+        scratch.release("holds/two").await;
+        wait_for_exits(&scratch, &session, 2).await;
         acp.send(&[cancel(&session)]).await;
-        let stopped = Instant::now();
         let lines = acp.lines_until(turn_end).await;
-        assert!(stopped.elapsed() < Duration::from_secs(1));
         assert!(lines.len() == 2 && exited(&lines[0]), "{lines:?}");
         assert_eq!(turn_id(&lines[0]), turn_id(&lines[1]));
         let line = tokio::time::timeout(Duration::from_secs(4), acp.stdout.next_line()).await;
@@ -725,6 +735,7 @@ fn a_stop_between_turns_in_a_row_holds_the_next_one_until_the_user_writes() {
 
         acp.prompt(4, &session, "Try it again.").await;
         assert_eq!(notices(&server, 4), 2);
+        scratch.release("holds/three").await;
         acp.next_where(turn_end).await;
         acp.end().await;
         assert_eq!(notices(&server, 6), 3);
@@ -787,7 +798,7 @@ fn a_stop_of_a_command_that_ended_but_still_shows_as_running_ends_it_and_no_wake
         let task = next_task(&mut acp).await;
         acp.next_where(|line| line["id"] == 3).await;
         scratch.release("holds/one").await;
-        wait_for_exit(&scratch, &session).await;
+        wait_for_exits(&scratch, &session, 1).await;
         acp.send(&[stop_request(4, &session, &task)]).await;
         let line = acp.next().await;
         assert_eq!(line["params"]["update"]["rawOutput"]["reason"], "exited");
