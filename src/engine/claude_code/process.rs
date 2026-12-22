@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -36,7 +36,7 @@ use crate::limits::{
     CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_TOOL_RESULT_MAX_CHARS,
 };
 use crate::mcp::sdk_server::{self, Asked};
-use crate::proc::{self, Child};
+use crate::proc::{self, Child, ChildStderr, ChildStdin, ChildStdout};
 use crate::status::ClaudeEnv;
 
 /// The variables Claude Code needs to run: paths, locale, identity, the session bus, proxies
