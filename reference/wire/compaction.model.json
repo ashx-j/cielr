@@ -108,8 +108,11 @@
         "Which warnings were they?"
       ],
       "lacks": [
-        "Read build.log and remember"
-      ]
+        "<user_request>\\nRead build.log and remember"
+      ],
+      "count": {
+        "Read build.log and remember the word teal.": 1
+      }
     },
     {
       "index": 5,
@@ -129,8 +132,13 @@
         "Which word did I ask you to remember?"
       ],
       "lacks": [
-        "Which warnings were they?"
-      ]
+        "<user_request>\\nWhich file"
+      ],
+      "count": {
+        "Read build.log and remember the word teal.": 1,
+        "Which warnings were they?": 1,
+        "Which file had them?": 1
+      }
     }
   ],
   "estimates": [

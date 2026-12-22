@@ -47,7 +47,7 @@ use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
 use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
 use crate::model::Usage;
 use crate::model::responses::iso_8601;
-use crate::session::record::{ClaudeTurn, Held, Record, Rejection, Subject, TurnEnd};
+use crate::session::record::{Asked, ClaudeTurn, Held, Record, Rejection, Subject, TurnEnd};
 use crate::tools::{self, CancelSignal, Content, Input, Lane, Tool, ToolOutput, failure, user};
 
 /// The result of a call whose permission request the user cancelled.
@@ -459,7 +459,12 @@ impl<S: Sink> Turn<'_, S> {
                 blocks: prompt.held,
             }));
         }
-        records.extend(prompt.asked.map(Record::Asked));
+        // Only a compaction by cielR reads the opening, and Claude Code compacts by itself.
+        let asked = prompt.asked.map(|asked| Asked {
+            opening: None,
+            ..asked
+        });
+        records.extend(asked.map(Record::Asked));
         let uuid = new_id();
         let before = before.map(|before| before.text);
         process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));

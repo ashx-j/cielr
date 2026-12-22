@@ -53,7 +53,7 @@ use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::{Asked, HeldBlock};
+use crate::session::record::{Asked, Header, HeldBlock};
 use crate::tools::user::{Question, Reply, Todo};
 use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
 
@@ -201,7 +201,8 @@ pub struct Prompt {
     /// The blocks the repeat check took out, with the index of their part.
     pub dropped: Vec<(usize, Dropped)>,
     /// What the user asked for in it (`approvals::asked`), logged with the message once it is
-    /// kept. The Auto reviewer reads nothing else of a prompt.
+    /// kept. The Auto reviewer reads nothing else of a prompt, and a compaction keeps the user's
+    /// words from it.
     pub asked: Option<Asked>,
 }
 
@@ -537,6 +538,17 @@ impl From<session::Error> for Failure {
             message,
             reset_at: None,
         }
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
     }
 }
 

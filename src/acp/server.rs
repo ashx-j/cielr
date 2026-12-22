@@ -31,7 +31,7 @@ use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
 use crate::approvals::Mode;
-use crate::auth::chatgpt::ChatGpt;
+use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
@@ -44,9 +44,8 @@ use crate::status::Route;
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
     engine: E,
-    /// The sign-in new threads are registered under, on the route `chatgpt`. Claude Code keeps
-    /// its own.
-    chatgpt: Option<ChatGpt>,
+    /// `None` on the route `claude`, where Claude Code keeps the sign-in.
+    sign_in: Option<SignIn>,
     peer: Rc<Peer>,
     home: PathBuf,
     homes: Homes,
@@ -63,14 +62,14 @@ pub struct Agent<E: Engine> {
 impl<E: Engine + 'static> Agent<E> {
     pub fn new(
         engine: E,
-        chatgpt: Option<ChatGpt>,
+        sign_in: Option<SignIn>,
         home: PathBuf,
         homes: Homes,
         route: Route,
     ) -> Agent<E> {
         Agent {
             engine,
-            chatgpt,
+            sign_in,
             peer: Rc::new(Peer::new(Out::start())),
             home,
             homes,
@@ -104,8 +103,8 @@ impl<E: Engine + 'static> Agent<E> {
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
-        if let Some(chatgpt) = &self.chatgpt {
-            chatgpt.finish_refreshes().await;
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.finish_refreshes().await;
         }
         self.peer.finish(ACP_EXIT_WAIT);
     }
@@ -378,8 +377,7 @@ impl<E: Engine + 'static> Agent<E> {
     /// The registration a new thread uses. A thread made while the route is signed out has none
     /// and fails its prompts with class `auth`.
     async fn registration(&self) -> Option<String> {
-        let id = self.chatgpt.as_ref()?.current_registration().await.ok()?;
-        Some(id.to_string())
+        self.sign_in.as_ref()?.registration().await.ok()?
     }
 
     /// The route's models and the catalog of a thread in `cwd`.

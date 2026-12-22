@@ -43,7 +43,7 @@ use self::turn::{Lease, Turn};
 use super::log::{Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
-    new_id,
+    new_id, of_route,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections};
@@ -53,7 +53,7 @@ use crate::mcp::toolbox::HttpServer;
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
-use crate::session::history::{History, LogWriter};
+use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION};
 use crate::session::{self, Paths};
 use crate::status::Route;
@@ -188,8 +188,15 @@ impl Engine for ClaudeCode {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<ClaudeThread, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history =
-            blocking(move || History::load(&home, &id, record::interrupted_result)).await?;
+        let history = blocking(move || {
+            of_route(
+                &history::read_header(&home, &id)?,
+                Route::Claude.id(),
+                "resume",
+            )?;
+            History::load(&home, &id, record::interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let prompted = logged.model.is_some();
         let want = match logged.model {
