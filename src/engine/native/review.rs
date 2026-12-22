@@ -175,16 +175,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let _ = self.append(records, false).await;
     }
 
-    /// Logs that the call about to change the file at `path` was not reviewed, unless the log
-    /// already says so. `covered` when an `allow_always` of the user covers it. Returns what
+    /// Logs that the call about to change the file at `path` was not reviewed. A file with unseen
+    /// changes keeps its `before` and becomes the latest one, which a review shows first. `covered` when an `allow_always` of the user covers it. Returns what
     /// `log_failed` needs when the call then fails.
     pub(super) async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (before, hash) = self.content(path).await?;
-        let state = match self.change_state(path) {
-            Some(ChangeState::Unseen { .. }) => None,
-            state => Some(state.unwrap_or(ChangeState::Unchanged)),
+        let (now, hash) = self.content(path).await?;
+        let (before, state) = match self.change_state(path) {
+            Some(ChangeState::Unseen { before }) => (before, None),
+            state => (now, Some(state.unwrap_or(ChangeState::Unchanged))),
         };
-        if state.is_some() {
+        if state.is_some() || !self.changed_last(path) {
             self.log_change(path, ChangeState::Unseen { before })
                 .await?;
         }
@@ -235,6 +235,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         })
     }
 
+    /// Whether the log's latest `changed` record is about `path`.
+    fn changed_last(&self, path: &Path) -> bool {
+        let log = lock(&self.thread.log);
+        let mut entries = log.history.entries().iter().rev();
+        let last = entries.find_map(|entry| match &entry.record {
+            Record::Changed(changed) => Some(changed.path == path),
+            _ => None,
+        });
+        last == Some(true)
+    }
+
     /// Where a `write` or `edit` of `location` lands as the file system is now. `Ok(None)` for a
     /// call without a location, such as `bash`. Fails for a path that leads nowhere.
     pub(super) async fn target(&self, location: Option<&Path>) -> Result<Option<Target>, String> {
@@ -252,7 +263,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
 /// A file right before a call that changes it without a review.
 pub(super) struct Earlier {
-    /// The state its record replaced, if it wrote one.
+    /// The state to go back to. `None` when the file had unseen changes already.
     state: Option<ChangeState>,
     hash: Option<String>,
 }

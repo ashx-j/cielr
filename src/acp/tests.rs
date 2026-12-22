@@ -1727,6 +1727,38 @@ fn an_allowed_harmless_command_leaves_a_changed_file_for_the_next_review() {
 }
 
 #[test]
+fn a_file_changed_again_is_shown_before_the_ones_changed_in_between() {
+    let scratch = Scratch::new();
+    scratch.write("work/a.sh", "true\n");
+    run(LIMIT, async {
+        // 2 of these leave no room for a third file.
+        let big = "0123456789\n".repeat(1660);
+        let calls = json!([
+            write_text("a.sh", "true\necho one\n"),
+            write_text("b.json", &big),
+            write_text("c.json", &big),
+            write_text("a.sh", "true\necho two\n"),
+            write_text("a.sh", "true\necho three\n"),
+            bash("true"),
+        ]);
+        let replies = vec![calls_reply(0, calls), allow_reply(), text_reply("Done.")];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        let (_, shown) = review.split_once(UNSEEN).unwrap();
+        let line = |index| shown.lines().nth(index).unwrap();
+        // `true` was there before the first change.
+        assert_eq!(
+            line(1),
+            r#"- "a.sh" [only the changes and lines around them, changed lines marked +] "@@ line 1\n true\n+echo three\n""#
+        );
+        assert!(line(2).starts_with("- \"c.json\" \"0123"));
+        assert!(line(3).starts_with("- \"b.json\" "));
+    });
+}
+
+#[test]
 fn an_edit_that_removes_a_line_keeps_its_arguments_in_the_review() {
     let scratch = Scratch::new();
     scratch.write("work/reset.sh", "set -e\n[ $T ] || exit 1\nrm -rf $D\n");
