@@ -3353,6 +3353,12 @@ fn processes_in(dir: &Path) -> Vec<libc::pid_t> {
         .collect()
 }
 
+/// `CIELR_TRACE=1` prints each line cielR sends with its time, and keeps the folder of a test that
+/// fails, with cielR's log and Claude Code's transcripts.
+fn traced() -> bool {
+    std::env::var_os("CIELR_TRACE").is_some_and(|trace| trace == "1")
+}
+
 impl Drop for Scratch {
     /// Ends what the test's commands started too. A test that fails kills cielR before it can
     /// stop them, and a process left behind holds the lock of `agent-build`.
@@ -3361,6 +3367,10 @@ impl Drop for Scratch {
         for pid in processes_in(&self.dir) {
             // SAFETY: `kill` takes no pointers.
             unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        if traced() && std::thread::panicking() {
+            println!("kept {}", self.dir.display());
+            return;
         }
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -3467,6 +3477,10 @@ impl Acp {
             .expect("cielR sent its next line in time")
             .unwrap()
             .expect("cielR's stdout is open");
+        if traced() {
+            let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            println!("    {at:?} {line}");
+        }
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line}"))
     }
 

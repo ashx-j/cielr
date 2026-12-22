@@ -74,7 +74,7 @@ mod os {
     };
 
     use super::Path;
-    use crate::tools::test_support::dead;
+    use crate::tools::test_support::{created, dead};
 
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -102,11 +102,17 @@ mod os {
         found
     }
 
+    /// Whether `parent` started the process `id` that names it as its parent. Windows gives the id
+    /// of a parent that is gone to a new process, which then started later than its "child".
+    fn started(parent: u32, id: u32) -> bool {
+        matches!((created(parent), created(id)), (Some(parent), Some(id)) if parent <= id)
+    }
+
     /// The ids of the processes `parent` started from `program`.
     pub fn children(parent: u32, program: &Path) -> Vec<u32> {
         let program = program.file_name().unwrap().to_str().unwrap();
-        let ids = all().into_iter().filter(|(_, its_parent, name)| {
-            *its_parent == parent && name.eq_ignore_ascii_case(program)
+        let ids = all().into_iter().filter(|(id, its_parent, name)| {
+            *its_parent == parent && name.eq_ignore_ascii_case(program) && started(parent, *id)
         });
         ids.map(|(id, ..)| id).collect()
     }
@@ -118,11 +124,11 @@ mod os {
         let mut group = vec![leader];
         let mut at = 0;
         while let Some(parent) = group.get(at).copied() {
-            let started = all
+            let named = all
                 .iter()
                 .filter(|(_, its_parent, _)| *its_parent == parent);
-            let new: Vec<u32> = (started.map(|(id, ..)| *id))
-                .filter(|id| !group.contains(id))
+            let new: Vec<u32> = (named.map(|(id, ..)| *id))
+                .filter(|id| !group.contains(id) && started(parent, *id))
                 .collect();
             group.extend(new);
             at += 1;

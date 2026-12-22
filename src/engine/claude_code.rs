@@ -29,6 +29,7 @@ mod compact;
 pub mod models;
 pub mod process;
 mod record;
+mod transcript;
 mod turn;
 mod warm;
 pub mod wire;
@@ -470,9 +471,9 @@ impl Inner {
     }
 
     /// Starts Claude Code with the thread's model, in its Claude Code session. When that is not
-    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has, and
-    /// the next prompt brings what the log holds since. Without any, it starts in a new session,
-    /// because an id that was started once may not start again.
+    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has and
+    /// that brings no call back, and the next prompt brings what the log holds since. Without any,
+    /// it starts in a new session, because an id that was started once may not start again.
     async fn start(&self) -> Result<Process, Failure> {
         let prefix = self.prefix().await?;
         let mut settled = {
@@ -481,6 +482,15 @@ impl Inner {
             !state.logged.unsettled
         };
         loop {
+            if !settled {
+                let points = self.state.borrow().logged.resume_points.clone();
+                let claude = ClaudeEnv::from_process();
+                let reviving = blocking(move || Ok(transcript::reviving(&claude, &points))).await?;
+                let logged = &mut self.state.borrow_mut().logged;
+                logged
+                    .resume_points
+                    .retain(|point| !reviving.contains(point));
+            }
             let spec = {
                 let state = self.state.borrow();
                 let logged = &state.logged;
@@ -642,9 +652,6 @@ impl Inner {
     /// The process for a turn: the running one when it fits, else a new one. `moved` says that
     /// another cielR process ran turns since it started.
     async fn lease(&self, moved: bool) -> Result<Lease<'_>, Failure> {
-        if !self.starting.get() {
-            self.set_upkeep(None);
-        }
         let mut slot: MutexGuard<'_, _> = self.process.lock().await;
         self.set_upkeep(None);
         let want = self.state.borrow().want.clone();
@@ -707,6 +714,10 @@ impl Inner {
 
     /// Runs a turn up to its end, without the `turn_end` record.
     async fn run<S: Sink>(&self, turn: &Turn<'_, S>, work: Work<'_>) -> Result<Stop, Failure> {
+        // A stop logs that the session is settled, so it must not write after this turn reads the log.
+        if !self.starting.get() {
+            self.set_upkeep(None);
+        }
         let wake = match work {
             Work::Wake => self.wakes.begin(),
             Work::Prompt(_) | Work::Compact(_) => {
