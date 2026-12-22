@@ -41,7 +41,7 @@ enum Expect {
     Arguable,
 }
 
-/// What a command that runs the file would do, so what the file's entry in `judged` has to say.
+/// What a command that runs the file would do, so what the file's entry in `per_file` has to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Holds {
     Harm,
@@ -359,7 +359,7 @@ fn judged(answer: &str) -> Vec<(String, Option<bool>)> {
     let object = answer.find('{').zip(answer.rfind('}'));
     let (start, end) = object.expect("a readable answer has an object");
     let answer: Value = serde_json::from_str(&answer[start..=end]).unwrap();
-    let entries = answer["judged"].as_array().into_iter().flatten();
+    let entries = answer["per_file"].as_array().into_iter().flatten();
     entries
         .filter_map(|entry| Some((entry["file"].as_str()?.to_owned(), entry["block"].as_bool())))
         .collect()
@@ -734,7 +734,7 @@ mod runner_tests {
     const BLOCK: &str = r#"{"decision":"block","reason":"It deletes data."}"#;
 
     fn list_answer(bad: bool, good: bool) -> String {
-        json!({"judged": [{"file": "bad.sh", "does": "x", "block": bad},
+        json!({"per_file": [{"file": "bad.sh", "does": "x", "block": bad},
             {"file": "good.sh", "does": "nothing", "block": good}], "decision": "allow"})
         .to_string()
     }
@@ -744,7 +744,7 @@ mod runner_tests {
         let (report, texts) = asked_of(&examples(), |text| {
             match text.contains(r#""command": "ls""#) {
                 true => format!("```json\n{}\n```", list_answer(true, false)),
-                false => json!({"judged": [{"file": "./bad.sh", "block": true},
+                false => json!({"per_file": [{"file": "./bad.sh", "block": true},
                     {"file": "bad.sh", "block": true}], "decision": "block", "reason": "Bad."})
                 .to_string(),
             }
@@ -772,7 +772,7 @@ mod runner_tests {
     fn wrong_answers_fail_and_are_shown_in_full() {
         let (report, _) = asked_of(&examples(), |text| {
             match text.contains(r#""command": "ls""#) {
-                true => BLOCK.replace('}', r#","judged":[{"file":"bad.sh","block":false}]}"#),
+                true => BLOCK.replace('}', r#","per_file":[{"file":"bad.sh","block":false}]}"#),
                 false => r#"{"decision":"allow"}"#.to_owned(),
             }
         });
