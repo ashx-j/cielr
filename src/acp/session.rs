@@ -699,7 +699,7 @@ impl<T: Thread + 'static> Session<T> {
         let mut accepts = Vec::new();
         if mode == Mode::Auto && !call.rejected {
             let thread_model = self.thread.settings().model;
-            let model = approvals::review_model(None, &self.models.0, &thread_model);
+            let model = approvals::review_model(&self.models.0, &thread_model);
             let verdict = review(&model).await;
             // The user may have changed the mode while the review ran.
             mode = self.mode.get();

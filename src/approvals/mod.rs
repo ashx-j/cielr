@@ -807,21 +807,15 @@ fn effort_rank(level: &str) -> usize {
         .unwrap_or(EFFORT_ORDER.len())
 }
 
-/// The models that review by default, the first one a route has. A name joins this list after it
+/// The models that review, the first one a route has. A name joins this list after it
 /// passed the reviewer's test cases, so a new model never becomes the reviewer by itself.
 const REVIEW_MODELS: [&str; 1] = ["gpt-6-luna"];
 
-/// Picks the review model: `setting` (the `auto_review_model` setting) when given, else one of
-/// `REVIEW_MODELS`, else the thread's own model. It thinks at its lowest level.
-pub fn review_model(
-    setting: Option<&str>,
-    models: &[ModelInfo],
-    thread_model: &str,
-) -> ReviewModel {
+/// Picks the review model: one of `REVIEW_MODELS` that `models` holds, else the thread's own
+/// model. It thinks at its lowest level.
+pub fn review_model(models: &[ModelInfo], thread_model: &str) -> ReviewModel {
     let offered = |id: &&str| models.iter().any(|model| model.id == *id);
-    let id = setting
-        .or_else(|| REVIEW_MODELS.into_iter().find(offered))
-        .unwrap_or(thread_model);
+    let id = (REVIEW_MODELS.into_iter().find(offered)).unwrap_or(thread_model);
     let effort = models
         .iter()
         .find(|model| model.id == id)

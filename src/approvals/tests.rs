@@ -388,29 +388,22 @@ fn model(id: &str, efforts: Option<&[&str]>) -> ModelInfo {
 }
 
 #[test]
-fn the_review_model_is_the_setting_then_a_tested_one_then_the_threads_own() {
+fn the_review_model_is_a_tested_one_then_the_threads_own() {
     let levels: &[&str] = &["low", "medium", "high"];
     let models = [
         model("big", Some(levels)),
         model("gpt-7-luna", Some(&["low"])),
         model("gpt-6-luna", Some(levels)),
     ];
-    let chosen = |setting, models| {
-        let chosen = review_model(setting, models, "big");
+    let chosen = |models, own| {
+        let chosen = review_model(models, own);
         (chosen.id, chosen.effort)
     };
-    let low = Some("low".to_owned());
-    assert_eq!(
-        chosen(None, &models),
-        ("gpt-6-luna".to_owned(), low.clone())
-    );
-    assert_eq!(
-        chosen(Some("big"), &models),
-        ("big".to_owned(), low.clone())
-    );
-    assert_eq!(chosen(None, &models[..2]), ("big".to_owned(), low));
+    let low = |id: &str| (id.to_owned(), Some("low".to_owned()));
+    assert_eq!(chosen(&models, "big"), low("gpt-6-luna"));
+    assert_eq!(chosen(&models[..2], "big"), low("big"));
     // A model the list does not hold gets no level.
-    assert_eq!(chosen(Some("elsewhere"), &models).1, None);
+    assert_eq!(chosen(&models[..2], "elsewhere").1, None);
 }
 
 const CREATED: &str =
