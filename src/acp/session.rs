@@ -44,7 +44,7 @@ use crate::engine::{
 };
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
-use crate::session::record::sent_now;
+use crate::session::record::arrived;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
 /// The result of a call the user rejected.
@@ -107,8 +107,8 @@ impl Arrivals {
 /// One prompt on its way, until it is dropped.
 struct Arrival {
     arrivals: Rc<Arrivals>,
-    /// `Asked::sent_at`.
-    sent_at: u64,
+    /// `Asked::order`.
+    order: u64,
 }
 
 impl Arrival {
@@ -116,7 +116,7 @@ impl Arrival {
         arrivals.count.set(arrivals.count.get() + 1);
         Arrival {
             arrivals: arrivals.clone(),
-            sent_at: sent_now(),
+            order: arrived(),
         }
     }
 }
@@ -411,7 +411,7 @@ impl<T: Thread + 'static> Session<T> {
         let prompt = match built {
             Ok(Built::Prompt(mut prompt)) => {
                 if let Some(asked) = &mut prompt.asked {
-                    asked.sent_at = arrival.sent_at;
+                    asked.order = arrival.order;
                 }
                 prompt
             }

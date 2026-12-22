@@ -10,8 +10,9 @@
 //!    write error), as the contract wants of an activation.
 //! 2. `Thread::turn` runs one turn to its end and reports it to its `Sink`: `Event::TurnStarted`
 //!    first, then text, thinking, tool calls and one `Event::Usage` per model request. Before a
-//!    call of a tool that is not read-only runs, the turn waits for `Sink::permission`, which
-//!    may call the turn's review step in mode `auto`. It returns the turn id and the stop reason, or a `Failure` in the contract's error classes.
+//!    call of a tool that is neither read-only nor Ciel's runs, the turn waits for
+//!    `Sink::permission`, which may call the turn's review step in mode `auto`. It returns the
+//!    turn id and the stop reason, or a `Failure` in the contract's error classes.
 //!    `Listen` is the sink of a caller that only listens and allows every call.
 //! 3. While `turn` runs, the caller may call `steer` (a second `session/prompt`) and
 //!    `interrupt` (`session/cancel`) on the same thread. Everything runs on one thread of a
@@ -45,6 +46,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
+use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
@@ -114,6 +116,10 @@ pub trait Thread {
 
     /// Sets the mode from the next tool call on.
     fn set_mode(&self, mode: Mode);
+
+    /// Replaces the MCP servers the thread's tools come from with those of an activation. Sends
+    /// nothing: the next turn lists their tools. The thread keeps every tool it was offered.
+    fn set_mcp_servers(&self, servers: Vec<HttpServer>);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
     /// resume restores them. Does nothing while a turn runs, since the turn logs them when it
@@ -253,17 +259,6 @@ impl Prompt {
         self.held = restored;
     }
 
-    /// Tokens the prompt adds to a request, estimated as `compaction::estimate` does.
-    fn estimate(&self) -> u64 {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => text.len() as u64 / 4,
-                Part::Image { .. } => compaction::IMAGE_TOKENS,
-            })
-            .sum()
-    }
-
     /// Bytes the prompt holds, for the steering queue's limit.
     fn size(&self) -> usize {
         self.parts
@@ -305,10 +300,10 @@ pub trait Sink {
     /// One event of the turn.
     fn event(&self, event: Event<'_>);
 
-    /// Whether `call` may run. The turn asks before every call of a tool that is not read-only,
-    /// after its `Event::ToolCall` and before its `Event::ToolRunning`. An interrupt ends the
-    /// wait as `Permission::Cancel`. `review` asks the Auto reviewer with that model, and
-    /// allows a call that needs no review.
+    /// Whether `call` may run. The turn asks before every call of a tool that is neither
+    /// read-only nor Ciel's, after its `Event::ToolCall` and before its `Event::ToolRunning`.
+    /// An interrupt ends the wait as `Permission::Cancel`. `review` asks the Auto reviewer with
+    /// that model, and allows a call that needs no review.
     async fn permission(
         &self,
         call: &ToolCall<'_>,
@@ -388,7 +383,7 @@ pub enum Event<'a> {
         prompt: u64,
     },
     /// A tool call the model made, sent with its response's other calls before that
-    /// response's `Usage`. `tool` is `None` for a tool cielR does not offer, whose call fails.
+    /// response's `Usage`.
     ToolCall(ToolCall<'a>),
     /// The call started running (ACP `in_progress`).
     ToolRunning {
@@ -437,6 +432,7 @@ pub struct ToolCall<'a> {
     pub name: &'a str,
     /// The model's arguments as `tool` reads them.
     pub input: &'a Input,
+    /// `None` for an MCP tool, and for one the thread is not offered, whose call fails.
     pub tool: Option<&'static Tool>,
     /// The absolute path the call works on, for ACP `locations`.
     pub location: Option<&'a Path>,

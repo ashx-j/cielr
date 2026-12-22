@@ -5,6 +5,7 @@
 //! writes the compaction.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -14,8 +15,8 @@ use crate::limits::{
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
     COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
 };
-use crate::model::responses::{self, Function, ItemView, Namespace};
-use crate::session::record::{Entry, Record};
+use crate::model::responses::{self, ItemView};
+use crate::session::record::{Entry, Record, Recovery};
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -33,7 +34,7 @@ Use this EXACT format:
 [What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
+- [Any constraints, preferences, or requirements mentioned by user, each with the reason the user gave, in the user's own words where they are short]
 - [Or "(none)" if none were mentioned]
 
 ## Progress
@@ -47,7 +48,7 @@ Use this EXACT format:
 - [Issues preventing progress, if any]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale]
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected]
 
 ## Next Steps
 1. [Ordered list of what should happen next]
@@ -74,7 +75,7 @@ Use this EXACT format:
 [Preserve existing goals, add new ones if the task expanded]
 
 ## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+- [Preserve existing, add new ones discovered, each with the reason the user gave, in the user's own words where they are short]
 
 ## Progress
 ### Done
@@ -87,7 +88,7 @@ Use this EXACT format:
 - [Current blockers - remove if resolved]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+- **[Decision]**: [The reason for it, in the user's own words where they gave one and it is short, and what was rejected] (preserve all previous with their reasons, add new)
 
 ## Next Steps
 1. [Update based on current state]
@@ -120,29 +121,93 @@ pub fn budget(window: u64) -> Budget {
     }
 }
 
-/// What a due compaction means when its summary fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Due {
-    /// The next request still fits the model's window without the compaction.
-    pub fits: bool,
-    /// Tokens the context grows after a failed summary before the next try, while it fits.
-    pub retry_after: u64,
+/// The size of the next request, for `Attempts::due`.
+#[derive(Debug, Clone, Copy)]
+pub struct Size<'a> {
+    pub model: &'a str,
+    /// The model's window, 0 when cielR does not know it.
+    pub window: u64,
+    /// Its tokens: `used` and an estimate of what came since.
+    pub context: u64,
+    /// The size the provider reported last, and the last record it counts.
+    pub used: u64,
+    pub used_seq: u64,
 }
 
-/// Whether a context of `context` tokens on a model with `window` must compact: past the window
-/// less the reserve, or past the ceiling.
-pub fn due(context: u64, window: u64) -> Option<Due> {
+/// What a thread's log says about making room, from the `Recovery` records since its last
+/// compaction. It is all a turn knows about earlier tries, its own included.
+#[derive(Debug, Default)]
+pub struct Attempts<'a> {
+    /// The model and size of a request the provider refused, until it answers another one.
+    refused: Option<(&'a str, u64)>,
+    /// The summary requests that must not go out again.
+    requested: HashSet<&'a str>,
+    /// Those the provider turned away unpaid in a turn that has not ended.
+    unpaid: Vec<&'a str>,
+    /// The sequence number of the last summary request, and the size of the thread then.
+    last: Option<(u64, u64)>,
+}
+
+impl<'a> Attempts<'a> {
+    pub fn read(entries: &'a [Entry]) -> Attempts<'a> {
+        let mut attempts = Attempts::default();
+        for entry in entries {
+            match &entry.record {
+                Record::Recovery(Recovery::Overflow { model, context }) => {
+                    attempts.refused = Some((model, *context));
+                }
+                Record::Recovery(Recovery::Summary { request, context }) => {
+                    attempts.requested.insert(request);
+                    attempts.last = Some((entry.seq, *context));
+                }
+                Record::Recovery(Recovery::Unpaid { request }) => attempts.unpaid.push(request),
+                Record::TurnEnd(_) => {
+                    for request in attempts.unpaid.drain(..) {
+                        attempts.requested.remove(request);
+                    }
+                }
+                Record::Assistant(_) | Record::Thinking(_) | Record::ToolCall(_) => {
+                    attempts.refused = None;
+                }
+                _ => {}
+            }
+        }
+        attempts
+    }
+
+    /// Whether the thread already sent this summary request, so it must ask another way.
+    pub fn requested(&self, request: &str) -> bool {
+        self.requested.contains(request)
+    }
+
+    /// Whether to compact before a request of `size`: the provider refused one that was no
+    /// larger, or the size passes a limit and, after a summary that failed, grew since.
+    pub fn due(&self, size: &Size<'_>) -> bool {
+        if (self.refused).is_some_and(|(model, at)| model == size.model && size.context >= at) {
+            return true;
+        }
+        let Some(growth) = growth_to_retry(size.context, size.window) else {
+            return false;
+        };
+        self.last.is_none_or(|(seq, at)| {
+            // The provider may since have reported that the estimate was too high.
+            let at = match size.used_seq > seq {
+                true => at.min(size.used),
+                false => at,
+            };
+            size.context >= at + growth
+        })
+    }
+}
+
+/// How much a context of `context` tokens must grow after a failed summary before the next try,
+/// when it passes a limit: the window less the reserve, or the ceiling.
+fn growth_to_retry(context: u64, window: u64) -> Option<u64> {
     let reserve = budget(window).reserve;
-    if window != 0 && context > window - reserve {
-        Some(Due {
-            fits: context <= window,
-            retry_after: reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100,
-        })
+    if window != 0 && context > window.saturating_sub(reserve) {
+        Some(reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100)
     } else {
-        (context > COMPACTION_CEILING_TOKENS).then_some(Due {
-            fits: true,
-            retry_after: COMPACTION_RETRY_TOKENS,
-        })
+        (context > COMPACTION_CEILING_TOKENS).then_some(COMPACTION_RETRY_TOKENS)
     }
 }
 
@@ -161,8 +226,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         Record::User(body)
         | Record::Assistant(body)
         | Record::Thinking(body)
-        | Record::Config(body)
-        | Record::ToolsOffered(body) => Some(body),
+        | Record::Config(body) => Some(body),
+        Record::ToolsOffered(offered) => Some(&offered.item),
         Record::ToolCall(call) => Some(&call.item),
         Record::ToolResult(result) => Some(&result.item),
         Record::Prefix(_)
@@ -174,7 +239,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Rejection(_)
         | Record::Review(_)
         | Record::Changed(_)
-        | Record::Acted(_) => None,
+        | Record::Acted(_)
+        | Record::Recovery(_) => None,
     }
 }
 
@@ -432,85 +498,14 @@ pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
     ))
 }
 
-/// Every tool the `tools_offered` records of `entries` offer, as one `additional_tools` item. A
-/// tool offered twice keeps its latest definition in its first place.
-pub fn offered_tools(entries: &[Entry]) -> Option<Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Offered<'a> {
-        #[serde(borrow)]
-        tools: Vec<OfferedNamespace<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct OfferedNamespace<'a> {
-        #[serde(borrow)]
-        name: Cow<'a, str>,
-        #[serde(default, borrow)]
-        description: Cow<'a, str>,
-        #[serde(default, borrow)]
-        tools: Vec<OfferedFunction<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct OfferedFunction<'a> {
-        #[serde(borrow)]
-        name: Cow<'a, str>,
-        #[serde(default, borrow)]
-        description: Cow<'a, str>,
-        #[serde(borrow)]
-        parameters: &'a RawValue,
-    }
-    let mut merged: Vec<OfferedNamespace> = Vec::new();
-    for entry in entries {
-        let Record::ToolsOffered(body) = &entry.record else {
-            continue;
-        };
-        let Ok(offered) = serde_json::from_str::<Offered>(body.get()) else {
-            continue;
-        };
-        for namespace in offered.tools {
-            let Some(known) = merged.iter_mut().find(|n| n.name == namespace.name) else {
-                merged.push(namespace);
-                continue;
-            };
-            for function in namespace.tools {
-                match known.tools.iter_mut().find(|f| f.name == function.name) {
-                    Some(slot) => *slot = function,
-                    None => known.tools.push(function),
-                }
-            }
-        }
-    }
-    if merged.is_empty() {
-        return None;
-    }
-    let functions: Vec<Vec<Function>> = (merged.iter())
-        .map(|namespace| {
-            (namespace.tools.iter())
-                .map(|function| Function {
-                    name: &function.name,
-                    description: &function.description,
-                    parameters: function.parameters,
-                })
-                .collect()
-        })
-        .collect();
-    let namespaces: Vec<Namespace> = (merged.iter().zip(&functions))
-        .map(|(namespace, tools)| Namespace {
-            name: &namespace.name,
-            description: &namespace.description,
-            tools,
-        })
-        .collect();
-    Some(responses::additional_tools(&namespaces))
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, budget, cut_middle, cut_points, due, plan};
+    use super::{Budget, budget, cut_middle, cut_points, growth_to_retry, plan, request_text};
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
-        COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     };
     use crate::session::record::{Entry, Record, ToolCall, ToolResult};
 
@@ -579,16 +574,27 @@ mod tests {
 
     #[test]
     fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
-        let fits = |context, window| due(context, window).map(|due| due.fits);
-        assert_eq!(fits(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
-        let in_reserve = 272_000 - COMPACTION_RESERVE_TOKENS + 1;
-        assert_eq!(fits(in_reserve, 272_000), Some(true));
-        assert_eq!(fits(272_000, 272_000), Some(true));
-        assert_eq!(fits(272_001, 272_000), Some(false));
-        assert_eq!(fits(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let reserve = COMPACTION_RESERVE_TOKENS;
+        assert_eq!(growth_to_retry(272_000 - reserve, 272_000), None);
+        let half = Some(reserve / 2);
+        assert_eq!(growth_to_retry(272_000 - reserve + 1, 272_000), half);
+        assert_eq!(growth_to_retry(COMPACTION_CEILING_TOKENS, 1_000_000), None);
         let past = COMPACTION_CEILING_TOKENS + 1;
-        assert_eq!(fits(past, 1_000_000), Some(true));
-        assert_eq!(fits(past, 0), Some(true));
+        let retry = Some(COMPACTION_RETRY_TOKENS);
+        assert_eq!(growth_to_retry(past, 1_000_000), retry);
+        assert_eq!(growth_to_retry(past, 0), retry);
+    }
+
+    #[test]
+    fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
+        for previous in [None, Some("OLD")] {
+            let text = request_text(&["[User]: hi".into()], previous, None);
+            let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
+            assert!(line("- **[Decision]**").contains("reason"), "{text}");
+            let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
+            let first = constraints.lines().next().unwrap();
+            assert!(first.contains("reason the user gave"), "{text}");
+        }
     }
 
     #[test]

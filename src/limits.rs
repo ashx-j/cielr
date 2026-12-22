@@ -40,7 +40,7 @@ pub const STEERING_QUEUE_MAX_BYTES: usize = 8 * MIB;
 /// Background commands per thread. The next call fails with a tool error.
 pub const BACKGROUND_COMMANDS_PER_THREAD: usize = 8;
 
-/// Read-only tools running at once. The rest wait.
+/// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
 /// Idle Claude Code processes kept warm on a machine.
@@ -211,6 +211,26 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// threads, and its `request_secret` waits up to 60 minutes for the user, so it is longer.
 /// Past it the call's outcome is unknown.
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
+
+/// All a turn waits for one MCP server to list its tools: the handshake and every page. Past it
+/// the turn runs without that server's new tools, and a later list tries again.
+pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lists tried after one `tool_search`, one after each round of calls, until one works. After
+/// that the next turn tries.
+pub const MCP_LIST_TRIES: u32 = 3;
+
+/// All a closing thread waits for its MCP servers to end their sessions. It is part of
+/// `ACP_EXIT_WAIT` when stdin closed.
+pub const MCP_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Characters of an MCP server's JSON-RPC error that are kept. The model reads it: Ciel answers
+/// bad arguments with one that names the arguments the tool takes. A longer one is cut.
+pub const MCP_ERROR_MAX_CHARS: usize = 4_000;
+
+/// The longest name of an MCP tool, the Responses API's limit. A tool with a longer one is left
+/// out, since it would fail every request that offers it.
+pub const MCP_TOOL_NAME_MAX_BYTES: usize = 128;
 
 /// Pages of one `tools/list`. Past it the list fails, so a server whose cursor never ends
 /// cannot hold a turn.

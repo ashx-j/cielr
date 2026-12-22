@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{CHANGED_MEANWHILE, Call, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named};
+use super::{
+    CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
+};
 use crate::approvals::files::{self, ChangedFiles};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
@@ -18,25 +20,26 @@ use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt::{self, repeats::hash};
-use crate::session::history::History;
 use crate::session::record::{Acted, Asked, ChangeState, Changed, Entry, Record, Subject};
 use crate::tools::{self, Input, Private};
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// The Auto reviewer's verdict on `call`, which lands in `target`. A call that needs no
-    /// review is allowed. A steering message that arrives while a review runs may change what
-    /// the user wants, so the call is reviewed again with it. Each decision is logged with the
-    /// time its review took.
+    /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
+    /// that needs no review is allowed. A steering message that arrives while a review runs may
+    /// change what the user wants, so the call is reviewed again with it. Each decision is
+    /// logged with the time its review took.
     pub(super) async fn review(
         &self,
         call: &Call,
+        owner: Owner,
         target: Option<&Target>,
         model: &ReviewModel,
     ) -> Verdict {
         let thread = self.thread;
+        let name = tool_name(call.namespace.as_deref(), &call.name);
         let action = approvals::Call {
-            owner: Owner::Cielr,
-            name: &call.name,
+            owner,
+            name: &name,
             input: &call.input,
         };
         if !needs_review(&action, target) {
@@ -53,7 +56,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (seen, waiting) = {
                 let (state, log) = (thread.state.borrow(), lock(&thread.log));
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
-                let mut seen = ReviewContext::read(&log.history, &turn.queue, &call.call_id);
+                let mut seen = ReviewContext::read(&log, &turn.queue, &call.call_id);
                 seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
@@ -198,6 +201,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 }
 
+/// A tool's name as the reviewer reads it: bare for cielR's own.
+fn tool_name<'a>(namespace: Option<&str>, name: &'a str) -> Cow<'a, str> {
+    match namespace {
+        Some(NAMESPACE) | None => Cow::Borrowed(name),
+        Some(namespace) => Cow::Owned(format!("{namespace}.{name}")),
+    }
+}
+
 /// What the Auto reviewer sees of a thread, copied out of its history: the instruction files,
 /// what the user asked for last and the running turn's other calls, oldest first.
 struct ReviewContext {
@@ -208,23 +219,25 @@ struct ReviewContext {
 }
 
 impl ReviewContext {
-    /// Reads `history` and the steering messages in `queue` for a review of call `call_id`.
+    /// Reads the log and the steering messages in `queue` for a review of call `call_id`.
     /// Tool results are never read, and of a prompt only its `Asked`.
-    fn read(history: &History, queue: &VecDeque<Prompt>, call_id: &str) -> ReviewContext {
-        let instructions = history
-            .prefix()
+    fn read(log: &Log, queue: &VecDeque<Prompt>, call_id: &str) -> ReviewContext {
+        let instructions = (log.history.prefix())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = history.entries();
+        let entries = log.history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some(asked),
+            Record::Asked(asked) => Some((asked.order, asked)),
             _ => None,
         });
-        let queued = queue.iter().filter_map(|prompt| prompt.asked.as_ref());
-        let mut asked: Vec<&Asked> = logged.chain(queued).collect();
-        asked.sort_by_key(|asked| asked.sent_at);
+        let queued = (queue.iter())
+            .filter_map(|prompt| prompt.asked.as_ref())
+            .map(|asked| (log.order_base + asked.order, asked));
+        let mut asked: Vec<(u64, &Asked)> = logged.chain(queued).collect();
+        asked.sort_by_key(|(order, _)| *order);
         let mut last = LastAsked::default();
         let mut asked: Vec<Asked> = (asked.into_iter().rev())
+            .map(|(_, asked)| asked)
             .filter(|asked| last.takes(asked))
             .cloned()
             .collect();
@@ -327,10 +340,7 @@ pub(super) fn acted_before(entries: &[Entry], cut: usize) -> Vec<Record> {
 
 /// A call as the reviews of later calls show it.
 pub(super) fn acted(call: &Call, rejected: bool) -> Acted {
-    let name = match call.namespace.as_deref() {
-        Some(NAMESPACE) | None => call.name.clone(),
-        Some(namespace) => format!("{namespace}.{}", call.name),
-    };
+    let name = tool_name(call.namespace.as_deref(), &call.name).into_owned();
     Acted {
         call_id: call.call_id.clone(),
         name,

@@ -94,7 +94,7 @@ pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
         })
         .collect();
     Some(Reply {
-        sent_at: answer.sent_at,
+        order: answer.order,
         by_user: AnswerMeta::by_user(meta),
         answers,
     })

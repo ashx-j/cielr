@@ -60,6 +60,8 @@ impl History {
     /// last compaction on. Marks the session as used now, for pruning. Fails only with
     /// `Missing`, naming the file, as the contract wants of an activation.
     ///
+    /// Reasoning items whose answer was cut off after them are left out.
+    ///
     /// A tool call without a result gets one made by `interrupted`, which `lock` writes to
     /// the log. These results go at the end of the history, after any items that followed the
     /// call. The Responses API pairs a result with its call by id, but an engine that needs a
@@ -86,6 +88,7 @@ impl History {
         while reader.next()?.is_some() {
             add(&mut entries, reader.entry()?);
         }
+        drop_cut_reasoning(&mut entries);
 
         let mut open: Vec<&ToolCall> = Vec::new();
         for entry in &entries {
@@ -150,6 +153,11 @@ impl History {
     /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
     pub fn entries_mut(&mut self) -> &mut [Entry] {
         &mut self.entries
+    }
+
+    /// Drops from memory the reasoning items whose answer was cut off after them, as loading does.
+    pub fn drop_cut_reasoning(&mut self) {
+        drop_cut_reasoning(&mut self.entries);
     }
 
     /// The latest `prefix`: the exact system prompt and tool list to send.
@@ -228,6 +236,22 @@ fn add(entries: &mut Vec<Entry>, entry: Entry) {
     };
     entries.push(Entry { seq, record });
     entries.extend(start.into_iter().map(|record| Entry { seq, record }));
+}
+
+/// Drops each run of reasoning items that no message or tool call follows, as a crash in the
+/// middle of an answer leaves it. The Responses API refuses a request with such an item.
+fn drop_cut_reasoning(entries: &mut Vec<Entry>) {
+    let mut led = false;
+    let mut keep: Vec<bool> = (entries.iter().rev())
+        .map(|entry| match entry.record {
+            Record::Thinking(_) => led,
+            _ => {
+                led = matches!(entry.record, Record::Assistant(_) | Record::ToolCall(_));
+                true
+            }
+        })
+        .collect();
+    entries.retain(|_| keep.pop().expect("one per entry"));
 }
 
 /// Whether another process wrote whole lines past `whole_len` since the log was read. A whole

@@ -27,6 +27,7 @@ mod ls;
 mod private;
 mod read;
 mod registry;
+mod saved;
 mod truncate;
 pub mod user;
 mod write;
@@ -37,11 +38,14 @@ use std::sync::Arc;
 use serde_json::Number;
 use tokio::sync::watch;
 
-pub use registry::{Scheduler, TOOLS, Tool, ToolId, find};
+pub use read::image_type;
+pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find};
 
 pub use bash::shell;
 
 pub use input::Input;
+
+pub use saved::cut_result;
 
 pub use private::{Private, UNREACHABLE, real};
 
@@ -155,7 +159,7 @@ pub fn is_object(text: &str) -> bool {
 }
 
 /// A failed result with `message` as its only content.
-fn failure(message: String) -> ToolOutput {
+pub fn failure(message: String) -> ToolOutput {
     ToolOutput {
         content: vec![Content::Text(message)],
         is_error: true,
