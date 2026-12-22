@@ -1303,6 +1303,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             // `in_progress`.
             Some(_) if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             Some(_) if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
+            Some(tool) if !tools::is_object(&call.arguments) => error_output(format!(
+                "Invalid arguments for {}: expected a JSON object",
+                tool.name
+            )),
             Some(tool) => match self.refusal(call, tool, location).await {
                 Some(refused) => refused,
                 None => {
@@ -1422,10 +1426,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             ..event_call(call, Some(tool), location)
         };
         let review = async |model: &ReviewModel| self.review(call, target.as_ref(), model).await;
+        // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => Permission::Cancel,
             permission = self.sink.permission(&asked, review) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
         };
         // A command still running in the background may have moved a symlink meanwhile.
         if permission == Permission::Allow && self.target(location).await != target {

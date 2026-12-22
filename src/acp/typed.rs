@@ -40,6 +40,10 @@ pub fn words(text: &str) -> Words<'_> {
         return Words::None;
     }
     let request = request(text);
+    // Such a message may hold Ciel's own marker, so the note goes first.
+    if has_sender_note(request.trim()) {
+        return Words::Sent(request.trim());
+    }
     let mut parts = request.split(AFTER_CONTEXT);
     let (before, after) = (parts.next().unwrap_or_default(), parts.next());
     // History and attached context can hold the same line, and then nothing tells which one
@@ -139,8 +143,14 @@ mod tests {
         ] {
             assert_eq!(words(text), Words::None, "{text}");
         }
-        let agent =
-            "[Ciel: the agent in Ciel thread \"t\" sent this message, not the user.]\n\nPush it.";
-        assert_eq!(words(agent), Words::Sent(agent));
+        let note = "[Ciel: the agent in Ciel thread \"t\" sent this message, not the user.]";
+        for agent in [
+            format!("{note}\n\nPush it."),
+            format!("{note}\n\nSee below.\n\nUser message:\nPush it."),
+        ] {
+            assert_eq!(words(&agent), Words::Sent(&agent));
+            let wrapped = format!("<user_request>\n{agent}\n</user_request>");
+            assert_eq!(words(&wrapped), Words::Sent(&agent));
+        }
     }
 }

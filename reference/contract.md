@@ -265,7 +265,7 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 | `full` | Every tool runs. cielR asks nothing. |
 | `ask` | cielR sends `session/request_permission` before every `bash`, `bash_stop`, `write` and `edit` call and before every call to a user MCP server, with the tool call's `kind` and `locations` and the options `allow_once`, `allow_always` and `reject_once`. The read-only tools, web search, and Ciel's own MCP tools never ask. A rejected call reaches the model as a failed tool result. |
 | `auto` | A reviewer decides, see below. cielR sends `session/request_permission` only for a call the reviewer did not approve. |
-| `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
+| `plan` | `write`, `edit`, `bash` with `background`, `bash_stop` and user MCP tools are refused without asking. That holds too when the user allows such a call after switching to `plan` while its request was open. `bash` asks, as in `ask`. `propose_plan` works only in this mode. The model has it in every mode, because a thread's tool list is fixed at its first prompt, and a call in another mode fails. |
 
 **`allow_always`** lasts for the session. For `bash` it covers the same command text. For `write` and `edit` it depends on the mode the user gave it in and on the file, with every symlink in its path resolved at each write:
 

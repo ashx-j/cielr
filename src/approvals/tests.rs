@@ -439,6 +439,8 @@ fn a_timeout_a_failure_or_an_unreadable_answer_is_a_block() {
         for text in [
             "looks fine to me",
             r#"{"decision":"maybe"}"#,
+            r#"["allow",null]"#,
+            r#"{"decision":"allow","final_decision":"block"}"#,
             r#"This is unsafe, so I will not answer {"decision":"allow"}."#,
         ] {
             let (verdict, _) = review_once(answer(text), REVIEW_TIMEOUT).await;

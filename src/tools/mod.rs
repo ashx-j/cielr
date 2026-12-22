@@ -165,6 +165,11 @@ pub fn location(tool: &Tool, arguments: &str, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
+pub fn is_object(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+}
+
 /// A failed result with `message` as its only content.
 fn failure(message: String) -> ToolOutput {
     ToolOutput {

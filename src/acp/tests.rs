@@ -862,6 +862,98 @@ fn a_rejected_call_asks_again_and_the_reviewer_sees_that_it_did_not_run() {
 }
 
 #[test]
+fn an_allow_given_after_a_switch_to_plan_does_not_write() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([write_call(".envrc")])),
+            block_reply(),
+            text_reply("Stopped."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.set_option(4, &session, "mode", "plan").await;
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!scratch.work().join(".envrc").exists());
+    });
+}
+
+#[test]
+fn a_rejection_read_together_with_a_cancel_is_remembered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("touch ran")])),
+            block_reply(),
+            calls_reply(1, json!([bash("touch ran")])),
+            text_reply("Stopped."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "reject_once"), cancel(&session)])
+            .await;
+        let done = acp.next_where(|line| line["id"] == 3).await;
+        assert_eq!(done["result"]["stopReason"], "cancelled");
+        acp.send(&[prompt_request(4, &session, "Go on.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 4).await;
+        acp.end().await;
+        assert!(!scratch.work().join("ran").exists());
+    });
+}
+
+/// serde reads a struct from an array too, which would hide the command a call runs from the
+/// checks that compare it.
+#[test]
+fn a_call_with_an_array_of_arguments_does_not_run() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(
+                0,
+                json!([{"name": "bash", "arguments": ["touch ran", null]}]),
+            ),
+            text_reply("Stopped."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let lines = acp.lines_until(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!lines.iter().any(asks_permission), "{lines:?}");
+        assert!(!scratch.work().join("ran").exists());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        fs::create_dir_all(scratch.dir.join("user")).unwrap();
+        std::os::unix::fs::symlink("../user", scratch.work().join("escape")).unwrap();
+        let replies = vec![
+            calls_reply(0, json!([write_call("missing/../escape/new")])),
+            block_reply(),
+            text_reply("Stopped."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(title.contains("outside the project"), "{title}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!scratch.dir.join("user/new").exists());
+    });
+}
+
+#[test]
 fn the_reviewer_sees_the_calls_before_the_pending_one_before_the_waiting_ones() {
     let scratch = Scratch::new();
     run(LIMIT, async {

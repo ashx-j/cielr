@@ -573,6 +573,7 @@ impl Verdict {
 /// could be a refusal.
 fn parse_verdict(text: &str) -> Option<Verdict> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Answer {
         decision: String,
         reason: Option<String>,
@@ -580,6 +581,9 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     let text = text.trim();
     let fenced = (text.strip_prefix("```")).and_then(|text| text.strip_suffix("```"));
     let text = fenced.map_or(text, |text| text.strip_prefix("json").unwrap_or(text));
+    if !tools::is_object(text) {
+        return None;
+    }
     let answer: Answer = serde_json::from_str(text).ok()?;
     match answer.decision.as_str() {
         "allow" => Some(Verdict::Allow),

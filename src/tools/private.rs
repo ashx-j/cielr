@@ -141,10 +141,14 @@ fn resolve(path: &Path, hops: usize) -> PathBuf {
         missing.extend(existing.components().next_back());
         existing = parent;
     };
-    for part in missing.into_iter().rev() {
+    let mut missing = missing.into_iter().rev();
+    while let Some(part) = missing.next() {
         match part {
+            // Back out of a missing folder, so what follows may exist and be a symlink.
             Component::ParentDir => {
                 real.pop();
+                real.extend(missing);
+                return resolve(&real, hops);
             }
             Component::Normal(name) => real.push(name),
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
@@ -243,6 +247,20 @@ mod tests {
         let private = private(&scratch);
         std::fs::create_dir_all(scratch.path("ws")).unwrap();
         let sneaky = scratch.path("ws/missing/../../cielr/x");
+        assert!(private.check(&sneaky, "x").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_after_a_missing_folder_and_back_is_followed() {
+        let scratch = Scratch::new();
+        let private = private(&scratch);
+        std::os::unix::fs::symlink("cielr", scratch.path("escape")).unwrap();
+        let sneaky = scratch.path("a/../b/../escape/new/x");
+        assert_eq!(
+            real(&sneaky),
+            real(&scratch.path("cielr")).join("new").join("x")
+        );
         assert!(private.check(&sneaky, "x").is_err());
     }
 

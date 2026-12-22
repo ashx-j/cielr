@@ -616,6 +616,13 @@ impl<T: Thread + 'static> Session<T> {
         let outcome = answer
             .and_then(|raw| serde_json::from_str::<RequestPermissionResponse>(raw.get()).ok())
             .map(|answer| answer.outcome);
+        // The user may have switched to a mode that refuses the call while the question was open.
+        if let Some(PermissionOutcome::Selected { option_id }) = &outcome
+            && *option_id != PermissionOptionKind::RejectOnce
+            && let Decision::Refuse(reason) = self.answers.borrow().decide(self.mode.get(), call)
+        {
+            return Permission::Reject(reason.to_owned());
+        }
         match outcome {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
                 PermissionOptionKind::AllowOnce => Permission::Allow,
