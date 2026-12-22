@@ -306,7 +306,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Review(_)
         | Record::Changed(_)
         | Record::Acted(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
     }
 }
 

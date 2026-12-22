@@ -12,6 +12,7 @@ use super::bodies::{
     ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
+use super::images::{left_out, names};
 use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
@@ -97,7 +98,7 @@ struct CompactionInfo<'a> {
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
-    /// A failed request's error for the user. When the thread holds images from tool results and
+    /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
     /// later request too.
     pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
@@ -372,6 +373,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(asked_before(entries, cut, &words.kept));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
+                let left_out = left_out(entries);
+                if !left_out.is_empty() {
+                    let mut names: Vec<String> = left_out.into_iter().collect();
+                    names.sort();
+                    start.push(Record::ImagesLeftOut(names));
+                }
                 start.extend(acted_before(entries, cut));
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
@@ -569,9 +576,11 @@ fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<Record> {
     asked
 }
 
+/// Whether requests send an image of a tool result.
 fn has_result_images(entries: &[Entry]) -> bool {
-    let mut results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
-    results.any(|entry| has_images(&entry.record))
+    let left_out = left_out(entries);
+    let results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
+    (results.flat_map(|entry| names(&entry.record))).any(|name| !left_out.contains(&name))
 }
 
 /// Where the results of the last round of tool calls start. The model may not have seen them yet.
@@ -583,14 +592,15 @@ fn last_round(entries: &[Entry]) -> usize {
 /// A record of the tail a compaction keeps, as it keeps it. A tool result past
 /// `COMPACTION_TAIL_RESULT_MAX_BYTES` keeps the start and end of each of its texts, and one
 /// without `images` holds a line of text for each image. So an image the provider refuses does
-/// not stay in the thread. The prefix environment item and offered tools are written anew in
-/// front of the tail.
+/// not stay in the thread. The prefix environment item, offered tools and images left out are
+/// written anew in front of the tail.
 fn kept(record: &Record, images: bool) -> Option<Record> {
     match record {
         Record::Prefix(_)
         | Record::Compaction(_)
         | Record::ToolsOffered(_)
-        | Record::Recovery(_) => None,
+        | Record::Recovery(_)
+        | Record::ImagesLeftOut(_) => None,
         // The Auto reviewer finds the turn's first call by it. Its token counts are of the
         // history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {

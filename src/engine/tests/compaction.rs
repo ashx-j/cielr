@@ -655,6 +655,152 @@ fn a_compaction_that_summarized_nothing_leaves_no_summary_to_preserve() {
     });
 }
 
+fn image_prompt(text: &str) -> Prompt {
+    let mut prompt = prompt(1, text);
+    prompt.parts.push(crate::engine::Part::Image {
+        data: vec![7; 30],
+        mime: "image/png",
+    });
+    prompt
+}
+
+/// Makes an image file of a thread as large as `mib` MiB of base64.
+fn size_image(scratch: &Scratch, thread: &str, name: &str, mib: u64) {
+    let blobs = log_path(scratch, thread).with_extension("blobs");
+    let file = fs::File::options().write(true).open(blobs.join(name));
+    file.unwrap().set_len(mib * 1024 * 1024 / 4 * 3).unwrap();
+}
+
+#[test]
+fn images_past_the_limit_stay_left_out_after_a_resume_a_fork_and_a_compaction() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let mut replies: Vec<Reply> = (0..6).map(|_| answer("Ok.", 100)).collect();
+        replies.extend([
+            answer("SUMMARY", 100),
+            answer("Ok.", 100),
+            answer("Ok.", 100),
+        ]);
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::new(0);
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        // Longer than the tail, so the compaction keeps every image.
+        let long = image_prompt(&format!("one {}", "x".repeat(100_000)));
+        assert_eq!(turn_with(&thread, long, &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(
+            turn_with(&thread, image_prompt("two"), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        // Together past 20 MiB, and the 2nd alone past the 10 MiB to go down to.
+        size_image(&scratch, &id, "1.png", 9);
+        size_image(&scratch, &id, "2.png", 12);
+
+        let images = |index| {
+            let sent = text_of(&server, index);
+            (
+                sent.matches("input_image").count(),
+                sent.matches("no longer sent").count(),
+            )
+        };
+        assert_eq!(
+            turn_with(&thread, image_prompt("three"), &sink).await,
+            Ok(Stop::EndTurn)
+        );
+        assert_eq!((images(2), images(3)), ((2, 0), (1, 2)));
+        // Small again, so only the record keeps them out.
+        size_image(&scratch, &id, "1.png", 1);
+        size_image(&scratch, &id, "2.png", 1);
+        thread.close().await.unwrap();
+
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&resumed, "resumed", &sink).await, Ok(Stop::EndTurn));
+        assert!(body(&server, 4).starts_with(super::open(&body(&server, 3))));
+
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(&id, None, new).await.unwrap();
+        assert_eq!(say(&fork, "forked", &sink).await, Ok(Stop::EndTurn));
+        assert!(body(&server, 5).starts_with(super::open(&body(&server, 4))));
+
+        assert_eq!(resumed.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&resumed, "compacted", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(images(7), (1, 2));
+        resumed.close().await.unwrap();
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&resumed, "again", &sink).await, Ok(Stop::EndTurn));
+        assert!(body(&server, 8).starts_with(super::open(&body(&server, 7))));
+    });
+}
+
+#[test]
+fn unseen_images_and_those_of_the_running_turns_prompt_go_out_past_the_limit() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    let png = fs::File::options().write(true).open(scratch.file("a.png"));
+    png.unwrap().set_len(5 * 1024 * 1024).unwrap();
+    run(LIMIT, async {
+        let reads: Vec<String> = (0..4)
+            .map(|n| super::call(&format!("call_{n}"), "read", json!({"path": "a.png"})))
+            .collect();
+        let server = FakeServer::start(vec![
+            answer("Ok.", 100),
+            super::answer(&reads),
+            answer("Seen.", 100),
+            answer("Ok.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(0);
+        for text in ["old", "mock", "next"] {
+            assert_eq!(
+                turn_with(&thread, image_prompt(text), &sink).await,
+                Ok(Stop::EndTurn)
+            );
+        }
+        let images = |index| {
+            let sent = text_of(&server, index);
+            (
+                sent.matches("input_image").count(),
+                sent.matches("no longer sent").count(),
+            )
+        };
+        // The mock and the 4 reads, then the last read and the new prompt's.
+        assert_eq!((images(2), images(3)), ((5, 1), (2, 5)));
+    });
+}
+
+#[test]
+fn a_refusal_names_compact_only_while_an_image_of_a_tool_result_goes_out() {
+    let scratch = Scratch::new();
+    write_png(&scratch, "a.png");
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            call_answer("call_a", "read", json!({"path": "a.png"}), 100),
+            answer("Seen.", 100),
+            refused_image(),
+            refused_image(),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(0);
+        assert_eq!(say(&thread, "look", &sink).await, Ok(Stop::EndTurn));
+        let refused = say(&thread, "sent", &sink).await.unwrap_err();
+        assert!(refused.message.contains("/compact"), "{refused:?}");
+        size_image(&scratch, thread.id(), "1.png", 21);
+        let refused = say(&thread, "left out", &sink).await.unwrap_err();
+        assert!(!refused.message.contains("/compact"), "{refused:?}");
+    });
+}
+
 #[test]
 fn the_fixture_thread_compacts_and_continues_with_the_summary_and_the_kept_tail() {
     let scratch = Scratch::new();
