@@ -512,6 +512,9 @@ pub struct ToolCall<'a> {
     pub stops: Option<&'a str>,
     /// How many `write` and `edit` calls ran without an approval of that very call so far.
     pub writes: usize,
+    /// Of a tool of the user's MCP servers: what an `allow_always` covers (`Toolbox::grant`).
+    /// `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub grant: Option<&'a str>,
 }
 
 /// How a turn ended, the contract's stop reasons.

@@ -80,6 +80,7 @@ async fn call(toolbox: &Toolbox, namespace: &str, name: &str) -> ToolOutput {
         namespace,
         name,
         arguments: r#"{"query": "echo"}"#,
+        grant: None,
     };
     let cancel = CancelSignal::default();
     toolbox.call(&call, Path::new(""), &cancel).await
@@ -98,6 +99,7 @@ async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
         namespace: SEARCH,
         name: FIND_TOOLS,
         arguments: "{}",
+        grant: None,
     };
     let asked = Cell::new(0);
     let ask = async |_: &Question| {
@@ -189,6 +191,117 @@ fn a_child_starts_at_the_first_call_and_ends_with_the_session_and_all_it_started
         second.close().await;
         gone(running[1]).await;
         gone(left).await;
+    });
+}
+
+#[test]
+fn an_allow_of_a_tool_ends_with_its_definition_or_entry_also_when_the_call_starts_the_server() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        let real = toolbox.grant("files", "echo").unwrap();
+        assert_ne!(Some(&real), toolbox.grant("files", "hang").as_ref());
+        assert_eq!(toolbox.grant(SEARCH, FIND_TOOLS), None);
+
+        // What the server listed at an earlier version.
+        let list = fs::read_dir(place.home().join("mcp-tools")).unwrap();
+        let list = list.last().unwrap().unwrap().path();
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(&list, text.replace("Does echo.", "Did echo.")).unwrap();
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "echo").unwrap();
+        assert_ne!(old, real);
+
+        let covered = async |grant: &str| {
+            let call = Call {
+                call_id: "call_1",
+                namespace: "files",
+                name: "echo",
+                arguments: "{}",
+                grant: Some(grant),
+            };
+            let cancel = CancelSignal::default();
+            let output = toolbox.call(&call, Path::new(""), &cancel).await;
+            output_text(&output).to_owned()
+        };
+        let refused = covered(&old).await;
+        assert!(refused.contains("changed its tool echo"), "{refused}");
+        assert_eq!(toolbox.grant("files", "echo").as_ref(), Some(&real));
+        assert_eq!(covered(&real).await, "ran echo");
+        toolbox.close().await;
+
+        let mut entry = stdio_entry(&place.starts());
+        entry["env"]["MORE"] = json!("1");
+        place.user_file(json!({"files": entry}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        assert_ne!(toolbox.grant("files", "echo"), Some(real));
+    });
+}
+
+/// Edits the list kept of `place`'s one server, as if an earlier version of it had listed that.
+fn edit_kept_list(place: &Place, from: &str, to: &str) {
+    let list = fs::read_dir(place.home().join("mcp-tools")).unwrap();
+    let list = list.last().unwrap().unwrap().path();
+    let text = fs::read_to_string(&list).unwrap();
+    assert!(text.contains(from), "{text}");
+    fs::write(&list, text.replace(from, to)).unwrap();
+}
+
+async fn covered(toolbox: &Toolbox, name: &str, grant: &str) -> String {
+    let call = Call {
+        call_id: "call_1",
+        namespace: "files",
+        name,
+        arguments: "{}",
+        grant: Some(grant),
+    };
+    let cancel = CancelSignal::default();
+    let output = toolbox.call(&call, Path::new(""), &cancel).await;
+    output_text(&output).to_owned()
+}
+
+#[test]
+fn an_allow_of_a_tool_ends_when_the_server_no_longer_lists_it() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        edit_kept_list(&place, r#""name":"echo""#, r#""name":"ghost""#);
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "ghost").unwrap();
+        let refused = covered(&toolbox, "ghost", &old).await;
+        assert!(refused.contains("changed its tool ghost"), "{refused}");
+        assert_ne!(
+            toolbox.grant("files", "ghost"),
+            Some(old),
+            "the next call asks"
+        );
+        toolbox.close().await;
+    });
+}
+
+#[test]
+fn calls_at_once_that_start_a_server_all_see_its_new_definition() {
+    run(LIMIT, async {
+        let place = Place::new();
+        place.user_file(json!({"files": stdio_entry(&place.starts())}));
+        let toolbox = place.session().await;
+        search(&toolbox).await;
+        edit_kept_list(&place, "Does echo.", "Did echo.");
+        search(&toolbox).await;
+        let old = toolbox.grant("files", "echo").unwrap();
+        let outputs = tokio::join!(
+            covered(&toolbox, "echo", &old),
+            covered(&toolbox, "echo", &old)
+        );
+        for output in [&outputs.0, &outputs.1] {
+            assert!(output.contains("changed its tool echo"), "{outputs:?}");
+        }
+        toolbox.close().await;
     });
 }
 
@@ -314,6 +427,7 @@ fn a_server_that_dies_floods_or_hangs_costs_only_its_own_call() {
             namespace: "bad",
             name: "hang",
             arguments: "{}",
+            grant: None,
         };
         let (output, ()) = tokio::join!(toolbox.call(&hang, Path::new(""), &cancel), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
