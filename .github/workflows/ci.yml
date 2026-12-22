@@ -28,7 +28,7 @@ jobs:
         include:
           # The second clippy is for the build scripts/judge.sh measures.
           - name: check
-            run: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features fake-endpoint -- -D warnings
+            run: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features fake-endpoint -- -D warnings && python3 -B scripts/judge/test_judge.py
           - name: test
             run: cargo test
           - name: release for Linux

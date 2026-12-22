@@ -6,11 +6,15 @@
 #   scripts/judge.sh <checkout or ref>           judges a climb attempt
 #   scripts/judge.sh --check <checkout or ref>   judges a feature: only the limits and the tests
 #   scripts/judge.sh --accept <record>           after a merge, holds later changes to its gain
+#   scripts/judge.sh --budgets                   prints this checkout against PLAN.md's budgets
 #   scripts/judge.sh --move [--write]            measures this checkout against the reference, and
 #                                                with --write makes it the new reference
-#   scripts/judge.sh --budgets                   prints this checkout against PLAN.md's budgets
-#   scripts/judge.sh --noise [--write]           as --move, and measures all allowances anew
+#   scripts/judge.sh --noise [count] [--write]   as --move, from 6 or `count` measurements of this
+#                                                checkout against itself, with new allowances
+#   scripts/judge.sh --replay <record>...        what the verdicts would be on such measurements,
+#                                                with memory gains of 0, 2 and 3% planted
 #
-# Exits 0 for KEEP or PASS, 1 for REJECT, 2 for no verdict and 3 for REVIEW.
+# The first 2 take --reviewed for a candidate that changes how cielR is built, once someone read
+# that change. Exits 0 for KEEP or PASS, 1 for REJECT, 2 for no verdict and 3 for REVIEW.
 set -euo pipefail
 exec python3 -B "$(dirname "$0")/judge/judge.py" "$@"

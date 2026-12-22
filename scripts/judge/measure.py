@@ -58,9 +58,9 @@ def run(binary, scenario, seed, *idle):
 
 
 def average(runs):
-    """One set of numbers from several runs of a scenario: the mean, and of times all of them."""
+    """One set of numbers from several runs of a scenario: the mean, and of times and `front` all."""
     return {name: [time for run in runs for time in run[name]] if isinstance(value, list)
-            else fmean(run[name] for run in runs) if isinstance(value, (int, float)) else value
+            else fmean(run[name] for run in runs) if isinstance(value, (int, float)) else [run[name] for run in runs]
             for name, value in runs[0].items()}
 
 
@@ -71,7 +71,7 @@ def flat(runs):
     numbers, times = {}, defaultdict(list)
     for scenario, values in runs.items():
         for name, value in values.items():
-            if isinstance(value, list):
+            if isinstance(value, list) and name != "front":
                 times[name] += value
             elif name not in TOTAL_ONLY and f"{scenario}.{name}" not in LUCK:
                 numbers[f"{scenario}.{name}"] = value
@@ -109,10 +109,11 @@ def measure(binaries, rounds, seed, needs=None):
 def measure_rounds(attempt, results, rounds, rng, needs):
     """Returns whether to go on after the rounds."""
     order = list(range(len(results)))
+    rng.shuffle(order)
     for which in order:
         attempt(which, "starts", "warm-up")
     for number in range(1, rounds + 1):
-        # The binaries of a round share its seed, and a round starts with another binary than the last.
+        # The binaries of a round share its seed.
         seed = f"{rng.getrandbits(32):08x}"
         runs = [{} for _ in results]
         for scenario, times in {"starts": 1, **{name: scenario.runs for name, scenario in SCENARIOS.items()}}.items():
@@ -120,13 +121,14 @@ def measure_rounds(attempt, results, rounds, rng, needs):
             for time in range(times):
                 for which in order:
                     found[which].append(attempt(which, scenario, f"{seed}-{time}"))
+                # A round has an odd number of these, so each of 2 binaries goes first in turn.
+                order.reverse()
             if any(result["failed"] for result in results):
                 return False
             for which in order:
                 runs[which][scenario] = average(found[which])
         for which in order:
             results[which]["rounds"].append(flat(runs[which]))
-        order.append(order.pop(0))
         print(f"round {number} of {rounds}", file=sys.stderr, flush=True)
         if needs and all(lost(results, name, need) > rounds // 2 for name, need in needs.items()):
             return False

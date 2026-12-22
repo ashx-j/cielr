@@ -1,8 +1,8 @@
 """The ChatGPT route's side of a run: a fake sign-in, a fake Responses server and a 150,000
 token thread.
 
-`run.py` needs these of a route: `ARGS`, `sign_in`, `env`, `thread_150k` and an `Upstream` with
-`turn`, `requests` and `errors`. A Claude route adds a module with the same names, whose
+`run.py` needs these of a route: `ARGS`, `sign_in`, `cache_status`, `env`, `thread_150k` and an
+`Upstream` with `turn`, `requests`, `inputs`, `front` and `errors`. A Claude route adds a module with the same names, whose
 `Upstream` speaks Anthropic's API to the real `claude` binary, as spike/claude-persistent.mjs does.
 """
 
@@ -27,14 +27,18 @@ def env(upstream):
     return {"CIELR_TEST_RESPONSES_URL": f"http://127.0.0.1:{upstream.server.server_port}/v1/responses"}
 
 
-def sign_in(home, version):
-    """A sign-in that is not due for a refresh, and the status cache `cielr status` would write."""
+def sign_in(home):
+    """A sign-in that is not due for a refresh."""
     tokens = {"access_token": "judge-token", "expires_at": int(time.time()) + 86400}
     account = {"id": 1, "client_id": "judge", "subject": "judge", "tokens": tokens,
                "scopes": ["chatgpt.tokens.use.direct"]}
     route = {"host_id": "urn:uuid:00000000-0000-4000-8000-000000000000", "current": 1,
              "registrations": [account]}
     write(home / "auth.json", json.dumps({"chatgpt": route}))
+
+
+def cache_status(home, version):
+    """The status cache `cielr status` would write."""
     model = {"id": MODEL, "label": "GPT-6 Astra", "default": True, "contextWindow": 272000,
              "efforts": ["low", "medium", "high"], "defaultEffort": "medium", "images": True}
     write(home / "status/chatgpt.json", json.dumps({
@@ -90,6 +94,8 @@ class Upstream:
         # `front` gives what is known of it, and the first request the rest.
         self.known, self.front = front or {}, None
         self.answers = []
+        # Of each request: what it held besides `front`. The judge compares it with main's.
+        self.inputs = []
         # Of each request: when its body ended, its body's size. Of each piece of text: when it left.
         self.requests, self.text_sent, self.errors = [], [], []
         upstream = self
@@ -155,6 +161,7 @@ class Upstream:
         want(self.answers, "the script has no answer left")
         want(body["model"] == MODEL and body["stream"] is True, "the settings are wrong")
         system, *items = body.pop("input")
+        self.inputs.append(items)
         sent = {name.lower(): value for name, value in headers.items()}
         front = {**body, "system": system["content"], "headers": sorted(
             f"{name}: {value}" for name, value in sent.items() if name not in OWN_HEADERS)}

@@ -1,4 +1,4 @@
-"""Builds and tests a commit in its own folder under ~/.cache/cielr-judge, inside the sandbox."""
+"""Builds and tests a commit in a fresh folder under ~/.cache/cielr-judge, inside the sandbox."""
 
 import fcntl
 import os
@@ -14,6 +14,8 @@ from sandbox import HOME, sandbox
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CACHE = HOME / ".cache/cielr-judge"
+# Cargo's home folder: the dependencies every build reads, and only `Commit.fetch` writes.
+DOWNLOADS = CACHE / "downloads"
 LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
 # Where every commit finds its own folder inside the sandbox. A binary holds the paths it was
 # built from, so main and a candidate that only adds a comment give the same bytes this way.
@@ -39,6 +41,16 @@ def git(*arguments, **options):
     return run("git", *arguments, check=True, stdout=subprocess.PIPE, **options).stdout
 
 
+def save(path, text):
+    """Writes a file whole or not at all."""
+    new = path.with_name(path.name + ".new")
+    with open(new, "w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(new, path)
+
+
 def take_lock():
     """Waits for a judge that already runs, which would build in the same folders."""
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -62,24 +74,42 @@ def alone(minutes, *command, **options):
     return done
 
 
+def fresh(role):
+    """An empty folder. Code of the last commit wrote into the old one, so it may hold symlinks,
+    which neither command follows, and folders without write permission."""
+    folder = CACHE / role
+    if folder.exists():
+        run("chmod", "-R", "u+rwX", folder)
+        shutil.rmtree(folder)
+    (folder / "tree").mkdir(parents=True)
+    return folder
+
+
 class Commit:
-    """A commit of the repo, checked out under a role: main, candidate or reference. Code of the
-    commit can write only this role's folder. Git's own files and the binaries to measure lie outside it."""
+    """A commit of the repo, checked out in a fresh folder: main's, the candidate's or the
+    reference's. Its code can write only there, and nothing outside the sandbox reads or writes
+    a path in there once it ran."""
 
     def __init__(self, role, commit):
-        self.role, self.commit, self.folder = role, commit, CACHE / role
-        self.tree, self.target = self.folder / "tree", self.folder / "target"
-        for folder in self.tree, self.folder / "cargo", CACHE / "bin", CACHE / "git":
-            folder.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "GIT_DIR": str(CACHE / f"git/{role}"), "GIT_WORK_TREE": str(self.tree)}
-        if not Path(env["GIT_DIR"]).exists():
-            git("init", "-q", cwd=self.tree, env=env)
-        git("fetch", "-q", ROOT, commit, cwd=self.tree, env=env)
-        git("checkout", "-qf", "--detach", commit, cwd=self.tree, env=env)
-        git("clean", "-ffdxq", cwd=self.tree, env=env)
+        self.role, self.folder = role, fresh(role)
+        index = {**os.environ, "GIT_INDEX_FILE": str(CACHE / "index")}
+        git("read-tree", commit, env=index)
+        git("checkout-index", "-aq", f"--prefix={self.folder}/tree/", env=index)
+        self.fetch(commit)
 
-    def cargo(self, step, minutes, *arguments, network=False):
-        """Runs cargo in the sandbox and returns what it printed."""
+    def fetch(self, commit):
+        """Downloads the dependencies without the commit's cargo configuration or code."""
+        folder, files = fresh("fetch"), git("ls-tree", "--name-only", commit).splitlines()
+        for name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} & {*files}:
+            (folder / "tree" / name).write_text(git("show", f"{commit}:{name}"))
+        (folder / "tree/src").mkdir()
+        (folder / "tree/src/main.rs").touch()
+        DOWNLOADS.mkdir(exist_ok=True)
+        self.enter("fetch", 15, "cargo", "fetch", "--locked", folder=folder, network=True)
+
+    def enter(self, step, minutes, *command, folder=None, network=False):
+        """Runs a command in the sandbox and returns what it printed. With `network` it may write
+        the downloads."""
         print(f"  {self.role}: {step} ...", file=sys.stderr, flush=True)
         log = CACHE / f"logs/{self.role}-{step.replace(' ', '-')}.log"
         log.parent.mkdir(exist_ok=True)
@@ -87,15 +117,15 @@ class Commit:
         # The Claude route's tests start the real program against a fake server of their own.
         claude_env = {"CIELR_CLAUDE_PATH": claude} if claude.exists() else {"CIELR_SKIP_CLAUDE_TESTS": 1}
         inside = sandbox(
-            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent, *([claude] if claude.exists() else [])],
-            writable={self.folder: INSIDE}, network=network,
+            readable=[HOME / ".cargo/bin", HOME / ".rustup", zig.parent, *([claude] if claude.exists() else []),
+                      *([] if network else [DOWNLOADS])],
+            writable={folder or self.folder: INSIDE, **({DOWNLOADS: DOWNLOADS} if network else {})}, network=network,
             env={"PATH": f"{HOME}/.cargo/bin:/usr/bin:/bin", "RUSTUP_HOME": HOME / ".rustup", "ZIG": zig,
-                 "CARGO_HOME": INSIDE / "cargo", "CARGO_TARGET_DIR": INSIDE / "target",
+                 "CARGO_HOME": DOWNLOADS, "CARGO_TARGET_DIR": INSIDE / "target",
                  "ZIG_GLOBAL_CACHE_DIR": INSIDE / "zig", "CIELR_HOME": INSIDE / "no-home",
                  "CARGO_TERM_COLOR": "never", **claude_env, **({} if network else {"CARGO_NET_OFFLINE": "true"})})
         # The lock stays outside the sandbox.
-        command = ["bash", "-c", f'exec {LOCK_FD}>&-; exec "$@"', "judge", *inside, "--chdir", INSIDE / "tree",
-                   "cargo", *arguments]
+        command = ["bash", "-c", f'exec {LOCK_FD}>&-; exec "$@"', "judge", *inside, "--chdir", INSIDE / "tree", *command]
         with open(log, "w") as out:
             done = alone(minutes, *command, stdout=out, stderr=subprocess.STDOUT)
         printed = log.read_text(errors="replace")
@@ -107,15 +137,21 @@ class Commit:
 
     def build(self, step, target, file, *features):
         """Builds a release binary and copies it out of the commit's reach."""
-        built = self.target / target / "release" / file
-        # Or a commit that renames its binary would be judged by the last one's.
-        built.unlink(missing_ok=True)
-        self.cargo("fetch", 15, "fetch", "--locked", network=True)
-        self.cargo(step, 30, "build", "--release", "--locked", "--target", target, *features)
-        if not built.is_file():
-            raise Reject(f"{self.role}: {step} left no {target}/release/{file}")
+        built = INSIDE / f"target/{target}/release/{file}"
+        # Or a build that names its binary otherwise would be judged by an earlier one's.
+        self.enter(step, 30, "sh", "-c", 'rm -rf "$0"; exec "$@"', built,
+                   "cargo", "build", "--release", "--locked", "--target", target, *features)
         kept = CACHE / "bin" / f"{self.role}-{step.replace(' ', '-')}"
-        shutil.copy(built, kept)
+        kept.parent.mkdir(exist_ok=True)
+        new = kept.with_name("new")
+        with open(new, "wb") as out:
+            # Inside the sandbox, where a symlink leads to nothing of the user's.
+            copied = run(*sandbox(writable={self.folder: INSIDE}), "sh", "-c",
+                         '[ -f "$0" ] && [ "$(realpath "$0")" = "$0" ] && exec cat "$0"', built, stdout=out)
+        if copied.returncode:
+            raise Reject(f"{self.role}: {step} left no {target}/release/{file}")
+        new.chmod(0o755)
+        os.replace(new, kept)
         return kept
 
     def measured_binary(self):
@@ -132,12 +168,12 @@ class Commit:
 
     def tests(self):
         """How many tests passed."""
-        printed = self.cargo("tests", 20, "test", "--locked")
+        printed = self.enter("tests", 20, "cargo", "test", "--locked")
         return sum(map(int, re.findall(r"^test result: ok\. (\d+) passed", printed, re.M)))
 
     def lint(self):
-        self.cargo("fmt", 5, "fmt", "--check")
-        self.cargo("clippy", 20, "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
+        self.enter("fmt", 5, "cargo", "fmt", "--check")
+        self.enter("clippy", 20, "cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings")
 
 
 def kept_binary(role, commit, key):
@@ -146,5 +182,5 @@ def kept_binary(role, commit, key):
     if not kept.exists():
         for old in kept.parent.glob(f"{role}-*"):
             old.unlink()
-        shutil.move(Commit(role, commit).measured_binary(), kept)
+        os.replace(Commit(role, commit).measured_binary(), kept)
     return kept

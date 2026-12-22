@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 from typing import Callable, NamedTuple
@@ -98,7 +99,8 @@ class Acp:
         self.process = subprocess.Popen([scratch / "cielr", *route.ARGS], env=env, cwd=scratch / "work", preexec_fn=join,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.started = float(os.read(clock, 64))
-        self.lines, self.updates, self.id = queue.Queue(), [], 0
+        # The updates of this prompt, and of every prompt what the client was shown.
+        self.lines, self.updates, self.shown, self.id = queue.Queue(), [], [], 0
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -128,8 +130,11 @@ class Acp:
         return (at - self.started) * 1000
 
     def new(self, cwd):
-        self.session = self.call("session/new", {"cwd": str(cwd), "mcpServers": []})[2]["sessionId"]
+        """Returns when the thread was there."""
+        _, at, thread = self.call("session/new", {"cwd": str(cwd), "mcpServers": []})
+        self.session = thread["sessionId"]
         self.call("session/set_config_option", {"sessionId": self.session, "configId": "mode", "value": "full"})
+        return at
 
     def resume(self, session, cwd):
         """Returns the milliseconds to the answer."""
@@ -157,6 +162,7 @@ class Acp:
                    "the client was not shown the model's text")
         done = [update for _, update in self.updates if update.get("status") == "completed"]
         route.want(len(done) == sum(len(calls) for calls, _ in answers), "not every call completed")
+        self.shown.append(folded(self.updates))
         # From when a piece of text left the model until the client had received all of it.
         delays, due, had = [], 0, 0
         for left, piece in upstream.text_sent:
@@ -170,6 +176,21 @@ class Acp:
     def end(self):
         self.process.stdin.close()
         route.want(self.process.wait(10) == 0, "cielr did not exit with 0")
+
+
+def folded(updates):
+    """What a prompt's updates add up to: each call as its last update leaves it, the texts whole.
+    How output is cut into updates depends on timing."""
+    calls, texts, others = {}, defaultdict(str), {}
+    for _, update in updates:
+        kind = update["sessionUpdate"]
+        if kind in ("tool_call", "tool_call_update"):
+            calls.setdefault(update["toolCallId"], {}).update(update)
+        elif "content" in update:
+            texts[kind] += update["content"].get("text", "")
+        else:
+            others[kind] = update
+    return [calls, texts, others]
 
 
 def files_of(folder):
@@ -265,15 +286,30 @@ def main(binary, name, seed, idle):
         (scratch / folder).mkdir()
     # A copy of its own, so no cielR outside this run shares its pages.
     shutil.copy(binary, scratch / "cielr")
-    version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
-    route.sign_in(scratch / "home", version.stdout.split()[1])
+    route.sign_in(scratch / "home")
     work = Workspace(scratch / "work", rng, write)
+    cold = cold_start(scratch, work.folder) if name == "starts" else Counter()
+    version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
+    route.cache_status(scratch / "home", version.stdout.split()[1])
     beside = neighbours(scratch, work.folder)
     run = starts if name == "starts" else turns
     numbers = run(name, scratch, work, rng, write, idle, {acp.process.pid for acp in beside})
+    # The CPU of the cold start counts with the other starts.
+    numbers |= {**cold, "cpu_ms": numbers["cpu_ms"] + cold["cpu_ms"]}
     for acp in beside:
         acp.end()
     return numbers
+
+
+def cold_start(scratch, cwd):
+    """A first start and its first thread, before anything used this copy of the binary or wrote
+    to the home folder."""
+    before = cpu_ms()
+    acp = Acp(scratch, route.Upstream(), measured=True)
+    acp.initialize()
+    at = acp.new(cwd)
+    acp.end()
+    return {"cold_start_ms": [(at - acp.started) * 1000], "cpu_ms": cpu_ms() - before}
 
 
 def starts(_, scratch, work, rng, write, __, ___):
@@ -320,10 +356,10 @@ def turns(name, scratch, work, rng, write, idle, skip):
         answers = [*((calls, []) for calls in scenario.rounds(work, rng)), ([], [prose(rng)(40) for _ in range(20)])]
         sent, arrived, numbers["text_to_update_ms"] = acp.say(write(300), work.folder, answers)
         requests.append((arrived[0] - sent) * 1000)
-        if (ended := scratch / "ended").exists():
+        if (notes := scratch / "ended").exists():
             # From the command's last act to the end of the next request.
             numbers["tool_to_request_ms"] = [(min(at for at in arrived if at > end) - end) * 1000
-                                             for end in map(float, ended.read_text().split())]
+                                             for end in map(float, notes.read_text().split())]
 
     sampler.wait = sampler.IDLE
     time.sleep(idle / 2)
@@ -340,12 +376,15 @@ def turns(name, scratch, work, rng, write, idle, skip):
     sent, arrived, _ = acp.say(write(300), work.folder, [([work.read(10000)], []), ([], ["Read ", "it."])])
     (requests if scenario.resumed else numbers.setdefault("woken_request_ms", [])).append((arrived[0] - sent) * 1000)
     time.sleep(0.5)
-    end = time.time()
-    sampler.stop()
-    numbers["pss_mib_s"] = sampler.mib_seconds(acp.started, end)
-    numbers["peak_own_mib"] = max(sampler.own(ready, end))
-    numbers["request_bytes"] = sum(size for _, size in upstream.requests)
+    answered = time.time()
     acp.end()
+    sampler.stop()
+    ended = time.time()
+    numbers["pss_mib_s"] = sampler.mib_seconds(acp.started, ended)
+    numbers["peak_own_mib"] = max(sampler.own(acp.started, ended))
+    if scenario.resumed:
+        numbers["request_peak_own_mib"] = max(sampler.own(ready, answered))
+    numbers["request_bytes"] = sum(size for _, size in upstream.requests)
     leftovers = tree.descendants(me, skip)
     route.want(not leftovers, f"processes outlived cielr: {leftovers}")
     numbers["cpu_ms"] = cpu_ms() - before
@@ -359,14 +398,16 @@ def turns(name, scratch, work, rng, write, idle, skip):
     later.say("And now?", work.folder, [([], ["Done."])])
     later.end()
 
-    front = {part: json.dumps(value).replace(str(scratch), "").replace(acp.session, "")
-             for part, value in upstream.front.items()}
+    # All that the model and the client got.
+    sent = {**upstream.front, "messages and tool results": upstream.inputs, "client updates": acp.shown + later.shown}
+    front = {part: json.dumps(value, sort_keys=True).replace(str(scratch), "").replace(acp.session, "")
+             for part, value in sent.items()}
     if not scenario.resumed:
         # At 4 bytes a token, without the project's own file.
         rules = json.dumps(work.files["AGENTS.md"].strip())[1:-1]
         numbers["prompt_tokens"] = len(front["system"].replace(rules, "")) / 4
         numbers["front_tokens"] = numbers["prompt_tokens"] + len(front["tools"]) / 4
-    # The judge compares each part with main's.
+    # The judge compares each part of each run with main's.
     numbers["front"] = {part: hashlib.sha256(value.encode()).hexdigest()[:16] for part, value in front.items()}
     return numbers
 

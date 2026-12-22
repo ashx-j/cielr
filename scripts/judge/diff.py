@@ -4,14 +4,16 @@ import hashlib
 import re
 import subprocess
 import tomllib
-from collections import Counter
 
 # The only file that may know a cargo feature. The judge measures a build with it.
 FEATURE_FILE = "src/endpoints.rs"
-# What decides how cielR is built, tested or judged.
-BUILD_PATHS = [".cargo/", ".github/", "scripts/", "build.rs", "rust-toolchain"]
+# The judge's own files. Main's judge main's and the candidate, so a candidate's never run.
+JUDGE = "scripts/judge"
+# What cargo and the build run or read besides the source.
+BUILD = re.compile(r"^(\.cargo/|scripts/|build\.rs$|rust-toolchain|Cargo\.toml$)")
 # What only tests hold and read, besides the modules `tests_of` finds.
-TEST_PATHS = re.compile(r"^tests/|^reference/wire/|/testdata/")
+TEST_PATHS = re.compile(r"^tests/|/testdata/")
+TEST_CFG = re.compile(r"\bcfg(_attr)?!?\(.*\btest\b")
 # Ways to look smaller or faster without being it. Each new one is shown to the reviewer.
 SUSPECT = re.compile(r"\bunsafe\b|prctl|madvise|memfd|mallopt|malloc_trim|/proc/|/dev/shm|127\.0\.0\.1|\"http:|"
                      r"process::exit|env::var|cfg\(not\(test\)\)|debug_assertions|sleep\(")
@@ -22,19 +24,23 @@ class Repo:
         self.git = git
 
     def files(self, commit):
-        """Each file's path and blob."""
-        rows = (line.split(maxsplit=3) for line in self.git("ls-tree", "-r", commit).splitlines())
-        return {path: blob for _, _, blob, path in rows}
+        """Each file's path, and its mode and blob."""
+        rows = (line.split("\t", 1) for line in self.git("ls-tree", "-r", commit).splitlines())
+        return {path: entry for entry, path in rows}
 
     def text(self, commit, path):
         return self.git("show", f"{commit}:{path}") if path in self.files(commit) else ""
 
 
 def source_key(repo, commit):
-    """Names everything that reaches the binary or the tests, so not the judge and the documents."""
-    rows = [f"{blob} {path}" for path, blob in repo.files(commit).items()
-            if not path.startswith("scripts/judge") and not path.endswith(".md")]
+    """Names everything of a commit but the judge's reference, which changes after each kept gain."""
+    rows = [f"{entry} {path}" for path, entry in repo.files(commit).items() if path != f"{JUDGE}/reference.json"]
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+
+
+def changed(repo, base, commit):
+    before, after = repo.files(base), repo.files(commit)
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
 def feature_changes(repo, base, commit):
@@ -42,18 +48,38 @@ def feature_changes(repo, base, commit):
     before, after = (tomllib.loads(repo.text(at, "Cargo.toml")).get("features") for at in (base, commit))
     if before != after:
         yield "it changes [features] in Cargo.toml"
-    if repo.text(base, FEATURE_FILE) != repo.text(commit, FEATURE_FILE):
-        yield f"it changes {FEATURE_FILE}, the code of the fake-endpoint build"
     for path in changed(repo, base, commit):
-        found = re.search(r'\bfeature\s*=\s*"|CARGO_FEATURE|CIELR_TEST_RESPONSES', repo.text(commit, path)
-                          if path.endswith(".rs") and path != FEATURE_FILE else "")
-        if found:
+        if path == FEATURE_FILE:
+            yield f"it changes {FEATURE_FILE}, the code of the fake-endpoint build"
+        elif path.endswith(".rs") and (found := re.search(r'\bfeature\s*=\s*"|CARGO_FEATURE|CIELR_TEST_RESPONSES',
+                                                          repo.text(commit, path))):
             yield f"{path} depends on a cargo feature or the fake endpoint ({found[0]})"
 
 
-def changed(repo, base, commit):
-    before, after = repo.files(base), repo.files(commit)
-    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+def build_changes(repo, base, commit):
+    """Changes that a reviewer must read before anything of the candidate runs."""
+    for path in changed(repo, base, commit):
+        if path == "Cargo.toml":
+            before, after = (tomllib.loads(repo.text(at, path)) for at in (base, commit))
+            for name in sorted(before.keys() | after.keys()):
+                if name not in ("dependencies", "features") and before.get(name) != after.get(name):
+                    yield f"[{name}] in Cargo.toml changed"
+        elif BUILD.search(path) and not path.startswith(f"{JUDGE}/"):
+            yield f"{path} changed, which decides how cielR is built"
+
+
+def test_changes(repo, base, commit):
+    """Changes that can make a gate say something else than it did."""
+    only_tests = tests_of(repo, base)
+    for path in changed(repo, base, commit):
+        if only_tests(path):
+            yield f"{path} holds tests or what they read"
+        elif path.endswith(".rs"):
+            before, after = (test_code(repo.text(at, path)) for at in (base, commit))
+            if before != after:
+                yield f"{path} changed code that depends on cfg(test)"
+        elif not path.startswith("src/") and path not in ("Cargo.toml", "Cargo.lock") and not BUILD.search(path):
+            yield f"{path} is outside src, where checks and tests read files too"
 
 
 def tests_of(repo, base):
@@ -64,63 +90,22 @@ def tests_of(repo, base):
     return lambda path: bool(TEST_PATHS.search(path) or names & {part.removesuffix(".rs") for part in path.split("/")})
 
 
-def for_review(repo, base, commit):
-    """Changes that can make a gate or a number say something else than it did."""
-    before, only_tests = repo.files(base), tests_of(repo, base)
-    for path in changed(repo, base, commit):
-        if path.startswith(tuple(BUILD_PATHS)):
-            yield f"{path} changed, which decides how cielR is built, tested or judged"
-        elif not path.endswith(".rs"):
-            if only_tests(path) and path in before:
-                yield f"{path} changed, which existing tests read"
-        elif path in before:
-            old, new = (test_code(repo.text(at, path), only_tests(path)) for at in (base, commit))
-            for name, body in old[0].items():
-                if new[0].get(name) != body:
-                    yield f"{path}: the test code {name} changed" if name in new[0] else f"{path}: the test code {name} is gone"
-            if gone := old[1] - new[1]:
-                yield f"{path}: test code lost {next(iter(gone)).strip()!r}"
-    sections = [{name: part for name, part in tomllib.loads(repo.text(at, "Cargo.toml")).items()
-                 if name not in ("dependencies", "dev-dependencies", "target", "features")} for at in (base, commit)]
-    for name in sorted(sections[0].keys() | sections[1].keys()):
-        if sections[0].get(name) != sections[1].get(name):
-            yield f"[{name}] in Cargo.toml changed"
-
-
-def test_code(text, everything):
-    """The functions of a file's test code by name, and a count of its other lines."""
-    functions, others = {}, Counter()
-    lines, start, end, inside = text.splitlines(), [], None, None
-    for number, line in enumerate(lines):
-        if inside is None and everything:
-            inside = "never"
-        if inside is None and "mod " in line and line.rstrip().endswith("{") and "cfg(" in lines[number - 1] \
-                and "test" in lines[number - 1]:
-            inside = re.match(r"\s*", line)[0] + "}"
-        if inside is None:
+def test_code(text):
+    """Every line with a `cfg` on `test` and the item it stands before, which rustfmt ends with a
+    line of the same indent. From a module on, everything counts."""
+    lines, found = text.splitlines(), []
+    for start, line in enumerate(lines):
+        if not TEST_CFG.search(line) or "cfg_attr" in line:
+            found += [line] if TEST_CFG.search(line) else []
             continue
-        # rustfmt puts a function's closing brace under the start of its first line.
-        if end is None and (found := re.match(r"(\s*)(?:pub(?:\(\w+\))? )?(?:const )?(?:async )?(?:unsafe )?fn (\w+)", line)):
-            end = found[1] + "}"
-            name, count = found[2], 2
-            while name in functions:
-                name, count = f"{found[2]}#{count}", count + 1
-            functions[name], start = [*start, line], []
-            if line.endswith("}") or line.endswith(";"):
-                end = None
-        elif end is not None:
-            functions[name].append(line)
-            if line == end:
-                end = None
-        elif re.match(r"\s*(#\[|///)", line):
-            # Its attributes belong to the function: an #[ignore] switches a test off.
-            start.append(line)
-        else:
-            others.update([*start, line] if line.strip() else start)
-            start = []
-        if line == inside:
-            inside = None
-    return functions, others
+        indent = re.match(r"\s*", line)[0]
+        for end, last in enumerate(lines[start:], start):
+            if re.match(rf"{indent}(pub(\(\w+\))? )?mod \w+ {{", last):
+                return found + lines[start:]
+            if re.match(rf"{indent}(?!//|#)\S.*[;,}}]$|{indent}}}", last):
+                break
+        found += lines[start:end + 1]
+    return found
 
 
 def for_the_reader(repo, base, commit):
