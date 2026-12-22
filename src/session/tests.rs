@@ -92,6 +92,7 @@ fn turn_end(id: &str) -> Record {
         turn_id: id.to_owned(),
         used: None,
         used_seq: None,
+        summary_failed: None,
         claude: None,
     })
 }
@@ -660,6 +661,7 @@ fn a_claude_fork_copies_only_turn_ends() {
             turn_id: "t1".to_owned(),
             used: None,
             used_seq: None,
+            summary_failed: None,
             claude: Some(ClaudeTurn {
                 last_assistant_uuid: "a1".to_owned(),
                 claude_session_id: "cc1".to_owned(),
@@ -694,6 +696,7 @@ fn claude_end(turn: &str, uuid: &str) -> Record {
         turn_id: turn.to_owned(),
         used: None,
         used_seq: None,
+        summary_failed: None,
         claude: Some(ClaudeTurn {
             last_assistant_uuid: uuid.to_owned(),
             claude_session_id: "cc1".to_owned(),

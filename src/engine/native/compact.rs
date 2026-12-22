@@ -14,16 +14,17 @@ use super::bodies::{
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{LastAsked, Mode};
-use crate::engine::compaction::{self, Due, Plan};
+use crate::engine::compaction::{self, Plan};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
 use crate::limits::{
-    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_ITEM_MIN_CHARS,
-    COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_TAIL_RESULT_MAX_BYTES,
+    COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_TAIL_RESULT_MAX_BYTES,
 };
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
 use crate::model::{Credentials, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
+use crate::session::history::History;
 use crate::session::record::{self, Entry, Record, ToolResult, TurnEnd};
 use crate::tools;
 
@@ -84,20 +85,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Compacts when the context and `extra` pass a limit of the turn's model. `Failed` only
     /// when the next request still fits the model's window. Then the next try waits until the
-    /// context grew by `COMPACTION_RETRY_TOKENS`.
+    /// context grew by `Due::retry_after`, or no longer fits.
     pub(super) async fn compact_if_due(&self, extra: u64) -> Result<Compacted, Failure> {
         let context = self.context(extra);
-        let due = compaction::due(context, self.sink.window());
+        let Some(due) = compaction::due(context, self.sink.window()) else {
+            return Ok(Compacted::Nothing);
+        };
         let failed = self.thread.state.borrow().summary_failed;
-        let waits = failed.is_some_and(|at| context < at + COMPACTION_RETRY_TOKENS);
-        match due {
-            None => return Ok(Compacted::Nothing),
-            Some(Due::Ceiling) if waits => return Ok(Compacted::Nothing),
-            Some(_) => {}
+        if due.fits && failed.is_some_and(|at| context < at + due.retry_after) {
+            return Ok(Compacted::Nothing);
         }
         let compacted = self.compact("auto", None).await?;
         if let Compacted::Failed(failure) = compacted {
-            if due == Some(Due::Window) {
+            if !due.fits {
                 return Err(failure);
             }
             self.thread.state.borrow_mut().summary_failed = Some(context);
@@ -178,7 +178,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
     /// rebuilt prefix with the instruction files read again, the found tools, the summary, a new
-    /// environment item, the mode, and the kept tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// environment item, the mode, and the kept tail. `None` when the user interrupted. Adds the
+    /// summary requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -259,10 +260,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         state.summary_failed = None;
         let front = self.refront(state).map_err(Unreplaced::Log)?;
         let log = lock(&thread.log);
-        let items: u64 = (log.history.entries().iter())
-            .map(|entry| compaction::estimate(&entry.record))
-            .sum();
-        state.used = front.bytes.len() as u64 / 4 + items;
+        state.used = estimated(&log.history, &front);
         state.used_seq = last_seq(&log.history);
         Ok(Some(Replaced {
             summary,
@@ -343,6 +341,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 }
 
+/// The tokens of a request with `front` and the whole `history`, for a history whose size no
+/// provider reported yet.
+pub(super) fn estimated(history: &History, front: &Front) -> u64 {
+    let items = history.entries().iter();
+    let items: u64 = items.map(|entry| compaction::estimate(&entry.record)).sum();
+    front.bytes.len() as u64 / 4 + items
+}
+
 /// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
 fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
     let mut last = LastAsked::default();
@@ -364,11 +370,12 @@ fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
 fn kept(record: &Record) -> Option<Record> {
     match record {
         Record::Prefix(_) | Record::Compaction(_) | Record::ToolsOffered(_) => None,
-        // The Auto reviewer finds the turn's first call by it. Its `used` counts the history
-        // before the compaction.
+        // The Auto reviewer finds the turn's first call by it. Its token counts are of the
+        // history before the compaction.
         Record::TurnEnd(end) => Some(Record::TurnEnd(TurnEnd {
             used: None,
             used_seq: None,
+            summary_failed: None,
             ..end.clone()
         })),
         Record::User(body) if compaction::is_environment(body) => None,

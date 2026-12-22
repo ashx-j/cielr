@@ -117,19 +117,15 @@ impl ReviewContext {
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
         let entries = history.entries();
-        let queued = queue
-            .iter()
-            .rev()
-            .filter_map(|prompt| prompt.asked.as_ref());
-        let logged = entries
-            .iter()
-            .rev()
-            .filter_map(|entry| match &entry.record {
-                Record::Asked(asked) => Some(asked),
-                _ => None,
-            });
+        let logged = entries.iter().filter_map(|entry| match &entry.record {
+            Record::Asked(asked) => Some(asked),
+            _ => None,
+        });
+        let queued = queue.iter().filter_map(|prompt| prompt.asked.as_ref());
+        let mut asked: Vec<&Asked> = logged.chain(queued).collect();
+        asked.sort_by_key(|asked| asked.sent_at);
         let mut last = LastAsked::default();
-        let mut asked: Vec<Asked> = (queued.chain(logged))
+        let mut asked: Vec<Asked> = (asked.into_iter().rev())
             .filter(|asked| last.takes(asked))
             .cloned()
             .collect();

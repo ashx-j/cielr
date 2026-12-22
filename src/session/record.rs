@@ -7,6 +7,8 @@
 //! too.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
@@ -62,7 +64,7 @@ pub enum Record {
     Held(Held),
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records, or
-    /// their answers to an `ask_user` call, written when they come.
+    /// the answers to an `ask_user` call, written when they come.
     Asked(Asked),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
@@ -130,6 +132,10 @@ pub struct TurnEnd {
     /// with records its last model request did not hold, such as tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_seq: Option<u64>,
+    /// The context size at which the thread's last summary failed, on native routes, so a
+    /// resume waits as long before it pays for another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_failed: Option<u64>,
     /// Set on the Claude route only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeTurn>,
@@ -167,11 +173,15 @@ pub struct BackgroundExit {
     pub told: bool,
 }
 
-/// The part of a prompt the Auto reviewer reads, or the user's answers to an `ask_user` call,
+/// The part of a prompt the Auto reviewer reads, or the answers to an `ask_user` call,
 /// each text cut to `limits::REVIEW_USER_MESSAGE_MAX_CHARS`. The `User` record holds the prompt as
 /// the model reads it, with text the user did not type, so the reviewer never reads that.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct Asked {
+    /// When the client sent it (`sent_now`). The records of a thread are not always in this
+    /// order: a prompt sent while a form is open is kept after the form's answer.
+    #[serde(default)]
+    pub sent_at: u64,
     /// The user's own words, a command such as `/fix the parser` as they typed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<String>,
@@ -184,8 +194,28 @@ pub struct Asked {
     pub answers: Vec<Answered>,
 }
 
-/// A question the model asked and what the user answered. The model wrote `question` and
-/// `options`, and only `typed` is the user's own text.
+/// The last time `sent_now` gave, or read from a log.
+static LAST_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The time in milliseconds since 1970, or just after the last one given or read when the clock
+/// is not past that. So 2 messages of one read keep their order, and a clock set back does not
+/// put a new message before the thread's old ones.
+pub fn sent_now() -> u64 {
+    let now = (SystemTime::now().duration_since(UNIX_EPOCH)).map_or(0, |d| d.as_millis() as u64);
+    let next = |last: u64| now.max(last.saturating_add(1));
+    let last = LAST_SENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        Some(next(last))
+    });
+    next(last.unwrap_or_else(|last| last))
+}
+
+/// Makes every later `sent_now` come after `sent_at`.
+pub fn later_than(sent_at: u64) {
+    LAST_SENT.fetch_max(sent_at, Ordering::Relaxed);
+}
+
+/// A question the model asked and how it was answered. The model wrote `question` and
+/// `options`, and `typed` is what the user, or another agent that answered for them, wrote.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Answered {
     pub question: String,

@@ -11,7 +11,8 @@ use serde_json::value::RawValue;
 
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
-    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
+    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
 };
 use crate::model::responses::{self, Function, ItemView, Namespace};
 use crate::session::record::{Entry, Record};
@@ -119,21 +120,29 @@ pub fn budget(window: u64) -> Budget {
     }
 }
 
-/// Which limit a context passes.
+/// What a due compaction means when its summary fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Due {
-    /// Only the ceiling: the next request still fits the model's window.
-    Ceiling,
-    /// The model's window less the reserve.
-    Window,
+pub struct Due {
+    /// The next request still fits the model's window without the compaction.
+    pub fits: bool,
+    /// Tokens the context grows after a failed summary before the next try, while it fits.
+    pub retry_after: u64,
 }
 
-/// Whether a context of `context` tokens on a model with `window` must compact.
+/// Whether a context of `context` tokens on a model with `window` must compact: past the window
+/// less the reserve, or past the ceiling.
 pub fn due(context: u64, window: u64) -> Option<Due> {
-    if window != 0 && context > window - budget(window).reserve {
-        Some(Due::Window)
+    let reserve = budget(window).reserve;
+    if window != 0 && context > window - reserve {
+        Some(Due {
+            fits: context <= window,
+            retry_after: reserve * COMPACTION_RETRY_RESERVE_PERCENT / 100,
+        })
     } else {
-        (context > COMPACTION_CEILING_TOKENS).then_some(Due::Ceiling)
+        (context > COMPACTION_CEILING_TOKENS).then_some(Due {
+            fits: true,
+            retry_after: COMPACTION_RETRY_TOKENS,
+        })
     }
 }
 
@@ -567,15 +576,16 @@ mod tests {
 
     #[test]
     fn a_thread_compacts_past_the_window_less_the_reserve_or_past_the_ceiling() {
-        assert_eq!(due(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
-        assert_eq!(
-            due(272_000 - COMPACTION_RESERVE_TOKENS + 1, 272_000),
-            Some(Due::Window)
-        );
-        assert_eq!(due(COMPACTION_CEILING_TOKENS, 1_000_000), None);
+        let fits = |context, window| due(context, window).map(|due| due.fits);
+        assert_eq!(fits(272_000 - COMPACTION_RESERVE_TOKENS, 272_000), None);
+        let in_reserve = 272_000 - COMPACTION_RESERVE_TOKENS + 1;
+        assert_eq!(fits(in_reserve, 272_000), Some(true));
+        assert_eq!(fits(272_000, 272_000), Some(true));
+        assert_eq!(fits(272_001, 272_000), Some(false));
+        assert_eq!(fits(COMPACTION_CEILING_TOKENS, 1_000_000), None);
         let past = COMPACTION_CEILING_TOKENS + 1;
-        assert_eq!(due(past, 1_000_000), Some(Due::Ceiling));
-        assert_eq!(due(past, 0), Some(Due::Ceiling));
+        assert_eq!(fits(past, 1_000_000), Some(true));
+        assert_eq!(fits(past, 0), Some(true));
     }
 
     #[test]

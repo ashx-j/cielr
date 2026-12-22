@@ -44,7 +44,8 @@ use crate::engine::{
 };
 use crate::model::Usage;
 use crate::prompt::catalog::Catalog;
-use crate::tools::user::{Question, TodoStatus};
+use crate::session::record::sent_now;
+use crate::tools::user::{Question, Reply, TodoStatus};
 
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
@@ -332,16 +333,17 @@ impl<T: Thread + 'static> Session<T> {
         content: Vec<ContentBlock<'static>>,
     ) -> impl Future<Output = ()> {
         let cancels = self.cancels.get();
-        self.deliver(request, content, cancels)
+        self.deliver(request, content, cancels, sent_now())
     }
 
     /// Delivers a prompt to the engine once the prompts before it are delivered. `cancels` is
-    /// the count of cancels when it arrived.
+    /// the count of cancels when it arrived, and `sent_at` when that was, as `Asked::sent_at`.
     async fn deliver(
         self: Rc<Self>,
         request: RequestId,
         content: Vec<ContentBlock<'static>>,
         cancels: u64,
+        sent_at: u64,
     ) {
         let _delivery = self.delivery.lock().await;
         let id = self.next_prompt.get();
@@ -355,7 +357,12 @@ impl<T: Thread + 'static> Session<T> {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
         let prompt = match built {
-            Ok(Built::Prompt(prompt)) => prompt,
+            Ok(Built::Prompt(mut prompt)) => {
+                if let Some(asked) = &mut prompt.asked {
+                    asked.sent_at = sent_at;
+                }
+                prompt
+            }
             Ok(Built::Compact(instructions)) => {
                 return self.compact(request, id, instructions, cancels).await;
             }
@@ -663,7 +670,9 @@ impl<T: Thread + 'static> Session<T> {
             .request(AgentRequest::RequestPermission(request))
             .await;
         let outcome = answer
-            .and_then(|raw| serde_json::from_str::<RequestPermissionResponse>(raw.get()).ok())
+            .and_then(|answer| {
+                serde_json::from_str::<RequestPermissionResponse>(answer.result.get()).ok()
+            })
             .map(|answer| answer.outcome);
         // The user may have switched to a mode that refuses the call while the question was open.
         if let Some(PermissionOutcome::Selected { option_id }) = &outcome
@@ -695,18 +704,17 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
-    async fn ask(
-        &self,
-        view: &View,
-        call_id: &str,
-        questions: &[Question],
-    ) -> Option<Vec<Vec<String>>> {
+    async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
         if view.cancelled.get() || !self.peer.forms.get() {
             return None;
         }
         let form = questions::request(&self.id, call_id, questions);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
-        questions::answers(&answer, questions)
+        let answers = questions::answers(&answer.result, questions)?;
+        Some(Reply {
+            sent_at: answer.sent_at,
+            answers,
+        })
     }
 }
 
@@ -841,7 +849,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.permission(self.view, call, review).await
     }
 
-    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
+    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
         self.session.ask(self.view, call_id, questions).await
     }
 

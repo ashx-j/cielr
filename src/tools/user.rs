@@ -2,6 +2,8 @@
 //! questions" and "ACP: plans and todos" in `reference/contract.md`). They reach the user
 //! through the turn's `Sink`, so the engine runs them with [`run`] rather than `tools::run`.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 
 use super::{CancelSignal, Tool, ToolId, ToolOutput, failure, parse, text_output};
@@ -36,6 +38,21 @@ impl Question {
     pub fn free_text(&self) -> bool {
         self.allow_other || self.options.is_empty()
     }
+}
+
+/// Whether the user may type an answer to every single-choice question of the form. The client's
+/// flag for it is form-wide, so one question that takes free text opens all of them.
+pub fn takes_typed(questions: &[Question]) -> bool {
+    questions.iter().any(Question::free_text)
+}
+
+/// The client's answer to an `ask_user` form.
+#[derive(Debug)]
+pub struct Reply {
+    /// When it came, as `Asked::sent_at`.
+    pub sent_at: u64,
+    /// One per question, or several where it takes several, and none for one left blank.
+    pub answers: Vec<Vec<String>>,
 }
 
 /// One option of a question: what the user sees, and what the answer holds.
@@ -94,16 +111,16 @@ pub async fn run(
             ToolId::AskUser => {
                 let AskArgs { questions } = parse(tool, arguments)?;
                 check(&questions)?;
-                let answers = tokio::select! {
+                let reply = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
-                    answers = sink.ask(call_id, &questions) => answers,
+                    reply = sink.ask(call_id, &questions) => reply,
                 };
                 // Answers read in the same batch as a cancel resolve before the cancel is seen.
-                let answers = answers.filter(|_| !cancel.is_cancelled());
-                asked = (answers.as_deref())
-                    .and_then(|answers| approvals::answered(&questions, answers));
-                Ok(text_output(answer_text(&questions, answers.as_deref())))
+                let reply = reply.filter(|_| !cancel.is_cancelled());
+                asked = (reply.as_ref()).and_then(|reply| approvals::answered(&questions, reply));
+                let answers = reply.as_ref().map(|reply| &reply.answers[..]);
+                Ok(text_output(answer_text(&questions, answers)))
             }
             ToolId::TodoWrite => {
                 let TodoArgs { todos } = parse(tool, arguments)?;
@@ -145,6 +162,18 @@ fn check(questions: &[Question]) -> Result<(), String> {
                 "Question {} has {options} options. Give it {ASK_USER_MIN_OPTIONS} to {ASK_USER_MAX_OPTIONS}, or none for a free-text question.",
                 index + 1
             ));
+        }
+        // Ciel trims a label, and shows the value of an option whose label is blank or taken.
+        let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+        let mut labels = HashSet::new();
+        for option in &question.options {
+            let label = option.label.trim_matches(blank);
+            if label.is_empty() || !labels.insert(label) {
+                return Err(format!(
+                    "Question {} has a blank label or 2 options with the same label. Give each option its own label.",
+                    index + 1
+                ));
+            }
         }
     }
     Ok(())

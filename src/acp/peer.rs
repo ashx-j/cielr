@@ -13,15 +13,23 @@ use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
 use super::stdio::Out;
+use crate::session::record::sent_now;
 
 pub struct Peer {
     out: Out,
     /// cielR's next request id. Each process counts from 0.
     next_id: Cell<i64>,
     /// cielR's requests that wait for their answer: the result, or `None` for an error.
-    waiting: RefCell<HashMap<i64, oneshot::Sender<Option<Box<RawValue>>>>>,
+    waiting: RefCell<HashMap<i64, oneshot::Sender<Option<Received>>>>,
     /// The client's `initialize` offered `elicitation.form`, so cielR may ask questions.
     pub forms: Cell<bool>,
+}
+
+/// The result of one of cielR's requests.
+pub struct Received {
+    /// When its line was read, as `Asked::sent_at`.
+    pub sent_at: u64,
+    pub result: Box<RawValue>,
 }
 
 impl Peer {
@@ -62,7 +70,7 @@ impl Peer {
 
     /// Sends a request and waits for its answer's result. `None` when the client answered with
     /// an error, or the request was dropped unanswered at the end of the process.
-    pub async fn request(&self, call: AgentRequest<'_>) -> Option<Box<RawValue>> {
+    pub async fn request(&self, call: AgentRequest<'_>) -> Option<Received> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let (sender, answer) = oneshot::channel();
@@ -85,7 +93,10 @@ impl Peer {
             return;
         };
         if let Some(waiter) = self.waiting.borrow_mut().remove(id) {
-            let _ = waiter.send(result.map(ToOwned::to_owned));
+            let _ = waiter.send(result.map(|result| Received {
+                sent_at: sent_now(),
+                result: result.to_owned(),
+            }));
         }
     }
 

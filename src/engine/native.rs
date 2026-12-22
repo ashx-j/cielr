@@ -163,7 +163,17 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history);
+        for entry in history.entries() {
+            if let Record::Asked(asked) = &entry.record {
+                record::later_than(asked.sent_at);
+            }
+        }
+        let LastUsed {
+            used,
+            used_seq,
+            summary_failed,
+            ..
+        } = LastUsed::read(&history, &want);
         NativeThread {
             shared: self.shared.clone(),
             client,
@@ -183,7 +193,7 @@ impl<C: Credentials> Native<C> {
                 latest,
                 used,
                 used_seq,
-                summary_failed: None,
+                summary_failed,
                 turn: None,
             }),
             turn_ended: Notify::new(),
@@ -463,35 +473,50 @@ impl Logged {
     }
 }
 
-/// The context size a history's last `turn_end` with one gives.
+/// The context size a history's last `turn_end` with one gives, or an estimate of the whole
+/// history, as after a first turn that was interrupted or a crash after a compaction.
 struct LastUsed {
-    /// The sequence number of the `turn_end`. Without one, of the compaction that starts the
-    /// history, or 0.
+    /// The sequence number of the last `turn_end`, or of the compaction that starts the history,
+    /// or 0.
     at: u64,
     used: u64,
     /// The last record `used` counts.
     used_seq: u64,
+    summary_failed: Option<u64>,
 }
 
 impl LastUsed {
-    fn read(history: &History) -> LastUsed {
-        let entries = history.entries();
-        (entries.iter().rev())
-            .find_map(|entry| match &entry.record {
-                Record::TurnEnd(end) => end.used.map(|used| LastUsed {
-                    at: entry.seq,
-                    used,
-                    used_seq: end.used_seq.unwrap_or(entry.seq),
-                }),
-                _ => None,
+    fn read(history: &History, want: &Settings) -> LastUsed {
+        let reported = history.entries().iter().rev().find_map(|entry| {
+            let Record::TurnEnd(end) = &entry.record else {
+                return None;
+            };
+            // 0 is a turn that ended before its first answer.
+            end.used.filter(|used| *used > 0).map(|used| LastUsed {
+                at: entry.seq,
+                used,
+                used_seq: end.used_seq.unwrap_or(entry.seq),
+                summary_failed: end.summary_failed,
             })
-            .unwrap_or(LastUsed {
-                at: (entries.first())
-                    .filter(|entry| matches!(entry.record, Record::Compaction(_)))
-                    .map_or(0, |entry| entry.seq),
-                used: 0,
-                used_seq: 0,
-            })
+        });
+        reported.unwrap_or_else(|| {
+            let marks =
+                |record: &Record| matches!(record, Record::TurnEnd(_) | Record::Compaction(_));
+            let last = history
+                .entries()
+                .iter()
+                .rev()
+                .find(|entry| marks(&entry.record));
+            let front = history
+                .prefix()
+                .and_then(|prefix| encode_front(prefix, want).ok());
+            LastUsed {
+                at: last.map_or(0, |entry| entry.seq),
+                used: front.map_or(0, |front| compact::estimated(history, &front)),
+                used_seq: last_seq(history),
+                summary_failed: None,
+            }
+        })
     }
 }
 
@@ -577,8 +602,9 @@ impl<C: Credentials> NativeThread<C> {
     /// held blocks again, because the lock reloads a log another process appended to since it
     /// was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        let (logged, latest, used) = self
-            .with_log(|log| {
+        let want = self.settings();
+        let (logged, latest, last) = self
+            .with_log(move |log| {
                 if log.writer.is_none() {
                     log.writer = Some(log.history.lock()?);
                 }
@@ -586,15 +612,16 @@ impl<C: Credentials> NativeThread<C> {
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
-                    LastUsed::read(history),
+                    LastUsed::read(history, &want),
                 ))
             })
             .await?;
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        if used.at > state.used_seq {
-            (state.used, state.used_seq) = (used.used, used.used_seq);
+        if last.at > state.used_seq {
+            (state.used, state.used_seq) = (last.used, last.used_seq);
+            state.summary_failed = last.summary_failed;
         }
         Ok(())
     }
@@ -1038,6 +1065,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 turn_id: self.id.clone(),
                 used: Some(state.used),
                 used_seq: Some(state.used_seq),
+                summary_failed: state.summary_failed,
                 claude: None,
             })
         };

@@ -11,7 +11,7 @@ use super::agent::{
 };
 use super::client::{Answer, ElicitationResponse};
 use super::common::{SessionId, ToolCallId};
-use crate::tools::user::Question;
+use crate::tools::user::{self, Question};
 
 /// The `elicitation/create` that asks `questions` of tool call `call_id`: one field per
 /// question, `q1` to `q4`.
@@ -70,7 +70,7 @@ pub fn request<'a>(
             properties,
             required,
         },
-        meta: (questions.iter().any(Question::free_text)).then_some(FormMeta { allow_other: true }),
+        meta: (user::takes_typed(questions)).then_some(FormMeta { allow_other: true }),
     }
 }
 

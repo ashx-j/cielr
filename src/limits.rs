@@ -291,9 +291,13 @@ pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
 /// window does not make every later request 3 times larger.
 pub const COMPACTION_CEILING_TOKENS: u64 = 300_000;
 
-/// Tokens the context grows after a failed summary before a thread past the ceiling, but not
-/// past its model's window, tries one again.
+/// Tokens the context grows after a failed summary before a thread past only the ceiling tries
+/// one again.
 pub const COMPACTION_RETRY_TOKENS: u64 = 20_000;
+
+/// The same for a thread in the reserve below its model's window, as a share of the reserve in
+/// percent, so it tries again before the window is full.
+pub const COMPACTION_RETRY_RESERVE_PERCENT: u64 = 50;
 
 /// Characters of one tool result in a summary request. A longer one keeps its first and last
 /// half of this.

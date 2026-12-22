@@ -28,7 +28,7 @@ use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
 use crate::tools::Content;
-use crate::tools::user::Question;
+use crate::tools::user::{Question, Reply};
 
 mod compaction;
 
@@ -1441,11 +1441,14 @@ impl Sink for Answering<'_> {
         Permission::Allow
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Vec<Vec<String>>> {
+    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<Reply> {
         if self.cancel {
             self.thread.interrupt();
         }
-        Some(questions.iter().map(|_| vec!["jest".to_owned()]).collect())
+        Some(Reply {
+            sent_at: 1,
+            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+        })
     }
 }
 
