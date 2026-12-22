@@ -124,7 +124,7 @@ Status document:
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` supply the key for the 2 key routes.
 - `CIELR_HOME` moves cielR's folder from `~/.cielr`. `acp`, `status`, `skills` and `run` of one provider instance must get the same value, and the same route.
 - `CIELR_CLAUDE_PATH` and `CIELR_CLAUDE_CONFIG_DIR` set the Claude route's `claude` binary and Claude config folder. They are cielR's only source for both. An empty value counts as unset. Ciel sets them from its `claudePath` and `claudeConfigDir` provider settings on every command when the setting is not empty, the same way as `CIELR_HOME`.
-- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it.
+- On Windows, `bash` runs its commands in Git Bash: the `bash.exe` that `CIELR_BASH_PATH` names, else the one of Git for Windows in its default folders, else of the Git on `PATH`. It never runs the `bash.exe` of WSL. Without a Git Bash every `bash` call fails and says what to install. An empty `CIELR_BASH_PATH` counts as unset, and Ciel need not set it. cielR sets `PYTHONIOENCODING=utf-8` for these commands unless its own environment has that variable.
 - The Claude route's status cache records the `claude` path and config folder it was built with. A `status` call with different values reports `uninitialized`. The other routes ignore both.
 
 ## ACP: initialize
@@ -240,6 +240,7 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 - `rawInput` is the model's input in the tool shapes of `PLAN.md` phase 1. For `edit` that is `{"path", "edits": [{"oldText", "newText"}]}`. cielR parses the arguments once, and the title, `rawInput`, the review and the run all use the result. So a field the tool does not know is in none of them. Arguments the tool cannot read, such as ones that are not a JSON object, fail the call before anyone is asked. The `rawInput` of such a call is what the model sent, as a string when it is not JSON.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
 - A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
 

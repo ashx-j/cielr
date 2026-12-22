@@ -132,7 +132,7 @@ pub async fn run(
     // shell exited by itself. On Linux they are not killed: the shell was reaped, so its group
     // id may already name another group. They keep running until they next write, when the
     // closed pipe ends them with SIGPIPE. On Windows dropping `child` closes its job, which ends
-    // them. PLAN phases 6 and 7 decide which way both platforms go.
+    // them.
     if exited.is_none() {
         child.kill_group();
         let _ = child.wait().await;

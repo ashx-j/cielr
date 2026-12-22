@@ -9,6 +9,11 @@ use tokio::process::Command;
 #[cfg(windows)]
 use crate::identity::BASH_PATH_ENV;
 
+/// Without it Python writes to a pipe in the Windows code page, and fails on a character that
+/// page lacks.
+#[cfg(windows)]
+const PYTHON_ENCODING_ENV: &str = "PYTHONIOENCODING";
+
 /// The shell's path, for the environment item the model reads.
 pub fn shell() -> &'static str {
     path()
@@ -37,6 +42,9 @@ pub fn command(text: &str) -> Result<Command, String> {
     }
     let mut command = Command::new(path()?);
     command.raw_arg("-c").raw_arg(quoted);
+    if std::env::var_os(PYTHON_ENCODING_ENV).is_none() {
+        command.env(PYTHON_ENCODING_ENV, "utf-8");
+    }
     Ok(command)
 }
 
@@ -178,6 +186,16 @@ mod tests {
                 .output();
             assert_eq!(globbed.await.unwrap().stdout, b"*\n");
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn python_writes_utf_8_unless_the_user_chose_an_encoding() {
+        let expected = std::env::var(PYTHON_ENCODING_ENV).unwrap_or("utf-8".into());
+        let mut print = command("printf %s \"$PYTHONIOENCODING\"")
+            .unwrap()
+            .into_std();
+        assert_eq!(print.output().unwrap().stdout, expected.as_bytes());
     }
 
     #[cfg(windows)]
