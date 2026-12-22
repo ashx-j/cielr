@@ -10,7 +10,8 @@
 //! 3. When a turn starts, `connect` lists the servers that have no list yet. After each round
 //!    of calls, `find_new` lists again the ones whose `tool_search` ran. Both return only tools
 //!    the thread was not offered yet. The engine logs them (`Record::ToolsOffered`), tells its
-//!    model, and then passes them to `offer`.
+//!    model, and then passes them to `offer`. A tool the thread has keeps its definition when
+//!    the server's new one is no object schema.
 //! 4. `find` says whose tool a call names, which decides whether the call needs a permission,
 //!    and `call` runs it. A call that failed, or whose outcome nobody knows, is a failed
 //!    `ToolOutput` for the model.
@@ -32,10 +33,14 @@ use tokio::time::timeout;
 use super::client::{Client, Error, HttpClients, Timing, Tool};
 use super::{output, warn};
 use crate::approvals::Owner;
+use crate::identity;
 use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
+use crate::model::schema;
 use crate::tools::{CancelSignal, ToolOutput, failure};
 
-/// The namespace of Ciel's tools. A user's server will have one of its own.
+/// The namespace of Ciel's tools, and the name Ciel gives its server in every activation
+/// (`packages/provider-acp/src/server/adapter.ts`, `acpMcpContext`). It sends no other server.
+/// Its tools run without a permission, so a server of the user's own must never get this name.
 pub const CIEL: &str = "ciel";
 
 /// Ciel's tool that makes its server list more tools.
@@ -119,7 +124,7 @@ pub struct Call<'a> {
 }
 
 struct Server {
-    namespace: &'static str,
+    namespace: String,
     client: Client,
     /// The names of the tools it owns: it was the first of its namespace to list them. Their
     /// definitions come from it, and their calls go to it.
@@ -151,19 +156,30 @@ impl Toolbox {
         }
     }
 
-    /// Replaces the servers with an activation's, all of them Ciel's. Sends nothing to those. A
-    /// server whose URL or headers cannot be used is left out with a warning. The session of a
-    /// replaced server ends with its last running call.
+    /// Replaces the servers with an activation's. Sends nothing to those. A server whose name,
+    /// URL or headers cannot be used is left out with a warning. The session of a replaced
+    /// server ends with its last running call. Its new list is still due after a `tool_search`
+    /// that ran before.
     pub fn set_servers(&self, servers: Vec<HttpServer>) {
+        let old = self.servers.borrow().clone();
         let servers = servers.iter().filter_map(|server| {
+            let Some(namespace) = namespace(&server.name) else {
+                warn(&format!(
+                    "leaving out MCP server {:?}: it cannot have that name",
+                    server.name
+                ));
+                return None;
+            };
+            let replaced = old.iter().filter(|old| old.namespace == namespace);
+            let tries = replaced.map(|old| old.tries.get()).max().unwrap_or(0);
             let headers = (server.headers.iter()).map(|(name, value)| (&**name, &**value));
             match Client::http(&self.http, &server.name, &server.url, headers, self.timing) {
                 Ok(client) => Some(Server {
-                    namespace: CIEL,
+                    namespace,
                     client,
                     owns: RefCell::default(),
                     stale: Cell::new(true),
-                    tries: Cell::new(0),
+                    tries: Cell::new(tries),
                 }),
                 Err(error) => {
                     warn(&error);
@@ -171,7 +187,8 @@ impl Toolbox {
                 }
             }
         });
-        *self.servers.borrow_mut() = servers.collect();
+        let servers = servers.collect();
+        *self.servers.borrow_mut() = servers;
     }
 
     /// Adds the tools the thread's log says it was offered. A tool the toolbox has already
@@ -318,7 +335,7 @@ impl Toolbox {
                     ));
                     continue;
                 }
-                if let Some(owner) = owner(&servers, server.namespace, &tool.name)
+                if let Some(owner) = owner(&servers, &server.namespace, &tool.name)
                     && !std::ptr::eq(owner, server)
                 {
                     warn(&format!(
@@ -329,15 +346,32 @@ impl Toolbox {
                     continue;
                 }
                 server.owns.borrow_mut().insert(tool.name.clone());
+                if schema::parameters(&tool.input_schema).is_none() {
+                    warn(&format!(
+                        "leaving out this definition of tool {} of MCP server {name}: no model takes its input schema",
+                        tool.name
+                    ));
+                    continue;
+                }
                 let mut offers = self.offers.borrow_mut();
-                match offers.get(server.namespace, &tool.name).is_some() {
-                    true => offers.put(server.namespace, tool),
-                    false => new.put(server.namespace, tool),
+                match offers.get(&server.namespace, &tool.name) {
+                    None => new.put(&server.namespace, tool),
+                    Some(_) => offers.put(&server.namespace, tool),
                 }
             }
         }
         new
     }
+}
+
+/// The namespace of the server an activation calls `name`: that name, in the characters a
+/// provider takes. `None` when it has no name, or cielR's own, whose tools are cielR's.
+fn namespace(name: &str) -> Option<String> {
+    let taken = |c: char| if is_name_char(c) { c } else { '_' };
+    let namespace: String = (name.chars().map(taken))
+        .take(MCP_TOOL_NAME_MAX_BYTES)
+        .collect();
+    (!namespace.is_empty() && namespace != identity::NAME).then_some(namespace)
 }
 
 /// The server that owns a tool, if one listed it.
@@ -356,8 +390,9 @@ fn pick<'s>(servers: &'s [Server], call: &Call<'_>) -> Option<&'s Server> {
 /// Whether every provider takes `name` as a tool's name. One that is not taken would fail each
 /// later request of the thread.
 fn valid_name(name: &str) -> bool {
-    (1..=MCP_TOOL_NAME_MAX_BYTES).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    (1..=MCP_TOOL_NAME_MAX_BYTES).contains(&name.len()) && name.chars().all(is_name_char)
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }

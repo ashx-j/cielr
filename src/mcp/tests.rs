@@ -208,26 +208,48 @@ fn a_call_answered_with_an_event_stream_answers_the_servers_requests_and_skips_t
 }
 
 #[test]
-fn a_call_answered_with_a_json_rpc_error_failed() {
+fn a_call_answered_with_an_error_failed_unless_the_server_broke_at_it() {
     run(LIMIT, async {
-        let server = FakeMcp::start(|seen| match seen.method() {
-            "tools/call" => Reply::status(
-                200,
-                &format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32602,"message":"no tool run"}}}}"#,
-                    seen.message["id"]
-                ),
-            ),
-            _ => standard(seen, "s1", TOOLS),
+        let server = FakeMcp::start(|seen| {
+            let error = |code: i32| {
+                let (id, error) = (
+                    &seen.message["id"],
+                    format!(r#"{{"code":{code},"message":"why"}}"#),
+                );
+                Reply::status(
+                    200,
+                    &format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#),
+                )
+            };
+            match seen.message["params"]["name"].as_str() {
+                Some("bad arguments") => error(-32602),
+                Some("internal") => error(-32603),
+                Some("own code") => error(-32000),
+                Some("refused") => Reply::status(403, "why"),
+                Some("gateway") => Reply::status(502, "why"),
+                _ => standard(seen, "s1", TOOLS),
+            }
         })
         .await;
         let client = client(&server, &[], TIMING);
 
-        let error = client.call_tool("run", &args("{}")).await.unwrap_err();
-        let Error::Failed(message) = error else {
-            panic!("expected a failure, got {error:?}");
-        };
-        assert!(message.contains("-32602: no tool run"), "{message}");
+        for (name, may_have_run, words) in [
+            ("bad arguments", false, "-32602: why"),
+            ("internal", true, "-32603: why"),
+            ("own code", true, "-32000: why"),
+            ("refused", false, "403 Forbidden: why"),
+            ("gateway", true, "502 Bad Gateway: why"),
+        ] {
+            let error = client.call_tool(name, &args("{}")).await.unwrap_err();
+            assert_eq!(
+                matches!(error, Error::OutcomeUnknown(_)),
+                may_have_run,
+                "{error}"
+            );
+            assert!(error.to_string().contains(words), "{error}");
+        }
+        let calls = requests(&server).into_iter().filter(|m| m == "tools/call");
+        assert_eq!(calls.count(), 5, "none is sent again");
     });
 }
 
@@ -389,6 +411,17 @@ fn a_tool_that_cannot_be_read_leaves_the_others() {
         let server = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
         let list = client(&server, &[], TIMING).list_tools().await.unwrap();
         assert_eq!(names(&list), ["b"]);
+    });
+}
+
+#[test]
+fn a_tool_with_null_annotations_is_listed_as_one_that_may_change_something() {
+    run(LIMIT, async {
+        let tools = r#"[{"name":"a","inputSchema":{},"annotations":null},{"name":"b","inputSchema":{},"annotations":{"readOnlyHint":null}}]"#;
+        let server = FakeMcp::start(move |seen| standard(seen, "s1", tools)).await;
+        let list = client(&server, &[], TIMING).list_tools().await.unwrap();
+        assert_eq!(names(&list), ["a", "b"]);
+        assert!(list.iter().all(|tool| !tool.annotations.read_only_hint));
     });
 }
 

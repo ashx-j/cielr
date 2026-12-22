@@ -51,7 +51,10 @@ fn image(data: String) -> Result<tools::Content, String> {
         return Err(format!("it is larger than {IMAGE_MAX_BYTES} bytes"));
     }
     match tools::image_type(&bytes) {
-        Some(mime_type) => Ok(tools::Content::Image { mime_type, data }),
+        Some(mime_type) if tools::has_image_end(mime_type, &bytes) => {
+            Ok(tools::Content::Image { mime_type, data })
+        }
+        Some(_) => Err("it is cut short".to_owned()),
         None => Err("it is not a PNG, JPEG, GIF or WebP file".to_owned()),
     }
 }
