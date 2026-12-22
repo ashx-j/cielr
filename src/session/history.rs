@@ -67,9 +67,8 @@ impl History {
     ///
     /// A tool call without a result gets one made by `interrupted`, which `lock` writes to
     /// the log. These results go at the end of the history, after any items that followed the
-    /// call. The Responses API pairs a result with its call by id, but an engine that needs a
-    /// result right after its call (the Anthropic key route) has to move it there when it
-    /// builds the request.
+    /// call. The Responses API pairs a result with its call by id, and the
+    /// Anthropic key route moves it right after its call when it writes the request.
     pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<History, Error> {
         History::load_paths(Paths::new(home, id)?, interrupted)
     }

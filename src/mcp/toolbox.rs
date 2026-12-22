@@ -43,7 +43,7 @@ use super::{output, warn};
 use crate::approvals::Owner;
 use crate::identity;
 use crate::limits::{MCP_CLOSE_TIMEOUT, MCP_LIST_TRIES, MCP_TOOL_NAME_MAX_BYTES};
-use crate::model::schema;
+use crate::model::{Api, schema};
 use crate::tools::user::{Question, Reply};
 use crate::tools::{CancelSignal, ToolOutput, failure};
 
@@ -152,6 +152,8 @@ struct Server {
 pub struct Toolbox {
     http: HttpClients,
     timing: Timing,
+    /// Whose model calls the tools.
+    api: Api,
     /// Replaced as a whole by an activation, while a call may still use the earlier ones.
     servers: RefCell<Rc<[Server]>>,
     /// Every tool the thread is offered, with the latest definition a server gave.
@@ -170,6 +172,7 @@ impl Toolbox {
         Toolbox {
             http,
             timing,
+            api: Api::ChatGpt,
             servers: RefCell::new(Rc::new([])),
             offers: RefCell::default(),
             folders: RefCell::default(),
@@ -185,6 +188,12 @@ impl Toolbox {
         if !self.has_folders.replace(true) {
             self.folders.replace(Some(folders));
         }
+    }
+
+    /// Leaves out the tools the model of `api` cannot call.
+    pub fn on(mut self, api: Api) -> Toolbox {
+        self.api = api;
+        self
     }
 
     /// Replaces the servers with an activation's. Sends nothing to those. A server whose name,
@@ -344,7 +353,7 @@ impl Toolbox {
         let sent = Cell::new(false);
         let work = async {
             if (call.namespace, call.name) == (SEARCH, FIND_TOOLS) {
-                let (output, found) = user::search(&user, arguments).await;
+                let (output, found) = user::search(&user, self.api, arguments).await;
                 let mut waiting = self.found.borrow_mut();
                 for (namespace, tool) in found.into_tools() {
                     waiting.put(&namespace, tool);
@@ -427,7 +436,7 @@ impl Toolbox {
                 }
             };
             for tool in tools {
-                if !valid_name(&tool.name) {
+                if !valid_name(&tool.name) || !self.api.takes_tool(&server.namespace, &tool.name) {
                     warn(&format!(
                         "leaving out tool {:?} of MCP server {name}: no model takes that name",
                         tool.name

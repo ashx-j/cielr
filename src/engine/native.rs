@@ -77,7 +77,9 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Rejections, ReviewModel, Target, Verdict};
-use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
+use crate::limits::{
+    ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
+};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
 use crate::mcp::toolbox::{self, Found, HttpServer, Offers, Toolbox};
@@ -188,7 +190,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want, config.api);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -199,7 +201,8 @@ impl<C: Credentials> Native<C> {
                 parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
-            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default()),
+            mcp: Toolbox::new(self.shared.mcp.clone(), mcp::client::Timing::default())
+                .on(config.api),
             log: Arc::new(Mutex::new(Log {
                 history,
                 writer: None,
@@ -551,7 +554,7 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History, want: &Settings) -> LastUsed {
+    fn read(history: &History, want: &Settings, api: Api) -> LastUsed {
         let reported = history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
@@ -573,7 +576,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want, None).ok());
+                .and_then(|prefix| encode_front(prefix, want, None, api).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -687,6 +690,7 @@ impl<C: Credentials> NativeThread<C> {
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
+        let api = self.shared.config.api;
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
@@ -696,7 +700,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     logged_offers(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want),
+                    LastUsed::read(history, &want, api),
                 ))
             })
             .await?;
@@ -1054,6 +1058,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
+        let mut unfinished = 0;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
@@ -1087,10 +1092,26 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
-            let calls = self.log_answer(items).await?;
+            let calls = match status {
+                // In the history, the refused input and what it got would have every later request
+                // refused too.
+                Status::Refused => {
+                    self.pending.borrow_mut().clear();
+                    Vec::new()
+                }
+                Status::Mismatched => Vec::new(),
+                _ => self.log_answer(items).await?,
+            };
+            // How often in a row the turn asks for the rest of such an answer, or for a new one.
+            let again = match status {
+                Status::Paused => Some(ANTHROPIC_PAUSES_MAX),
+                Status::Mismatched => Some(MODEL_PAID_RESENDS),
+                _ => None,
+            };
             // The one place a turn decides whether a waiting steering message joins it.
-            let complete = status == Status::Completed;
-            let ends = (!complete || calls.is_empty()) && self.close_if_no_steering();
+            let complete = again.is_some() || status == Status::Completed;
+            let ends =
+                again.is_none() && (!complete || calls.is_empty()) && self.close_if_no_steering();
             let callees = match complete {
                 true => self.announce(&calls, &front.offered),
                 false => Vec::new(),
@@ -1117,8 +1138,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     {
                         Stop::Refusal
                     }
+                    Status::Refused => Stop::Refusal,
                     Status::Incomplete { .. } => Stop::MaxTokens,
-                    Status::Completed => Stop::EndTurn,
+                    Status::Completed | Status::Paused | Status::Mismatched => Stop::EndTurn,
                 });
             }
             if complete && !calls.is_empty() {
@@ -1135,6 +1157,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     return Ok(Stop::Cancelled);
                 };
                 self.offer(new).await?;
+            }
+            unfinished = if again.is_some() { unfinished + 1 } else { 0 };
+            if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
+                // The model had the prompt, so the thread keeps it.
+                self.answered.set(true);
+                let how = match status {
+                    Status::Paused => "paused its answer without finishing it",
+                    _ => "wrote a tool call that does not fit the tool",
+                };
+                return Err(Failure::internal(format!(
+                    "The model {how}, {unfinished} times in a row."
+                )));
             }
         }
     }
@@ -1228,7 +1262,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        encode_front(prefix, &want, self.sink.efforts())
+        let api = self.thread.shared.config.api;
+        encode_front(prefix, &want, self.sink.efforts(), api)
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
@@ -1517,7 +1552,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         input: Input::parse(tool, &arguments),
                     })
                 }
-                Ok(ItemView::Reasoning) => Kind::Reasoning,
+                Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
                     self.answered.set(true);

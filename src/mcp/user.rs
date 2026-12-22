@@ -25,7 +25,7 @@ use super::config::{self, Entry, Target};
 use super::toolbox::{Offers, valid_name};
 use super::{blocking, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
-use crate::model::schema;
+use crate::model::{Api, schema};
 use crate::tools::user::{Choice, Question, Reply};
 use crate::tools::{ToolOutput, failure, join_all, text_output};
 
@@ -288,8 +288,12 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// Runs `find_tools`: the result for the model, and the tools it found.
-pub async fn search(servers: &[UserServer], arguments: &RawValue) -> (ToolOutput, Offers) {
+/// Runs `find_tools`: the result for the model of `api`, and the tools it found.
+pub async fn search(
+    servers: &[UserServer],
+    api: Api,
+    arguments: &RawValue,
+) -> (ToolOutput, Offers) {
     #[derive(Deserialize)]
     struct Arguments {
         query: String,
@@ -307,7 +311,18 @@ pub async fn search(servers: &[UserServer], arguments: &RawValue) -> (ToolOutput
     let mut tools = Vec::new();
     for (server, list) in servers.iter().zip(lists) {
         match list {
-            Ok(list) => tools.extend(list.into_iter().map(|tool| (&*server.namespace, tool))),
+            // Not when a list is kept, since threads of every API read that.
+            Ok(list) => tools.extend(list.into_iter().filter_map(|tool| {
+                let takes = api.takes_tool(&server.namespace, &tool.name);
+                if !takes {
+                    warn(&format!(
+                        "leaving out tool {} of MCP server {}: this model cannot call it by that name",
+                        server.client.hide(&tool.name),
+                        server.client.name()
+                    ));
+                }
+                takes.then_some((&*server.namespace, tool))
+            })),
             Err(error) => unusable.push(format!("{error}.")),
         }
     }

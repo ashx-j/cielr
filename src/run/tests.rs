@@ -57,7 +57,7 @@ struct Scratch {
     dir: PathBuf,
     /// The cielR home's folder name.
     home: &'static str,
-    /// The child's `OPENAI_API_KEY`.
+    /// The child's key, for whichever key route it runs.
     key: Option<&'static str>,
 }
 
@@ -203,6 +203,7 @@ async fn start(scratch: &Scratch, server: &FakeServer, args: &[&str], prompt: &s
         .env("CODEX_HOME", scratch.dir.join("codex-home"))
         .env(TEST_RESPONSES_URL_ENV, server.url())
         .env("OPENAI_API_KEY", scratch.key.unwrap_or_default())
+        .env("ANTHROPIC_API_KEY", scratch.key.unwrap_or_default())
         .current_dir(scratch.work())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -428,23 +429,53 @@ fn signed_out_exits_3_and_sends_nothing() {
 }
 
 #[test]
-fn a_key_reaches_only_the_authorization_header() {
-    const KEY: &str = "sk-proj-secret-1";
-    let mut scratch = Scratch::new();
-    let args = ["--route", "openai", "--model", "gpt-6.2-sol"];
-    run(LIMIT, async {
-        let refused = json!({"error": {"code": "invalid_api_key", "type": "invalid_request_error",
-            "message": "Incorrect API key provided: sk-proj-***et-1. Find yours in the dashboard."}});
-        let print_key = call("call_1", "bash", json!({"command": "env && echo listed"}));
-        let server = FakeServer::start(vec![
-            answer("", &[print_key]),
+fn a_key_reaches_only_the_header_it_signs_in_with() {
+    let command = json!({"command": "env && echo listed"});
+    let refused = json!({"error": {"code": "invalid_api_key", "type": "invalid_request_error",
+        "message": "Incorrect API key provided: sk-proj-***et-1. Find yours in the dashboard."}});
+    a_key_stays_in_its_header(
+        "openai",
+        "gpt-6.2-sol",
+        ("authorization", "Bearer sk-secret-1"),
+        vec![
+            answer("", &[call("call_1", "bash", command.clone())]),
             text_answer("Hi."),
             Reply::status(401, &[], &refused.to_string()),
-        ])
-        .await;
+        ],
+    );
+    let refused = json!({"type": "error", "error": {"type": "authentication_error",
+        "message": "invalid x-api-key sk-secret-1. Find yours in the Console."}});
+    a_key_stays_in_its_header(
+        "anthropic",
+        "claude-opus-5-6",
+        ("x-api-key", "sk-secret-1"),
+        vec![
+            Reply::blocks(
+                &[json!({"type": "tool_use", "id": "call_1", "name": "bash", "input": command})],
+                "tool_use",
+            ),
+            Reply::blocks(&[json!({"type": "text", "text": "Hi."})], "end_turn"),
+            Reply::status(401, &[], &refused.to_string()),
+        ],
+    );
+}
+
+/// `replies` are a turn that lists the environment, and a refusal of the key.
+fn a_key_stays_in_its_header(
+    route: &str,
+    model: &str,
+    (header, value): (&str, &str),
+    replies: Vec<Reply>,
+) {
+    const KEY: &str = "sk-secret-1";
+    let mut scratch = Scratch::new();
+    let args = ["--route", route, "--model", model];
+    run(LIMIT, async {
+        let server = FakeServer::start(replies).await;
         let ran = cielr_run(&scratch, &server, &args, "Hello").await;
         assert_eq!(ran.code, i32::from(EXIT_SIGNED_OUT), "{ran:?}");
-        assert!(ran.stderr.contains("`cielr login openai`"), "{ran:?}");
+        let login = format!("`cielr login {route}`");
+        assert!(ran.stderr.contains(&login), "{ran:?}");
         assert!(server.seen().is_empty());
 
         scratch.key = Some(KEY);
@@ -457,10 +488,9 @@ fn a_key_reaches_only_the_authorization_header() {
         let seen = server.seen();
         assert_eq!(seen.len(), 3, "a refused key is not tried again");
         for request in &seen {
-            assert_eq!(
-                request.header("authorization"),
-                Some(&*format!("Bearer {KEY}"))
-            );
+            let holds_key = |(_, value): &&(String, String)| value.contains(KEY);
+            let keys: Vec<_> = request.headers.iter().filter(holds_key).collect();
+            assert_eq!(keys, [&(header.to_owned(), value.to_owned())]);
             assert!(!String::from_utf8_lossy(&request.body).contains("sk-"));
         }
         for ran in [worked, failed] {
