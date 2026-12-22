@@ -7,17 +7,19 @@ A candidate is kept when all of these hold:
 3. Every scenario of run.py ends as scripted, and a new thread's system prompt and tools are
    main's. No number here says whether a model does as well with other ones.
 4. The main number, PSS over time of every scenario together, falls by more than `min_gain`
-   percent. That is the median over pairs of runs, main and candidate on the same seed.
-5. No number is above its limit in reference.json. The limits stay where they are when main
-   changes, so small losses cannot add up over many changes.
+   percent against main. That is the median over rounds, all on the same seed within a round.
+5. No other number grew more than its allowance in reference.json against the reference commit,
+   which is measured in the same rounds. That commit stays the same while main changes, so small
+   losses cannot add up over many changes, and a slow hour of the machine slows it as well.
 6. No budget of PLAN.md that main meets is missed. One that main misses too is a known miss,
    which rule 5 keeps from growing.
 
-`--noise` sets `min_gain` and the limits. Everything it builds and records is in
+`--noise` makes this commit the reference and sets `min_gain` and the allowances. Everything it builds and records is in
 ~/.cache/cielr-judge.
 """
 
 import json
+import math
 import os
 import random
 import re
@@ -37,11 +39,11 @@ REFERENCE = HERE / "reference.json"
 JUDGE_FILES = ["scripts/judge", "scripts/judge.sh", "scripts/check-endpoint.sh"]
 LINUX, WINDOWS = "x86_64-unknown-linux-musl", "x86_64-pc-windows-gnu"
 
-# Each judging run measures this many pairs, and the noise run this many batches of them.
-PAIRS, NOISE_BATCHES = 5, 4
-# A limit is the reference plus this many standard deviations of a judging run's median, and at
-# least this share of the reference. CPU and times also move with the machine's other work.
-DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK = 4, 0.01, 0.05, 0.15
+# Each judging run measures this many rounds, and the noise run this many batches of them.
+ROUNDS, NOISE_BATCHES = 5, 4
+# An allowance is this many standard deviations of what a judging run finds for a number when
+# nothing changed, and at least this many percent.
+DEVIATIONS, SLACK, CPU_SLACK, TIME_SLACK = 4, 1, 5, 15
 
 # PLAN.md's "Budgets", by the number that reads each.
 BUDGETS = [
@@ -124,55 +126,56 @@ class Build:
         return sum(map(int, re.findall(r"(\d+) passed", tests)))
 
 
-def measure(first, second, seed, pairs=PAIRS):
-    """What measure.py found for 2 binaries. Rejects when the second one broke a scenario."""
-    print(f"  measuring {pairs} pairs, seed {seed} ...", file=sys.stderr, flush=True)
+def measure(seed, main, *others):
+    """What measure.py found for each binary. Rejects when the second one broke a scenario."""
+    print(f"  measuring {ROUNDS} rounds, seed {seed} ...", file=sys.stderr, flush=True)
     turn = ["agent-build"] if shutil.which("agent-build") else []
-    done = run(*turn, sys.executable, HERE / "measure.py", first, second, pairs, seed,
+    done = run(*turn, sys.executable, HERE / "measure.py", ROUNDS, seed, main, *others,
                check=True, stdout=subprocess.PIPE)
     results = json.loads(done.stdout)
-    if results[0]["failed"]:
-        sys.exit(f"judge: no verdict, main itself fails: {results[0]['failed']}")
-    if results[1]["failed"]:
+    for name, result in zip(["main", "candidate", "the reference commit"], results):
+        if result["failed"] and name != "candidate":
+            sys.exit(f"judge: no verdict, {name} itself fails: {result['failed']}")
+    if len(results) > 1 and results[1]["failed"]:
         raise Reject(f"a scenario failed: {results[1]['failed']}")
     return results
 
 
-def medians(result):
+def medians(results):
     """Each number of a binary as its median over the rounds, and of `slowest` the worst."""
-    rounds = result["rounds"]
+    rounds = [round for result in results for round in result["rounds"]]
     numbers = {name: (max if name.startswith("slowest.") else median)(round[name] for round in rounds)
                for name, value in rounds[0].items() if not isinstance(value, str)}
-    return {**numbers, **result["hold"]}
+    return numbers | {name: median(result["hold"][name] for result in results) for name in results[0]["hold"]}
 
 
-def gain(pair):
-    """How much less memory over time the second binary of a pair of rounds used, in percent."""
-    main, candidate = pair
-    return (1 - candidate["memory"] / main["memory"]) * 100
-
-
-def pairs_of(results):
-    return list(zip(results[0]["rounds"], results[1]["rounds"]))
+def growth(name, before, after):
+    """By how many percent a number of `after` is above `before`'s: the median over the rounds.
+    A number that was 0 has grown without bound once it is not."""
+    pairs = ([(before["hold"][name], after["hold"][name])] if name in before["hold"]
+             else [(a[name], b[name]) for a, b in zip(before["rounds"], after["rounds"])])
+    return median((b / a - 1) * 100 if a else (math.inf if b else 0) for a, b in pairs)
 
 
 def decide(results, reference):
-    """The reasons to reject, none for a keep, and the 2 binaries' numbers."""
-    main, candidate = map(medians, results)
+    """The reasons to reject, none for a keep, and how much less memory the candidate used."""
+    main, candidate, fixed = results
+    now, then, start = medians([candidate]), medians([main]), medians([fixed])
     reasons = []
-    gained = median(map(gain, pairs_of(results)))
+    gained = -growth("memory", main, candidate)
     if gained <= reference["min_gain"]:
         reasons.append(f"memory over time falls by {gained:.2f}%, and a keep needs more than {reference['min_gain']}%")
-    if results[0]["rounds"][0]["short.front"] != results[1]["rounds"][0]["short.front"]:
+    if main["rounds"][0]["short.front"] != candidate["rounds"][0]["short.front"]:
         reasons.append("the system prompt or a tool definition changed, which no number here can judge")
-    for name, limit in reference["limits"].items():
-        if candidate[name] > limit:
-            also = ". Main is above it too, so this machine may have changed since the noise run" * (main[name] > limit)
-            reasons.append(f"{name} is {candidate[name]:.4g}, above its limit {limit:.4g} (main {main[name]:.4g}){also}")
+    for name, allowed in reference["allowed_growth_percent"].items():
+        grown = growth(name, fixed, candidate)
+        if grown > allowed:
+            reasons.append(f"{name} grew by {grown:.1f}%, and {allowed}% is allowed: {start[name]:.4g} at the "
+                           f"reference commit, {then[name]:.4g} on main, {now[name]:.4g} here")
     for label, name, budget in BUDGETS:
-        if candidate[name] > budget >= main[name]:
-            reasons.append(f"budget missed: {label} is {candidate[name]:.4g}, not {budget}")
-    return reasons, gained, main, candidate
+        if now[name] > budget >= then[name]:
+            reasons.append(f"budget missed: {label} is {now[name]:.4g}, not {budget}")
+    return reasons, gained
 
 
 def print_budgets(main, candidate=None):
@@ -185,51 +188,44 @@ def print_budgets(main, candidate=None):
         print(f"  {label:46}{budget:7}{main[name]:9.2f}{mine}{slowest}{known}")
 
 
-def spread(rounds, pick):
-    """The standard deviation of a judging run's median, from resampled rounds."""
-    values, rng = [pick(round) for round in rounds], random.Random(0)
-    return pstdev(median(rng.choices(values, k=PAIRS)) for _ in range(2000))
+def spread(name, batches):
+    """The standard deviation of what `growth` finds when nothing changed: over the batches for a
+    number read once a batch, else over judging runs resampled from every round."""
+    if name in batches[0][0]["hold"]:
+        return pstdev(growth(name, *batch) for batch in batches)
+    rng = random.Random(0)
+    grown = [(b[name] / a[name] - 1) * 100 for before, after in batches
+             for a, b in zip(before["rounds"], after["rounds"]) if a[name]] or [0]
+    return pstdev(median(rng.choices(grown, k=ROUNDS)) for _ in range(2000))
 
 
 def noise(binary, commit):
     """Measures main against itself and writes reference.json."""
-    batches = [measure(binary, binary, secrets.token_hex(4)) for _ in range(NOISE_BATCHES)]
-    pairs = [pair for results in batches for pair in pairs_of(results)]
-    rounds = [round for pair in pairs for round in pair]
-    holds = [result["hold"] for results in batches for result in results]
-    numbers = medians({"rounds": rounds, "hold": {name: median(hold[name] for hold in holds) for name in holds[0]}})
-    limits, deviations = {}, {}
-    for name, value in numbers.items():
-        if name.startswith("slowest.") or name == "memory" or name.endswith(".idle_switches") and "60s" not in name:
-            continue
-        # A hold is measured once per judging run, so its own deviation counts.
-        deviation = (pstdev(hold[name] for hold in holds) if name in holds[0]
-                     else spread(rounds, lambda round: round[name]))
+    batches = [measure(secrets.token_hex(4), binary, binary) for _ in range(NOISE_BATCHES)]
+    record({"kind": "noise", "commit": commit, "batches": batches})
+    set_reference(commit, batches)
+
+
+def set_reference(commit, batches):
+    numbers = medians([result for batch in batches for result in batch])
+    deviations = {name: spread(name, batches) for name in numbers if not name.startswith("slowest.")}
+    allowed = {}
+    for name, deviation in deviations.items():
         slack = CPU_SLACK if name.endswith("cpu_ms") else TIME_SLACK if name.endswith("_ms") else SLACK
-        limits[name] = round_up(value + max(DEVIATIONS * deviation, slack * value))
-        deviations[name] = round(100 * deviation / value, 2) if value else 0
-    deviations["memory"] = round(spread(pairs, gain), 3)
+        allowed[name] = round(max(slack, DEVIATIONS * deviation), 1)
+    del allowed["memory"]
     reference = {
-        "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "pairs": len(pairs),
-        "min_gain": max(0.5, round(DEVIATIONS * deviations["memory"], 2)),
-        "limits": limits, "main": {name: round(value, 3) for name, value in numbers.items()},
-        "deviation_percent": deviations,
+        "commit": commit, "date": f"{datetime.now(timezone.utc):%Y-%m-%d}", "rounds": ROUNDS * NOISE_BATCHES,
+        "min_gain": round(max(0.5, DEVIATIONS * deviations["memory"]), 1), "allowed_growth_percent": allowed,
+        "noise_percent": {name: round(value, 2) for name, value in deviations.items()},
+        "numbers": {name: round(value, 3) for name, value in numbers.items()},
     }
     REFERENCE.write_text(json.dumps(reference, indent=2) + "\n")
-    record({"kind": "noise", "commit": commit, "batches": batches})
     print_budgets(numbers)
-    print(f"\nMain against itself, {len(pairs)} pairs: median {median(map(gain, pairs)):.2f}%, "
-          f"worst pair {max(map(gain, pairs), key=abs):.2f}%. A keep now needs {reference['min_gain']}%.")
-    for results in batches:
-        reasons, gained, *_ = decide(results, reference)
-        print(f"  judging one batch: {'KEEP' if not reasons else 'reject'} at {gained:.2f}%")
-        for reason in reasons[1:]:
-            print(f"    - {reason}")
-
-
-def round_up(value):
-    """3 decimals, never below the value."""
-    return round(value + 0.0005, 3) if value else 0
+    print(f"\nMain against itself, {ROUNDS} rounds at a time. A keep needs {reference['min_gain']}%.")
+    for main, same in batches:
+        reasons, gained = decide([main, same, main], reference)
+        print(f"  {'reject' if reasons else 'KEEP'} at {gained:.2f}%", *reasons[1:], sep="\n    - ")
 
 
 def record(document):
@@ -239,11 +235,11 @@ def record(document):
     print(f"\nrecord: {path}")
 
 
-def main_binary(commit):
+def binary_of(role, commit):
     try:
-        return Build("main", ROOT, commit).measured_binary()
+        return Build(role, ROOT, commit).measured_binary()
     except Reject as reason:
-        sys.exit(f"judge: no verdict, main itself fails: {reason}")
+        sys.exit(f"judge: no verdict, {role} itself fails: {reason}")
 
 
 def judge(target, base):
@@ -253,10 +249,13 @@ def judge(target, base):
     commit = git("rev-parse", "HEAD" if checkout else f"{target}^{{commit}}", cwd=source)
     if checkout and git("status", "--porcelain", cwd=source):
         sys.exit("judge: no verdict, the candidate has uncommitted changes. Commit them first.")
-    main = main_binary(base)
+    reference = json.loads(REFERENCE.read_text())
+    if run("git", "cat-file", "-e", reference["commit"], stderr=subprocess.DEVNULL).returncode:
+        git("fetch", "-q", "origin", reference["commit"])
+    main, fixed = binary_of("main", base), binary_of("reference", reference["commit"])
     candidate = Build("candidate", source, commit)
     document = {"kind": "judgement", "commit": commit, "main": base, "reasons": [], "notes": []}
-    main_numbers = numbers = gained = None
+    results = gained = None
     try:
         if run("git", "merge-base", "--is-ancestor", base, commit, cwd=candidate.folder, stderr=subprocess.DEVNULL).returncode:
             raise Reject(f"it does not build on main's commit {base[:9]}. Rebase it first")
@@ -268,23 +267,23 @@ def judge(target, base):
             if after < before or after > before and "fake" in pattern:
                 document["notes"].append(f"{note}: {before} on main, {after} here")
         document["seed"] = secrets.token_hex(4)
-        document["results"] = measure(main, candidate.measured_binary(), document["seed"])
-        reference = json.loads(REFERENCE.read_text())
-        document["reasons"], gained, main_numbers, numbers = decide(document["results"], reference)
+        results = measure(document["seed"], main, candidate.measured_binary(), fixed)
+        document["reasons"], gained = decide(results, reference)
     except Reject as reason:
         document["reasons"] = [str(reason)]
     keep = not document["reasons"]
     print(f"\n{'KEEP' if keep else 'REJECT'} {commit[:9]}, judged against main {base[:9]}")
-    if gained is not None:
-        print(f"  memory over time: {main_numbers['memory']:.1f} -> {numbers['memory']:.1f} MiB-seconds, "
-              f"{gained:.2f}% less, needs {reference['min_gain']}%")
+    if results:
+        before, after = medians(results[:1]), medians(results[1:2])
+        print(f"  memory over time: {before['memory']:.1f} -> {after['memory']:.1f} MiB-seconds, "
+              f"{gained:.2f}% saved, needs {reference['min_gain']}%")
     for line in document["reasons"]:
         print(f"  - {line}")
     for line in document["notes"]:
         print(f"  look at this: {line}")
-    if numbers:
-        print_budgets(main_numbers, numbers)
-    record({**document, "keep": keep, "gain_percent": gained})
+    if results:
+        print_budgets(before, after)
+    record({**document, "keep": keep, "gain_percent": gained, "results": results})
     return keep
 
 
@@ -301,10 +300,9 @@ def main():
         sys.exit("judge: no verdict, this checkout has uncommitted changes")
     base = git("rev-parse", "HEAD")
     if target == "--noise":
-        return noise(main_binary(base), base)
+        return noise(binary_of("main", base), base)
     if target == "--budgets":
-        binary = main_binary(base)
-        return print_budgets(medians(measure(binary, binary, secrets.token_hex(4))[0]))
+        return print_budgets(medians(measure(secrets.token_hex(4), binary_of("main", base))))
     if not any(run("git", "merge-base", "--is-ancestor", base, main, stderr=subprocess.DEVNULL).returncode == 0
                for main in ("origin/main", "main")):
         sys.exit(f"judge: no verdict, {base[:9]} is not on main. Run main's copy of this script")
