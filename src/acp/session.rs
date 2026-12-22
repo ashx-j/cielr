@@ -47,6 +47,9 @@ use crate::tools::user::{Question, TodoStatus};
 /// The result of a call the user rejected.
 const REJECTED: &str = "The user rejected this tool call.";
 
+/// The result of a call whose permission request failed or got an answer cielR cannot read.
+const UNANSWERED: &str = "The permission request failed, so the call did not run.";
+
 pub struct Session<T> {
     peer: Rc<Peer>,
     id: String,
@@ -666,7 +669,7 @@ impl<T: Thread + 'static> Session<T> {
         }
         match outcome {
             Some(PermissionOutcome::Selected { option_id }) => match option_id {
-                PermissionOptionKind::AllowOnce => Permission::Allow,
+                PermissionOptionKind::AllowOnce => Permission::AllowOnce,
                 PermissionOptionKind::AllowAlways => {
                     self.answers.borrow_mut().allow_always(mode, call);
                     Permission::AllowAlways
@@ -674,8 +677,7 @@ impl<T: Thread + 'static> Session<T> {
                 PermissionOptionKind::RejectOnce => Permission::Reject(rejected),
             },
             Some(PermissionOutcome::Cancelled) => Permission::Cancel,
-            // An error answer, or one cielR cannot read, refuses the call.
-            None => Permission::Reject(rejected),
+            None => Permission::Refuse(UNANSWERED.to_owned()),
         }
     }
 

@@ -13,6 +13,7 @@
 //! cannot be confined this way. `cielr run --read-only` does not offer it.
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::ToolContext;
@@ -166,16 +167,34 @@ pub fn real(path: &Path) -> Option<PathBuf> {
             && let Ok(found) = real.canonicalize()
         {
             real = found;
-        } else if let Ok(target) = real.read_link() {
-            links += 1;
-            if links > limits::SYMLINK_HOPS {
-                return None;
+            continue;
+        }
+        match real.read_link() {
+            Ok(target) => {
+                links += 1;
+                if links > limits::SYMLINK_HOPS {
+                    return None;
+                }
+                real.pop();
+                rest.extend(parts(&target));
             }
-            real.pop();
-            rest.extend(parts(&target));
+            Err(error) if cfg!(unix) && !is_no_link(&error) => return None,
+            Err(_) => {}
         }
     }
     Some(real)
+}
+
+/// Whether a failed `read_link` leaves no link to follow. Without permission to look, the tool
+/// cannot reach the file either.
+fn is_no_link(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidInput
+            | ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::PermissionDenied
+    )
 }
 
 /// Whether the resolved `path` is the resolved `folder` or lies inside it, as the OS matches
@@ -295,6 +314,36 @@ mod tests {
         let path = scratch.path(&"a/../".repeat(limits::PATH_MAX_BYTES / 5));
         assert_eq!(real(&path), None);
         assert!(private(&scratch).check(&path, "x").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_too_deep_for_the_os_to_read_is_refused() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        let mut folder = real(&scratch.0).unwrap();
+        // A short link to each 1,000 bytes, so every system call gets a short path.
+        let mut short = folder.clone();
+        let mut step = 0;
+        while folder.as_os_str().len() < limits::PATH_MAX_BYTES - 1 {
+            let left = limits::PATH_MAX_BYTES - 1 - folder.as_os_str().len();
+            // A part takes its name and a slash, and nothing may leave room for only a slash.
+            let name = match left {
+                1..=201 => left - 1,
+                202 => 100,
+                _ => 200,
+            };
+            let name = "d".repeat(name);
+            std::fs::create_dir(short.join(&name)).unwrap();
+            let next = scratch.0.join(format!("s{step}"));
+            symlink(short.join(&name), &next).unwrap();
+            folder.push(&name);
+            short = next;
+            step += 1;
+        }
+        symlink(scratch.path("outside"), short.join("l")).unwrap();
+        assert_eq!(folder.join("l").as_os_str().len(), 4096);
+        assert_eq!(real(&short.join("l")), None);
     }
 
     #[test]

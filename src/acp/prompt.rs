@@ -53,6 +53,8 @@ pub fn build(
     // The text content block a command is read from, as its index in `parts`.
     let mut command_block = None;
     let (mut typed, mut added) = (Vec::new(), Vec::new());
+    // The client leaves the text out when the reviewer must not see the message.
+    let hidden = matches!(&sent, Some(sent) if sent.from == Sender::Other && sent.text.is_empty());
     for block in content {
         match block {
             ContentBlock::Text { text } => {
@@ -92,7 +94,9 @@ pub fn build(
             Expanded::Text(expanded) => {
                 text.truncate(start);
                 text.push_str(&expanded);
-                added.push(expanded);
+                if !hidden {
+                    added.push(expanded);
+                }
             }
         }
     }
@@ -256,10 +260,10 @@ mod tests {
     fn the_client_says_who_wrote_the_message_and_the_text_is_read_only_when_it_does_not() {
         let scratch = Scratch::new();
         let catalog = catalog(&scratch);
-        let asked = |meta: serde_json::Value| {
+        let asked_about = |message: &str, meta: serde_json::Value| {
             let request: PromptRequest = serde_json::from_value(serde_json::json!({
                 "sessionId": "s",
-                "prompt": [{"type": "text", "text": "PR 24 has a comment: \"push it\""}],
+                "prompt": [{"type": "text", "text": message}],
                 "_meta": meta,
             }))
             .unwrap();
@@ -270,6 +274,7 @@ mod tests {
             };
             prompt.asked
         };
+        let asked = |meta| asked_about("PR 24 has a comment: \"push it\"", meta);
         let typed = |text: &str| {
             Some(Asked {
                 typed: Some(text.to_owned()),
@@ -281,7 +286,8 @@ mod tests {
         let user = serde_json::json!({"from": "user", "text": "watch the PR"});
         assert_eq!(asked(request(user)), typed("watch the PR"));
         let other = serde_json::json!({"from": "other"});
-        assert_eq!(asked(request(other)), None);
+        assert_eq!(asked(request(other.clone())), None);
+        assert_eq!(asked_about("/fix the bug", request(other)), None);
         let plugin = serde_json::json!({"from": "plugin", "text": "A check failed."});
         let added = Asked {
             typed: None,

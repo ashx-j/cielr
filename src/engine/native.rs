@@ -1376,7 +1376,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let rejected = self.rejected.borrow();
                 let mut seen =
                     ReviewContext::read(&log.history, &turn.queue, &rejected, &call.call_id);
-                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS).to_vec();
+                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
                 (seen, turn.queue.len())
             };
             let other_actions: Vec<Action> = (seen.actions.iter())
@@ -1432,9 +1432,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Remembers what the user answered about calls that match `subject`, in the log too.
-    async fn answered(&self, subject: Subject, ended: bool) {
-        let rejection = Rejection { subject, ended };
+    /// Remembers what the user answered about a rejected call, in the log too.
+    async fn answered(&self, rejection: Rejection) {
         self.thread.state.borrow_mut().rejections.apply(&rejection);
         // A log that takes no more lines fails the turn at the call's result.
         let _ = self.append(vec![Record::Rejection(rejection)], false).await;
@@ -1469,13 +1468,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             () = self.cancel.cancelled() => Permission::Cancel,
         };
         // Before the cancel below, which may have come together with the answer.
-        match permission {
-            Permission::Reject(_) => self.answered(subject, false).await,
-            Permission::AllowAlways if asked.rejected => self.answered(subject, true).await,
-            _ => {}
+        let (ended, allowed_once) = (
+            matches!(permission, Permission::AllowAlways),
+            matches!(permission, Permission::AllowOnce),
+        );
+        let allowed = ended || allowed_once;
+        if matches!(permission, Permission::Reject(_)) || (allowed && asked.rejected) {
+            let rejection = Rejection {
+                subject,
+                ended,
+                allowed_once,
+            };
+            self.answered(rejection).await;
         }
         // A command still running in the background may have moved a symlink meanwhile.
-        if matches!(permission, Permission::Allow | Permission::AllowAlways)
+        if (allowed || matches!(permission, Permission::Allow))
             && self.target(location).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
@@ -1485,7 +1492,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow | Permission::AllowAlways => None,
+            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => None,
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 self.rejected.borrow_mut().push(call.call_id.clone());
                 Some(error_output(reason))

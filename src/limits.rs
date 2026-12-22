@@ -111,8 +111,9 @@ pub const PRINT_ORPHAN_LOCK_AGE: Duration = Duration::from_secs(60 * 60);
 /// does after 40.
 pub const SYMLINK_HOPS: usize = 40;
 
-/// Bytes of a path a file tool takes, and of the path it leads to: Linux's own limit.
-pub const PATH_MAX_BYTES: usize = 4096;
+/// Bytes of a path a file tool takes, and of the path it leads to: Linux's own limit of 4,096
+/// without the zero byte at the end.
+pub const PATH_MAX_BYTES: usize = 4095;
 
 /// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.

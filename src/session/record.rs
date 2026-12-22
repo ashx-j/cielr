@@ -64,7 +64,7 @@ pub enum Record {
     BackgroundExit(BackgroundExit),
     /// What the user asked for in a kept message, written after its `User` and `Held` records.
     Asked(Asked),
-    /// The user rejected a call, or allowed that call for the session later.
+    /// The user rejected a call, or allowed that call later.
     Rejection(Rejection),
     /// The Auto reviewer's decision on a call. Its request is never logged.
     Review(Review),
@@ -83,7 +83,7 @@ pub enum Record {
 ///   still sees them,
 /// - the thread's last `limits::REVIEW_USER_MESSAGES` `Asked` records, as they are, since the
 ///   Auto reviewer reads the user's words from nothing else,
-/// - a `Rejection` for each rejected call the user has not allowed since, in order, since a
+/// - the `Rejection` of each rejected call the user has not allowed for the session, in order, since a
 ///   rejected call asks the user again for the rest of the session,
 /// - a `BackgroundExit` with `told: false` for each exit the model has not been told of yet.
 ///
@@ -182,11 +182,16 @@ pub struct Asked {
 /// What the user answered about one call, for later calls that match `subject`. The latest one
 /// about a subject counts.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct Rejection {
     pub subject: Subject,
     /// The user allowed the call for the session, which ends its rejection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// The user allowed the call once since. The same call still asks the user again, but the
+    /// reviewer no longer takes the action for an unwanted one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed_once: bool,
 }
 
 /// What a later call must match for the user's answer to an earlier one to count.
