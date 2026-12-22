@@ -718,6 +718,7 @@ fn a_claude_code_that_ran_something_between_turns_goes_back_to_the_last_answer()
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn auto_asks_about_a_call_whose_arguments_changed_after_the_check() {
     let body = r#"        out(echo)

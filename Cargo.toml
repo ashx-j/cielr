@@ -6,12 +6,14 @@ rust-version = "1.99.1"
 publish = false
 
 [dependencies]
+aho-corasick = "=1.1.5"
 base64 = "=0.23.1"
 bytes = "=1.12.2"
 form_urlencoded = "=1.2.3"
 globset = "=0.4.22"
 http-body = "=1.1.0"
 ignore = "=0.4.35"
+percent-encoding = "=2.3.2"
 regex = "=1.13.2"
 ring = { version = "=0.17.14", default-features = false }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }

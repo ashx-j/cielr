@@ -4,7 +4,7 @@
 //! Tasks move the pipes, so neither side ever waits for the other to read. The reader task
 //! answers the MCP messages that need no turn (`initialize`, `tools/list`), so a process
 //! started ahead of its prompt is ready when the prompt comes. It hands every other line to
-//! `Process::next`.
+//! `Process::next`. `Offering` changes the tools of a running process.
 //!
 //! Dropping a `Process` kills its process group.
 
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -38,6 +38,7 @@ use crate::limits::{
     CLAUDE_TOOL_RESULT_MAX_CHARS, COMPACTION_CEILING_TOKENS,
 };
 use crate::mcp::sdk_server::{self, Asked, TOOL_PREFIX};
+use crate::mcp::toolbox::Offers;
 use crate::model::Usage;
 use crate::proc::{self, Child};
 use crate::status::{ClaudeEnv, State};
@@ -195,6 +196,8 @@ pub struct Spec {
     pub cwd: PathBuf,
     pub session: SessionFlags,
     pub prefix: Prefix,
+    /// The `tools/list` result: the prefix's tools and the thread's MCP tools.
+    pub tools: Box<RawValue>,
     /// Claude Code writes a transcript, so another process can resume the session.
     pub transcript: bool,
     /// What `Process::used_so_far` starts from.
@@ -233,6 +236,52 @@ pub enum Idle {
     Exited,
 }
 
+/// The tools a process offers Claude Code, for whoever changes them while it runs.
+#[derive(Clone)]
+pub struct Offering {
+    /// The prefix's tools, which never change.
+    own: Arc<RawValue>,
+    current: Arc<Mutex<ToolList>>,
+    /// The number of the last list Claude Code got. The reader has the sender, so a wait ends with
+    /// the process.
+    given: watch::Receiver<u64>,
+    outbox: mpsc::WeakUnboundedSender<Vec<u8>>,
+}
+
+struct ToolList {
+    /// Counts the changes.
+    number: u64,
+    tools: Box<RawValue>,
+}
+
+impl Offering {
+    /// Offers the MCP tools `offers` holds now, and waits until Claude Code has them, for at most
+    /// `CLAUDE_CODE_ANSWER_WAIT`. Its next model request then names the new ones.
+    pub fn update<'o>(&'o mut self, offers: &Offers) -> impl Future<Output = ()> + use<'o> {
+        let tools = sdk_server::with_offers(&self.own, offers);
+        let number = {
+            let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+            if current.tools.get() != tools.get() {
+                current.number += 1;
+                current.tools = tools;
+                if let Some(outbox) = self.outbox.upgrade() {
+                    let changed = Control::McpMessage {
+                        server_name: sdk_server::SERVER,
+                        message: sdk_server::LIST_CHANGED,
+                    };
+                    let id = format!("cielr-tools-{}", current.number);
+                    let _ = outbox.send(wire::control(&id, &changed));
+                }
+            }
+            current.number
+        };
+        async move {
+            let listed = self.given.wait_for(|given| *given >= number);
+            let _ = timeout(CLAUDE_CODE_ANSWER_WAIT, listed).await;
+        }
+    }
+}
+
 /// See the module's comment.
 pub struct Process {
     child: Child,
@@ -252,6 +301,7 @@ pub struct Process {
     /// Claude Code gives the model the system prompt of the thread's first request, and this
     /// one from the thread's next compaction on.
     pub prefix: Prefix,
+    pub offering: Offering,
     /// The tokens `ResultLine::used_so_far` last gave. Claude Code goes on from the numbers of the
     /// session's earlier process when that exited by itself.
     pub used_so_far: Usage,
@@ -316,11 +366,22 @@ impl Process {
         let (outbox, lines) = mpsc::unbounded_channel();
         tokio::spawn(write(stdin, lines));
         let (sender, output) = mpsc::unbounded_channel();
+        let (given, listed) = watch::channel(0);
+        let offering = Offering {
+            own: spec.prefix.tools.clone().into(),
+            current: Arc::new(Mutex::new(ToolList {
+                number: 0,
+                tools: spec.tools,
+            })),
+            given: listed,
+            outbox: outbox.downgrade(),
+        };
         let reader = tokio::spawn(read(
             stdout,
             sender,
             outbox.downgrade(),
-            spec.prefix.tools.clone(),
+            offering.current.clone(),
+            given,
         ));
         let kept = Arc::new(Mutex::new(VecDeque::new()));
         let mut process = Process {
@@ -336,6 +397,7 @@ impl Process {
             behind: !matches!(spec.session, SessionFlags::Resume(_)),
             session: spec.session,
             prefix: spec.prefix,
+            offering,
             used_so_far: spec.used_so_far,
             about: Answer::default(),
             window: None,
@@ -588,7 +650,10 @@ pub async fn report(claude: &ClaudeEnv, cwd: &Path) -> Result<Report, StartError
             system_prompt: String::new(),
             tools: sdk_server::tool_list([]),
             own_tools: false,
+            cwd: None,
+            replaces: false,
         },
+        tools: sdk_server::tool_list([]),
         transcript: false,
         used_so_far: Usage::default(),
     };
@@ -902,11 +967,16 @@ fn command(spec: &Spec, claude: &ClaudeEnv) -> Result<Command, StartError> {
         true => BUILT_IN_TOOLS,
         false => "",
     };
+    // Off, Claude Code sends the prompt of `initialize` also when the session holds another one.
+    let snapshot = match spec.prefix.replaces {
+        true => "off",
+        false => "on",
+    };
     command
         .arg("--include-partial-messages")
         .arg("--replay-user-messages")
         .args(["--tools", own_tools])
-        .args(["--system-prompt-snapshot", "on"])
+        .args(["--system-prompt-snapshot", snapshot])
         .args(["--mcp-config", &servers.to_string()])
         .args(["--permission-mode", UNCHECKED_MODE])
         .args(["--allowedTools", FREE_TOOLS])
@@ -1021,7 +1091,8 @@ async fn read(
     stdout: proc::Stdout,
     output: mpsc::UnboundedSender<Output>,
     outbox: mpsc::WeakUnboundedSender<Vec<u8>>,
-    tools: Box<RawValue>,
+    tools: Arc<Mutex<ToolList>>,
+    given: watch::Sender<u64>,
 ) {
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -1039,23 +1110,31 @@ async fn read(
             let _ = output.send(end);
             return;
         }
+        let mut listed = None;
         let answer = match wire::read(&line) {
             Line::Other => continue,
             Line::Mcp {
                 request_id,
                 message,
-            } => match message.asks(&tools) {
-                Asked::Answer(reply) => wire::mcp_answer(&request_id, &reply),
-                Asked::Cancelled { rpc_id, answer } => {
-                    let _ = output.send(Output::Line(Line::CallCancelled { rpc_id }));
-                    wire::mcp_answer(&request_id, &answer)
+            } => {
+                let tools = tools.lock().unwrap_or_else(PoisonError::into_inner);
+                match message.asks(&tools.tools) {
+                    Asked::Answer(reply) => wire::mcp_answer(&request_id, &reply),
+                    Asked::Tools(reply) => {
+                        listed = Some(tools.number);
+                        wire::mcp_answer(&request_id, &reply)
+                    }
+                    Asked::Cancelled { rpc_id, answer } => {
+                        let _ = output.send(Output::Line(Line::CallCancelled { rpc_id }));
+                        wire::mcp_answer(&request_id, &answer)
+                    }
+                    Asked::Unreadable => wire::failed_answer(&request_id, UNREADABLE),
+                    Asked::Call(call) => {
+                        let _ = output.send(Output::Line(Line::Call { request_id, call }));
+                        continue;
+                    }
                 }
-                Asked::Unreadable => wire::failed_answer(&request_id, UNREADABLE),
-                Asked::Call(call) => {
-                    let _ = output.send(Output::Line(Line::Call { request_id, call }));
-                    continue;
-                }
-            },
+            }
             // cielR decides about these when the call itself comes.
             Line::Hook { request_id, call } if call.name.starts_with(TOOL_PREFIX) => {
                 wire::hook_answer(&request_id, None)
@@ -1071,6 +1150,9 @@ async fn read(
         };
         if let Some(outbox) = outbox.upgrade() {
             let _ = outbox.send(answer);
+        }
+        if let Some(number) = listed {
+            given.send_replace(number);
         }
     }
 }

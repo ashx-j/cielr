@@ -11,17 +11,23 @@
 //!
 //! **When the process runs** is what this route costs: Claude Code holds nearly all of the
 //! memory. A thread has at most one process, in `Inner::process`. It starts at a prompt that
-//! finds none, and ahead of the prompt after a `session/resume` or a `prewarm`. Each turn ends
+//! finds none, and ahead of the prompt after a `session/resume`, a `session/fork` or a `prewarm`. Each turn ends
 //! by setting a timer (`Inner::rest`) that stops it: after `Timing::warm` when a warm slot was
 //! free, else after `Timing::cold`. The next turn stops the timer and frees the slot. One task
 //! at a time, `Inner::upkeep`, starts ahead or waits for that timer.
 //!
 //! The model is a flag of the process, so a change stops it, and the next turn starts another.
 //! A thinking level goes to the running process.
+//!
+//! MCP tools (`mcp::toolbox`): a prompt's turn lists the servers' tools before it uses the
+//! process, and logs the new ones. cielR serves them next to its own (`sdk_server::with_offers`),
+//! also in a process started ahead, which has those of the log. `Offering` adds later ones to a
+//! running process.
 mod compact;
 pub mod models;
 pub mod process;
 mod record;
+mod transcript;
 mod turn;
 mod warm;
 pub mod wire;
@@ -46,15 +52,16 @@ use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
     new_id, of_route,
 };
-use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, Rejections};
 use crate::limits;
-use crate::mcp::sdk_server;
-use crate::mcp::toolbox::HttpServer;
-use crate::model::Usage;
+use crate::mcp::client::{self, HttpClients};
+use crate::mcp::toolbox::{HttpServer, Offers, Toolbox};
+use crate::mcp::{self, sdk_server};
+use crate::model::{Api, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::Latest;
+use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History, LogWriter};
 use crate::session::record::{Header, LOG_VERSION, Subject};
 use crate::session::{self, Paths};
@@ -79,7 +86,7 @@ pub struct Config {
 /// How long a Claude Code process lives while no turn runs.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// From `session/resume` to a start ahead of the prompt.
+    /// From `session/resume` or `session/fork` to a start ahead of the prompt.
     pub start_after_resume: Duration,
     /// How long a process started ahead waits for a prompt.
     pub unused: Duration,
@@ -125,6 +132,7 @@ pub struct ClaudeCode {
 
 struct Shared {
     config: Config,
+    mcp: HttpClients,
     scheduler: Scheduler,
 }
 
@@ -133,6 +141,7 @@ impl ClaudeCode {
         ClaudeCode {
             shared: Rc::new(Shared {
                 config,
+                mcp: HttpClients::default(),
                 scheduler: Scheduler::default(),
             }),
         }
@@ -152,8 +161,13 @@ impl ClaudeCode {
             resumed,
             turn: None,
         };
+        let mcp = Toolbox::new(self.shared.mcp.clone(), client::Timing::default());
+        // The names Claude takes are the same here.
+        let mcp = mcp.on(Api::Anthropic).deferred();
+        mcp.restore(record::offers(&history));
         ClaudeThread(Rc::new(Inner {
             shared: self.shared.clone(),
+            mcp,
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
@@ -173,6 +187,30 @@ impl ClaudeCode {
             upkeep: RefCell::new(None),
             turn_ended: Notify::new(),
         }))
+    }
+}
+
+impl ClaudeCode {
+    /// A thread with a log from before. `fallback` gives the settings of one that never had a
+    /// prompt. For another one Claude Code starts ahead of the next prompt.
+    fn reopen(&self, history: History, fallback: Settings) -> ClaudeThread {
+        let logged = Logged::read(&history);
+        let prompted = logged.model.is_some();
+        let want = match logged.model {
+            Some(model) => Settings {
+                model,
+                effort: logged.effort,
+                tools: fallback.tools,
+                mode: logged.mode,
+            },
+            None => fallback,
+        };
+        let thread = self.open(history, want, prompted);
+        if prompted {
+            let delay = self.shared.config.timing.start_after_resume;
+            thread.0.start_ahead(delay);
+        }
+        thread
     }
 }
 
@@ -206,38 +244,49 @@ impl Engine for ClaudeCode {
             History::load(&home, &id, record::interrupted_result)
         })
         .await?;
-        let logged = Logged::read(&history);
-        let prompted = logged.model.is_some();
-        let want = match logged.model {
-            Some(model) => Settings {
-                model,
-                effort: logged.effort,
-                tools: fallback.tools,
-                mode: logged.mode,
-            },
-            None => fallback,
-        };
-        let thread = self.open(history, want, prompted);
-        if prompted {
-            let delay = self.shared.config.timing.start_after_resume;
-            thread.0.start_ahead(delay);
-        }
-        Ok(thread)
+        Ok(self.reopen(history, fallback))
     }
 
-    /// Fails with class `session_missing`, on which Ciel hands the thread over as text.
+    /// Copies the log only. Claude Code forks its session at the first start, from the last line to
+    /// go back to in the copy, as it does for a thread that crashed (`Inner::start`).
     async fn fork(
         &self,
-        _source: &str,
-        _turn: Option<&str>,
-        _thread: NewThread,
+        source: &str,
+        turn: Option<&str>,
+        thread: NewThread,
     ) -> Result<ClaudeThread, Failure> {
-        Err(Failure {
-            class: ErrorClass::SessionMissing,
-            message: "cielR cannot fork a thread of the Claude route yet.".to_owned(),
-            retryable: false,
-            reset_at: None,
+        let home = self.shared.config.home.clone();
+        let (source, turn) = (source.to_owned(), turn.map(str::to_owned));
+        let NewThread {
+            id, cwd, settings, ..
+        } = thread;
+        let mode = settings.mode;
+        let history = blocking(move || {
+            let route = Route::Claude.id();
+            of_route(&history::read_header(&home, &source)?, route, "fork")?;
+            let header = Header {
+                version: LOG_VERSION,
+                session_id: id,
+                cwd,
+                route: route.to_owned(),
+                registration: None,
+                cache_session: None,
+                parent: Some(source.clone()),
+            };
+            let mut later = Vec::new();
+            let history = fork::fork(
+                &home,
+                &source,
+                header,
+                turn.as_deref(),
+                ForkCopy::SinceCompaction(&mut later),
+                record::interrupted_result,
+            )?;
+            let own = record::forked(&history, &later, turn.is_none(), mode);
+            fork::finish(&home, history, Ok(own.into_iter().collect()))
         })
+        .await?;
+        Ok(self.reopen(history, settings))
     }
 }
 
@@ -248,6 +297,7 @@ struct Inner {
     shared: Rc<Shared>,
     paths: Paths,
     context: ToolContext,
+    mcp: Toolbox,
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
     log_order: Arc<tokio::sync::Mutex<()>>,
@@ -277,7 +327,7 @@ struct State {
     used: u64,
     /// The running Claude Code's session holds what the log does, since the last turn's end.
     in_step: bool,
-    /// A `session/resume` opened the thread, and nothing has started its Claude Code since.
+    /// A `session/resume` or `session/fork` opened the thread, and nothing has started its Claude Code since.
     resumed: bool,
     turn: Option<Running>,
 }
@@ -324,7 +374,7 @@ impl Inner {
     /// Returns whether another process ran turns since this one read the log: Claude Code's
     /// transcript grew too, so a Claude Code started before the lock lacks them.
     async fn lock_log(&self) -> Result<bool, Failure> {
-        let (logged, latest, rejections, used, moved) = self
+        let (logged, latest, offers, rejections, used, moved) = self
             .with_log(|log| {
                 let last = |history: &History| history.entries().last().map(|entry| entry.seq);
                 let before = last(&log.history);
@@ -333,12 +383,14 @@ impl Inner {
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     record::held(history),
+                    record::offers(history),
                     Rejections::read(history.entries()),
                     record::used(history),
                     last(history) != before,
                 ))
             })
             .await?;
+        self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         (state.logged, state.latest) = (logged, latest);
         state.rejections = rejections;
@@ -348,8 +400,22 @@ impl Inner {
         Ok(moved)
     }
 
+    /// Offers the thread MCP tools it did not have. A process gets them from `Offering::update`.
+    async fn offer(&self, new: Offers) -> Result<(), Failure> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let record = record::offered(&new);
+        self.with_log(move |log| log.append(vec![record], false))
+            .await
+            .map_err(log_failure)?;
+        self.mcp.offer(new);
+        Ok(())
+    }
+
     /// What Claude Code starts with: the instruction files as they are now, which reach the
-    /// model at the thread's first request and at each compaction, and the thread's tools.
+    /// model at the thread's first request and at each compaction, and the thread's tools. A fork
+    /// into another folder keeps the instructions of its first start until a compaction.
     async fn prefix(&self) -> Result<Prefix, Failure> {
         let logged = lock(&self.log).history.prefix().map(ToOwned::to_owned);
         let logged = logged.map(|prefix| serde_json::from_str::<Prefix>(prefix.get()));
@@ -358,7 +424,20 @@ impl Inner {
         })?;
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let offered = self.state.borrow().want.tools;
+        let tools = sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
+            // `Turn::run_tool` starts no background command yet.
+            _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
+            ToolSet::All => true,
+            ToolSet::ReadOnly => tool.read_only,
+            ToolSet::None => false,
+        }));
+        let tools = (self.mcp).with_offers(|offers| sdk_server::with_search(&tools, offers));
         blocking(move || {
+            let folder = Some(cwd.to_string_lossy().into_owned());
+            let logged = match logged {
+                Some(logged) if logged.replaces && logged.cwd == folder => return Ok(logged),
+                logged => logged,
+            };
             let prompt = match offered {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
@@ -367,18 +446,16 @@ impl Inner {
             Ok(match logged {
                 Some(logged) => Prefix {
                     system_prompt,
+                    replaces: logged.replaces || (logged.cwd.is_some() && logged.cwd != folder),
+                    cwd: folder,
                     ..logged
                 },
                 None => Prefix {
                     system_prompt,
-                    tools: sdk_server::tool_list(TOOLS.iter().filter(|tool| match offered {
-                        // `Turn::run_tool` starts no background command yet.
-                        _ if matches!(tool.id, ToolId::BashOutput | ToolId::BashStop) => false,
-                        ToolSet::All => true,
-                        ToolSet::ReadOnly => tool.read_only,
-                        ToolSet::None => false,
-                    })),
+                    tools,
                     own_tools: offered == ToolSet::All,
+                    cwd: folder,
+                    replaces: false,
                 },
             })
         })
@@ -386,9 +463,9 @@ impl Inner {
     }
 
     /// Starts Claude Code with the thread's model, in its Claude Code session. When that is not
-    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has, and
-    /// the next prompt brings what the log holds since. Without any, it starts in a new session,
-    /// because an id that was started once may not start again.
+    /// settled, it starts in a fork from the last of the `resume_points` that a transcript has and
+    /// that brings no call back, and the next prompt brings what the log holds since. Without any,
+    /// it starts in a new session, because an id that was started once may not start again.
     async fn start(&self) -> Result<Process, Failure> {
         let prefix = self.prefix().await?;
         let mut settled = {
@@ -397,6 +474,15 @@ impl Inner {
             !state.logged.unsettled
         };
         loop {
+            if !settled {
+                let points = self.state.borrow().logged.resume_points.clone();
+                let claude = ClaudeEnv::from_process();
+                let reviving = blocking(move || Ok(transcript::reviving(&claude, &points))).await?;
+                let logged = &mut self.state.borrow_mut().logged;
+                logged
+                    .resume_points
+                    .retain(|point| !reviving.contains(point));
+            }
             let spec = {
                 let state = self.state.borrow();
                 let logged = &state.logged;
@@ -413,6 +499,8 @@ impl Inner {
                         _ => SessionFlags::New(new_id()),
                     },
                     prefix: prefix.clone(),
+                    tools: (self.mcp)
+                        .with_offers(|offers| sdk_server::with_offers(&prefix.tools, offers)),
                     transcript: self.shared.config.transcripts,
                     used_so_far: match settled {
                         true => logged.used_so_far,
@@ -556,9 +644,6 @@ impl Inner {
     /// The process for a turn: the running one when it fits, else a new one. `moved` says that
     /// another cielR process ran turns since it started.
     async fn lease(&self, moved: bool) -> Result<Lease<'_>, Failure> {
-        if !self.starting.get() {
-            self.set_upkeep(None);
-        }
         let mut slot: MutexGuard<'_, _> = self.process.lock().await;
         self.set_upkeep(None);
         let want = self.state.borrow().want.clone();
@@ -572,6 +657,10 @@ impl Inner {
         if let Some(process) = slot.as_mut() {
             process.set_effort(want.effort.as_deref());
             self.set_checks(process);
+            (self
+                .mcp
+                .with_offers(|offers| process.offering.update(offers)))
+            .await;
         }
         Ok(Lease::new(slot))
     }
@@ -629,15 +718,25 @@ impl Inner {
 
     /// Runs a turn up to its end, without the `turn_end` record.
     async fn run<S: Sink>(&self, turn: &Turn<'_, S>, work: Work<'_>) -> Result<Stop, Failure> {
+        // A stop logs that the session is settled, so it must not write after this turn reads the log.
+        if !self.starting.get() {
+            self.set_upkeep(None);
+        }
         let moved = self.lock_log().await?;
         let empty = self.state.borrow().logged.claude_session.is_none();
         if empty && matches!(work, Work::Compact(_)) {
             return Err(compact::nothing());
         }
+        let start = async {
+            if matches!(work, Work::Prompt(_)) {
+                self.offer(self.mcp.connect().await).await?;
+            }
+            self.lease(moved).await
+        };
         let lease = tokio::select! {
             biased;
             () = turn.cancel.cancelled() => return Ok(Stop::Cancelled),
-            lease = self.lease(moved) => lease?,
+            lease = start => lease?,
         };
         match work {
             Work::Prompt(prompt) => turn.run(prompt, lease).await,
@@ -821,8 +920,13 @@ impl Thread for ClaudeThread {
         }
     }
 
-    /// Not used on this route yet: `sdk_server` offers cielR's own tools only.
-    fn set_mcp_servers(&self, _servers: Vec<HttpServer>) {}
+    fn set_mcp_servers(&self, servers: Vec<HttpServer>) {
+        self.0.mcp.set_servers(servers);
+        self.0.mcp.use_folders(mcp::user::Folders {
+            home: self.0.shared.config.home.clone(),
+            cwd: self.0.context.cwd.clone(),
+        });
+    }
 
     async fn log_settings(&self) -> Result<(), Failure> {
         self.0.log_settings().await
@@ -880,7 +984,8 @@ impl Thread for ClaudeThread {
 
     async fn close(&self) -> Result<(), Failure> {
         self.0.set_upkeep(None);
-        self.0.stop_process().await;
+        // At once, since Claude Code may take longer to exit than cielR waits for both.
+        tokio::join!(self.0.stop_process(), self.0.mcp.close());
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         self.0

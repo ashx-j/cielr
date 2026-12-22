@@ -86,7 +86,7 @@ use super::{
     Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Rejections, ReviewModel, Target, Verdict};
+use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -107,7 +107,7 @@ use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
-use crate::session::{self, Paths, prune};
+use crate::session::{self, Paths};
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
@@ -307,7 +307,7 @@ impl<C: Credentials> Engine for Native<C> {
                 registration: from.registration.or(registration),
                 parent: Some(source.clone()),
             };
-            let mut history = fork::fork(
+            let history = fork::fork(
                 &home,
                 &source,
                 header,
@@ -315,29 +315,8 @@ impl<C: Credentials> Engine for Native<C> {
                 ForkCopy::History,
                 interrupted_result,
             )?;
-            let written = fork_records(&history, mode, &homes).and_then(|records| {
-                if records.is_empty() {
-                    return Ok(());
-                }
-                let mut writer = history.lock()?;
-                writer.append_all(&mut history, records)?;
-                Ok(writer.sync()?)
-            });
-            match written {
-                Ok(()) => Ok(history),
-                Err(error) => {
-                    let log = history.paths().log();
-                    drop(history);
-                    let _ = prune::delete(&home, &id);
-                    Err(match error {
-                        session::Error::Io(error) => session::Error::Missing(format!(
-                            "cannot write the fork's log {}: {error}",
-                            log.display()
-                        )),
-                        other => other,
-                    })
-                }
-            }
+            let records = fork_records(&history, mode, &homes);
+            fork::finish(&home, history, records)
         })
         .await?;
         let logged = Logged::read(&history);
@@ -1827,7 +1806,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
-            _ => match self.granted(call, callee).await {
+            _ => match self.permitted(call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
                     if !call.input.is_background() {
@@ -1891,18 +1870,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             grant,
         };
         let output_dir = &self.thread.context.output_dir;
-        let ask = async |question: &user::Question| {
-            let questions = std::slice::from_ref(question);
-            self.sink.ask(&call.call_id, questions).await
-        };
-        // A cancel leaves the servers unapproved, and the call below aborts.
-        self.uninterrupted(self.thread.mcp.approve(&request, ask))
-            .await;
-        // The user may have switched while the form was open.
-        let plan = self.thread.state.borrow().want.mode == Mode::Plan;
-        if plan && request.namespace != toolbox::CIEL {
-            return error_output(PLAN_REFUSAL.to_owned());
-        }
         (self.thread.mcp.call(&request, output_dir, &self.cancel)).await
     }
 
@@ -1911,6 +1878,22 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.thread.state.borrow_mut().rejections.apply(&rejection);
         // A log that takes no more lines fails the turn at the call's result.
         let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+    }
+
+    /// Asks about the project's server a call needs, and then whether the call may run
+    /// (`granted`), so the mode that holds after the form decides.
+    async fn permitted(&self, call: &Call, callee: &Callee) -> Result<Granted, String> {
+        if matches!(callee, Callee::Mcp(_)) && self.thread.state.borrow().want.mode != Mode::Plan {
+            let namespace = call.namespace.as_deref().unwrap_or_default();
+            let ask = async |question: &user::Question| {
+                let questions = std::slice::from_ref(question);
+                self.sink.ask(&call.call_id, questions).await
+            };
+            (self.uninterrupted(self.thread.mcp.approve(namespace, ask)))
+                .await
+                .unwrap_or_else(|| Err("Operation aborted".to_owned()))?;
+        }
+        self.granted(call, callee).await
     }
 
     /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of

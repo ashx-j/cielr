@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
 use super::config::{self, Entry, Target};
 use super::toolbox::{Call, Offers, valid_name};
-use super::{blocking, warn};
+use super::{blocking, sdk_server, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
 use crate::prompt::repeats::hash;
@@ -47,6 +47,25 @@ pub struct Folders {
     pub cwd: PathBuf,
 }
 
+/// How the model gets to call a tool that a search found.
+#[derive(Clone, Copy)]
+pub enum Reach {
+    /// It calls the tool, as `<server>.<tool>`.
+    Call,
+    /// It loads the tool with Claude Code's `ToolSearch` first.
+    ToolSearch,
+}
+
+impl Reach {
+    /// Whether the model can get the tool at all, by the name it has there.
+    pub fn takes(self, namespace: &str, name: &str) -> bool {
+        match self {
+            Reach::Call => true,
+            Reach::ToolSearch => sdk_server::can_name(namespace, name),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Allowed {
     Yes,
@@ -54,6 +73,15 @@ enum Allowed {
     Unasked,
     /// Why not, for the rest of the session.
     No(&'static str),
+}
+
+#[derive(Default)]
+struct Definition {
+    /// As last listed, empty for a tool no longer listed. Of a tool of an earlier session, as the
+    /// thread was offered it, until there is a list.
+    hash: String,
+    /// Counted, so that an allow stays ended when a tool gets an earlier definition back.
+    changes: u64,
 }
 
 pub struct UserServer {
@@ -64,9 +92,7 @@ pub struct UserServer {
     list: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
-    /// The hash of each tool's definition as last listed, empty for one no longer listed. Of a tool
-    /// of an earlier session, as the thread was offered it, until there is a list.
-    definitions: RefCell<HashMap<String, String>>,
+    definitions: RefCell<HashMap<String, Definition>>,
     /// Held while a call starts the child and lists its tools, so that calls at once all wait for
     /// the list.
     starting: Mutex<()>,
@@ -123,13 +149,17 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
 }
 
 /// `find_tools` as the model sees it, in a thread that has `servers`.
-pub fn find_tools(servers: &[UserServer]) -> Tool {
+pub fn find_tools(servers: &[UserServer], reach: Reach) -> Tool {
+    let then = match reach {
+        Reach::Call => "can call them right after it",
+        Reach::ToolSearch => "load them with ToolSearch before you call them",
+    };
     let names: Vec<&str> = servers.iter().map(|s| &*s.namespace).collect();
     let schema = r#"{"type":"object","properties":{"query":{"type":"string","description":"Words for what you need, or a server's name for all its tools"}},"required":["query"]}"#;
     Tool {
         name: FIND_TOOLS.to_owned(),
         description: Some(format!(
-            "Find tools of the user's MCP servers: {}. You have only those a search gave you, and can call them right after it.",
+            "Find tools of the user's MCP servers: {}. You have only those a search gave you, and {then}.",
             names.join(", ")
         )),
         input_schema: serde_json::from_str(schema).expect("the schema is JSON"),
@@ -201,7 +231,7 @@ impl UserServer {
     }
 
     /// Why the server may not be used, if it may not.
-    fn refusal(&self) -> Option<Error> {
+    pub fn refusal(&self) -> Option<Error> {
         let why = match self.allowed.get() {
             Allowed::Yes => return None,
             Allowed::Unasked => "the user has not approved it",
@@ -248,23 +278,34 @@ impl UserServer {
     pub fn grant(&self, offered: &Tool) -> String {
         (self.definitions.borrow_mut())
             .entry(offered.name.clone())
-            .or_insert_with(|| definition(offered));
+            .or_insert_with(|| Definition {
+                hash: definition(offered),
+                changes: 0,
+            });
         self.grant_of(&offered.name)
     }
 
     fn grant_of(&self, name: &str) -> String {
         let definitions = self.definitions.borrow();
-        let definition = definitions.get(name).map_or("", String::as_str);
-        format!("{} {name} {definition}", self.key)
+        let (hash, changes) = (definitions.get(name)).map_or(("", 0), |d| (&*d.hash, d.changes));
+        format!("{} {name} {changes} {hash}", self.key)
     }
 
     fn keep_definitions(&self, tools: &[Tool]) {
-        let hashes = tools
-            .iter()
-            .map(|tool| (tool.name.clone(), definition(tool)));
+        let mut listed: HashMap<&str, String> = (tools.iter())
+            .map(|tool| (&*tool.name, definition(tool)))
+            .collect();
         let mut definitions = self.definitions.borrow_mut();
-        definitions.values_mut().for_each(String::clear);
-        definitions.extend(hashes);
+        for (name, known) in definitions.iter_mut() {
+            let hash = listed.remove(&**name).unwrap_or_default();
+            known.changes += u64::from(known.hash != hash);
+            known.hash = hash;
+        }
+        let new = listed.into_iter().map(|(name, hash)| {
+            let changes = 0;
+            (name.to_owned(), Definition { hash, changes })
+        });
+        definitions.extend(new);
     }
 
     pub fn end_session(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -350,6 +391,7 @@ impl Drop for StopOnDrop<'_> {
 pub async fn search(
     servers: &[UserServer],
     api: Api,
+    reach: Reach,
     arguments: &RawValue,
 ) -> (ToolOutput, Offers) {
     #[derive(Deserialize)]
@@ -371,7 +413,8 @@ pub async fn search(
         match list {
             // Not when a list is kept, since threads of every API read that.
             Ok(list) => tools.extend(list.into_iter().filter_map(|tool| {
-                let takes = api.takes_tool(&server.namespace, &tool.name);
+                let (namespace, name) = (&*server.namespace, &*tool.name);
+                let takes = api.takes_tool(namespace, name) && reach.takes(namespace, name);
                 if !takes {
                     warn(&format!(
                         "leaving out tool {} of MCP server {}: this model cannot call it by that name",
@@ -379,7 +422,7 @@ pub async fn search(
                         server.client.name()
                     ));
                 }
-                takes.then_some((&*server.namespace, tool))
+                takes.then_some((namespace, tool))
             })),
             Err(error) => unusable.push(format!("{error}.")),
         }
@@ -411,7 +454,12 @@ pub async fn search(
         }
     } else {
         let rest = matches.split_off(matches.len().min(MCP_SEARCH_MAX_TOOLS));
-        text.push_str("You can call these now:");
+        text.push_str(match reach {
+            Reach::Call => "You can call these now:",
+            Reach::ToolSearch => {
+                "Load the ones you need with ToolSearch (\"select:<name>,<name>\"), then call them:"
+            }
+        });
         for (_, server, tool) in matches {
             let described = tool.description.as_deref().unwrap_or_default();
             let described = described.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -419,7 +467,11 @@ pub async fn search(
                 .char_indices()
                 .nth(MCP_SEARCH_DESCRIPTION_MAX_CHARS))
             .map_or(&*described, |(end, _)| &described[..end]);
-            let _ = write!(text, "\n- {server}.{}: {cut}", tool.name);
+            let name = match reach {
+                Reach::Call => format!("{server}.{}", tool.name),
+                Reach::ToolSearch => sdk_server::full_name(server, &tool.name),
+            };
+            let _ = write!(text, "\n- {name}: {cut}");
             found.put(server, tool);
         }
         if !rest.is_empty() {

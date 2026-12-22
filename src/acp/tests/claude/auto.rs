@@ -5,10 +5,10 @@ use super::*;
 use crate::engine::claude_code::wire::{self, Line, StreamEvent};
 
 /// The check's result for a call: approved, or flagged for a reason. `None` when it left it out.
-type Check<'a> = Option<Result<(), &'a str>>;
+pub(super) type Check<'a> = Option<Result<(), &'a str>>;
 
 /// An answer that calls these tools, by Claude Code's names. It ends after `pause`.
-fn checked(calls: &[(&str, &str, Value, Check<'_>)], pause: Duration) -> Reply {
+pub(super) fn checked(calls: &[(&str, &str, Value, Check<'_>)], pause: Duration) -> Reply {
     let blocks: Vec<Value> = (calls.iter())
         .map(|(id, name, input, _)| json!({"type": "tool_use", "id": id, "name": name, "input": input}))
         .collect();

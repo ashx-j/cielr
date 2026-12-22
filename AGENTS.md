@@ -41,3 +41,4 @@ The tests read the home folder and write to the temp folder. Set `USERPROFILE`, 
 - `reference/claude-route.md`: read when working on `engine/claude_code.rs` or `mcp/sdk_server.rs`.
 - `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
 - `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.
+- `spike/claude-tool-search-cache.mjs`: run with a real sign-in to see whether a tool search keeps the prompt cache. It costs about 4 Haiku requests.
