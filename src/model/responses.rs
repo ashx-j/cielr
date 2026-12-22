@@ -367,39 +367,33 @@ impl BodyWriter {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces on a blocking thread, so a large image
-    /// never sits in memory whole.
+    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
+    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
+    /// take it, so a slow upload holds no thread of the pool.
     async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         self.flush().await?;
-        let tx = self.tx.clone();
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let fail = |error| Stop::Io(path.clone(), error);
-            let mut file = std::fs::File::open(&path).map_err(fail)?;
-            let mut piece = vec![0; IMAGE_PIECE];
-            loop {
-                let mut filled = 0;
-                while filled < IMAGE_PIECE {
-                    match file.read(&mut piece[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(fail(error)),
-                    }
-                }
-                if filled == 0 {
-                    return Ok(());
-                }
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece[..filled]);
-                tx.blocking_send(Piece::Data(encoded.into()))
-                    .map_err(|_| Stop::Closed)?;
-                if filled < IMAGE_PIECE {
-                    return Ok(());
-                }
+        let fail = |error| Stop::Io(path.to_owned(), error);
+        let from = path.to_owned();
+        let mut file = pooled(move || std::fs::File::open(from))
+            .await
+            .map_err(fail)?;
+        loop {
+            let read = pooled(move || {
+                let mut piece = Vec::with_capacity(IMAGE_PIECE);
+                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
+                Ok((file, encoded, piece.len() < IMAGE_PIECE))
+            });
+            let (rest, encoded, last) = read.await.map_err(fail)?;
+            file = rest;
+            if !encoded.is_empty() {
+                let piece = Piece::Data(encoded.into());
+                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
             }
-        })
-        .await
-        .unwrap_or_else(|join| Err(Stop::Io(PathBuf::new(), io::Error::other(join))))
+            if last {
+                return Ok(());
+            }
+        }
     }
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
@@ -440,6 +434,14 @@ impl BodyWriter {
             }
         }
     }
+}
+
+/// Runs file work on the blocking pool.
+async fn pooled<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|join| Err(io::Error::other(join)))
 }
 
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item, then `]}`, then
@@ -1448,6 +1450,46 @@ mod tests {
         let (written, body) = join2(write_body(tx, request), collect).await;
         assert!(written.is_ok(), "the body was written");
         body
+    }
+
+    #[test]
+    fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
+        let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
+        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let ran = runtime.block_on(async {
+            let mime = "image/png";
+            let content = vec![Content::Image {
+                path: path.clone(),
+                mime,
+            }];
+            let items = [InputItem::Message {
+                role: Role::User,
+                content,
+            }];
+            let request = Request {
+                prefix: b"{",
+                items: &items,
+            };
+            // Nobody reads the body until the other work ran.
+            let (tx, mut rx) = mpsc::channel(1);
+            let other = async {
+                while rx.len() < rx.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+                let work = tokio::task::spawn_blocking(|| ());
+                let ran = tokio::time::timeout(Duration::from_secs(2), work).await;
+                while rx.recv().await.is_some() {}
+                ran
+            };
+            join2(write_body(tx, &request), other).await.1
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(ran.is_ok(), "the image held the only blocking thread");
     }
 
     #[test]

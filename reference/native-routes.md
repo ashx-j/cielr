@@ -210,6 +210,7 @@ Port `packages/coding-agent/src/core/compaction/compaction.ts` at lunR `4b03013b
 - The summary is one request on the thread's model with no tools. In its input, a tool result longer than 2,000 characters is cut to its first and last 1,000.
 - After a compaction the history is: the rebuilt system prompt with the tools its old one had, the tools offered since, the summary as a user item, then the kept tail. On the Responses routes the tools offered since are one `additional_tools` item, and the rebuilt front holds the thread's current thinking level. Reasoning items from before the cut are dropped.
 - A tool result in the kept tail larger than 20 KB (`COMPACTION_TAIL_RESULT_MAX_BYTES` in `src/limits.rs`), such as a 50 KB one, is cut to its first and last 1,000 characters there too.
+- An image in a tool result of the kept tail becomes a line of text, unless it is from the last round of tool calls, which the model may not have seen yet. `/compact` replaces every one, also in a thread with nothing to summarize, where it sends no summary request. An image the provider refuses would otherwise fail every later request. When it refuses a request of a thread that holds such images, the error names `/compact`.
 - Instructions (`AGENTS.md`, skills) are read again at a compaction, the same moment Claude Code refreshes its frozen prompt.
 
 The Claude subscription route does not use this. Claude Code compacts its own threads.
