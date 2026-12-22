@@ -196,6 +196,20 @@ def folded(updates):
     return [calls, texts, others]
 
 
+def turn_ids(shown):
+    """The id of each turn in order, from the answers to the prompts."""
+    answers = [entry[1] for entry in shown if entry[0] == "session/prompt"]
+    return [answer["_meta"]["cielr"]["turnId"] for answer in answers]
+
+
+def without_ids(value, scratch, session, turns):
+    """JSON without what is random in every run: the folder, the thread's id and the turns' ids."""
+    text = json.dumps(value, sort_keys=True).replace(str(scratch), "").replace(session, "")
+    for number, turn in enumerate(turns, 1):
+        text = text.replace(turn, f"turn {number}")
+    return text
+
+
 def files_of(folder):
     return {str(path.relative_to(folder)): path.read_text() for path in folder.rglob("*") if path.is_file()}
 
@@ -409,8 +423,7 @@ def turns(name, scratch, work, rng, write, idle, skip):
 
     # All that the model and the client got.
     sent = {**upstream.front, "messages and tool results": upstream.inputs, "client updates": acp.shown + later.shown}
-    front = {part: json.dumps(value, sort_keys=True).replace(str(scratch), "").replace(acp.session, "")
-             for part, value in sent.items()}
+    front = {part: without_ids(value, scratch, acp.session, turn_ids(sent["client updates"])) for part, value in sent.items()}
     if not scenario.resumed:
         # At 4 bytes a token, without the project's own file.
         rules = json.dumps(work.files["AGENTS.md"].strip())[1:-1]

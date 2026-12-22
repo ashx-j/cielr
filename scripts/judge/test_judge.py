@@ -237,6 +237,20 @@ class Memory(unittest.TestCase):
             alone.stdin.close()
 
 
+class Answers(unittest.TestCase):
+    def shown(self, folder, session, *turns, **more):
+        answers = [["session/new", {"sessionId": session, "cwd": f"{folder}/work", **more}]]
+        for turn in turns:
+            answers += [[{}, {"agent_message_chunk": "Hi."}, {"usage_update": {"turnId": turn}}],
+                        ["session/prompt", {"stopReason": "end_turn", "_meta": {"cielr": {"turnId": turn}}}]]
+        return run.without_ids(answers, folder, session, run.turn_ids(answers))
+
+    def test_only_random_ids_may_differ_between_answers(self):
+        self.assertEqual(self.shown("/tmp/a", "s-1", "t-1", "t-2"), self.shown("/tmp/b", "s-2", "t-3", "t-4"))
+        self.assertNotEqual(self.shown("/tmp/a", "s-1", "t-1", "t-2"), self.shown("/tmp/b", "s-2", "t-3", "t-3"))
+        self.assertNotEqual(self.shown("/tmp/a", "s-1", "t-1", configOptions=[]), self.shown("/tmp/a", "s-1", "t-1"))
+
+
 class Builds(unittest.TestCase):
     def test_a_kept_binary_is_built_again_for_another_zig(self):
         with tempfile.TemporaryDirectory() as folder:
