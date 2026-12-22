@@ -8,6 +8,7 @@ no median of the rounds can get there.
 
 import ctypes
 import json
+import os
 import random
 import subprocess
 import sys
@@ -30,6 +31,16 @@ LUCK = ["short.peak_own_mib"]
 # A run takes seconds, so one that takes this long hangs.
 RUN_SECONDS = 180
 
+def cores():
+    """The processors of the first core, and the others."""
+    core = {cpu: Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/core_id").read_text() for cpu in os.sched_getaffinity(0)}
+    first = [cpu for cpu in core if core[cpu] == core[min(core)]]
+    return first, [cpu for cpu in core if cpu not in first]
+
+
+# The runs have a core of their own, and `steady_clock` keeps the others busy. A request after a
+# pause then differs by 2% from run to run, and by 26% when the kernel picks the processors.
+RUNS_ON, BUSY = cores()
 SCOPE = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice-inherit",
          "--expand-environment=no"]
 # Splits the scope's cgroup in 2, joins the first half and leaves the other for the measured
@@ -45,7 +56,7 @@ class Failed(Exception):
 
 
 def run(binary, scenario, seed, *idle):
-    command = [*SCOPE, "-p", "Delegate=yes", "bash", "-c", SPLIT, "judge",
+    command = [*pinned(RUNS_ON), *SCOPE, "-p", "Delegate=yes", "bash", "-c", SPLIT, "judge",
                *sandbox(readable=[HERE, binary]), "--bind", "@CGROUP@", "/tmp/cgroup",
                sys.executable, "-B", HERE / "run.py", binary, scenario, seed, *idle]
     try:
@@ -55,6 +66,10 @@ def run(binary, scenario, seed, *idle):
     if done.returncode:
         raise Failed(f"{scenario}, seed {seed}: {(done.stderr.strip() or 'it ended without a word').splitlines()[-1]}")
     return json.loads(done.stdout)
+
+
+def pinned(cpus):
+    return ["taskset", "-c", ",".join(map(str, cpus))]
 
 
 def average(runs):
@@ -143,17 +158,19 @@ def lost(results, name, need):
 
 @contextmanager
 def steady_clock():
-    """Keeps the processor's clock up with a busy loop that only runs when nothing else wants to.
-    Without it the same work takes up to 60% more CPU time whenever the clock had dropped."""
-    # Weighed against the runs by cgroup, so its cgroup must be idle as well. It dies with this
-    # process, also when that is killed.
-    loop = subprocess.Popen([*SCOPE, "-p", "CPUWeight=idle", "setpriv", "--pdeathsig", "KILL",
-                             "chrt", "--idle", "0", "sh", "-c", "while :; do :; done"])
+    """Keeps the processor's clock up with busy loops beside the runs, which only run when nothing
+    else wants to. Without them the same work takes up to 60% more CPU time whenever the clock had
+    dropped."""
+    # Weighed against other work by cgroup, so their cgroup must be idle as well. They die with
+    # this process, also when that is killed.
+    loops = [subprocess.Popen([*pinned([cpu]), *SCOPE, "-p", "CPUWeight=idle", "setpriv", "--pdeathsig", "KILL",
+                               "chrt", "--idle", "0", "sh", "-c", "while :; do :; done"]) for cpu in BUSY]
     try:
         yield
     finally:
-        loop.kill()
-        loop.wait()
+        for loop in loops:
+            loop.kill()
+            loop.wait()
 
 
 if __name__ == "__main__":

@@ -99,6 +99,8 @@ class Acp:
         self.process = subprocess.Popen([scratch / "cielr", *route.ARGS], env=env, cwd=scratch / "work", preexec_fn=join,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.started = float(os.read(clock, 64))
+        # From here on no sample shows this program's memory, which the child had until its exec.
+        self.running = time.time() + 0.002
         # The updates of this prompt, and of every prompt what the client was shown.
         self.lines, self.updates, self.shown, self.id = queue.Queue(), [], [], 0
         threading.Thread(target=self.read, daemon=True).start()
@@ -284,13 +286,12 @@ def main(binary, name, seed, idle):
     write = prose(rng)
     for folder in "home", "user", "work":
         (scratch / folder).mkdir()
+    version = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True)
+    route.sign_in(scratch / "home", version.stdout.split()[1])
     # A copy of its own, so no cielR outside this run shares its pages.
     shutil.copy(binary, scratch / "cielr")
-    route.sign_in(scratch / "home")
     work = Workspace(scratch / "work", rng, write)
     cold = cold_start(scratch, work.folder) if name == "starts" else Counter()
-    version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
-    route.cache_status(scratch / "home", version.stdout.split()[1])
     beside = neighbours(scratch, work.folder)
     run = starts if name == "starts" else turns
     numbers = run(name, scratch, work, rng, write, idle, {acp.process.pid for acp in beside})
@@ -302,8 +303,8 @@ def main(binary, name, seed, idle):
 
 
 def cold_start(scratch, cwd):
-    """A first start and its first thread, before anything used this copy of the binary or wrote
-    to the home folder."""
+    """A first start and its first thread, before anything used this copy of the binary and with
+    nothing but the sign-in in the home folder."""
     before = cpu_ms()
     acp = Acp(scratch, route.Upstream(), measured=True)
     acp.initialize()
@@ -380,8 +381,8 @@ def turns(name, scratch, work, rng, write, idle, skip):
     acp.end()
     sampler.stop()
     ended = time.time()
-    numbers["pss_mib_s"] = sampler.mib_seconds(acp.started, ended)
-    numbers["peak_own_mib"] = max(sampler.own(acp.started, ended))
+    numbers["pss_mib_s"] = sampler.mib_seconds(acp.running, ended)
+    numbers["peak_own_mib"] = max(sampler.own(acp.running, ended))
     if scenario.resumed:
         numbers["request_peak_own_mib"] = max(sampler.own(ready, answered))
     numbers["request_bytes"] = sum(size for _, size in upstream.requests)
