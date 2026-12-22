@@ -155,7 +155,8 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 **The tool list cielR gives Claude Code:**
 
 - cielR's own tools, each with `_meta: {"anthropic/alwaysLoad": true, "anthropic/maxResultSizeChars": <limit>}` and, when read-only, `annotations: {"readOnlyHint": true}`.
-- Every tool of Ciel's MCP server and of the user's MCP servers, without the always-load mark. Claude Code keeps these out of the request, names them to the model in a message, and loads one when the model asks its tool search for it. "MCP tools" below has the rest.
+- `mcp__find_tools`, always loaded too, when the user has MCP servers of their own.
+- Every tool of Ciel's MCP server, and those that `find_tools` found on the user's servers, without the always-load mark. Claude Code keeps these out of the request, names them to the model in a message, and loads one when the model asks its tool search for it. "MCP tools" below has the rest.
 
 **Other requests cielR sends:**
 
@@ -169,13 +170,16 @@ Methods that arrive: `initialize`, `notifications/initialized`, `tools/list`, `t
 
 ## MCP tools
 
-cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native routes) and serves their tools as its own. Claude Code gets a tool's name, description and schema, and a call's result. It never gets a server's address or headers.
+cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native routes) and serves their tools as its own. Claude Code gets a tool's name, description and schema, and a call's result. It never gets a server's address, command, environment or headers.
 
 - **Names.** The tool `delegate_task` of server `ciel` is `ciel__delegate_task` on cielR's server, so `mcp__cielr__ciel__delegate_task` to the model. A tool whose full name has more than 128 characters or does not lead back to one server is left out with a warning.
 - **When cielR lists them.** A prompt's turn lists the servers that have no list yet, before it starts or uses Claude Code. The log gets each new tool in a `tools_offered` record. A process started ahead of its prompt offers the tools of the log, and the prompt's turn adds the others with `list_changed`.
 - **A later list.** After a call of Ciel's `tool_search`, cielR lists again. New tools reach Claude Code before the call's result does, so the next model request names them.
 - **A thread keeps every tool it was offered,** also when its server lists it no longer or is down. Taking one away costs a message to the model, and Ciel answers calls of tools it does not list.
-- **Approvals** are those of the native routes: Ciel's tools run unasked in every mode, and a tool of any other server asks in `ask` and is refused in `plan`.
+- **Approvals** are those of the native routes: Ciel's tools run unasked in every mode, and a tool of any other server asks in `ask` and is refused in `plan`. In `auto` such a call goes to the user, because this route has no reviewer yet.
+- **The user's own servers** follow "The user's MCP servers" in `reference/contract.md`. The model finds a tool in 2 steps: `find_tools` searches the servers, then Claude Code's tool search loads what it found. The result of `find_tools` gives the full names for that (`mcp__cielr__<server>__<tool>`). The found tools reach Claude Code before that result does.
+- **`find_tools` in the thread's prefix.** A thread that starts with such servers has it always loaded, and the prefix keeps its description, which names the servers. When the servers come or change later, the front of the requests stays as it is, so the prompt cache holds: a new `find_tools` is deferred, and a changed one keeps its old description. The first process started after a compaction has the present one, always loaded.
+- **Only cielR runs these tools.** 3 things stand in Claude Code's way, and each is enough: `--strict-mcp-config` and `--setting-sources ""` each keep it from loading the servers of `.claude.json` and `.mcp.json`, and `dontAsk` denies a call of any server but `cielr`.
 - **For mode `auto`:** `--allowedTools` takes a rule such as `mcp__cielr__ciel__*`, which lets all of Ciel's tools run and no other.
 
 ## Verified
@@ -187,7 +191,10 @@ cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native rout
   - The model's message about them names only what changed: new names in one, names that are gone in another ("no longer available").
   - After a `list_changed` Claude Code asks for `tools/list` within some ms, also in the middle of a turn, during a tool call, and right after its own start. A user frame or a call's result written after the answer to that finds the new tools in the next model request.
   - `--resume` in a new process keeps a loaded tool loaded, also when the tool is listed only later by a `list_changed`. When nobody lists it, the request still has its definition, but its call fails.
+  - The definition of a loaded tool is frozen. After a `list_changed` with another description or schema the requests keep the old one, also after a new search for it and in a new process with `--resume`. The first search after a compaction loads the new one. A tool that was not loaded yet gets the definition listed last. Claude Code passes arguments on that the old schema does not have.
+  - With servers in `<config folder>/.claude.json` and `<cwd>/.mcp.json`, Claude Code started none under the flags above, nor with only one of `--strict-mcp-config` and `--setting-sources ""`. Without both it started them, and `dontAsk` denied a call of one. An entry named `cielr` there did not replace cielR's own server.
   - An `--allowedTools` rule may end in `*` inside a server's tool names: `mcp__cielr__ciel__*` let `ciel__one` run and not `notes__two`.
+- **The prompt cache after a tool search.** On a real sign-in (Haiku, 2026-12-22) every request after a tool search read more than 99% of the request before it from the cache. `CIELR=<path to cielr> node spike/claude-tool-search-cache.mjs` checks it with the sign-in of `CIELR_CLAUDE_CONFIG_DIR`, in about 4 requests to Haiku.
 - **Web search and fetch.** With tool search on, `WebSearch` and `WebFetch` are deferred like Ciel's tools: named to the model in a message and loaded when it asks.
 - **Parallel tools.** 2 calls of a tool with `readOnlyHint` start at the same moment. 2 calls of a tool without it run one after the other.
 - **Turns.** Each user frame starts a turn, and a turn ends with a `result` line. One process serves any number of turns.
@@ -280,7 +287,6 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 
 ## Unverified, check with a real sign-in
 
-- After the model loads a tool through tool search, the next request still reads the cache for everything before it. `CIELR=<path to cielr> node spike/claude-tool-search-cache.mjs` checks it with the sign-in of `CIELR_CLAUDE_CONFIG_DIR`, in about 4 requests to Haiku.
 - `WebSearch` and `WebFetch` work with every other built-in tool off, and how their calls look in the stream. `WebFetch` makes a model call of its own.
 - Whether `apply_flag_settings` can turn Claude Code's fast mode on. If it can, offer it as a config option.
 - **Claude Code's auto mode with cielR's tools.** Offline, with the fake sign-in, Claude Code refused every call with "Auto mode is unavailable: its safety check does not run for this session". Check with the real sign-in that the safety check runs for cielR's MCP tools, that an approved call reaches cielR, and that a refused one arrives as `can_use_tool`. Also check whether a `set_permission_mode` control request can switch modes without a restart. If the check does not run in cielR's setup, use the fallback below and report it to Ash.

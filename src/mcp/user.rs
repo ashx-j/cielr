@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use super::client::{CallResult, Client, Error, HttpClients, Timing, Tool};
 use super::config::{self, Entry, Target};
 use super::toolbox::{Call, Offers, valid_name};
-use super::{blocking, warn};
+use super::{blocking, sdk_server, warn};
 use crate::limits::{MCP_SEARCH_DESCRIPTION_MAX_CHARS, MCP_SEARCH_MAX_NAMES, MCP_SEARCH_MAX_TOOLS};
 use crate::model::{Api, schema};
 use crate::prompt::repeats::hash;
@@ -45,6 +45,15 @@ pub struct Folders {
     pub home: PathBuf,
     /// The thread's working folder.
     pub cwd: PathBuf,
+}
+
+/// How the model gets to call a tool that a search found.
+#[derive(Clone, Copy)]
+pub enum Reach {
+    /// It calls the tool, as `<server>.<tool>`.
+    Call,
+    /// It loads the tool with Claude Code's `ToolSearch` first.
+    ToolSearch,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,13 +132,17 @@ pub async fn read(folders: Folders, http: &HttpClients, timing: Timing) -> Rc<[U
 }
 
 /// `find_tools` as the model sees it, in a thread that has `servers`.
-pub fn find_tools(servers: &[UserServer]) -> Tool {
+pub fn find_tools(servers: &[UserServer], reach: Reach) -> Tool {
+    let then = match reach {
+        Reach::Call => "can call them right after it",
+        Reach::ToolSearch => "load them with ToolSearch before you call them",
+    };
     let names: Vec<&str> = servers.iter().map(|s| &*s.namespace).collect();
     let schema = r#"{"type":"object","properties":{"query":{"type":"string","description":"Words for what you need, or a server's name for all its tools"}},"required":["query"]}"#;
     Tool {
         name: FIND_TOOLS.to_owned(),
         description: Some(format!(
-            "Find tools of the user's MCP servers: {}. You have only those a search gave you, and can call them right after it.",
+            "Find tools of the user's MCP servers: {}. You have only those a search gave you, and {then}.",
             names.join(", ")
         )),
         input_schema: serde_json::from_str(schema).expect("the schema is JSON"),
@@ -350,6 +363,7 @@ impl Drop for StopOnDrop<'_> {
 pub async fn search(
     servers: &[UserServer],
     api: Api,
+    reach: Reach,
     arguments: &RawValue,
 ) -> (ToolOutput, Offers) {
     #[derive(Deserialize)]
@@ -411,7 +425,12 @@ pub async fn search(
         }
     } else {
         let rest = matches.split_off(matches.len().min(MCP_SEARCH_MAX_TOOLS));
-        text.push_str("You can call these now:");
+        text.push_str(match reach {
+            Reach::Call => "You can call these now:",
+            Reach::ToolSearch => {
+                "Load the ones you need with ToolSearch (\"select:<name>,<name>\"), then call them:"
+            }
+        });
         for (_, server, tool) in matches {
             let described = tool.description.as_deref().unwrap_or_default();
             let described = described.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -419,7 +438,11 @@ pub async fn search(
                 .char_indices()
                 .nth(MCP_SEARCH_DESCRIPTION_MAX_CHARS))
             .map_or(&*described, |(end, _)| &described[..end]);
-            let _ = write!(text, "\n- {server}.{}: {cut}", tool.name);
+            let name = match reach {
+                Reach::Call => format!("{server}.{}", tool.name),
+                Reach::ToolSearch => sdk_server::full_name(server, &tool.name),
+            };
+            let _ = write!(text, "\n- {name}: {cut}");
             found.put(server, tool);
         }
         if !rest.is_empty() {
