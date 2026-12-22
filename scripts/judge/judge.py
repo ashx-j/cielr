@@ -151,7 +151,7 @@ def gained(results, reference):
 
 
 def limits(results, reference, climb):
-    """Rules 5 and 6, and the settings of rule 3."""
+    """What breaks rules 5 and 6, and the settings of rule 3, each with its line for the reader."""
     main, candidate, fixed = results
     then, now, start = map(medians, results)
     if climb:
@@ -160,7 +160,7 @@ def limits(results, reference, climb):
                 changed = [part for part in front if front[part] != candidate["rounds"][0][name].get(part)]
                 changed += candidate["rounds"][0][name].keys() - front.keys()
                 if changed:
-                    yield f"requests changed their {', '.join(changed)}, which no number here can judge"
+                    yield name, f"requests changed their {', '.join(changed)}, which no number here can judge"
                     break
     for name, allowed in reference["allowed"].items():
         if not climb and name.endswith(("_bytes", "_tokens")):
@@ -169,20 +169,21 @@ def limits(results, reference, climb):
         # What a kept gain moved: the reference commit's number times this.
         most = (reference["held"].get(name, 1) * (1 + allowed / 100) - 1) * 100 if unit else allowed
         if grown > most:
-            yield (f"{name} is {grown:+.1f}{unit} against the reference commit, and {most:+.1f}{unit} is the most: "
-                   f"{start[name]:.4g} there, {then[name]:.4g} on main, {now[name]:.4g} here")
+            yield name, (f"{name} is {grown:+.1f}{unit} against the reference commit, and {most:+.1f}{unit} is the most: "
+                         f"{start[name]:.4g} there, {then[name]:.4g} on main, {now[name]:.4g} here")
     for label, names, budget in BUDGETS:
         if total(now, names) > budget >= total(then, names):
-            yield f"budget missed: {label.strip()} is {total(now, names):.4g}, not {budget}"
+            yield label, f"budget missed: {label.strip()} is {total(now, names):.4g}, not {budget}"
 
 
 def broken(results, reference, climb):
-    """What the candidate breaks of `limits`. No verdict when main breaks the reference as well."""
-    reasons = list(limits(results, reference, climb))
-    if reasons and (mains := list(limits([results[0], results[0], results[2]], reference, climb))):
-        raise NoVerdict("main itself grew past reference.json, so it needs a new reference, see reference/climb.md:\n  - "
-                        + "\n  - ".join(mains))
-    return reasons
+    """What the candidate breaks of `limits`. No verdict when it is only what main breaks too."""
+    main, _, fixed = results
+    reasons, mains = dict(limits(results, reference, climb)), dict(limits([main, main, fixed], reference, climb))
+    if reasons and reasons.keys() <= mains.keys():
+        raise NoVerdict("\n  - ".join(["main itself grew past reference.json, so it needs a new one, see "
+                                       "reference/climb.md:", *mains.values()]))
+    return [*reasons.values()]
 
 
 def check_names(results, reference):
@@ -467,7 +468,7 @@ def propose(new, batches, write):
     print(f"What 1 measurement of {ROUNDS} rounds makes of main against itself. A keep takes 2:")
     for main, same in batches:
         gains, earned = gained([main, same], new)
-        over = list(limits([main, same, main], new, climb=True))
+        over = dict(limits([main, same, main], new, climb=True)).values()
         print(f"  {'gain' if earned and not over else 'no gain'}, memory {gains['memory']:+.2f}%, CPU {gains['cpu_ms']:+.2f}%", *over, sep="\n    - ")
     replace(json.loads(REFERENCE.read_text()), new, write)
 
