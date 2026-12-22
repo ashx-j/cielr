@@ -16,8 +16,11 @@ use super::{
     settings, sse_body,
 };
 use crate::acp::ErrorClass;
+use crate::approvals;
 use crate::engine::native::{Native, NativeThread};
-use crate::engine::{CompactionState, Ended, Engine, Event, NewThread, Stop, Thread, new_id};
+use crate::engine::{
+    CompactionState, Ended, Engine, Event, NewThread, Prompt, Stop, Thread, new_id,
+};
 use crate::model::testkit::{FakeServer, Reply, Seen, run};
 
 const DELTA: &str =
@@ -402,8 +405,15 @@ impl Provider {
         }
     }
 
-    /// Notes a reasoning item without the item it led to, and a call without its one result.
+    /// Notes a reasoning item without the item it led to, a call without its one result, and a
+    /// prompt that is there twice.
     fn check_items(&mut self, body: &str) {
+        let mut steps = HashSet::new();
+        for step in body.split("[[").skip(1) {
+            if !steps.insert(step.split_once("]]").unwrap().0) {
+                self.wrong.push("a prompt was sent twice".to_owned());
+            }
+        }
         let body: Value = serde_json::from_str(body).unwrap();
         let items = body["input"].as_array().unwrap();
         let mut results: HashMap<&str, i32> = HashMap::new();
@@ -508,7 +518,10 @@ async fn series(seed: u64, coverage: &mut Coverage) {
             None => resume(process).await,
         };
         let size = random.pick(&[20, 2_000, 20_000, 60_000, 200_000]);
-        let text = format!("{step} {}", "ab".repeat(random.below(size) as usize / 2));
+        let text = format!(
+            "[[{step}]] {}",
+            "ab".repeat(random.below(size) as usize / 2)
+        );
         let compact = random.percent(10);
         let instructions = random.percent(50).then(|| format!("Keep {step}."));
         let interrupt_at = random.percent(10).then(|| random.below(6));
@@ -546,7 +559,13 @@ async fn series(seed: u64, coverage: &mut Coverage) {
         let turn = async {
             match compact {
                 true => thread.compact(instructions.as_deref(), &sink).await,
-                false => thread.turn(prompt(1, &text), &sink).await,
+                false => {
+                    let prompt = Prompt {
+                        asked: approvals::asked(&text, ""),
+                        ..prompt(1, &text)
+                    };
+                    thread.turn(prompt, &sink).await
+                }
             }
         };
         // The user gives up on a request that hangs, or the process is killed there.

@@ -287,7 +287,7 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 - A reviewer that fails, times out after 30 s, answers something cielR cannot read, or allows a call and gives a reason counts as "not approved".
 - On the Claude route the reviewer is Claude Code's own auto mode. On the other routes it is a model request cielR makes, see `reference/native-routes.md`.
 
-**What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words. The client says what they are in `_meta` on the params of `session/prompt`:
+**What the user typed.** The reviewer must not take text from files, tools or other agents for the user's words. On the native routes a compaction also keeps these words next to its summary, word for word up to a limit, so the thread does not forget what the user said. The client says what they are in `_meta` on the params of `session/prompt`:
 
 ```json
 {"_meta": {"cielr": {"request": {"from": "user", "text": "Run the tests. Do not push anything."}}}}
@@ -296,7 +296,7 @@ cielR has no sandbox. A tool runs with the rights of the user who started cielR.
 - `from` is who wrote the message. `"user"` means a person typed it for this prompt. `"other"` means the prompt holds no words of the user, and is right for everything else: an agent, a schedule, a workflow, a plugin, a pull request watch, a continuation the client wrote. cielR reads any other string as `"other"`.
 - `text` is the message as its author wrote it, before the client put instructions, notes, history or attachments around it. Words the user typed into an attachment belong to it too, such as a review comment on a diff or a note on a screenshot: the client adds each on a line of its own, without the code or text it is attached to. A command stays as typed, such as `/fix the parser`. With `"user"`, the reviewer takes it for the user's words, which can authorize an action. With `"other"`, the reviewer sees it marked as sent by a feature, and it authorizes nothing. `text` may be left out. Leave it out when the message quotes outside content, such as a comment on a pull request, and the reviewer sees nothing of the message, also not the text a command in it expands to.
 - cielR believes the field completely and does not look at the content blocks for the user's words. `"user"` without `text` says the user sent only attachments.
-- The field changes only what the reviewer sees. The model gets the content blocks.
+- The model gets the content blocks. The field decides what the reviewer sees, and what a compaction keeps: with `"user"` it keeps `text` and a note for each prompt with images, with `"other"` nothing.
 - A `request` without `from`, or with a field of the wrong type, fails the prompt as invalid params. Without `request`, or with `null`, cielR falls back to the rules below.
 
 **Without `request`,** cielR reads what the user typed out of each text content block as Ciel sent it. A message the Ciel server wrote itself has no mark there, so cielR takes it for the user's. Paths are in Ciel's repo.
@@ -336,7 +336,7 @@ The answers become the tool's result, one `<header>: <answer>` line per question
 - `from` has the values it has on a prompt ("What the user typed"). `"user"` means a person gave every answer of the form in the client. `"other"` is right for everything else, such as an agent that answered for the user. cielR reads any other string as `"other"`.
 - With `"user"`, an answer can authorize an action, as far as the user plainly agreed to it. The model wrote the question and the options, and the reviewer is told so.
 - With `"other"`, without the field, or with one cielR cannot read, the reviewer sees the answer as one that the user or another agent gave. It authorizes nothing, but what it forbids still counts.
-- The field changes only what the reviewer sees. The model gets the answers either way. A declined or cancelled form needs no field.
+- The field changes only what the reviewer sees, and how a compaction labels the answers it keeps with the user's messages. The model gets the answers either way. A declined or cancelled form needs no field.
 
 ## ACP: plans and todos
 

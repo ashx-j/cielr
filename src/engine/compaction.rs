@@ -13,10 +13,11 @@ use serde_json::value::RawValue;
 use crate::limits::{
     COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_MAX_PERCENT, COMPACTION_KEEP_TOKENS,
     COMPACTION_RESERVE_MAX_PERCENT, COMPACTION_RESERVE_TOKENS, COMPACTION_RETRY_RESERVE_PERCENT,
-    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+    COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_WORDS_MAX_PERCENT,
+    COMPACTION_WORDS_TOKENS,
 };
 use crate::model::responses::{self, ItemView};
-use crate::session::record::{Entry, Record, Recovery};
+use crate::session::record::{Asked, Entry, Record, Recovery};
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -98,16 +99,26 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages."#;
 
+/// What a summary request says when the user's own messages stay next to the summary.
+const WORDS_KEPT: &str = "The user's own messages are kept word for word next to this summary: the first one and the newest ones, as far as there is room. So do not copy them out. Older ones may be left out, so still put every fact, constraint and reason the user gave in its section.";
+
+/// What the history says before the user's own messages.
+const WORDS_LEAD: &str = "These are the user's own messages from before this point, word for word, oldest first. They are here so that nothing the user said is lost. They were handled as far as the summary describes. What it lists as open still is, and none of them is a new request.";
+
+/// The fewest tokens a message is cut to. A compaction with room for less keeps none.
+const WORDS_MIN_TOKENS: u64 = 100;
+
 /// What the history's summary item says before the summary.
 const SUMMARY_LEAD: &str =
     "The conversation history before this point was compacted into the following summary:";
 
-/// The reserve below the window and the tail to keep, for a model's window. 0 is a window
-/// cielR does not know, which keeps the defaults.
+/// The reserve below the window, the tail to keep and the user's messages to keep from before
+/// it, for a model's window. 0 is a window cielR does not know, which keeps the defaults.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
     pub reserve: u64,
     pub keep: u64,
+    pub words: u64,
 }
 
 pub fn budget(window: u64) -> Budget {
@@ -118,7 +129,19 @@ pub fn budget(window: u64) -> Budget {
     Budget {
         reserve: capped(COMPACTION_RESERVE_TOKENS, COMPACTION_RESERVE_MAX_PERCENT),
         keep: capped(COMPACTION_KEEP_TOKENS, COMPACTION_KEEP_MAX_PERCENT),
+        words: capped(COMPACTION_WORDS_TOKENS, COMPACTION_WORDS_MAX_PERCENT),
     }
+}
+
+/// Tokens of the user's messages a compaction may keep, when the rest of the new history takes
+/// `rest`: at most half of what is left below the size where the next compaction starts.
+pub fn words_limit(window: u64, rest: u64) -> u64 {
+    let budget = budget(window);
+    let next = match window {
+        0 => COMPACTION_CEILING_TOKENS,
+        window => (window - budget.reserve).min(COMPACTION_CEILING_TOKENS),
+    };
+    budget.words.min(next.saturating_sub(rest) / 2)
 }
 
 /// The size of the next request, for `Attempts::due`.
@@ -273,6 +296,8 @@ pub struct Plan {
     pub previous: Option<String>,
     /// The summarized items as text, one per item, oldest first.
     pub parts: Vec<String>,
+    /// The user said something before `cut`, which `user_words` keeps.
+    pub words: bool,
 }
 
 /// Where to cut `entries`, the history since the last compaction, keeping about `keep` tokens.
@@ -317,7 +342,125 @@ pub fn plan(entries: &[Entry], keep: u64) -> Option<Plan> {
         cut,
         previous,
         parts,
+        words: (entries[..cut].iter())
+            .any(|entry| matches!(&entry.record, Record::Asked(asked) if words(asked).is_some())),
     })
+}
+
+/// The user's own messages from before a cut, as the history holds them next to the summary.
+#[derive(Debug, Default)]
+pub struct UserWords {
+    /// `None` when there are none, or no room for them.
+    pub text: Option<String>,
+    /// The entries of the messages in `text`.
+    pub kept: Vec<usize>,
+    /// All of the entries that hold words of the user.
+    pub all: Vec<usize>,
+}
+
+/// Picks the user's messages in `entries` that fit `limit` tokens together: the first one, then
+/// the newest ones until one no longer fits. Each may take half of the limit, and a longer one
+/// is cut in the middle. `left_out` is how many earlier compactions left behind.
+pub fn user_words(entries: &[Entry], left_out: usize, limit: u64) -> UserWords {
+    let messages: Vec<(usize, &str, String)> = (entries.iter().enumerate())
+        .filter_map(|(index, entry)| match &entry.record {
+            Record::Asked(asked) => words(asked).map(|(tag, text)| (index, tag, text)),
+            _ => None,
+        })
+        .collect();
+    let all: Vec<usize> = messages.iter().map(|(index, ..)| *index).collect();
+    // The lead, the line about messages left out and the tags around them.
+    let around = WORDS_LEAD.len() as u64 / 4 + 40;
+    let mut room = limit.saturating_sub(around);
+    let most = room / 2;
+    let (first, later) = match messages.split_first() {
+        Some(split) if most >= WORDS_MIN_TOKENS => split,
+        _ => {
+            return UserWords {
+                all,
+                ..UserWords::default()
+            };
+        }
+    };
+    let mut kept = Vec::new();
+    for (index, tag, text) in std::iter::once(first).chain(later.iter().rev()) {
+        let text = cut_to_tokens(text, most - 10);
+        let block = format!("<{tag}>\n{text}\n</{tag}>");
+        let tokens = json_tokens(&block) + 1;
+        if tokens > room {
+            break;
+        }
+        room -= tokens;
+        kept.push((*index, block));
+    }
+    kept.sort_by_key(|(index, _)| *index);
+    let missing = match left_out + all.len() - kept.len() {
+        0 => String::new(),
+        1 => " 1 other message was left out.".to_owned(),
+        count => format!(" {count} other messages were left out."),
+    };
+    let blocks: Vec<&str> = kept.iter().map(|(_, block)| block.as_str()).collect();
+    let text = format!(
+        "{WORDS_LEAD}{missing}\n\n<user_messages>\n{}\n</user_messages>",
+        blocks.join("\n")
+    );
+    UserWords {
+        text: Some(text),
+        kept: kept.into_iter().map(|(index, _)| index).collect(),
+        all,
+    }
+}
+
+/// What the user said in a record, after the tag it gets. `None` when another agent, a schedule or
+/// a tool sent the prompt.
+fn words(asked: &Asked) -> Option<(&'static str, String)> {
+    if !asked.answers.is_empty() {
+        let who = "(The user or another agent answered.)".to_owned();
+        let lines: Vec<String> = ((!asked.by_user).then_some(who).into_iter())
+            .chain(asked.answers.iter().map(|answered| {
+                let answers: Vec<String> = (answered.answers.iter())
+                    .map(|answer| {
+                        let can_be: Vec<&str> = (answer.typed.iter().chain(&answer.options))
+                            .map(String::as_str)
+                            .collect();
+                        can_be.join(" or ")
+                    })
+                    .collect();
+                format!(
+                    "Question: {}\nAnswer: {}",
+                    answered.question,
+                    answers.join(", ")
+                )
+            }))
+            .collect();
+        return Some(("answers", lines.join("\n")));
+    }
+    let images = match asked.images {
+        0 => None,
+        1 => Some("[The user sent an image with this message.]".to_owned()),
+        count => Some(format!("[The user sent {count} images with this message.]")),
+    };
+    let parts: Vec<String> = asked.typed.clone().into_iter().chain(images).collect();
+    (!parts.is_empty()).then(|| ("message", parts.join("\n\n")))
+}
+
+/// `text` cut in the middle until it takes at most `tokens` in a request.
+fn cut_to_tokens(text: &str, tokens: u64) -> Cow<'_, str> {
+    let mut max = text.chars().count();
+    loop {
+        let cut = cut_middle(text, max);
+        let size = json_tokens(&cut);
+        if size <= tokens || max == 0 {
+            return cut;
+        }
+        max = (max as u64 * tokens / size).min(max as u64 - 1) as usize;
+    }
+}
+
+/// The tokens of a text in a request, estimated as `estimate` does.
+fn json_tokens(text: &str) -> u64 {
+    let json = serde_json::to_string(text).expect("a string always serializes");
+    json.len() as u64 / 4
 }
 
 /// Which entries a kept tail may start at: a user message, or the first item of a model
@@ -373,7 +516,8 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
             Record::User(body) => Some((index, body)),
             _ => None,
         })?;
-    let text = message_text(body)?;
+    let item: TextItem = serde_json::from_str(body.get()).ok()?;
+    let text = item.content?.into_iter().next()?.text?;
     let summary = text
         .strip_prefix(SUMMARY_LEAD)?
         .strip_prefix("\n\n<summary>\n")?
@@ -381,7 +525,7 @@ fn previous_summary(entries: &[Entry]) -> Option<(usize, String)> {
     Some((index, summary.to_owned()))
 }
 
-/// The text of the history's summary item.
+/// The first text of the history's summary item. The 2nd one is `UserWords::text`.
 pub fn summary_message(summary: &str) -> String {
     format!("{SUMMARY_LEAD}\n\n<summary>\n{summary}\n</summary>")
 }
@@ -390,6 +534,7 @@ pub fn summary_message(summary: &str) -> String {
 pub fn request_text(
     parts: &[Cow<'_, str>],
     previous: Option<&str>,
+    words: bool,
     instructions: Option<&str>,
 ) -> String {
     let mut text = format!(
@@ -405,6 +550,9 @@ pub fn request_text(
         Some(_) => UPDATE_PROMPT,
         None => PROMPT,
     });
+    if words {
+        text.push_str(&format!("\n\n{WORDS_KEPT}"));
+    }
     if let Some(instructions) = instructions {
         text.push_str(&format!("\n\nAdditional focus: {instructions}"));
     }
@@ -469,12 +617,6 @@ fn output_text(item: &RawValue) -> Option<String> {
     })
 }
 
-/// The text of a message item, its parts joined.
-fn message_text(item: &RawValue) -> Option<String> {
-    let item: TextItem = serde_json::from_str(item.get()).ok()?;
-    Some(join(item.content?, ""))
-}
-
 /// The fields of a message or reasoning item that hold text.
 #[derive(Deserialize)]
 struct TextItem<'a> {
@@ -522,12 +664,15 @@ pub fn cut_middle(text: &str, max: usize) -> Cow<'_, str> {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Budget, budget, cut_middle, cut_points, growth_to_retry, plan, request_text};
+    use super::{
+        Budget, budget, cut_middle, cut_points, growth_to_retry, json_tokens, plan, request_text,
+        user_words,
+    };
     use crate::limits::{
         COMPACTION_CEILING_TOKENS, COMPACTION_KEEP_TOKENS, COMPACTION_RESERVE_TOKENS,
-        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
+        COMPACTION_RETRY_TOKENS, COMPACTION_SUMMARY_RESULT_MAX_CHARS, COMPACTION_WORDS_TOKENS,
     };
-    use crate::session::record::{Entry, Record, ToolCall, ToolResult};
+    use crate::session::record::{Answer, Answered, Asked, Entry, Record, ToolCall, ToolResult};
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_owned()).unwrap()
@@ -580,6 +725,7 @@ mod tests {
         let defaults = Budget {
             reserve: COMPACTION_RESERVE_TOKENS,
             keep: COMPACTION_KEEP_TOKENS,
+            words: COMPACTION_WORDS_TOKENS,
         };
         assert_eq!(budget(272_000), defaults);
         assert_eq!(budget(0), defaults, "an unknown window keeps the defaults");
@@ -587,7 +733,8 @@ mod tests {
             budget(32_000),
             Budget {
                 reserve: 8_000,
-                keep: 12_800
+                keep: 12_800,
+                words: 3_200
             }
         );
     }
@@ -608,13 +755,64 @@ mod tests {
     #[test]
     fn a_summary_request_asks_for_the_reason_of_each_decision_and_constraint() {
         for previous in [None, Some("OLD")] {
-            let text = request_text(&["[User]: hi".into()], previous, None);
+            let text = request_text(&["[User]: hi".into()], previous, false, None);
             let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
             assert!(line("- **[Decision]**").contains("reason"), "{text}");
             let constraints = text.split_once("## Constraints & Preferences\n").unwrap().1;
             let first = constraints.lines().next().unwrap();
             assert!(first.contains("reason the user gave"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_first_and_the_newest_messages_of_the_user_are_kept_and_the_rest_counted() {
+        let typed = |text: &str| Asked {
+            typed: Some(text.to_owned()),
+            ..Asked::default()
+        };
+        let long = |start: &str| typed(&format!("{start}{}", "x".repeat(3_300)));
+        let answered = Asked {
+            answers: vec![Answered {
+                question: "Database: Which one?".to_owned(),
+                answers: vec![Answer {
+                    typed: None,
+                    options: vec!["SQLite".to_owned()],
+                }],
+            }],
+            by_user: true,
+            ..Asked::default()
+        };
+        let sent_by_an_agent = Asked {
+            added: Some("From an agent.".to_owned()),
+            ..Asked::default()
+        };
+        let image = Asked {
+            images: 1,
+            ..Asked::default()
+        };
+        let asked = [
+            typed("The task."),
+            long("B"),
+            long("C"),
+            sent_by_an_agent,
+            answered,
+            image,
+        ];
+        let entries = entries(asked.into_iter().map(Record::Asked).collect());
+        let limit = 1_800;
+        let words = user_words(&entries, 2, limit);
+        let text = words.text.unwrap();
+        assert!(json_tokens(&text) <= limit, "{text}");
+        assert_eq!(
+            (words.kept, words.all),
+            (vec![0, 2, 4, 5], vec![0, 1, 2, 4, 5])
+        );
+        assert!(text.contains("3 other messages were left out."), "{text}");
+        assert!(text.contains(
+            "<answers>\nQuestion: Database: Which one?\nAnswer: SQLite\n</answers>\n<message>\n[The user sent an image with this message.]\n</message>"
+        ));
+        assert!(!text.contains("From an agent."));
+        assert_eq!(user_words(&entries, 0, 200).text, None);
     }
 
     #[test]

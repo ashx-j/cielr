@@ -9,7 +9,7 @@ use super::{
     CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, prompt, settings,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::engine::native::NativeThread;
 use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
 use crate::engine::{Thread, ToolCall};
@@ -911,6 +911,113 @@ fn a_fork_from_a_turn_before_a_compaction_has_the_whole_history_of_that_turn() {
         assert!(text_of(&server, 5).contains("SUMMARY") && text(5, "Three.") && text(5, "late"));
         assert!(!text(5, "first"));
     });
+}
+
+/// `say` with `text` as what the user typed.
+async fn typed(thread: &NativeThread<Account>, text: &str) {
+    let prompt = Prompt {
+        asked: approvals::asked(text, ""),
+        ..prompt(1, text)
+    };
+    let result = turn_with(thread, prompt, &Recorder::new(272_000)).await;
+    assert_eq!(result, Ok(Stop::EndTurn));
+}
+
+#[test]
+fn the_users_messages_survive_2_compactions_a_resume_and_a_fork_once_each() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            answer("One.", 100),
+            answer("Two.", 100),
+            answer("SUMMARY-1", 100),
+            answer("Three.", 100),
+            answer("Four.", 100),
+            answer("SUMMARY-2", 100),
+            answer("Resumed.", 100),
+            answer("Forked.", 100),
+        ])
+        .await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let id = thread.id().to_owned();
+        let sink = Recorder::new(272_000);
+        typed(&thread, "The project is called Marmot.").await;
+        typed(&thread, "Use SQLite.").await;
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        typed(&thread, "Now the tests.").await;
+        typed(&thread, "And the docs.").await;
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        thread.close().await.unwrap();
+        for index in [2, 5] {
+            assert!(summary_request(&server, index).contains("own messages are kept"));
+        }
+        assert!(!summary_request(&server, 5).contains("Marmot"));
+
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: scratch.cwd().to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(&id, None, new).await.unwrap();
+        let resumed = engine.resume(&id, settings(None)).await.unwrap();
+        for thread in [resumed, fork] {
+            typed(&thread, "Go on.").await;
+        }
+        assert_eq!(body(&server, 6), body(&server, 7));
+        let after = text_of(&server, 6);
+        let mut last = after.find("SUMMARY-2").unwrap();
+        for text in [
+            "The project is called Marmot.",
+            "Use SQLite.",
+            "Now the tests.",
+            "And the docs.",
+            "Go on.",
+        ] {
+            assert_eq!(after.matches(text).count(), 1, "{text}: {after}");
+            let at = after.find(text).unwrap();
+            assert!(at > last, "{text}: {after}");
+            last = at;
+        }
+        assert_eq!(after.matches("<user_messages>").count(), 1);
+    });
+}
+
+#[test]
+fn a_huge_message_leaves_the_compacted_thread_below_the_next_compaction() {
+    // The model's window, the characters of the kept tail, and the most tokens of the messages.
+    for (window, tail, limit) in [(40_000, 66_000, 4_000), (272_000, 90_000, 10_000)] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 100),
+                answer("Two.", 100),
+                answer(&"w".repeat(tail), 100),
+                answer("SUMMARY", 100),
+                answer("Four.", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            typed(&thread, "The project is called Marmot.").await;
+            typed(&thread, &"\"é\n".repeat(100_000)).await;
+            typed(&thread, "Use SQLite.").await;
+            let sink = Recorder::new(window);
+            assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+            let reserve = crate::engine::compaction::budget(window).reserve;
+            assert!(thread.used() < window - reserve, "{}", thread.used());
+            assert_eq!(say(&thread, "Go on.", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(compactions(&sink.take()), ["completed"]);
+
+            let summary = &input(&server, 4)[1]["content"];
+            assert!(summary[0]["text"].as_str().unwrap().contains("SUMMARY"));
+            let kept = summary[1]["text"].to_string();
+            assert!(kept.contains("Marmot") && kept.contains("Use SQLite."));
+            assert!(kept.contains("characters cut"), "{kept}");
+            assert!(kept.len() / 4 <= limit, "{}", kept.len() / 4);
+        });
+    }
 }
 
 #[test]

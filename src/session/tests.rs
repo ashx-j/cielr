@@ -290,6 +290,7 @@ fn compaction(start: Vec<Record>) -> Record {
     Record::Compaction(Compaction {
         info: raw(json!({"id": "k1"})),
         start,
+        left_out: 0,
     })
 }
 

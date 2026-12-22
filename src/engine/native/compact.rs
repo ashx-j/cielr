@@ -28,7 +28,7 @@ use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
 use crate::session::history::History;
-use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
+use crate::session::record::{self, Asked, Entry, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
 /// What a turn did so far to make its next request fit. An answered request starts over.
@@ -247,8 +247,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Summarizes the history before `plan.cut`, then writes the `compaction` record: the
     /// rebuilt prefix with the instruction files read again and the MCP tools the old one had,
-    /// the MCP tools offered since, the summary, a new environment item, the mode, and the kept
-    /// tail. `None` when the user interrupted. Adds the summary requests' usage to `usage`.
+    /// the MCP tools offered since, the summary with the user's own messages, a new environment
+    /// item, the mode, and the kept tail. `None` when the user interrupted. Adds the summary
+    /// requests' usage to `usage`.
     async fn replace_history(
         &self,
         plan: Plan,
@@ -296,7 +297,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             })
         };
         let summary_text = compaction::summary_message(&summary);
-        let summary_item = message_body("user", &[PartBody::text(&summary_text)]);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
         let mode_record = (mode != Mode::default()).then(|| {
             Record::Config(raw(&ConfigBody {
@@ -307,23 +307,44 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         });
         let info = raw(&info);
         let cut = plan.cut;
+        let window = self.sink.window();
         let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
+                let tail: Vec<Record> = (entries[cut..].iter())
+                    .filter_map(|entry| kept(&entry.record))
+                    .collect();
+                let mut around = vec![Record::User(environment_item)];
+                around.extend(mode_record);
+                let rest: u64 = (found.iter().chain(&around).chain(&tail))
+                    .map(compaction::estimate)
+                    .sum();
+                let texts = (prefix.get().len() + summary_text.len()) as u64 / 4;
+                let left_out = match entries.first().map(|entry| &entry.record) {
+                    Some(Record::Compaction(last)) => last.left_out,
+                    _ => 0,
+                };
+                let limit = compaction::words_limit(window, rest + texts);
+                let words = compaction::user_words(&entries[..cut], left_out, limit);
+                let mut parts = vec![PartBody::text(&summary_text)];
+                parts.extend(words.text.as_deref().map(PartBody::text));
+
                 let mut start = vec![Record::Prefix(prefix)];
                 start.extend(found);
-                start.push(Record::User(summary_item));
-                start.push(Record::User(environment_item));
-                start.extend(mode_record);
-                start.extend(asked_before(entries, cut));
+                start.push(Record::User(message_body("user", &parts)));
+                start.extend(around);
+                let asked = asked_before(entries, cut, &words.kept);
+                let carried = |index| asked.iter().any(|(kept, _)| kept == index);
+                let left_out = left_out + words.all.iter().filter(|&index| !carried(index)).count();
+                start.extend(asked.into_iter().map(|(_, asked)| Record::Asked(asked)));
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
-                start.extend(
-                    entries[cut..]
-                        .iter()
-                        .filter_map(|entry| kept(&entry.record)),
-                );
-                let compaction = record::Compaction { info, start };
+                start.extend(tail);
+                let compaction = record::Compaction {
+                    info,
+                    start,
+                    left_out,
+                };
                 log.append(vec![Record::Compaction(compaction)], false)?;
                 Ok(log.writer()?.sync())
             })
@@ -379,7 +400,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let parts: Vec<Cow<str>> = (chunk.iter())
                 .map(|part| compaction::cut_middle(part, max))
                 .collect();
-            let text = compaction::request_text(&parts, previous.as_deref(), info.instructions);
+            let text = compaction::request_text(
+                &parts,
+                previous.as_deref(),
+                plan.words,
+                info.instructions,
+            );
             let request = hash(&[&settings.model, effort.unwrap_or_default(), &text].join("\n"));
             let (sent_before, part) = {
                 let log = lock(&self.thread.log);
@@ -494,16 +520,18 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
     front.bytes.len() as u64 / 4 + items
 }
 
-/// The `Asked` records before `cut` that the Auto reviewer still reads, oldest first.
-fn asked_before(entries: &[Entry], cut: usize) -> Vec<Record> {
+/// The `Asked` records before `cut` that the Auto reviewer still reads, and those of the entries
+/// `words`, with their index, oldest first.
+fn asked_before(entries: &[Entry], cut: usize, words: &[usize]) -> Vec<(usize, Asked)> {
     let mut last = LastAsked::default();
-    let mut asked: Vec<Record> = (entries.iter().enumerate().rev())
+    let mut asked: Vec<(usize, Asked)> = (entries.iter().enumerate().rev())
         .filter_map(|(index, entry)| match &entry.record {
-            Record::Asked(asked) if last.takes(asked) => Some((index, asked)),
+            Record::Asked(asked) => Some((index, asked)),
             _ => None,
         })
+        .filter(|(index, asked)| last.takes(asked) | words.contains(index))
         .filter(|(index, _)| *index < cut)
-        .map(|(_, asked)| Record::Asked(asked.clone()))
+        .map(|(index, asked)| (index, asked.clone()))
         .collect();
     asked.reverse();
     asked
