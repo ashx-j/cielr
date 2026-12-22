@@ -351,7 +351,7 @@ fn an_answer_the_client_does_not_call_the_users_may_be_another_agents() {
     ]);
     assert_eq!(
         answer_lines(questions, &["yes"], false),
-        r#"1. [the agent asked, in its own words] "Git: Push?" [the user or another agent picked the agent's option] "Yes""#
+        r#"1. [the agent asked, in its own words] "Git: Push?" [the user or another agent picked the agent's option] "Yes" [approves nothing: it may be another agent's answer]"#
     );
 }
 

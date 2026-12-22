@@ -22,8 +22,10 @@ pub const SSE_EVENT_MAX_BYTES: usize = 16 * MIB;
 /// One image in a prompt or tool result. Past it the prompt or tool result fails with a message.
 pub const IMAGE_MAX_BYTES: usize = 5 * MIB;
 
-/// Image bytes a thread keeps in its history. Past it the oldest images become a line of text.
+/// Images in one request of a thread, as the base64 it sends. Past it the oldest images become a
+/// line of text in every later request, down to `HISTORY_IMAGES_KEEP_BYTES`.
 pub const HISTORY_IMAGES_MAX_BYTES: usize = 20 * MIB;
+pub const HISTORY_IMAGES_KEEP_BYTES: usize = 10 * MIB;
 
 /// One tool result in the history. Past it the result is cut and names the file with the full output.
 pub const TOOL_RESULT_MAX_BYTES: usize = 50 * KIB;
@@ -282,9 +284,13 @@ pub const LOADED_FILE_MAX_BYTES: usize = 64 * KIB;
 /// The user's latest prompts the Auto reviewer sees. Older ones are left out.
 pub const REVIEW_USER_MESSAGES: usize = 8;
 
-/// Characters of a prompt's typed text, and of its other text, that the session log keeps for
-/// the Auto reviewer. A longer one keeps its start and end.
+/// Characters of a prompt's typed text, and of its other text, that the Auto reviewer sees. A
+/// longer one keeps its start and end.
 pub const REVIEW_USER_MESSAGE_MAX_CHARS: usize = 1500;
+
+/// Characters of a text the user typed that its `Asked` record holds. A longer one keeps its
+/// start and end. Above what a compaction shows of 1 message, so its own cut takes this one out.
+pub const ASKED_TYPED_MAX_CHARS: usize = 25_000;
 
 /// The turn's other actions the Auto reviewer sees: the latest ones before the pending one, then
 /// the next ones after it.
@@ -350,6 +356,13 @@ pub const COMPACTION_KEEP_TOKENS: u64 = 20_000;
 
 /// The largest share of a small context window, in percent, that a compaction keeps.
 pub const COMPACTION_KEEP_MAX_PERCENT: u64 = 40;
+
+/// Tokens of the user's own messages that a compaction keeps word for word next to the summary.
+/// At most `COMPACTION_WORDS_MAX_PERCENT` of the window, and half of the room the rest leaves.
+pub const COMPACTION_WORDS_TOKENS: u64 = 10_000;
+
+/// The largest share of a small context window, in percent, that these messages take.
+pub const COMPACTION_WORDS_MAX_PERCENT: u64 = 10;
 
 /// The context past which a thread compacts whatever its model's window, so a 1,000,000 token
 /// window does not make every later request 3 times larger.
