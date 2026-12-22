@@ -56,6 +56,15 @@ enum Allowed {
     No(&'static str),
 }
 
+#[derive(Default)]
+struct Definition {
+    /// As last listed, empty for a tool no longer listed. Of a tool of an earlier session, as the
+    /// thread was offered it, until there is a list.
+    hash: String,
+    /// Counted, so that an allow stays ended when a tool gets an earlier definition back.
+    changes: u64,
+}
+
 pub struct UserServer {
     pub namespace: String,
     client: Client,
@@ -64,9 +73,7 @@ pub struct UserServer {
     list: String,
     question: Option<String>,
     allowed: Cell<Allowed>,
-    /// The hash of each tool's definition as last listed, empty for one no longer listed. Of a tool
-    /// of an earlier session, as the thread was offered it, until there is a list.
-    definitions: RefCell<HashMap<String, String>>,
+    definitions: RefCell<HashMap<String, Definition>>,
     /// Held while a call starts the child and lists its tools, so that calls at once all wait for
     /// the list.
     starting: Mutex<()>,
@@ -201,7 +208,7 @@ impl UserServer {
     }
 
     /// Why the server may not be used, if it may not.
-    fn refusal(&self) -> Option<Error> {
+    pub fn refusal(&self) -> Option<Error> {
         let why = match self.allowed.get() {
             Allowed::Yes => return None,
             Allowed::Unasked => "the user has not approved it",
@@ -248,23 +255,34 @@ impl UserServer {
     pub fn grant(&self, offered: &Tool) -> String {
         (self.definitions.borrow_mut())
             .entry(offered.name.clone())
-            .or_insert_with(|| definition(offered));
+            .or_insert_with(|| Definition {
+                hash: definition(offered),
+                changes: 0,
+            });
         self.grant_of(&offered.name)
     }
 
     fn grant_of(&self, name: &str) -> String {
         let definitions = self.definitions.borrow();
-        let definition = definitions.get(name).map_or("", String::as_str);
-        format!("{} {name} {definition}", self.key)
+        let (hash, changes) = (definitions.get(name)).map_or(("", 0), |d| (&*d.hash, d.changes));
+        format!("{} {name} {changes} {hash}", self.key)
     }
 
     fn keep_definitions(&self, tools: &[Tool]) {
-        let hashes = tools
-            .iter()
-            .map(|tool| (tool.name.clone(), definition(tool)));
+        let mut listed: HashMap<&str, String> = (tools.iter())
+            .map(|tool| (&*tool.name, definition(tool)))
+            .collect();
         let mut definitions = self.definitions.borrow_mut();
-        definitions.values_mut().for_each(String::clear);
-        definitions.extend(hashes);
+        for (name, known) in definitions.iter_mut() {
+            let hash = listed.remove(&**name).unwrap_or_default();
+            known.changes += u64::from(known.hash != hash);
+            known.hash = hash;
+        }
+        let new = listed.into_iter().map(|(name, hash)| {
+            let changes = 0;
+            (name.to_owned(), Definition { hash, changes })
+        });
+        definitions.extend(new);
     }
 
     pub fn end_session(&self) -> Option<tokio::task::JoinHandle<()>> {
