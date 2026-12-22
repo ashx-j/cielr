@@ -49,20 +49,7 @@ use crate::limits::{
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
-/// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Test builds read it from
-/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches a provider, except
-/// `approvals::cases::live`, which someone starts by hand. Fails only there, with a message that
-/// names the variable.
-pub fn url(api: Api) -> Result<String, String> {
-    #[cfg(test)]
-    {
-        let _ = api;
-        let name = identity::TEST_RESPONSES_URL_ENV;
-        std::env::var(name).map_err(|_| format!("{name} is not set"))
-    }
-    #[cfg(not(test))]
-    Ok(api.url().to_owned())
-}
+pub use crate::endpoints::api_url as url;
 
 /// Where a ChatGPT plan's usage is shown. Named in its usage-limit message, and the status
 /// document's `externalUsage` link.
@@ -1651,7 +1638,8 @@ mod tests {
 
     #[test]
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
-        let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
         std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

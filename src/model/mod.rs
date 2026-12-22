@@ -94,7 +94,7 @@ impl Api {
     }
 
     /// Where model requests go.
-    fn url(self) -> &'static str {
+    pub fn url(self) -> &'static str {
         match self {
             Api::ChatGpt | Api::OpenAi => responses::URL,
             Api::Anthropic => anthropic::URL,

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::chatgpt::Endpoints;
 use crate::auth::key::KeyRoute;
 use crate::auth::store::rename_retrying;
+use crate::endpoints;
 use crate::identity::{self, NAME};
 use crate::limits;
 use crate::model::catalog::{ANTHROPIC_MODELS_URL, MODELS_URL, ModelInfo};
@@ -238,10 +239,10 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         Self {
-            chatgpt_models: MODELS_URL.to_owned(),
-            openai_models: MODELS_URL.to_owned(),
-            anthropic_models: ANTHROPIC_MODELS_URL.to_owned(),
-            oauth: Endpoints::default(),
+            chatgpt_models: endpoints::provider_url(MODELS_URL),
+            openai_models: endpoints::provider_url(MODELS_URL),
+            anthropic_models: endpoints::provider_url(ANTHROPIC_MODELS_URL),
+            oauth: Endpoints::of_build(),
         }
     }
 }

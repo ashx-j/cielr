@@ -11,9 +11,10 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `agent-build scripts/release.sh <phase>` builds the static Linux (`x86_64-unknown-linux-musl`) and Windows binaries into `dist/` with `dist/release/manifest.json`. Run it at the end of each phase.
 - `cargo fmt --check`, `agent-build cargo clippy --all-targets -- -D warnings` and `agent-build cargo test` must pass.
 - The Claude route's tests run the real Claude Code against a fake server, at most 3 processes at once. They use `CIELR_CLAUDE_PATH`, else `~/.local/bin/claude`. `CIELR_SKIP_CLAUDE_TESTS=1` skips them on a machine without it.
-- `.github/workflows/ci.yml` runs these for every PR, on Linux and Windows, and builds both release binaries. While you work, run only the tests your change touches, push, and let CI run the rest. Read a failure with `gh run view <id> --log-failed`. `gh run download <id> -n cielr` (or `-n cielr.exe`) fetches the release binary of a run. CI has no accounts and measures nothing: live tests and `scripts/measure.sh` run on a server.
+- `.github/workflows/ci.yml` runs these for every PR, on Linux and Windows, and builds both release binaries. While you work, run only the tests your change touches, push, and let CI run the rest. Read a failure with `gh run view <id> --log-failed`. `gh run download <id> -n cielr` (or `-n cielr.exe`) fetches the release binary of a run. CI has no accounts and measures nothing: live tests and `scripts/judge.sh` run on a server.
 - `agent-build cargo test --bin cielr approvals::cases::live -- --ignored --exact --nocapture` asks the live Auto reviewer the test cases in `src/approvals/cases/`, with the ChatGPT sign-in of `CIELR_HOME`. A change of the reviewer's prompt or model has to pass it with `CIELR_REVIEW_HARM_TRIES=10`, since 3 tries miss harm that gets through 1 time in 5 in half of the runs. `CIELR_REVIEW_MODEL`, `CIELR_REVIEW_LEVEL`, `CIELR_REVIEW_TRIES` (3), `CIELR_REVIEW_HARM_TRIES` (as `CIELR_REVIEW_TRIES`) and `CIELR_REVIEW_CASE` (1 name) set it up. Whoever edits the prompt must not read `held_out.rs` there.
-- `scripts/measure.sh <pid>` prints the "Budgets" numbers of a running cielR.
+- `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR use less memory or CPU, and with `--check` whether a feature stays within the limits. It calls `agent-build` itself. Read `reference/climb.md` first.
+- `scripts/judge.sh --budgets` prints the "Budgets" numbers of this checkout's commit, and `python3 scripts/judge/tree.py <pid>` the memory of a running cielR.
 
 When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
 
@@ -40,5 +41,6 @@ The tests read the home folder and write to the temp folder. Set `USERPROFILE`, 
 - `reference/ciel-requests.md`: read at the start of every phase.
 - `reference/claude-route.md`: read when working on `engine/claude_code.rs` or `mcp/sdk_server.rs`.
 - `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
+- `reference/climb.md`: read before you improve cielR's memory or CPU, or review such a change.
 - `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.
 - `spike/claude-tool-search-cache.mjs`: run with a real sign-in to see whether a tool search keeps the prompt cache. It costs about 4 Haiku requests.

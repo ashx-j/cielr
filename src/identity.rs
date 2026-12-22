@@ -48,10 +48,8 @@ pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 #[cfg(windows)]
 pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 
-/// Test builds only: the Responses endpoint of `cielr run`, a test's fake server. Release
-/// builds never read it.
 #[cfg(test)]
-pub const TEST_RESPONSES_URL_ENV: &str = "CIELR_TEST_RESPONSES_URL";
+pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 
 /// Test builds only: the start of the variables that set up a live run of the Auto reviewer's
 /// test cases (`approvals::cases`).
