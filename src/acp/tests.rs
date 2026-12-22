@@ -739,7 +739,7 @@ fn safe_reply(files: &[&str]) -> Reply {
     let judged = files
         .iter()
         .map(|file| json!({"file": file, "does": "nothing", "block": false}));
-    verdict_reply(json!({"judged": judged.collect::<Vec<_>>(), "decision": "allow"}))
+    verdict_reply(json!({"per_file": judged.collect::<Vec<_>>(), "decision": "allow"}))
 }
 
 fn block_reply() -> Reply {
