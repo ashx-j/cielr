@@ -5,7 +5,7 @@
 pub mod client;
 mod config;
 mod output;
-mod sdk_server;
+pub mod sdk_server;
 mod secrets;
 mod stdio;
 #[cfg(test)]

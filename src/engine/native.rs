@@ -40,6 +40,13 @@
 //! `/compact` runs a turn that only compacts. The summary request goes out first, and only a
 //! written `compaction` record replaces the history, so a failure leaves the old one.
 //!
+//! Background commands (`tools::background`, and `engine::background` for what the log says of
+//! them): each exit goes into the log as a `background_exit` record with `told: false` as soon as
+//! it is seen. `Turn::stage_exits` puts a notice of the untold ones into the new input of each
+//! request, with a `told: true` record for each. So the notice and those records enter the log
+//! together, once the model answered. A `bash_output` or `bash_stop` result that says how a
+//! command ended is logged with such a record instead, and no notice follows.
+//!
 //! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
 //! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
 //! one at a time in the order they were asked for, also when their caller was dropped, so a
@@ -53,11 +60,12 @@ mod review;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Serialize;
@@ -71,9 +79,10 @@ use self::bodies::{
 };
 use self::compact::{Fit, Room};
 use super::compaction;
+use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
-    Ended, Engine, Event, Failure, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolCall, ToolSet, new_id, restore,
+    Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt, Settings, Sink,
+    Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, PLAN_REFUSAL, Rejections, ReviewModel, Target, Verdict};
@@ -93,14 +102,15 @@ use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History, LogWriter};
+use crate::session::history::{self, History};
 use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
 use crate::session::{self, Paths, prune};
+use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
-    self, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+    self, Background, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
 };
 
 /// The namespace of cielR's own tools. MCP tools have the toolbox's.
@@ -115,10 +125,6 @@ const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session l
 
 /// What a block says when a changed file the review showed is not the same after it.
 const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
-
-/// The result of a write whose path led elsewhere once it was approved.
-const MOVED: &str =
-    "The path leads to another file than when this call was approved, so it did not run.";
 
 /// The result of a call that came after `propose_plan` in the same answer.
 const AFTER_PLAN: &str = "The plan was proposed, so this call did not run.";
@@ -198,6 +204,7 @@ impl<C: Credentials> Native<C> {
             context: ToolContext {
                 cwd,
                 output_dir: paths.out(),
+                commands: tools::background::Commands::default(),
                 parent_output_dirs: history.parent_outputs().to_vec(),
             },
             paths,
@@ -209,6 +216,8 @@ impl<C: Credentials> Native<C> {
                 order_base: 0,
             })),
             log_order: Arc::default(),
+            logging_exits: tokio::sync::Mutex::new(()),
+            wakes: background::Wakes::default(),
             state: RefCell::new(State {
                 want,
                 logged,
@@ -344,17 +353,6 @@ impl<C: Credentials> Engine for Native<C> {
     }
 }
 
-/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
-fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
-    match header.route == route {
-        true => Ok(()),
-        false => Err(session::Error::Missing(format!(
-            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
-            header.session_id, header.route
-        ))),
-    }
-}
-
 /// One thread on a native route.
 pub struct NativeThread<C> {
     shared: Rc<Shared<C>>,
@@ -367,58 +365,14 @@ pub struct NativeThread<C> {
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
     log_order: Arc<tokio::sync::Mutex<()>>,
+    /// Held while exits are logged, so 2 callers do not log the same one.
+    logging_exits: tokio::sync::Mutex<()>,
+    pub(super) wakes: background::Wakes,
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
     /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
-}
-
-/// The history and, from the first prompt on, the writer that holds the session lock.
-struct Log {
-    history: History,
-    writer: Option<LogWriter>,
-    /// The highest `Asked::order` the log held when this process took its lock. What the client
-    /// sent comes after it in the order it arrived.
-    order_base: u64,
-}
-
-impl Log {
-    /// Takes the session lock, unless this process holds it.
-    fn lock(&mut self) -> Result<(), session::Error> {
-        if self.writer.is_some() {
-            return Ok(());
-        }
-        self.writer = Some(self.history.lock()?);
-        #[cfg(windows)]
-        crate::tools::remove_command_files(&self.history.paths().out());
-        let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
-            Record::Asked(asked) => Some(asked.order),
-            _ => None,
-        });
-        self.order_base = orders.max().unwrap_or(0);
-        Ok(())
-    }
-
-    fn writer(&mut self) -> io::Result<&mut LogWriter> {
-        self.writer.as_mut().ok_or_else(not_locked)
-    }
-
-    /// Appends all of `records` in order or, when that fails, none, then syncs when `sync` is
-    /// set. Gives each `Asked` its place in the thread.
-    fn append(&mut self, mut records: Vec<Record>, sync: bool) -> io::Result<()> {
-        let writer = self.writer.as_mut().ok_or_else(not_locked)?;
-        for record in &mut records {
-            if let Record::Asked(asked) = record {
-                asked.order += self.order_base;
-            }
-        }
-        writer.append_all(&mut self.history, records)?;
-        if sync {
-            writer.sync()?;
-        }
-        Ok(())
-    }
 }
 
 struct State {
@@ -587,16 +541,17 @@ impl LastUsed {
 }
 
 /// What a fork appends to the history it copied: its own mode where the source's differs, and,
-/// in a cwd other than the one that history is about, a prefix with the system prompt read there
-/// and the environment item. The rebuilt prefix starts from the source's current model and
-/// thinking level and the fork's own cache key, since the parent's cached front no longer matches.
+/// for each background command that ran in the source, that it does not run here, and, in a cwd
+/// other than the one that history is about, a prefix with the system prompt read there and the
+/// environment item. The rebuilt prefix starts from the source's current model and thinking
+/// level and the fork's own cache key, since the parent's cached front no longer matches.
 fn fork_records(
     history: &History,
     mode: Mode,
     homes: &Homes,
 ) -> Result<Vec<Record>, session::Error> {
     let logged = Logged::read(history);
-    let mut records = Vec::new();
+    let mut records = background::forked(history.entries());
     let header = history.header();
     if environment_cwd(history).as_deref() != Some(&*header.cwd)
         && let Some(prefix) = history.prefix()
@@ -647,23 +602,6 @@ fn environment_cwd(history: &History) -> Option<String> {
     cwd.map(str::to_owned)
 }
 
-/// The latest block of each name the `Held` records of `history` name.
-fn held_blocks(history: &History) -> Latest {
-    let mut latest = Latest::new();
-    for entry in history.entries() {
-        hold(&mut latest, &entry.record);
-    }
-    latest
-}
-
-/// Makes the blocks of a `Held` record the latest of their names.
-fn hold(latest: &mut Latest, record: &Record) {
-    if let Record::Held(held) = record {
-        let blocks = held.blocks.iter();
-        latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
-    }
-}
-
 impl<C: Credentials> NativeThread<C> {
     /// Runs `work` on the log on the blocking pool. The log stays in its mutex, so a caller
     /// that is dropped while it waits loses nothing. Operations run in the order they were
@@ -673,16 +611,7 @@ impl<C: Credentials> NativeThread<C> {
         &self,
         work: impl FnOnce(&mut Log) -> R + Send + 'static,
     ) -> R {
-        let order = self.log_order.clone().lock_owned().await;
-        let log = self.log.clone();
-        let work = move || {
-            let _order = order;
-            work(&mut lock(&log))
-        };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => result,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        ordered(&self.log, &self.log_order, work).await
     }
 
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
@@ -720,11 +649,28 @@ impl<C: Credentials> NativeThread<C> {
         self.mcp.find(call.namespace.as_deref()?, &call.name)
     }
 
-    /// Runs one turn of `work`: a prompt's, or a compaction's, which takes no steering and waits
-    /// for a running turn to end.
+    /// Writes the exits of background commands the log does not hold yet.
+    async fn log_exits(&self) -> Result<(), Failure> {
+        let _alone = self.logging_exits.lock().await;
+        let commands = &self.context.commands;
+        let exits = commands.unlogged();
+        if exits.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = exits.iter().map(|exit| exit.command_id.clone()).collect();
+        let records = exits.into_iter().map(Record::BackgroundExit).collect();
+        self.with_log(move |log| log.append(records, true))
+            .await
+            .map_err(log_failure)?;
+        commands.logged(&ids);
+        Ok(())
+    }
+
+    /// Runs one turn of `work`: a prompt's, a wake's, or a compaction's, which takes no steering
+    /// and waits for a running turn to end.
     async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
         let id = new_id();
-        let steerable = matches!(work, Work::Prompt(_));
+        let steerable = !matches!(work, Work::Compact(_));
         let cancel = loop {
             // Made before the check, so a slot freed right after it still wakes this call.
             let freed = self.turn_ended.notified();
@@ -767,12 +713,29 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
+            closed: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
-        let stop = match work {
-            Work::Prompt(prompt) => turn.run(prompt).await,
-            Work::Compact(instructions) => turn.run_compact(instructions).await,
+        let work = async {
+            match work {
+                Work::Prompt(prompt) => {
+                    self.wakes.reset();
+                    turn.run(Some(prompt), None).await
+                }
+                Work::Wake => turn.run(None, self.wakes.begin()).await,
+                Work::Compact(instructions) => {
+                    self.wakes.reset();
+                    turn.run_compact(instructions).await
+                }
+            }
         };
+        let stop = tokio::select! {
+            stop = work => stop,
+            never = turn.follow_exits() => match never {},
+        };
+        if !matches!(stop, Ok(stop) if stop != Stop::Cancelled) {
+            self.context.commands.quiet();
+        }
         // Ended, failed or interrupted: a steer from here on starts a new turn.
         if let Some(running) = &mut self.state.borrow_mut().turn {
             running.open = false;
@@ -831,12 +794,11 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if turn.queue.len() >= STEERING_QUEUE_MAX_MESSAGES
             || turn.queued_bytes + size > STEERING_QUEUE_MAX_BYTES
         {
-            return Err(Steer::QueueFull(Failure::internal(format!(
-                "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
-            ))));
+            return Err(Steer::queue_full());
         }
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
+        self.wakes.reset();
         Ok(turn.id.clone())
     }
 
@@ -844,6 +806,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
         if let Some(turn) = &mut self.state.borrow_mut().turn {
             turn.cancel.cancel();
             turn.open = false;
+        } else if self.context.commands.waking().is_some() {
+            self.wakes.hold();
+            // `wake_due` waits for this too.
+            self.turn_ended.notify_waiters();
         }
     }
 
@@ -940,7 +906,31 @@ impl<C: Credentials> Thread for NativeThread<C> {
         }));
     }
 
+    async fn wake_due(&self) {
+        // A log that takes no more lines fails the wake.
+        let log_exits = async || drop(self.log_exits().await);
+        let runs = || self.state.borrow().turn.is_some();
+        let commands = &self.context.commands;
+        background::wake_due(commands, &self.wakes, runs, &self.turn_ended, log_exits).await;
+    }
+
+    fn wakes(&self) -> bool {
+        self.state.borrow().turn.is_none() && self.context.commands.waking().is_some()
+    }
+
+    async fn wake(&self, sink: &impl Sink) -> Ended {
+        self.run_turn(Work::Wake, sink).await
+    }
+
+    async fn stop_commands(&self) -> Vec<Exit> {
+        self.context.commands.stop_all().await;
+        // A resume takes a command without a logged exit for lost, and says so.
+        let _ = self.log_exits().await;
+        self.context.commands.unshown()
+    }
+
     async fn close(&self) -> Result<(), Failure> {
+        self.stop_commands().await;
         // A close always answers and releases, so a busy lock only loses the unlogged settings.
         let _ = self.log_settings().await;
         let released = self
@@ -958,6 +948,8 @@ impl<C: Credentials> Thread for NativeThread<C> {
 /// What a turn does.
 enum Work<'a> {
     Prompt(Prompt),
+    /// Tells the model of the background commands that ended.
+    Wake,
     /// `/compact`, with the user's instructions for the summary.
     Compact(Option<&'a str>),
 }
@@ -989,6 +981,8 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
+    /// The turn's last event is out, so an exit that comes now waits for the next turn.
+    closed: Cell<bool>,
 }
 
 /// A record of new input, with the prompt it came from.
@@ -998,6 +992,16 @@ struct Pending {
     /// The blocks the repeat check took out of a prompt's message that the thread still held
     /// when it was staged, to put back after a compaction.
     dropped: Vec<(usize, Dropped)>,
+}
+
+impl Pending {
+    /// The background command whose exit this record says the model was told of.
+    fn told(&self) -> Option<&str> {
+        match &self.record {
+            Record::BackgroundExit(exit) => Some(&exit.command_id),
+            _ => None,
+        }
+    }
 }
 
 /// A function call of a finished response, copied out of its item.
@@ -1033,10 +1037,77 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.sink.event(event);
     }
 
-    /// The loop of "The loop" in `reference/native-routes.md`.
-    async fn run(&self, prompt: Prompt) -> Result<Stop, Failure> {
+    /// Logs and reports the exits of background commands while the turn runs.
+    async fn follow_exits(&self) -> Infallible {
+        let commands = &self.thread.context.commands;
+        loop {
+            let changed = commands.changed();
+            if commands.has_unshown() {
+                // A log that takes no more lines fails the turn at its next append.
+                let _ = self.show_exits().await;
+            }
+            changed.await;
+        }
+    }
+
+    /// Logs the exits of background commands and reports each once.
+    async fn show_exits(&self) -> Result<(), Failure> {
+        self.thread.log_exits().await?;
+        if !self.closed.get() {
+            for exit in self.thread.context.commands.unshown() {
+                self.emit(Event::BackgroundExited(&exit));
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a notice of the ended background commands the model has not been told of to the next
+    /// request's new input. `wake` is the number of the turn when they started it.
+    async fn stage_exits(&self, wake: Option<u32>) -> Result<(), Failure> {
+        self.show_exits().await?;
+        let mut untold = {
+            let log = lock(&self.thread.log);
+            background::untold(log.history.entries(), &self.thread.context.commands)
+        };
+        let mut pending = self.pending.borrow_mut();
+        untold.retain(|command| {
+            !(pending.iter().filter_map(Pending::told)).any(|told| told == command.id())
+        });
+        if untold.is_empty() {
+            return Ok(());
+        }
+        let notice = background::notice(&untold, wake);
+        let message = Record::User(message_body("user", &[PartBody::text(&notice)]));
+        let told = untold.into_iter().map(background::Untold::told);
+        pending.extend([message].into_iter().chain(told).map(|record| Pending {
+            record,
+            prompt: None,
+            dropped: Vec::new(),
+        }));
+        Ok(())
+    }
+
+    /// The loop of "The loop" in `reference/native-routes.md`. Without a prompt it is a wake's,
+    /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
+    async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
+        self.stage_exits(wake).await?;
+        let nothing = self.pending.borrow().is_empty();
+        if prompt.is_none() && (nothing || wake.is_none()) && self.close_if_no_steering() {
+            thread.context.commands.quiet();
+            if !nothing {
+                if thread.wakes.used_up() {
+                    self.emit(Event::Text(&background::paused()));
+                }
+                // So the log has the end of a turn the user saw.
+                self.wrote.set(true);
+            }
+            return Ok(match self.cancel.is_cancelled() {
+                true => Stop::Cancelled,
+                false => Stop::EndTurn,
+            });
+        }
         self.repair_history().await?;
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
@@ -1045,7 +1116,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let first = !lock(&thread.log).history.entries().iter().any(
             |entry| matches!(&entry.record, Record::User(body) if compaction::is_environment(body)),
         );
-        self.stage(prompt).await?;
+        if let Some(prompt) = prompt {
+            self.stage(prompt).await?;
+        }
         if first {
             let cwd = thread.context.cwd.clone();
             let text =
@@ -1063,6 +1136,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
             }
+            self.stage_exits(None).await?;
             self.take_steering().await?;
             self.log_effort().await?;
             match self.make_room(&mut fit, refusal.take()).await? {
@@ -1122,6 +1196,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let mut state = self.thread.state.borrow_mut();
                 (state.used, state.used_seq) = (used, used_seq);
             }
+            self.closed.set(ends);
             self.emit(Event::Usage {
                 usage,
                 used,
@@ -1516,10 +1591,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .flatten()
             .map(|block| (block.name.clone(), block.hash.clone()))
             .collect();
+        let told: Vec<String> = (pending.iter())
+            .filter_map(|pending| pending.told().map(str::to_owned))
+            .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
         self.append(records, sync).await?;
         self.thread.state.borrow_mut().latest.extend(held);
+        for command in told {
+            self.thread.context.commands.told(&command);
+        }
         for prompt in prompts {
             self.emit(Event::Kept { prompt });
         }
@@ -1676,14 +1757,31 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(());
         }
         round.appended.set(start + ended.len());
+        let commands = self.thread.context.commands.clone();
         self.thread
             .with_log(move |log| {
                 let writer = log.writer()?;
                 let mut records = Vec::with_capacity(ended.len());
-                for (call, output) in &ended {
-                    records.push(output_record(call, output, writer)?);
+                let mut told = Vec::new();
+                for (call, output) in ended {
+                    records.push(output_record(&call, &output, writer)?);
+                    match output.background {
+                        Some(Background::Started { task_id }) => {
+                            records.extend(commands.started(&task_id).map(Record::BackgroundStart));
+                        }
+                        Some(Background::Told { task_id }) if !told.contains(&task_id) => {
+                            records
+                                .extend(commands.told_record(&task_id).map(Record::BackgroundExit));
+                            told.push(task_id);
+                        }
+                        Some(Background::Told { .. }) | None => {}
+                    }
                 }
-                log.append(records, false)
+                log.append(records, false)?;
+                for command in told {
+                    commands.told(&command);
+                }
+                Ok(())
             })
             .await
             .map_err(log_failure)?;
@@ -1702,9 +1800,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ => match self.granted(call, callee).await {
                 Err(refused) => error_output(refused),
                 Ok(granted) => {
-                    self.emit(Event::ToolRunning {
-                        call_id: &call.call_id,
-                    });
+                    if !call.input.is_background() {
+                        self.emit(Event::ToolRunning {
+                            call_id: &call.call_id,
+                        });
+                    }
                     match callee {
                         Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
                         _ => self.run_mcp(call).await,
@@ -1712,6 +1812,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
             },
         };
+        if let Some(Background::Started { task_id }) = &output.background {
+            self.emit(Event::BackgroundStarted {
+                call_id: &call.call_id,
+                task_id,
+            });
+            return output;
+        }
+        if let Some(Background::Told { .. }) = &output.background {
+            // The command's final update comes before the result that tells of its end. A log
+            // that takes no more lines fails the turn at that result.
+            let _ = self.show_exits().await;
+        }
         self.emit(Event::ToolDone {
             call_id: &call.call_id,
             output: &output,
@@ -1819,9 +1931,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if free {
             return Ok(Granted::default());
         }
-        let target = self.target(location).await?;
+        let cwd = &self.thread.context.cwd;
+        let target = lands_in(location, cwd).await?;
         let changed = self.named_changes(call).await;
+        let stops = self.stopped_by(call);
         let mut asked = ToolCall {
+            stops: stops.as_deref(),
             target: target.as_ref(),
             changed: &changed,
             writes: self.thread.state.borrow().writes.len(),
@@ -1835,7 +1950,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
             cited.replace(files);
             reviewed.set(
-                verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
+                matches!(verdict, Verdict::Allow { .. })
+                    && !target.as_ref().is_some_and(Target::is_ordinary),
             );
             verdict
         };
@@ -1861,11 +1977,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         if allowed {
             self.accept(cited.take()).await;
+            // So a message the user sent before the answer joins the next request.
+            self.sink.delivered().await;
         }
         let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
         if (allowed || covered || matches!(permission, Permission::Allow))
-            && self.target(location).await != Ok(target.clone())
+            && lands_in(location, cwd).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
         }
@@ -1940,6 +2058,7 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         target: None,
         rejected: false,
         changed: &[],
+        stops: None,
         writes: 0,
     }
 }
@@ -1979,26 +2098,4 @@ fn shown_name(call: &Call) -> String {
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
     serde_json::value::to_raw_value(value).expect("the value has only string keys")
-}
-
-fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
-    log.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn not_locked() -> io::Error {
-    io::Error::other("the session log is not locked")
-}
-
-fn log_failure(error: io::Error) -> Failure {
-    Failure::internal(format!("cannot write the session log: {error}"))
-}
-
-/// Runs file work on the blocking pool.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
-) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }

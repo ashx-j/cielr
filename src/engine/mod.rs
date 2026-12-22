@@ -1,5 +1,5 @@
 //! The engines that run a thread's turns. `--route` picks one: `native::Native` on the routes
-//! where cielR runs the model loop itself, and (phase 3) `claude_code` where Claude Code runs it.
+//! where cielR runs the model loop itself, and `claude_code` where Claude Code runs it.
 //! Tools, approvals, MCP, the prompt builder, the session log and ACP are shared.
 //!
 //! The ACP layer and `cielr run` drive an engine the same way:
@@ -28,11 +28,17 @@
 //! request or a tool, a failure, a `/compact` turn) sends none, and the ACP layer sends the
 //! marker itself with `Thread::used`.
 //!
+//! Background commands (`tools::background`): a turn reports their exits as they come and tells
+//! the model with its next request (`background`). When one ends while no turn runs,
+//! `Thread::wake_due` completes and the ACP layer runs `Thread::wake`.
+//!
 //! Compaction: a native turn compacts its history when the context grows past its limit or the
 //! provider reports an overflow, and `Thread::compact` runs a turn that only compacts. Each
 //! compaction sends `Event::Compaction` when it starts and when it ends.
-mod claude_code;
+mod background;
+pub mod claude_code;
 mod compaction;
+mod log;
 pub mod native;
 #[cfg(test)]
 mod tests;
@@ -47,13 +53,15 @@ use crate::acp::ErrorClass;
 use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
+use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp::toolbox::HttpServer;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
-use crate::session::record::{Asked, HeldBlock};
+use crate::session::record::{Asked, Header, HeldBlock};
+use crate::tools::background::Exit;
 use crate::tools::user::{Question, Reply, Todo};
-use crate::tools::{Input, Tool, ToolOutput};
+use crate::tools::{Input, Tool, ToolOutput, UNREACHABLE};
 
 /// Starts, resumes and forks threads on one route.
 pub trait Engine {
@@ -104,8 +112,10 @@ pub trait Thread {
     fn steer(&self, prompt: Prompt) -> Result<String, Steer>;
 
     /// Stops the running turn: aborts its model request, and kills the commands its tools run.
+    /// Background commands keep running.
     /// The turn's `turn` call then returns `Stop::Cancelled`, and a `steer` from now on gives
-    /// its prompt back for a new turn. Does nothing when no turn runs.
+    /// its prompt back for a new turn. When no turn runs and one would follow for a background
+    /// command that ended, `wake_due` completes at once and that `wake` sends no request.
     fn interrupt(&self);
 
     /// Sets the model from the next turn on.
@@ -150,8 +160,27 @@ pub trait Thread {
     /// Claude Code.
     fn prewarm(&self);
 
-    /// Ends the session (`session/close`): syncs its log and releases its lock. The thread is
-    /// not used afterwards.
+    /// Completes once an idle thread should wake: a background command ended by itself
+    /// `limits::BACKGROUND_WAKE_WAIT` ago, no turn runs, no turn since told the model, and the
+    /// last wake began long enough ago (`limits::BACKGROUND_WAKE_GAP_MAX`). An exit wakes at
+    /// most once. One that a cancelled or failed turn left untold wakes nobody, so
+    /// a stop stays a stop and a thread at its usage limit does not try again and again.
+    async fn wake_due(&self);
+
+    /// Whether what `wake_due` waited for still holds, for a caller that waited since.
+    fn wakes(&self) -> bool;
+
+    /// Runs a turn whose only input is the notice of the background commands that ended. It
+    /// takes steering like any turn, and ends without a request when nothing is to tell.
+    async fn wake(&self, sink: &impl Sink) -> Ended;
+
+    /// Stops the background commands and waits until they are gone. Returns the exits no turn
+    /// reported yet, for `session/close`, which reports them outside any turn. `close` stops the
+    /// commands too.
+    async fn stop_commands(&self) -> Vec<Exit>;
+
+    /// Ends the session (`session/close`): stops its background commands, syncs its log and
+    /// releases its lock. The thread is not used afterwards.
     async fn close(&self) -> Result<(), Failure>;
 }
 
@@ -297,6 +326,14 @@ pub enum Steer {
     QueueFull(Failure),
 }
 
+impl Steer {
+    fn queue_full() -> Steer {
+        Steer::QueueFull(Failure::internal(format!(
+            "too many steering messages wait: at most {STEERING_QUEUE_MAX_MESSAGES}, or {STEERING_QUEUE_MAX_BYTES} bytes together"
+        )))
+    }
+}
+
 /// Where a turn reports its events and asks whether a call may run. The ACP layer sends each
 /// event as a `session/update` and asks the user with `session/request_permission`.
 pub trait Sink {
@@ -314,7 +351,8 @@ pub trait Sink {
     ) -> Permission;
 
     /// Completes once every message of the user's that arrived is in the turn's steering queue,
-    /// for the Auto review, which must not miss one that is still on its way.
+    /// for the Auto review and the request after an allowed call, which must not miss one that is
+    /// still on its way.
     async fn delivered(&self) {}
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the
@@ -390,7 +428,8 @@ pub enum Event<'a> {
     Text(&'a str),
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
-    /// session log and the model's answer to the request it went in began.
+    /// session log and the model's answer to the request it went in began. On route `claude`,
+    /// Claude Code took it into its own history.
     Kept {
         prompt: u64,
     },
@@ -406,6 +445,14 @@ pub enum Event<'a> {
         call_id: &'a str,
         output: &'a ToolOutput,
     },
+    /// The `bash` call started a background command and runs until `BackgroundExited`. It gets
+    /// no `ToolRunning` and no `ToolDone`.
+    BackgroundStarted {
+        call_id: &'a str,
+        task_id: &'a str,
+    },
+    /// A background command ended, in this turn or before it while none ran.
+    BackgroundExited(&'a Exit),
     /// `todo_write` replaced the todo list.
     Todos(&'a [Todo]),
     /// `propose_plan` proposed this plan, in markdown. The turn ends after its round of calls,
@@ -421,6 +468,11 @@ pub enum Event<'a> {
         usage: Usage,
         used: u64,
         turn_end: bool,
+    },
+    /// Something the user has to know, such as that a turn costs extra.
+    Notice {
+        title: &'a str,
+        description: &'a str,
     },
     /// A compaction started, then ended. Every compaction sends both, automatic ones too.
     Compaction {
@@ -456,6 +508,8 @@ pub struct ToolCall<'a> {
     /// The files a `bash` command names that hold changes no review saw. `Sink::permission` gets
     /// them, `Event::ToolCall` does not.
     pub changed: &'a [NamedChange],
+    /// The command a `bash_stop` stops. `Sink::permission` gets it, `Event::ToolCall` does not.
+    pub stops: Option<&'a str>,
     /// How many `write` and `edit` calls ran without an approval of that very call so far.
     pub writes: usize,
 }
@@ -523,6 +577,35 @@ impl From<session::Error> for Failure {
             message,
             reset_at: None,
         }
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
+    }
+}
+
+/// The result of a write whose path led elsewhere once it was approved.
+const MOVED: &str =
+    "The path leads to another file than when this call was approved, so it did not run.";
+
+/// Where a `write` or `edit` of `location` in a thread of `cwd` lands as the file system is now.
+/// `Ok(None)` for a call without a location, such as `bash`. Fails for a path that leads nowhere.
+async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>, String> {
+    let Some(path) = location.map(Path::to_owned) else {
+        return Ok(None);
+    };
+    let cwd = cwd.to_owned();
+    let target = log::blocking(move || Ok(Target::of(&path, &cwd))).await;
+    match target.ok().flatten() {
+        None => Err(UNREACHABLE.to_owned()),
+        target => Ok(target),
     }
 }
 

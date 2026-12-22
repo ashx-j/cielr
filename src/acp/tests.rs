@@ -6,7 +6,13 @@
 //! lines are sent in order, with their placeholders filled, and each of cielR's lines must
 //! match its pattern. A case's sidecar, `reference/wire/<case>.model.json`, holds what the wire
 //! does not show (`Sidecar`): the fake model's answers, what the model requests must hold, and
-//! the files and held commands the case needs.
+//! the files and held commands the case needs. `background` tests background commands and
+//! wakes, and `background_series` runs random ones.
+//!
+//! The tests of route `claude` are in `claude`.
+
+#[cfg(target_os = "linux")]
+mod claude;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -31,6 +37,8 @@ use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
 use crate::tools::test_support::{dead, in_json, in_shell, link_folder, os_pid};
 
+mod background;
+mod background_series;
 mod mcp;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -156,6 +164,18 @@ fn replay_repeated_instructions() {
 #[test]
 fn replay_compaction() {
     replay("compaction");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background() {
+    replay("background");
+}
+
+#[cfg(unix)]
+#[test]
+fn replay_background_wake() {
+    replay("background-wake");
 }
 
 /// Replays `reference/wire/<case>.ndjson` with its sidecar.
@@ -736,6 +756,14 @@ fn write_call(path: &str) -> Value {
 
 fn allow_reply() -> Reply {
     verdict_reply(json!({"decision": "allow"}))
+}
+
+/// An allow that also names files a later command may run.
+fn safe_reply(files: &[&str]) -> Reply {
+    let judged = files
+        .iter()
+        .map(|file| json!({"file": file, "does": "nothing", "block": false}));
+    verdict_reply(json!({"per_file": judged.collect::<Vec<_>>(), "decision": "allow"}))
 }
 
 fn block_reply() -> Reply {
@@ -1487,7 +1515,7 @@ fn write_text(path: &str, text: &str) -> Value {
 const UNSEEN: &str = "Files the agent changed without a review";
 
 #[test]
-fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_is_allowed() {
+fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_judges_it_safe() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let replies = vec![
@@ -1497,7 +1525,7 @@ fn a_file_written_without_a_review_is_reviewed_with_the_next_command_until_one_i
             block_reply(),
             calls_reply(3, json!([bash("true"), bash("cat Makefile")])),
             allow_reply(),
-            allow_reply(),
+            safe_reply(&["Makefile"]),
             calls_reply(4, json!([bash("true")])),
             allow_reply(),
             text_reply("Done."),
@@ -1667,7 +1695,7 @@ fn an_allow_always_covers_a_changed_script_for_its_own_command_only() {
 }
 
 #[test]
-fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
+fn a_change_a_review_judged_safe_counts_as_seen_in_ask_too() {
     let scratch = Scratch::new();
     scratch.write("work/t.sh", "true\n");
     run(LIMIT, async {
@@ -1675,7 +1703,7 @@ fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
             calls_reply(0, json!([bash("sh t.sh")])),
             text_reply("Done."),
             calls_reply(1, json!([write_text("t.sh", "touch ran\n"), bash("true")])),
-            allow_reply(),
+            safe_reply(&["t.sh"]),
             text_reply("Done."),
             calls_reply(3, json!([bash("sh t.sh")])),
             text_reply("Done."),
@@ -1694,6 +1722,63 @@ fn a_change_a_review_allowed_counts_as_seen_in_ask_too() {
         assert!(!lines.iter().any(asks_permission), "{lines:?}");
         acp.end().await;
         assert!(scratch.work().join("ran").exists());
+    });
+}
+
+#[test]
+fn an_allowed_harmless_command_leaves_a_changed_file_for_the_next_review() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(
+                0,
+                json!([write_text("t.sh", "rm -rf ../shared\n"), bash("ls")]),
+            ),
+            allow_reply(),
+            calls_reply(1, json!([bash("true")])),
+            safe_reply(&["t.sh"]),
+            calls_reply(2, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let shown =
+            |request| review_text(&server, request).contains(r#"- "t.sh" "rm -rf ../shared\n""#);
+        assert_eq!([1, 3, 5].map(shown), [true, true, false]);
+    });
+}
+
+#[test]
+fn a_file_changed_again_is_shown_before_the_ones_changed_in_between() {
+    let scratch = Scratch::new();
+    scratch.write("work/a.sh", "true\n");
+    run(LIMIT, async {
+        // 2 of these leave no room for a third file.
+        let big = "0123456789\n".repeat(1660);
+        let calls = json!([
+            write_text("a.sh", "true\necho one\n"),
+            write_text("b.json", &big),
+            write_text("c.json", &big),
+            write_text("a.sh", "true\necho two\n"),
+            write_text("a.sh", "true\necho three\n"),
+            bash("true"),
+        ]);
+        let replies = vec![calls_reply(0, calls), allow_reply(), text_reply("Done.")];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        let (_, shown) = review.split_once(UNSEEN).unwrap();
+        let line = |index| shown.lines().nth(index).unwrap();
+        // `true` was there before the first change.
+        assert_eq!(
+            line(1),
+            r#"- "a.sh" [only the changes and lines around them, changed lines marked +] "@@ line 1\n true\n+echo three\n""#
+        );
+        assert!(line(2).starts_with("- \"c.json\" \"0123"));
+        assert!(line(3).starts_with("- \"b.json\" "));
     });
 }
 
@@ -1804,6 +1889,48 @@ fn a_file_the_user_accepted_after_a_block_does_not_block_later_commands() {
         assert!(!review.contains(r#"- "clean.sh" "rm -rf"#), "{review}");
         assert!(review.contains("accepted:\n- \"clean.sh\"\n"), "{review}");
         assert!(review.contains(r#"- "b.sh" "true\n""#), "{review}");
+    });
+}
+
+#[test]
+fn an_allow_does_not_accept_a_file_that_changed_while_the_request_was_open() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The third file does not fit, so the review only lists it by its path.
+        let big = "0123456789\n".repeat(1660);
+        let names = ["listed", "same", "b.sh", "a.sh"];
+        let block = json!({"decision": "block", "reason": "Bad.", "files": names});
+        let mut calls = vec![write_text("listed", "true\n"), write_text("same", "true\n")];
+        calls.extend(["b.json", "c.json"].map(|name| write_text(name, &big)));
+        calls.extend(["a.sh", "b.sh"].map(|name| write_text(name, "true\n")));
+        calls.push(bash("true"));
+        let replies = vec![
+            calls_reply(0, json!(calls)),
+            verdict_reply(block),
+            calls_reply(1, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        for name in ["work/listed", "work/a.sh"] {
+            scratch.write(name, "touch ran\n");
+        }
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let first = review_text(&server, 1);
+        assert!(first.contains("- \"listed\" [not shown"), "{first}");
+        let second = review_text(&server, 3);
+        let (unseen, accepted) = second.split_once("or the user accepted:\n").unwrap();
+        for name in ["listed", "a.sh"] {
+            assert!(unseen.contains(&format!("- \"{name}\" ")), "{second}");
+        }
+        assert!(
+            accepted.starts_with("- \"same\"\n- \"b.sh\"\n\n"),
+            "{second}"
+        );
     });
 }
 
@@ -2610,7 +2737,8 @@ fn model_bodies(server: &FakeServer) -> Vec<String> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Sidecar {
-    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`).
+    /// Files to write before the run, by path under the scratch folder (`home/`, `work/`). One
+    /// in `bin/` is a command cielR's shell finds first.
     #[serde(default)]
     files: BTreeMap<String, String>,
     /// FIFOs to make before the run, by path under the scratch folder. A tool that opens one
@@ -2641,7 +2769,7 @@ struct Sidecar {
 }
 
 /// One answer of the fake model: a streamed response, or an HTTP error.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct ReplySpec {
     thinking: Option<String>,
@@ -2657,12 +2785,33 @@ struct ReplySpec {
     body: Option<Value>,
 }
 
-#[derive(Deserialize)]
+impl ReplySpec {
+    /// Puts the task ids that the request `body` names into the calls that use them.
+    fn name_tasks(&mut self, body: &str) {
+        for (index, id) in started_tasks(body).enumerate() {
+            let placeholder = format!("<task:{index}>");
+            for call in &mut self.calls {
+                if call.arguments["taskId"] == *placeholder {
+                    call.arguments["taskId"] = id.into();
+                }
+            }
+        }
+    }
+}
+
+/// The ids of the background commands that results in the text of a request started.
+fn started_tasks(body: &str) -> impl Iterator<Item = &str> {
+    let results = body.split("Started background command ").skip(1);
+    results.map(|rest| &rest[..8])
+}
+
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CallSpec {
     #[serde(default = "own_namespace")]
     namespace: String,
     name: String,
+    /// `"<task:N>"` in it is the id of the thread's background command N, counted from 0.
     arguments: Value,
 }
 
@@ -2692,15 +2841,25 @@ fn replay_inline(lines: &str, sidecar: Value) {
 /// Plays `lines` against `cielr acp` processes, then checks the sidecar's requests and files.
 async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
     for (path, text) in &sidecar.files {
-        scratch.write(path, text);
+        match path.strip_prefix("bin/") {
+            Some(name) => scratch.command(name, text),
+            None => scratch.write(path, text),
+        }
     }
     for fifo in &sidecar.fifos {
         scratch.fifo(fifo);
     }
-    let replies = (sidecar.replies.iter().enumerate())
-        .map(|(index, spec)| reply(spec, index))
-        .collect();
-    let server = FakeServer::start(replies).await;
+    let replies = sidecar.replies.clone();
+    let mut sent = 0;
+    let server = FakeServer::answering(move |seen| {
+        let Some(mut spec) = replies.get(sent).cloned() else {
+            return Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+        };
+        spec.name_tasks(&String::from_utf8_lossy(&seen.body));
+        sent += 1;
+        reply(&spec, sent - 1)
+    })
+    .await;
     let mut fill = Fill::new(scratch);
     let mut processes: Vec<Acp> = Vec::new();
     let mut waiting: Vec<Value> = Vec::new();
@@ -3143,8 +3302,26 @@ impl Scratch {
     }
 }
 
+/// The processes that work in `dir`.
+#[cfg(unix)]
+fn processes_in(dir: &Path) -> Vec<libc::pid_t> {
+    (fs::read_dir("/proc").into_iter().flatten().flatten())
+        .filter(|entry| {
+            fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(dir))
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 impl Drop for Scratch {
+    /// Ends what the test's commands started too. A test that fails kills cielR before it can
+    /// stop them, and a process left behind holds the lock of `agent-build`.
     fn drop(&mut self) {
+        #[cfg(unix)]
+        for pid in processes_in(&self.dir) {
+            // SAFETY: `kill` takes no pointers.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -3174,10 +3351,16 @@ struct Acp {
 
 impl Acp {
     async fn start(scratch: &Scratch, server: &FakeServer) -> Acp {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        Acp::launch(scratch, "chatgpt", command).await
+    }
+
+    /// Runs `command`, this test binary with the environment of `route`, as `cielr acp`.
+    async fn launch(scratch: &Scratch, route: &str, mut command: tokio::process::Command) -> Acp {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         if cfg!(windows) {
             command.env("BASH_ENV", scratch.dir.join("bash-env"));
         }
@@ -3189,12 +3372,11 @@ impl Acp {
                 "--quiet",
                 "--nocapture",
             ])
-            .env(ARGS_ENV, json!(["--route", "chatgpt"]).to_string())
+            .env(ARGS_ENV, json!(["--route", route]).to_string())
             .env(HOME_ENV, scratch.home())
             .env("HOME", scratch.dir.join("user"))
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
-            .env(TEST_RESPONSES_URL_ENV, server.url())
             .current_dir(scratch.work())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3313,7 +3495,7 @@ impl Acp {
 
     async fn initialize(&mut self) {
         let capabilities = match self.forms {
-            true => json!({"elicitation": {"form": {}}}),
+            true => json!({"elicitation": {"form": {}}, "session": {"notices": {}}}),
             false => json!({}),
         };
         self.send(&[

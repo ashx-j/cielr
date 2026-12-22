@@ -4,9 +4,10 @@
 //! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
-//! When stdin closes, every turn is cancelled, which kills the commands its tools run, every
-//! session is closed, a token refresh still running is awaited so a rotated token is saved,
-//! and the process exits. Without such a refresh it is gone within 1 s.
+//! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
+//! session is closed, which kills its background commands, a token refresh still running is
+//! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
+//! within 1 s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,8 +32,7 @@ use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
 use super::stdio::{Line, Out, read_lines};
 use crate::approvals::Mode;
-use crate::auth::route::{RouteCredentials, SignIn};
-use crate::engine::native::{Native, NativeThread};
+use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
 use crate::identity::{self, DISPLAY_NAME, NAME};
 use crate::limits::{ACP_EXIT_WAIT, ACP_LINE_MAX_BYTES};
@@ -42,31 +42,32 @@ use crate::prompt::instructions::Homes;
 use crate::session::prune;
 use crate::status::Route;
 
-type ThreadOf = NativeThread<RouteCredentials>;
-
 /// The process's state: its engine, the client, and the open sessions by id.
-pub struct Agent {
-    engine: Native<RouteCredentials>,
-    sign_in: SignIn,
+pub struct Agent<E: Engine> {
+    engine: E,
+    /// `None` on the route `claude`, where Claude Code keeps the sign-in.
+    sign_in: Option<SignIn>,
     peer: Rc<Peer>,
     home: PathBuf,
     homes: Homes,
     route: Route,
-    sessions: RefCell<HashMap<String, Rc<Session<ThreadOf>>>>,
+    sessions: RefCell<HashMap<String, Rc<Session<E::Thread>>>>,
     /// The client offered the `session.compaction` capability in `initialize`.
     compaction: Cell<bool>,
+    /// The client offered the `session.notices` capability in `initialize`.
+    notices: Cell<bool>,
     /// The session the last `session/new` made, until it has a prompt. A fork drops it.
     unprompted: RefCell<Option<String>>,
 }
 
-impl Agent {
+impl<E: Engine + 'static> Agent<E> {
     pub fn new(
-        engine: Native<RouteCredentials>,
-        sign_in: SignIn,
+        engine: E,
+        sign_in: Option<SignIn>,
         home: PathBuf,
         homes: Homes,
         route: Route,
-    ) -> Agent {
+    ) -> Agent<E> {
         Agent {
             engine,
             sign_in,
@@ -76,14 +77,24 @@ impl Agent {
             route,
             sessions: RefCell::new(HashMap::new()),
             compaction: Cell::new(false),
+            notices: Cell::new(false),
             unprompted: RefCell::new(None),
         }
     }
 
-    /// Serves stdin until it closes, then ends every session.
+    /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
         let mut lines = read_lines(ACP_LINE_MAX_BYTES);
-        while let Some(batch) = lines.recv().await {
+        let terminated = terminated();
+        tokio::pin!(terminated);
+        loop {
+            let batch = tokio::select! {
+                batch = lines.recv() => batch,
+                () = &mut terminated => None,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
             for line in batch {
                 match line {
                     Line::Text(line) => self.dispatch(&line),
@@ -98,11 +109,13 @@ impl Agent {
         }
         let sessions: Vec<_> = self.sessions.borrow_mut().drain().map(|(_, s)| s).collect();
         let closing = sessions.iter().map(|session| async move {
-            session.stop_turns().await;
+            session.stop().await;
             let _ = session.thread.close().await;
         });
         let _ = tokio::time::timeout(ACP_EXIT_WAIT, futures_join(closing)).await;
-        self.sign_in.finish_refreshes().await;
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.finish_refreshes().await;
+        }
         self.peer.finish(ACP_EXIT_WAIT);
     }
 
@@ -145,6 +158,7 @@ impl Agent {
         match request {
             ClientRequest::Initialize(initialize) => {
                 (self.compaction).set(initialize.client_capabilities.compaction());
+                (self.notices).set(initialize.client_capabilities.notices());
                 (self.peer.forms).set(initialize.client_capabilities.forms());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
@@ -208,7 +222,7 @@ impl Agent {
     }
 
     /// The open session `id` names, or `None` after failing request `request` for it.
-    fn session(&self, request: &RequestId, id: &SessionId) -> Option<Rc<Session<ThreadOf>>> {
+    fn session(&self, request: &RequestId, id: &SessionId) -> Option<Rc<Session<E::Thread>>> {
         let session = self.sessions.borrow().get(id.0.as_ref()).cloned();
         if session.is_none() {
             let failure = Failure::internal(format!(
@@ -245,12 +259,10 @@ impl Agent {
             tools: ToolSet::All,
             mode: Mode::default(),
         };
-        // A thread made while the route is signed out fails its prompts with class `auth`.
-        let registration = self.sign_in.registration().await.ok().flatten();
         let thread = NewThread {
             id: new_id(),
             cwd: cwd.to_string_lossy().into_owned(),
-            registration,
+            registration: self.registration().await,
             settings,
         };
         match self.engine.create(thread).await {
@@ -271,11 +283,10 @@ impl Agent {
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let replaced = self.unprompted.borrow().clone();
         let (models, catalog) = self.read_route(fork.cwd.clone()).await;
-        let registration = self.sign_in.registration().await.ok().flatten();
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration,
+            registration: self.registration().await,
             settings: fallback_settings(&models),
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
@@ -295,7 +306,7 @@ impl Agent {
     }
 
     /// Answers `session/new` or `session/fork` with the session, then sends its commands.
-    fn answer_new(&self, request: RequestId, session: &Session<ThreadOf>) {
+    fn answer_new(&self, request: RequestId, session: &Session<E::Thread>) {
         let answer = NewSessionResponse {
             session_id: SessionId(session.id().into()),
             config_options: session.config_options(),
@@ -311,6 +322,7 @@ impl Agent {
         }
         let session = self.sessions.borrow_mut().remove(&id);
         if let Some(session) = session {
+            session.stop().await;
             let _ = session.thread.close().await;
         }
         let home = self.home.clone();
@@ -363,7 +375,8 @@ impl Agent {
         self.no_longer_unprompted(id.0.as_ref());
         let session = self.sessions.borrow_mut().remove(id.0.as_ref());
         if let Some(session) = session {
-            session.stop_turns().await;
+            session.stop().await;
+            session.stop_commands().await;
             if let Err(failure) = session.thread.close().await {
                 return self
                     .peer
@@ -371,6 +384,12 @@ impl Agent {
             }
         }
         self.peer.answer(request, Empty {});
+    }
+
+    /// The registration a new thread uses. A thread made while the route is signed out has none
+    /// and fails its prompts with class `auth`.
+    async fn registration(&self) -> Option<String> {
+        self.sign_in.as_ref()?.registration().await.ok()?
     }
 
     /// The route's models and the catalog of a thread in `cwd`.
@@ -385,22 +404,40 @@ impl Agent {
 
     fn open(
         &self,
-        thread: ThreadOf,
+        thread: E::Thread,
         models: Models,
         catalog: Arc<Catalog>,
-    ) -> Rc<Session<ThreadOf>> {
+    ) -> Rc<Session<E::Thread>> {
         let session = Rc::new(Session::new(Activation {
             peer: self.peer.clone(),
             thread,
             catalog,
             models,
             compaction: self.compaction.get(),
+            notices: self.notices.get(),
         }));
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
+        spawn(session.clone().wake_turns());
         session
     }
+}
+
+/// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
+#[cfg(unix)]
+async fn terminated() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut signal) => drop(signal.recv().await),
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// Windows has no SIGTERM, and there a command's job ends with cielR.
+#[cfg(windows)]
+async fn terminated() {
+    std::future::pending().await
 }
 
 /// The `initialize` answer, in the version 1 shape whatever version was asked for.

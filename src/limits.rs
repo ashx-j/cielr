@@ -42,6 +42,27 @@ pub const STEERING_QUEUE_MAX_BYTES: usize = 8 * MIB;
 /// Background commands per thread. The next call fails with a tool error.
 pub const BACKGROUND_COMMANDS_PER_THREAD: usize = 8;
 
+/// Bytes of a background command's last output in its final ACP update and in the model's notice.
+pub const BACKGROUND_EXIT_OUTPUT_BYTES: usize = 2 * KIB;
+
+/// How long after a background command ended cielR wakes an idle thread, so commands that end
+/// close together start 1 turn.
+pub const BACKGROUND_WAKE_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest wait between 2 turns that cielR starts by itself. Turn number n in a row begins no
+/// sooner than 2^n seconds after the one before it began.
+pub const BACKGROUND_WAKE_GAP_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Turns in a row that cielR starts by itself. After them it waits for a message.
+pub const BACKGROUND_WAKES_IN_A_ROW: u32 = 50;
+
+/// Characters of a background command's text in a notice to the model. A longer one is cut.
+pub const BACKGROUND_NOTICE_COMMAND_MAX_CHARS: usize = 200;
+
+/// Ended background commands of a thread whose output `bash_output` still finds, the latest
+/// ones, besides those the model has not been told of.
+pub const BACKGROUND_ENDED_KEPT: usize = 8;
+
 /// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
@@ -53,6 +74,49 @@ pub const COLD_CLAUDE_CODE_STOP_AFTER: Duration = Duration::from_secs(5);
 
 /// How long an idle Claude Code process stays warm before it stops ("Decisions" in `PLAN.md`).
 pub const WARM_CLAUDE_CODE_IDLE: Duration = Duration::from_secs(120);
+
+/// How long after `session/resume` Claude Code starts by itself. A prompt or a model change
+/// that comes first starts it then, so a model the client sets right after the activation
+/// costs no second start.
+pub const CLAUDE_CODE_START_AFTER_RESUME: Duration = Duration::from_millis(100);
+
+/// How long a Claude Code process started ahead of a prompt waits for one before it stops.
+pub const UNUSED_CLAUDE_CODE_STOP_AFTER: Duration = Duration::from_secs(10);
+
+/// How long Claude Code may take to exit once its stdin closed. Past it its group is killed.
+pub const CLAUDE_CODE_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// How long Claude Code may take from its spawn to its `initialize` answer. Past it the prompt
+/// fails with class `claude_unavailable`.
+pub const CLAUDE_CODE_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many lines of a thread's Claude Code session cielR tries to go back to after a crash, from
+/// the newest on. Claude Code writes its transcript up to 100 ms late, so the newest can be missing.
+pub const CLAUDE_CODE_RESUME_POINTS: usize = 4;
+
+/// How long Claude Code may take to end a turn cielR interrupted. Past it the process is
+/// killed, and the next prompt starts another.
+pub const CLAUDE_CODE_INTERRUPT_WAIT: Duration = Duration::from_secs(5);
+
+/// One line of Claude Code's stdout. Past it the turn fails. A line that echoes a prompt with
+/// images can be over 13 MB.
+pub const CLAUDE_CODE_LINE_MAX_BYTES: usize = 64 * MIB;
+
+/// The end of Claude Code's stderr cielR keeps, which holds the reason when it exits.
+pub const CLAUDE_CODE_STDERR_MAX_BYTES: usize = 4 * KIB;
+
+/// The longest result of a cielR tool that Claude Code gives the model whole, in characters
+/// and in tokens. Above every result cielR makes (`TOOL_RESULT_MAX_BYTES` and its notices), so
+/// Claude Code never cuts one a second time.
+pub const CLAUDE_TOOL_RESULT_MAX_CHARS: usize = 2 * TOOL_RESULT_MAX_BYTES;
+
+/// Bytes of a thread's logged messages and calls that a fresh Claude Code session gets when
+/// Claude Code lost the thread's transcript. Past it the oldest are left out.
+pub const CLAUDE_RECOVERED_MAX_BYTES: usize = 200 * KIB;
+
+/// Characters of one message or call among them. Past it the middle is left out, so one large
+/// message does not push out every older one.
+pub const CLAUDE_RECOVERED_MESSAGE_MAX_CHARS: usize = 20_000;
 
 /// Session data not opened for this long is pruned.
 pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);

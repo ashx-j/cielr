@@ -7,12 +7,14 @@ use std::borrow::Cow;
 use serde_json::value::to_raw_value;
 
 use super::agent::{
-    CommandOutput, RawOutput, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolKind,
+    BackgroundOutput, CommandOutput, ExitReason, RawOutput, ToolCall, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use super::common::{ContentBlock, ToolCallId};
 use crate::approvals::path_text;
 use crate::engine;
+use crate::session::record;
+use crate::tools::background::Exit;
 use crate::tools::{Content, Input, ToolOutput, same_path};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
@@ -21,7 +23,12 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
     ToolCall {
         tool_call_id: ToolCallId(Cow::Borrowed(call.call_id)),
         title: Cow::Owned(title(call) + &target_note(call)),
-        kind: call.tool.map_or(ToolKind::Other, |tool| kind(tool.kind)),
+        kind: match (call.tool, call.namespace, call.name) {
+            (Some(tool), _, _) => kind(tool.kind),
+            // Claude Code's own.
+            (None, None, "WebSearch" | "WebFetch") => ToolKind::Fetch,
+            _ => ToolKind::Other,
+        },
         status: ToolCallStatus::Pending,
         locations: call
             .location
@@ -39,6 +46,48 @@ pub fn running(call_id: &str) -> ToolCallUpdate<'_> {
         status: Some(ToolCallStatus::InProgress),
         content: None,
         raw_output: None,
+    }
+}
+
+/// The `tool_call_update` of a call that started a background command.
+pub fn background_started<'a>(call_id: &'a str, task_id: &'a str) -> ToolCallUpdate<'a> {
+    ToolCallUpdate {
+        raw_output: Some(RawOutput::Background(BackgroundOutput::BackgroundStarted {
+            task_id: Cow::Borrowed(task_id),
+        })),
+        ..running(call_id)
+    }
+}
+
+/// The `tool_call_update` that ends the call of a background command.
+pub fn background_exited(exit: &Exit) -> ToolCallUpdate<'_> {
+    let (reason, completed) = match exit.reason {
+        record::ExitReason::Stopped => (ExitReason::Stopped, true),
+        record::ExitReason::TimedOut => (ExitReason::TimedOut, false),
+        // A command of this process is never lost or a fork's.
+        record::ExitReason::Exited | record::ExitReason::Lost | record::ExitReason::Forked => {
+            (ExitReason::Exited, exit.exit_code == Some(0))
+        }
+    };
+    ToolCallUpdate {
+        tool_call_id: ToolCallId(Cow::Borrowed(&exit.call_id)),
+        status: Some(match completed {
+            true => ToolCallStatus::Completed,
+            false => ToolCallStatus::Failed,
+        }),
+        content: Some(match exit.output.is_empty() {
+            true => Vec::new(),
+            false => vec![ToolCallContent::Content {
+                content: ContentBlock::Text {
+                    text: Cow::Borrowed(&exit.output),
+                },
+            }],
+        }),
+        raw_output: Some(RawOutput::Background(BackgroundOutput::BackgroundExited {
+            task_id: Cow::Borrowed(&exit.task_id),
+            exit_code: exit.exit_code,
+            reason,
+        })),
     }
 }
 
@@ -120,6 +169,8 @@ fn title(call: &engine::ToolCall<'_>) -> String {
         Input::Write(_) => joined("Write", path),
         Input::Edit(_) => joined("Edit", path),
         Input::Bash(args) => args.command.clone(),
+        Input::BashOutput(_) => "Read background output".to_owned(),
+        Input::BashStop(_) => joined("Stop background command", call.stops.unwrap_or_default()),
         Input::Ls(_) => joined("ls", path),
         Input::Grep(args) => joined("grep", &args.pattern),
         Input::Find(args) => joined("find", &args.pattern),
@@ -171,6 +222,7 @@ mod tests {
             target: None,
             rejected: false,
             changed: &[],
+            stops: None,
             writes: 0,
         }
     }

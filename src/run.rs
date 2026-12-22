@@ -434,6 +434,10 @@ impl Answer {
             Event::Usage {
                 turn_end: false, ..
             } => self.text.clear(),
+            // Stdout is for the answer alone.
+            Event::Notice { title, description } => {
+                eprintln!("{NAME} run: {title}. {description}");
+            }
             _ => {}
         }
     }
@@ -506,6 +510,12 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             let status = if output.is_error { "failed" } else { "ok" };
             format!("done {call_id} {status} {} bytes: {first}", text.len())
         }
+        Event::BackgroundStarted { call_id, task_id } => format!("background {call_id} {task_id}"),
+        Event::BackgroundExited(exit) => format!(
+            "background {} {}",
+            exit.task_id,
+            exit.reason.describe(exit.exit_code)
+        ),
         Event::Usage { usage, used, .. } => format!(
             "usage input={} cached={} output={} reasoning={} context={used}",
             usage.uncached_input + usage.cached_input,
@@ -513,6 +523,7 @@ fn line_of(event: &Event<'_>) -> Option<String> {
             usage.output,
             usage.reasoning
         ),
+        Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
         | Event::Text(_)
         | Event::Thinking(_)

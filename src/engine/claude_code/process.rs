@@ -1,0 +1,814 @@
+//! One Claude Code process: its command line and environment ("Spawn" in
+//! `reference/claude-route.md`), its pipes, and its end.
+//!
+//! Tasks move the pipes, so neither side ever waits for the other to read. The reader task
+//! answers the MCP messages that need no turn (`initialize`, `tools/list`), so a process
+//! started ahead of its prompt is ready when the prompt comes. It hands every other line to
+//! `Process::next`.
+//!
+//! Dropping a `Process` kills its process group.
+
+use std::collections::{HashMap, VecDeque};
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::io;
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::value::RawValue;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use super::record::ResumePoint;
+use super::wire::{self, Account, Control, EffectiveSettings, FlagSettings, Line};
+use crate::acp::ErrorClass;
+use crate::engine::Failure;
+use crate::identity::{CLAUDE_PATH_ENV, NAME};
+use crate::limits::{
+    CLAUDE_CODE_EXIT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES, CLAUDE_CODE_START_TIMEOUT,
+    CLAUDE_CODE_STDERR_MAX_BYTES, CLAUDE_TOOL_RESULT_MAX_CHARS,
+};
+use crate::mcp::sdk_server::{self, Asked};
+use crate::proc::{self, Child};
+use crate::status::ClaudeEnv;
+
+/// The variables Claude Code needs to run: paths, locale, identity, the session bus, proxies
+/// and certificates. lunR's list (`packages/ai/src/api/claude-code-process.ts`). Nothing on it
+/// carries a credential or moves a request elsewhere. Everything else stays out, such as
+/// Ciel's `T3_ACP_MCP_*` and the variables of a Claude Code that cielR itself runs under.
+const PASSED_ENV: [&str; 35] = [
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "USER",
+    "LOGNAME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BROWSER",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
+/// Variables that would send a subscription's request to another account or server. The user
+/// has to know, so cielR refuses to start with one set.
+const CONFLICTING_ENV: [&str; 9] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// Variables that decide who gets a request and who pays for it. Claude Code also takes
+/// variables from the `env` of `.claude.json` in its config folder, so `settings` empties these,
+/// and an empty one counts as unset. From the lists in 2.1.322.
+const PROVIDER_ENV: [&str; 34] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_API_BASE_URL",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_EXTRA_BODY",
+];
+
+/// Claude Code also takes a sign-in from the profiles of Anthropic's other tools, by default in
+/// `~/.config/anthropic`, and does not say so: `apiKeySource` stays `none`. This folder does not
+/// exist, so it finds none.
+const PROFILES_ENV: (&str, &str) = ("ANTHROPIC_CONFIG_DIR", "/nonexistent/anthropic");
+
+/// The `apiKeySource` of a key from a Console login, which Claude Code stores itself.
+const CONSOLE_KEY: &str = "/login managed key";
+
+/// Claude Code's own tools the thread keeps: its tool search, and web search and fetch.
+const BUILT_IN_TOOLS: &str = "ToolSearch,WebSearch,WebFetch";
+
+/// The answer to a request cielR cannot read. The model gets it as the result of a call.
+const UNREADABLE: &str = "cielR could not read this request.";
+
+/// Which Claude Code session a process runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionFlags {
+    /// `--session-id`: a session with this new id.
+    New(String),
+    /// `--resume`: the session with this id.
+    Resume(String),
+    /// `--fork-session`: a new session with this id that starts as another one up to a line. Going
+    /// back in the same session would leave 2 branches in its transcript, and Claude Code can
+    /// resume the wrong one, or bring back a steering message of the other.
+    Fork { id: String, from: ResumePoint },
+}
+
+impl SessionFlags {
+    pub fn id(&self) -> &str {
+        match self {
+            SessionFlags::New(id) | SessionFlags::Resume(id) | SessionFlags::Fork { id, .. } => id,
+        }
+    }
+}
+
+/// What a process starts with.
+pub struct Spec {
+    pub model: String,
+    pub effort: Option<String>,
+    /// The thread's folder, as Ciel sent it: Claude Code files the transcript under it.
+    pub cwd: PathBuf,
+    pub session: SessionFlags,
+    pub system_prompt: String,
+    /// The `tools/list` result (`sdk_server::tool_list`).
+    pub tools: Box<RawValue>,
+}
+
+/// Why a process did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// Claude Code has no transcript for the session.
+    NoTranscript,
+    /// The transcript lacks the line to go back to.
+    NoLine,
+    Failed(Failure),
+}
+
+/// What `Process::next` gives.
+#[derive(Debug)]
+pub enum Output {
+    Line(Line),
+    /// Stdout closed: Claude Code exited.
+    Exited,
+    /// A line passed `CLAUDE_CODE_LINE_MAX_BYTES`, and nothing after it is read.
+    TooLong,
+}
+
+/// What a process did while no turn ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Idle {
+    Ready,
+    /// It ran a turn no prompt of cielR's started, so the session holds messages the thread
+    /// does not.
+    Busy,
+    Exited,
+}
+
+/// See the module's comment.
+pub struct Process {
+    child: Child,
+    /// Lines for stdin. Dropping it closes stdin once they are written.
+    outbox: mpsc::UnboundedSender<Vec<u8>>,
+    output: mpsc::UnboundedReceiver<Output>,
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+    pipes: [JoinHandle<()>; 2],
+    pub model: String,
+    /// The thinking level Claude Code was last told.
+    effort: Option<String>,
+    pub session: SessionFlags,
+    /// The session lacks messages the log holds, and no prompt has brought them yet: all of
+    /// them after `SessionFlags::New`, those after the line after `Fork`.
+    pub behind: bool,
+    /// `idle` found a turn of its own.
+    busy: bool,
+    /// `stop` saw it exit by itself, so its transcript is complete. Its exit code is 1 after a turn
+    /// that was cancelled or refused.
+    exited: bool,
+    next_request: u32,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // The reader and the stderr task end with the pipes. A child that escaped the group and
+        // holds a pipe open must not keep them.
+        self.pipes.iter().for_each(JoinHandle::abort);
+    }
+}
+
+impl Process {
+    /// Starts Claude Code and waits until it answered `initialize`. Call it on the main thread
+    /// (`proc::spawn`). Dropping the future kills the process.
+    pub async fn start(spec: Spec) -> Result<Process, StartError> {
+        let command = command(&spec).map_err(StartError::Failed)?;
+        let mut child = proc::spawn(command).map_err(|error| {
+            StartError::Failed(unavailable(match error.kind() {
+                io::ErrorKind::NotFound if !spec.cwd.is_dir() => {
+                    format!("The thread's folder {} is missing.", spec.cwd.display())
+                }
+                io::ErrorKind::NotFound => format!(
+                    "cielR found no Claude Code at `{}`. Install it, or set {CLAUDE_PATH_ENV}.",
+                    executable().to_string_lossy()
+                ),
+                _ => format!("Claude Code did not start: {error}."),
+            }))
+        })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let failure = Failure::internal("Claude Code started without its pipes");
+            return Err(StartError::Failed(failure));
+        };
+        let (outbox, lines) = mpsc::unbounded_channel();
+        tokio::spawn(write(stdin, lines));
+        let (sender, output) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(read(stdout, sender, outbox.downgrade(), spec.tools));
+        let kept = Arc::new(Mutex::new(VecDeque::new()));
+        let mut process = Process {
+            child,
+            outbox,
+            output,
+            stderr: kept.clone(),
+            pipes: [reader, tokio::spawn(keep_end(stderr, kept))],
+            model: spec.model,
+            effort: spec.effort,
+            behind: !matches!(spec.session, SessionFlags::Resume(_)),
+            session: spec.session,
+            busy: false,
+            exited: false,
+            next_request: 0,
+        };
+        process.control(&Control::Initialize {
+            sdk_mcp_servers: [sdk_server::SERVER],
+            system_prompt: &spec.system_prompt,
+        });
+        process.control(&Control::GetSettings);
+        match timeout(CLAUDE_CODE_START_TIMEOUT, process.initialized()).await {
+            Ok(Ok(())) => Ok(process),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(StartError::Failed(unavailable(
+                "Claude Code did not finish starting in time.".to_owned(),
+            ))),
+        }
+    }
+
+    /// Waits for the answers to `initialize` and to the question for the settings, which comes
+    /// some 10 ms after it.
+    async fn initialized(&mut self) -> Result<(), StartError> {
+        let mut account = None;
+        loop {
+            match self.next().await {
+                Output::Line(Line::ControlAnswer { answer, .. }) if account.is_some() => {
+                    return (redirected(answer.effective.as_ref()).map_or(Ok(()), Err))
+                        .and_then(|()| check(&account.unwrap_or_default()))
+                        .map_err(StartError::Failed);
+                }
+                Output::Line(Line::ControlAnswer {
+                    error: None,
+                    answer,
+                }) => {
+                    let known = answer.account.unwrap_or_default();
+                    if let Some(source) = &known.api_key_source {
+                        return Err(StartError::Failed(api_key_failure(Some(source))));
+                    }
+                    account = Some(known);
+                }
+                Output::Line(Line::ControlAnswer {
+                    error: Some(error), ..
+                }) => {
+                    return Err(StartError::Failed(unavailable(format!(
+                        "Claude Code refused to start: {error}."
+                    ))));
+                }
+                Output::Line(_) => {}
+                Output::Exited | Output::TooLong => {
+                    let reason = self.exit_reason().await;
+                    return Err(if reason.contains("No conversation found") {
+                        StartError::NoTranscript
+                    } else if reason.contains("No message found") {
+                        StartError::NoLine
+                    } else {
+                        StartError::Failed(exited(&reason))
+                    });
+                }
+            }
+        }
+    }
+
+    /// The next line, or the end of the process. Cancel-safe.
+    pub async fn next(&mut self) -> Output {
+        self.output.recv().await.unwrap_or(Output::Exited)
+    }
+
+    /// Drops the lines that came while no turn ran, and says what the process did meanwhile.
+    pub fn idle(&mut self) -> Idle {
+        let mut state = match self.outbox.is_closed() {
+            true => Idle::Exited,
+            false => Idle::Ready,
+        };
+        while let Ok(output) = self.output.try_recv() {
+            match output {
+                Output::Line(line) => self.busy |= is_work(&line),
+                Output::Exited | Output::TooLong => state = Idle::Exited,
+            }
+        }
+        match self.busy {
+            true => Idle::Busy,
+            false => state,
+        }
+    }
+
+    /// Kills Claude Code, whose end `next` then reports.
+    pub fn kill(&mut self) {
+        self.child.kill_group();
+    }
+
+    /// Queues a line for stdin.
+    pub fn send(&self, line: Vec<u8>) {
+        // It fails only once the process is gone, which `next` reports.
+        let _ = self.outbox.send(line);
+    }
+
+    pub fn control(&mut self, request: &Control<'_>) {
+        self.next_request += 1;
+        let id = format!("cielr-{}", self.next_request);
+        self.send(wire::control(&id, request));
+    }
+
+    /// Changes the thinking level from the next model request on, when it differs.
+    pub fn set_effort(&mut self, effort: Option<&str>) {
+        let Some(level) = effort.filter(|level| self.effort.as_deref() != Some(level)) else {
+            return;
+        };
+        self.control(&Control::ApplyFlagSettings {
+            settings: FlagSettings {
+                effort_level: level,
+            },
+        });
+        self.effort = Some(level.to_owned());
+    }
+
+    /// Closes stdin, waits for Claude Code to exit, and ends its group, at once after the exit or
+    /// when none came in time. `idle` then says whether it did something to the end.
+    pub async fn stop(&mut self) {
+        // Replacing the sender drops the only strong one.
+        self.outbox = mpsc::unbounded_channel().0;
+        let _ = timeout(CLAUDE_CODE_EXIT_WAIT, self.child.exited()).await;
+        let status = self.end_group().await;
+        let rest = async {
+            while let Output::Line(line) = self.output.recv().await.unwrap_or(Output::Exited) {
+                self.busy |= is_work(&line);
+            }
+        };
+        let read = timeout(CLAUDE_CODE_EXIT_WAIT, rest).await;
+        self.exited = read.is_ok() && status.is_ok_and(|status| status.code().is_some());
+    }
+
+    /// Kills what is left of the group and reaps Claude Code. It can leave a command of its own
+    /// behind, such as the `rg` that lists the thread's folder.
+    async fn end_group(&mut self) -> io::Result<ExitStatus> {
+        self.child.kill_group();
+        self.child.wait().await
+    }
+
+    /// Whether `stop` saw it exit by itself after its last turn.
+    pub fn ended_well(&mut self) -> bool {
+        self.exited && self.idle() != Idle::Busy
+    }
+
+    /// The failure of a process that exited by itself.
+    pub async fn exit_failure(&mut self) -> Failure {
+        let reason = self.exit_reason().await;
+        exited(&reason)
+    }
+
+    /// The end of stderr once the process has exited.
+    async fn exit_reason(&mut self) -> String {
+        let _ = timeout(CLAUDE_CODE_EXIT_WAIT, async {
+            let _ = self.child.exited().await;
+            let _ = self.end_group().await;
+            let _ = (&mut self.pipes[1]).await;
+        })
+        .await;
+        let kept = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes: Vec<u8> = kept.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    }
+}
+
+/// Whether a line belongs to a turn.
+fn is_work(line: &Line) -> bool {
+    matches!(
+        line,
+        Line::Call { .. } | Line::Assistant(_) | Line::Stream(_)
+    )
+}
+
+/// The failure of a Claude Code whose settings still decide where a request goes or who pays for
+/// it. Those of the machine's administrator win over the ones cielR gives. `None` for `settings`
+/// when Claude Code did not say them.
+fn redirected(settings: Option<&EffectiveSettings>) -> Option<Failure> {
+    let Some(settings) = settings else {
+        let message = "Claude Code did not say which settings it runs with, so it may not run.";
+        return Some(unavailable(message.to_owned()));
+    };
+    let given = |name: &&str| match settings.env.get(*name) {
+        None | Some(serde_json::Value::Null) => false,
+        #[cfg(test)]
+        Some(serde_json::Value::String(value))
+            if std::env::var(crate::identity::TEST_ANTHROPIC_URL_ENV).as_ref() == Ok(value) =>
+        {
+            false
+        }
+        Some(value) => value != "",
+    };
+    let mut names: Vec<&str> = PROVIDER_ENV.into_iter().filter(given).collect();
+    let profiles = settings.env.get(PROFILES_ENV.0);
+    names.extend(
+        profiles
+            .filter(|folder| **folder != PROFILES_ENV.1)
+            .map(|_| PROFILES_ENV.0),
+    );
+    (!names.is_empty()).then(|| {
+        unavailable(format!(
+            "The Claude Code settings an administrator put on this machine set {}, which would move this subscription's requests elsewhere.",
+            names.join(", ")
+        ))
+    })
+}
+
+/// Refuses a sign-in that is not a Claude subscription's, whose requests cost API money.
+fn check(account: &Account) -> Result<(), Failure> {
+    match (account.api_provider.as_deref(), &account.subscription_type) {
+        (Some("firstParty"), Some(_)) => Ok(()),
+        (Some("firstParty"), None) => Err(signed_out(format!(
+            "Claude Code is not signed in with a Claude subscription. Run `{NAME} login claude`."
+        ))),
+        (provider, _) => Err(unavailable(format!(
+            "Claude Code would send its requests to {} and not to your Claude subscription. Remove that setting from Claude Code's configuration.",
+            provider.unwrap_or("an unknown provider"),
+        ))),
+    }
+}
+
+/// The failure of a Claude Code that has an API key. It uses one also next to a subscription's
+/// sign-in, as soon as that is gone. `source` is where the key comes from, `None` when Claude Code
+/// did not say.
+pub fn api_key_failure(source: Option<&str>) -> Failure {
+    signed_out(match source {
+        Some(CONSOLE_KEY) => format!(
+            "Claude Code has an API key from a Console login, whose use Anthropic bills on top of your subscription. Run `claude auth logout`, then `{NAME} login claude`."
+        ),
+        Some(source) => format!(
+            "Claude Code has an API key from {source}, whose use Anthropic bills on top of your subscription. Remove it from Claude Code's settings."
+        ),
+        None => "Claude Code did not say whether it uses an API key, so it may not run.".to_owned(),
+    })
+}
+
+fn signed_out(message: String) -> Failure {
+    Failure {
+        class: ErrorClass::Auth,
+        message,
+        retryable: false,
+        reset_at: None,
+    }
+}
+
+fn unavailable(message: String) -> Failure {
+    Failure {
+        class: ErrorClass::ClaudeUnavailable,
+        message,
+        retryable: true,
+        reset_at: None,
+    }
+}
+
+/// The failure of an exit whose stderr ended in `reason`.
+fn exited(reason: &str) -> Failure {
+    unavailable(match reason.lines().next_back() {
+        Some(line) => format!("Claude Code exited: {}.", line.trim_end_matches('.')),
+        None => "Claude Code exited.".to_owned(),
+    })
+}
+
+/// The `claude` to run: `CIELR_CLAUDE_PATH`, else the one on `PATH`.
+fn executable() -> OsString {
+    let named = ClaudeEnv::from_process().claude_path;
+    let named = named.map_or("claude".into(), OsString::from);
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(found) = on_windows(Path::new(&named), &path) {
+            return found.into();
+        }
+    }
+    named
+}
+
+/// The program Windows would run for `named`, which it looks up in `path` when it has no
+/// folder. An npm install puts a `claude.cmd` there. This finds the program that script starts,
+/// so no shell reads the arguments.
+#[cfg(any(windows, test))]
+fn on_windows(named: &Path, path: &OsStr) -> Option<PathBuf> {
+    let folders = match named.parent() {
+        Some(folder) if folder != Path::new("") => vec![folder.to_owned()],
+        _ => std::env::split_paths(path).collect(),
+    };
+    let name = named.file_name()?;
+    let extensions: &[&str] = match named.extension() {
+        Some(_) => &[""],
+        None => &[".exe", ".cmd"],
+    };
+    let files = folders.iter().flat_map(|folder| {
+        extensions.iter().map(|extension| {
+            let mut file = name.to_owned();
+            file.push(extension);
+            folder.join(file)
+        })
+    });
+    let file = files.into_iter().find(|file| file.is_file())?;
+    match file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+    {
+        true => behind_script(&file),
+        false => Some(file),
+    }
+}
+
+/// The `.exe` a `.cmd` of npm or pnpm starts, which it names from its own folder:
+/// `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*`.
+#[cfg(any(windows, test))]
+fn behind_script(script: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(script).ok()?;
+    let named = text.split('"').rev().find_map(|part| {
+        let rest = part.strip_prefix("%dp0%").or(part.strip_prefix("%~dp0"))?;
+        rest.to_ascii_lowercase().ends_with(".exe").then_some(rest)
+    })?;
+    let mut program = script.parent()?.to_owned();
+    program.extend(named.split('\\').filter(|part| !part.is_empty()));
+    program.is_file().then_some(program)
+}
+
+/// What `--settings` gives Claude Code, over the user's own configuration.
+fn settings() -> String {
+    #[allow(unused_mut)]
+    let mut env: HashMap<&str, String> = (PROVIDER_ENV.iter())
+        .map(|name| (*name, String::new()))
+        .collect();
+    env.insert(PROFILES_ENV.0, PROFILES_ENV.1.to_owned());
+    #[cfg(test)]
+    if let Ok(url) = std::env::var(crate::identity::TEST_ANTHROPIC_URL_ENV) {
+        env.insert("ANTHROPIC_BASE_URL", url);
+    }
+    let settings = serde_json::json!({
+        "env": env,
+        // Claude Code reads each file a prompt names as `@path` into the message by itself.
+        "permissions": {"deny": ["Read"]},
+        // Other sessions of the user could start turns here that no client asked for.
+        "crossSessionInbound": "refuse",
+    });
+    settings.to_string()
+}
+
+/// The command line of `spec`, with the environment Claude Code gets.
+fn command(spec: &Spec) -> Result<Command, Failure> {
+    let mut command = Command::new(executable());
+    command.arg("-p").args(["--model", &spec.model]);
+    if let Some(effort) = &spec.effort {
+        command.args(["--effort", effort]);
+    }
+    let servers = serde_json::json!({"mcpServers": {
+        sdk_server::SERVER: {"type": "sdk", "name": sdk_server::SERVER},
+    }});
+    command
+        .args(["--input-format", "stream-json"])
+        .args(["--output-format", "stream-json"])
+        .args(["--verbose", "--include-partial-messages"])
+        .arg("--replay-user-messages")
+        .args(["--tools", BUILT_IN_TOOLS])
+        .args(["--setting-sources", ""])
+        .args(["--settings", &settings()])
+        .args(["--strict-mcp-config", "--mcp-config", &servers.to_string()])
+        .args(["--permission-mode", "dontAsk"])
+        .arg("--allowedTools")
+        .arg(format!("mcp__{},{BUILT_IN_TOOLS}", sdk_server::SERVER));
+    match &spec.session {
+        SessionFlags::New(id) => command.args(["--session-id", id]),
+        SessionFlags::Resume(id) => command.args(["--resume", id]),
+        SessionFlags::Fork { id, from } => command
+            .args(["--resume", &from.session, "--resume-session-at", &from.line])
+            .args(["--fork-session", "--session-id", id]),
+    };
+    environment(&mut command)?;
+    command
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+/// Gives Claude Code the variables of `PASSED_ENV` and the ones cielR sets. Fails when this
+/// process has one of `CONFLICTING_ENV`.
+fn environment(command: &mut Command) -> Result<(), Failure> {
+    let set = |name: &&str| {
+        std::env::var_os(name).is_some_and(|value| {
+            let value = value.to_string_lossy().to_ascii_lowercase();
+            let off = name.starts_with("CLAUDE_CODE_USE_")
+                && ["0", "false", "no", "off"].contains(&value.as_str());
+            !value.is_empty() && !off
+        })
+    };
+    let conflicts: Vec<&str> = CONFLICTING_ENV.into_iter().filter(set).collect();
+    if !conflicts.is_empty() {
+        return Err(unavailable(format!(
+            "The environment sets {}, which would move this subscription's requests elsewhere. Unset it.",
+            conflicts.join(", ")
+        )));
+    }
+    command.env_clear();
+    for name in PASSED_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if let Some(dir) = ClaudeEnv::from_process().config_dir {
+        command.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    command
+        .env(PROFILES_ENV.0, PROFILES_ENV.1)
+        // Tools without the always-load mark are deferred.
+        .env("ENABLE_TOOL_SEARCH", "true")
+        // Keeps the user's Claude Code memory file out.
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_TELEMETRY", "1")
+        .env("DISABLE_ERROR_REPORTING", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        // A day: a call stays open while a command runs or an approval waits.
+        .env("MCP_TOOL_TIMEOUT", "86400000")
+        .env(
+            "MAX_MCP_OUTPUT_TOKENS",
+            CLAUDE_TOOL_RESULT_MAX_CHARS.to_string(),
+        )
+        // Labels the thread as cielR's. Ciel's session importer skips labelled threads.
+        .env("CLAUDE_CODE_ENTRYPOINT", "cielr");
+    #[cfg(test)]
+    if std::env::var_os(crate::identity::TEST_ANTHROPIC_URL_ENV).is_some() {
+        command
+            // Nothing but the fake server can be reached.
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("CLAUDE_CODE_MAX_RETRIES", "0");
+    }
+    Ok(())
+}
+
+/// Writes the queued lines to stdin, and closes it when the last sender is gone.
+async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+    while let Some(line) = lines.recv().await {
+        if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Reads stdout to its end. Answers what needs no turn, and hands on the rest.
+async fn read(
+    stdout: proc::Stdout,
+    output: mpsc::UnboundedSender<Output>,
+    outbox: mpsc::WeakUnboundedSender<Vec<u8>>,
+    tools: Box<RawValue>,
+) {
+    let mut stdout = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        // Gives back the memory of a line that echoed images.
+        line.shrink_to(64 * 1024);
+        let limit = CLAUDE_CODE_LINE_MAX_BYTES as u64;
+        let end = match (&mut stdout).take(limit).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => Some(Output::Exited),
+            Ok(_) if line.len() as u64 == limit && !line.ends_with(b"\n") => Some(Output::TooLong),
+            Ok(_) => None,
+        };
+        if let Some(end) = end {
+            let _ = output.send(end);
+            return;
+        }
+        let answer = match wire::read(&line) {
+            Line::Other => continue,
+            Line::Mcp {
+                request_id,
+                message,
+            } => match message.asks(&tools) {
+                Asked::Answer(reply) => wire::mcp_answer(&request_id, &reply),
+                Asked::Cancelled { rpc_id, answer } => {
+                    let _ = output.send(Output::Line(Line::CallCancelled { rpc_id }));
+                    wire::mcp_answer(&request_id, &answer)
+                }
+                Asked::Unreadable => wire::failed_answer(&request_id, UNREADABLE),
+                Asked::Call(call) => {
+                    let _ = output.send(Output::Line(Line::Call { request_id, call }));
+                    continue;
+                }
+            },
+            Line::UnknownRequest { request_id } => wire::empty_answer(&request_id),
+            Line::UnreadableRequest { request_id } => wire::failed_answer(&request_id, UNREADABLE),
+            line => {
+                if output.send(Output::Line(line)).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        if let Some(outbox) = outbox.upgrade() {
+            let _ = outbox.send(answer);
+        }
+    }
+}
+
+/// Drains stderr, so Claude Code never blocks on it, and keeps its end.
+async fn keep_end(mut stderr: proc::Stderr, kept: Arc<Mutex<VecDeque<u8>>>) {
+    let mut buffer = [0; 1024];
+    while let Ok(read @ 1..) = stderr.read(&mut buffer).await {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.extend(&buffer[..read]);
+        let excess = kept.len().saturating_sub(CLAUDE_CODE_STDERR_MAX_BYTES);
+        kept.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_runs_the_program_behind_an_npm_script() {
+        let scratch = std::env::temp_dir().join(format!("cielr-npm-{}", std::process::id()));
+        let bin = scratch.join("node_modules/@anthropic-ai/claude-code/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.exe"), "").unwrap();
+        // The script npm 11 writes.
+        let script = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+        std::fs::write(scratch.join("claude.cmd"), script).unwrap();
+        let found = [
+            on_windows(Path::new("claude"), scratch.as_os_str()),
+            on_windows(&scratch.join("claude.cmd"), OsStr::new("")),
+        ];
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(
+            found,
+            [Some(bin.join("claude.exe")), Some(bin.join("claude.exe"))]
+        );
+    }
+}
