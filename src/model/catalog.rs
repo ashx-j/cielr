@@ -103,7 +103,7 @@ impl ModelInfo {
 
 /// The window cielR gives a GPT-6 model on a key. The model takes 1,050,000 tokens, but above this
 /// many of input the whole request costs twice as much, so a thread compacts before that.
-const OPENAI_STANDARD_PRICE_WINDOW: u64 = 272_000;
+pub const OPENAI_STANDARD_PRICE_WINDOW: u64 = 272_000;
 
 /// The listed ChatGPT models, as the Codex catalog reported them to lunR (`packages/ai/src/
 /// providers/openai-codex.models.ts` at `4b03013b`). Fills only what a `/v1/models` row lacks.

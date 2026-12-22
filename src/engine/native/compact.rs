@@ -158,7 +158,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 };
                 let size = Size {
                     model: &model,
-                    window: self.sink.window(),
+                    window: self.window(),
                     context,
                     used,
                     used_seq,
@@ -192,6 +192,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// The model's context window, or the route's own limit when the model's is unknown.
+    fn window(&self) -> u64 {
+        match self.sink.window() {
+            0 => self.thread.shared.config.api.unknown_window(),
+            window => window,
+        }
+    }
+
     /// The tokens of the next request: the last request's reported usage and the estimate of the
     /// records written and staged since.
     fn context(&self) -> u64 {
@@ -217,7 +225,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         reason: &str,
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
-        let keep = compaction::budget(self.sink.window()).keep;
+        let keep = compaction::budget(self.window()).keep;
         let plan = {
             let log = lock(&self.thread.log);
             let entries = log.history.entries();
@@ -400,13 +408,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         requests: &Requests,
     ) -> Result<Option<String>, Failure> {
         let effort = settings.effort.as_deref();
-        let front = self.thread.client.encode_prefix(&responses::Prefix {
+        let front = responses::encode_prefix(&responses::Prefix {
             model: &settings.model,
             effort,
             prompt_cache_key: None,
             system_prompt: compaction::SYSTEM_PROMPT,
             tools: &[],
-            one_off: true,
+            uncached: self.thread.client.can_skip_cache(&settings.model),
         });
         let context = self.context();
         let mut previous = plan.previous.clone();
@@ -521,8 +529,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     fn refront(&self, state: &State) -> Result<Front, Failure> {
         let log = lock(&self.thread.log);
         let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        let api = self.thread.shared.config.api;
-        encode_front(prefix, &state.turn_settings(), self.sink.efforts(), api)
+        encode_front(prefix, &state.turn_settings(), self.sink.efforts())
     }
 }
 

@@ -866,3 +866,59 @@ fn the_file_tools_never_open_private_data() {
     assert!(!real_home.join("planted.txt").exists());
     assert!(!planted.exists());
 }
+
+#[test]
+fn a_thread_is_resumed_only_on_its_own_route() {
+    let mut scratch = Scratch::new();
+    scratch.sign_in();
+    scratch.key = Some("sk-proj-secret-1");
+    run(LIMIT, async {
+        for (made, other) in [("chatgpt", "openai"), ("openai", "chatgpt")] {
+            let server = FakeServer::start(vec![text_answer("Hi."), text_answer("Paid.")]).await;
+            let before = scratch.sessions();
+            let args = ["--route", made, "--model", "gpt-6.2-sol"];
+            assert_eq!(cielr_run(&scratch, &server, &args, "Hello").await.code, 0);
+            let sessions = scratch.sessions();
+            let id = sessions.iter().find(|id| !before.contains(id)).unwrap();
+            let args = ["--route", other, "--model", "gpt-6.2-sol", "--resume", id];
+            let ran = cielr_run(&scratch, &server, &args, "Again").await;
+            assert_eq!(ran.code, i32::from(EXIT_FAILED), "{ran:?}");
+            assert!(
+                ran.stderr.contains(&format!("is a thread of route {made}")),
+                "{ran:?}"
+            );
+            assert_eq!(server.seen().len(), 1);
+        }
+    });
+}
+
+#[test]
+fn a_run_on_a_key_compacts_before_the_double_price() {
+    let mut scratch = Scratch::new();
+    scratch.key = Some("sk-proj-secret-1");
+    run(LIMIT, async {
+        let full = json!({"type": "response.completed", "response": {"status": "completed",
+            "usage": {"input_tokens": 260_000, "output_tokens": 5}}});
+        let first = Reply::sse(&[CREATED, &done(&message("Hi.")), &full.to_string()]);
+        let server =
+            FakeServer::start(vec![first, text_answer("A summary."), text_answer("Hi.")]).await;
+        let args = ["--route", "openai", "--model", "gpt-6.2-sol"];
+        let long = "word ".repeat(40_000);
+        assert_eq!(cielr_run(&scratch, &server, &args, &long).await.code, 0);
+        let id = scratch.sessions().remove(0);
+        let args = [
+            "--route",
+            "openai",
+            "--model",
+            "gpt-6.2-sol",
+            "--resume",
+            &id,
+        ];
+        assert_eq!(cielr_run(&scratch, &server, &args, "Again").await.code, 0);
+        assert_eq!(server.seen().len(), 3);
+        assert_eq!(
+            request(&server, 1)["prompt_cache_options"]["mode"],
+            "explicit"
+        );
+    });
+}

@@ -144,7 +144,10 @@ impl HiddenInput {
             // SAFETY: as above.
             || unsafe { SetConsoleMode(stdin_handle(), before & !ENABLE_ECHO_INPUT) } == 0
         {
-            return Err(io::Error::last_os_error());
+            // Git Bash's own window is a pipe to a Windows program, not a console.
+            return Err(io::Error::other(
+                "this terminal cannot hide what you type. Use PowerShell, or send the key to stdin",
+            ));
         }
         Ok(HiddenInput { before })
     }
@@ -247,5 +250,15 @@ mod tests {
             logout(KeyRoute::OpenAi, &home.0).unwrap();
             assert_eq!(Store::new(&home.0).read().unwrap(), before);
         });
+    }
+
+    #[test]
+    fn a_logout_deletes_the_key_a_crashed_save_left() {
+        let home = TempHome::new();
+        std::fs::create_dir_all(&home.0).unwrap();
+        let temp = home.0.join("auth.json.tmp");
+        std::fs::write(&temp, KEY).unwrap();
+        logout(KeyRoute::OpenAi, &home.0).unwrap();
+        assert!(!temp.exists());
     }
 }

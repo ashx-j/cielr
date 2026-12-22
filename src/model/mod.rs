@@ -60,13 +60,6 @@ pub enum Api {
     OpenAi,
 }
 
-/// A request field that only some routes take. The plan route refuses the whole request over a
-/// field it does not know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    PromptCacheOptions,
-}
-
 impl Api {
     /// The API of the route with id `route`. `None` on a route cielR does not call itself.
     pub fn parse(route: &str) -> Option<Api> {
@@ -82,16 +75,12 @@ impl Api {
         }
     }
 
-    /// The fields the route takes beyond those every Responses route does.
-    fn fields(self) -> &'static [Field] {
+    /// The window of a model cielR has none for, 0 for no limit of the route's own.
+    pub fn unknown_window(self) -> u64 {
         match self {
-            Api::ChatGpt => &[],
-            Api::OpenAi => &[Field::PromptCacheOptions],
+            Api::ChatGpt => 0,
+            Api::OpenAi => catalog::OPENAI_STANDARD_PRICE_WINDOW,
         }
-    }
-
-    pub fn takes(self, field: Field) -> bool {
-        self.fields().contains(&field)
     }
 
     /// How often one request is sent again after the provider may have worked on it. A key pays

@@ -37,7 +37,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, Field, ModelError, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
@@ -152,9 +152,8 @@ pub struct Prefix<'a> {
     pub system_prompt: &'a str,
     /// In a fixed order. Empty sends no `tools`.
     pub tools: &'a [Namespace<'a>],
-    /// No later request starts with this one's bytes, so storing them in the prompt cache, which
-    /// a key pays for, gains nothing.
-    pub one_off: bool,
+    /// Asks OpenAI not to store this request in its prompt cache (`Client::can_skip_cache`).
+    pub uncached: bool,
 }
 
 #[derive(Serialize)]
@@ -200,9 +199,7 @@ struct Reasoning<'a> {
 /// The engine encodes it once per thread and after each compaction, and reuses the bytes for
 /// every request, also after a resume. No `instructions` field is sent: newer models bill it
 /// uncached on every request.
-pub fn encode_prefix(api: Api, prefix: &Prefix<'_>) -> Vec<u8> {
-    let uncached =
-        prefix.one_off && api.takes(Field::PromptCacheOptions) && !takes_cache_key(prefix.model);
+pub fn encode_prefix(prefix: &Prefix<'_>) -> Vec<u8> {
     let head = Head {
         model: prefix.model,
         store: false,
@@ -216,7 +213,7 @@ pub fn encode_prefix(api: Api, prefix: &Prefix<'_>) -> Vec<u8> {
             summary: "auto",
         }),
         prompt_cache_key: prefix.prompt_cache_key,
-        prompt_cache_options: uncached.then_some(CacheOptions { mode: "explicit" }),
+        prompt_cache_options: prefix.uncached.then_some(CacheOptions { mode: "explicit" }),
         tools: prefix.tools,
     };
     let mut out = to_json(&head);
@@ -815,6 +812,8 @@ impl Stream {
         let mut failure = classify(None, &body, None, self.request_id.as_deref(), remedy);
         if self.output {
             failure.next = Next::Stop;
+        } else if matches!(failure.next, Next::Retry(_)) {
+            failure.next = Next::Resend;
         }
         failure
     }
@@ -967,11 +966,16 @@ pub(super) fn classify(
 /// `text` with each word that holds an API key replaced. A provider's message about a wrong key
 /// repeats parts of it.
 fn without_keys(text: &str) -> Cow<'_, str> {
-    if !text.contains("sk-") {
+    // "task-based" and "risk-free" are no keys.
+    let holds_key = |word: &str| {
+        (word.match_indices("sk-"))
+            .any(|(at, _)| !word[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    if !holds_key(text) {
         return text.into();
     }
     text.split_inclusive(char::is_whitespace)
-        .map(|word| match word.contains("sk-") {
+        .map(|word| match holds_key(word) {
             true => Cow::Owned(word.replace(word.trim_end(), "[key]")),
             false => Cow::Borrowed(word),
         })
@@ -1070,7 +1074,11 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 /// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
 /// request carries `User-Agent: cielr/<version>`.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
-    http_builder().build()
+    // No route answers with a redirect. A followed one would take another host's words as the
+    // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
+    http_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 /// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.
@@ -1170,9 +1178,10 @@ impl<C: Credentials> Client<C> {
         self
     }
 
-    /// `encode_prefix` for this client's route.
-    pub fn encode_prefix(&self, prefix: &Prefix<'_>) -> Vec<u8> {
-        encode_prefix(self.api, prefix)
+    /// Whether a request no later one starts with can stay out of the prompt cache, where a key
+    /// pays for each write. The plan route refuses the field.
+    pub fn can_skip_cache(&self, model: &str) -> bool {
+        self.api == Api::OpenAi && !takes_cache_key(model)
     }
 
     pub fn for_session(mut self, id: &str) -> Self {
@@ -1495,21 +1504,18 @@ mod tests {
             description: "Read a file.",
             parameters: params(),
         }];
-        encode_prefix(
-            Api::ChatGpt,
-            &Prefix {
-                model: "gpt-6.2",
-                effort: Some("medium"),
-                prompt_cache_key: None,
-                system_prompt: "You are cielR.",
-                tools: &[Namespace {
-                    name: "cielr",
-                    description: "cielR's tools.",
-                    tools: &tools,
-                }],
-                one_off: false,
-            },
-        )
+        encode_prefix(&Prefix {
+            model: "gpt-6.2",
+            effort: Some("medium"),
+            prompt_cache_key: None,
+            system_prompt: "You are cielR.",
+            tools: &[Namespace {
+                name: "cielr",
+                description: "cielR's tools.",
+                tools: &tools,
+            }],
+            uncached: false,
+        })
     }
 
     fn user(text: &str) -> InputItem {
@@ -1911,6 +1917,47 @@ mod tests {
             let (result, _) = send_text(&client, &[user("hi")]).await;
             result.expect("the last retry finished");
         });
+    }
+
+    #[test]
+    fn a_key_resends_once_after_a_failure_inside_the_stream() {
+        run(LIMIT, async {
+            let failed = || {
+                Reply::sse(&[
+                    CREATED,
+                    r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"boom"}}}"#,
+                ])
+            };
+            for (api, requests) in [(Api::OpenAi, 2), (Api::ChatGpt, 4)] {
+                let server = FakeServer::start((0..5).map(|_| failed()).collect()).await;
+                let client = client(server.url(), fast()).on(api);
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert_eq!(result.expect_err("it fails").class, ErrorClass::Overloaded);
+                assert_eq!(server.seen().len(), requests);
+            }
+        });
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed() {
+        run(LIMIT, async {
+            let other = FakeServer::start(vec![hello()]).await;
+            let to = Reply::status(302, &[("location", &other.url())], "{}");
+            let server = FakeServer::start(vec![to]).await;
+            let client = client(server.url(), fast());
+            assert!(send_text(&client, &[user("hi")]).await.0.is_err());
+            assert!(other.seen().is_empty());
+        });
+    }
+
+    #[test]
+    fn only_words_with_a_key_are_replaced() {
+        let said = "A risk-free task-based plan";
+        assert_eq!(without_keys(said), said);
+        assert_eq!(
+            without_keys("wrong \"sk-proj-a***b\". Go"),
+            "wrong [key] Go"
+        );
     }
 
     #[test]
@@ -2446,21 +2493,18 @@ mod tests {
                 description: "Read a file.",
                 parameters: params(),
             }];
-            let prefix = encode_prefix(
-                Api::ChatGpt,
-                &Prefix {
-                    model: "gpt-5.5",
-                    effort: Some("medium"),
-                    prompt_cache_key: Some("ses_1"),
-                    system_prompt: "You are cielR.",
-                    tools: &[Namespace {
-                        name: "cielr",
-                        description: "cielR's tools.",
-                        tools: &tools,
-                    }],
-                    one_off: false,
-                },
-            );
+            let prefix = encode_prefix(&Prefix {
+                model: "gpt-5.5",
+                effort: Some("medium"),
+                prompt_cache_key: Some("ses_1"),
+                system_prompt: "You are cielR.",
+                tools: &[Namespace {
+                    name: "cielr",
+                    description: "cielR's tools.",
+                    tools: &tools,
+                }],
+                uncached: false,
+            });
             let found = [Namespace {
                 name: "ciel",
                 description: "Ciel's tools.",

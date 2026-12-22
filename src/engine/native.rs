@@ -186,7 +186,7 @@ impl<C: Credentials> Native<C> {
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
         let latest = held_blocks(&history);
-        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want, config.api);
+        let LastUsed { used, used_seq, .. } = LastUsed::read(&history, &want);
         let rejections = Rejections::read(history.entries());
         NativeThread {
             shared: self.shared.clone(),
@@ -240,7 +240,12 @@ impl<C: Credentials> Engine for Native<C> {
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
         let (home, id) = (self.shared.config.home.clone(), id.to_owned());
-        let history = blocking(move || History::load(&home, &id, interrupted_result)).await?;
+        let route = self.shared.config.api.route().id();
+        let history = blocking(move || {
+            of_route(&history::read_header(&home, &id)?, route, "resume")?;
+            History::load(&home, &id, interrupted_result)
+        })
+        .await?;
         let logged = Logged::read(&history);
         let want = match logged.model.clone() {
             Some(model) => Settings {
@@ -276,12 +281,7 @@ impl<C: Credentials> Engine for Native<C> {
         let mode = settings.mode;
         let history = blocking(move || {
             let from = history::read_header(&home, &source)?;
-            if from.route != route {
-                return Err(session::Error::Missing(format!(
-                    "session {source} is a thread of route {}, which a {route} process cannot fork",
-                    from.route
-                )));
-            }
+            of_route(&from, &route, "fork")?;
             let header = Header {
                 version: LOG_VERSION,
                 session_id: id.clone(),
@@ -336,6 +336,17 @@ impl<C: Credentials> Engine for Native<C> {
             None => settings,
         };
         Ok(self.open(history, want))
+    }
+}
+
+/// Fails unless `header` is of a thread of `route`. Its sign-in, and who pays, belong to that route.
+fn of_route(header: &Header, route: &str, action: &str) -> Result<(), session::Error> {
+    match header.route == route {
+        true => Ok(()),
+        false => Err(session::Error::Missing(format!(
+            "session {} is a thread of route {}, which a process of route {route} cannot {action}",
+            header.session_id, header.route
+        ))),
     }
 }
 
@@ -538,7 +549,7 @@ struct LastUsed {
 }
 
 impl LastUsed {
-    fn read(history: &History, want: &Settings, api: Api) -> LastUsed {
+    fn read(history: &History, want: &Settings) -> LastUsed {
         let reported = history.entries().iter().rev().find_map(|entry| {
             let Record::TurnEnd(end) = &entry.record else {
                 return None;
@@ -560,7 +571,7 @@ impl LastUsed {
                 .find(|entry| marks(&entry.record));
             let front = history
                 .prefix()
-                .and_then(|prefix| encode_front(prefix, want, None, api).ok());
+                .and_then(|prefix| encode_front(prefix, want, None).ok());
             LastUsed {
                 at: last.map_or(0, |entry| entry.seq),
                 used: front.map_or(0, |front| compact::estimated(history, &front)),
@@ -674,7 +685,6 @@ impl<C: Credentials> NativeThread<C> {
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
-        let api = self.shared.config.api;
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 log.lock()?;
@@ -684,7 +694,7 @@ impl<C: Credentials> NativeThread<C> {
                     held_blocks(history),
                     logged_offers(history),
                     Rejections::read(history.entries()),
-                    LastUsed::read(history, &want, api),
+                    LastUsed::read(history, &want),
                 ))
             })
             .await?;
@@ -1211,8 +1221,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
-        let api = self.thread.shared.config.api;
-        encode_front(prefix, &want, self.sink.efforts(), api)
+        encode_front(prefix, &want, self.sink.efforts())
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
