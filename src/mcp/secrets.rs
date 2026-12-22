@@ -124,12 +124,15 @@ impl Secrets {
     }
 
     /// Reads `json` as text, since a `Value` cannot hold all of JSON, such as `1e400`. Only the
-    /// strings and numbers under a property that `is_text` change, and no property's name.
+    /// strings and numbers under a property that `is_text` change, at any depth, and no property's
+    /// name.
     fn clean(&self, json: Box<RawValue>, is_text: impl Fn(&str) -> bool) -> Box<RawValue> {
         let text = json.get();
         let bytes = text.as_bytes();
         let (mut clean, mut copied) = (String::new(), 0);
         let (mut name, mut at) = ("", 0);
+        // The depth of the outermost object or list under a property that `is_text`.
+        let (mut depth, mut text_depth) = (0, None);
         while at < bytes.len() {
             let start = at;
             at += 1;
@@ -149,9 +152,23 @@ impl Secrets {
                     .take_while(|b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
                     .count();
             } else {
+                match bytes[start] {
+                    b'{' | b'[' => {
+                        depth += 1;
+                        if text_depth.is_none() && is_text(name) {
+                            text_depth = Some(depth);
+                        }
+                    }
+                    b'}' | b']' => {
+                        text_depth = text_depth.filter(|text| *text != depth);
+                        depth -= 1;
+                        name = "";
+                    }
+                    _ => {}
+                }
                 continue;
             }
-            if !is_text(name) {
+            if text_depth.is_none() && !is_text(name) {
                 continue;
             }
             let token = &text[start..at];
@@ -447,6 +464,23 @@ mod tests {
         let schema = |text: &str| {
             json!({"type": "object", "description": format!("Use {text}."), "required": ["password"],
                 "properties": {"password": {"type": "string", "default": text, "enum": ["password"]}}})
+        };
+        let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
+        assert_eq!(clean.get(), schema("[hidden]").to_string());
+    }
+
+    #[test]
+    fn a_schema_loses_credentials_at_any_depth_of_an_example_or_default() {
+        let secrets = Secrets::of([("DB_PASSWORD", "password")]);
+        let schema = |text: &str| {
+            json!({
+                "examples": [{"password": text, "of": [{"title": "a"}, text]}, text],
+                "anyOf": [
+                    {"default": {"login": {"password": text}}},
+                    {"const": "password", "title": text},
+                    {"enum": [["password"], "password"]},
+                ],
+            })
         };
         let clean = secrets.hide_credentials_in_schema(raw(&schema("password").to_string()));
         assert_eq!(clean.get(), schema("[hidden]").to_string());
