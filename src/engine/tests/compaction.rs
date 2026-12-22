@@ -15,6 +15,7 @@ use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt,
 use crate::engine::{Thread, ToolCall};
 use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::repeats::drop_repeats;
+use crate::tools::test_support::in_json;
 
 use super::Account;
 
@@ -956,8 +957,8 @@ fn a_compacted_thread_forked_into_another_cwd_goes_on_there_and_compacts_again()
         let after = text_of(&server, 5);
         assert!(after.contains("SUMMARY-2") && after.contains("Three."));
         assert!(after.contains("Indent with spaces.") && !after.contains("Indent with tabs."));
-        assert!(after.contains(&format!("cwd: {}\\n", other.display())));
-        assert!(!after.contains(&format!("cwd: {}\\n", scratch.cwd().display())));
+        assert!(after.contains(&format!("cwd: {}\\n", in_json(&other))));
+        assert!(!after.contains(&format!("cwd: {}\\n", in_json(&scratch.cwd()))));
     });
 }
 

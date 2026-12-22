@@ -81,7 +81,7 @@ use super::{
     Stop, Thread, ToolCall, ToolSet, background, new_id, restore,
 };
 use crate::acp::ErrorClass;
-use crate::approvals::{Mode, Owner, Rejections, ReviewModel};
+use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::mcp;
 use crate::mcp::client::HttpClients;
@@ -115,6 +115,9 @@ const CANCELLED: &str = "Cancelled by the user.";
 
 /// What a block says when the review's log line could not be written.
 const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// What a block says when a changed file the review showed is not the same after it.
+const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
 
 /// The result of a write whose path led elsewhere once it was approved.
 const MOVED: &str =
@@ -215,6 +218,7 @@ impl<C: Credentials> Native<C> {
                 used,
                 used_seq,
                 turn: None,
+                writes: Vec::new(),
             }),
             turn_ended: Notify::new(),
             warming: RefCell::new(None),
@@ -380,6 +384,8 @@ impl Log {
             return Ok(());
         }
         self.writer = Some(self.history.lock()?);
+        #[cfg(windows)]
+        crate::tools::remove_command_files(&self.history.paths().out());
         let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some(asked.order),
             _ => None,
@@ -424,6 +430,9 @@ struct State {
     /// after it.
     used_seq: u64,
     turn: Option<Running>,
+    /// The file of each `write` and `edit` that ran without an approval of that very call since
+    /// the thread was opened, and whether an `allow_always` covered it.
+    writes: Vec<(PathBuf, bool)>,
 }
 
 impl State {
@@ -740,7 +749,6 @@ impl<C: Credentials> NativeThread<C> {
             answered: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
-            rejected: RefCell::new(Vec::new()),
             closed: Cell::new(false),
         };
         turn.emit(Event::TurnStarted { turn_id: &turn.id });
@@ -1001,8 +1009,6 @@ struct Turn<'t, C, S> {
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
     /// without running, and the turn ends after the round unless a steering message waits.
     proposed: Cell<bool>,
-    /// The ids of the turn's calls that got no permission, for the Auto reviewer.
-    rejected: RefCell<Vec<String>>,
     /// The turn's last event is out, so an exit that comes now waits for the next turn.
     closed: Cell<bool>,
 }
@@ -1033,6 +1039,17 @@ struct Call {
     namespace: Option<String>,
     name: String,
     input: Input,
+}
+
+/// A call that may run.
+#[derive(Default)]
+struct Granted {
+    /// Where a `write` or `edit` lands.
+    target: Option<Target>,
+    /// The user or a review saw this very call, so what it writes needs no other review.
+    approved: bool,
+    /// An `allow_always` of the user covers the call.
+    covered: bool,
 }
 
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
@@ -1743,16 +1760,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             _ if self.cancel.is_cancelled() => error_output("Operation aborted".to_owned()),
             _ if self.proposed.get() => error_output(AFTER_PLAN.to_owned()),
             _ if let Input::Invalid { error, .. } = &call.input => error_output(error.clone()),
-            _ => match self.refusal(call, callee).await {
-                Some(refused) => refused,
-                None => {
+            _ => match self.granted(call, callee).await {
+                Err(refused) => error_output(refused),
+                Ok(granted) => {
                     if !call.input.is_background() {
                         self.emit(Event::ToolRunning {
                             call_id: &call.call_id,
                         });
                     }
                     match callee {
-                        Callee::Own { tool, .. } => self.run_own(call, tool).await,
+                        Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
                         _ => self.run_mcp(call).await,
                     }
                 }
@@ -1777,10 +1794,41 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    async fn run_own(&self, call: &Call, tool: &'static Tool) -> ToolOutput {
+    /// Runs a call of one of cielR's own tools. The log says beforehand that a file will hold
+    /// changes no review saw, and afterwards that an approved `write` replaced them.
+    async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
         let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
-            return tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+            let Granted {
+                target,
+                approved,
+                covered,
+            } = granted;
+            let mut earlier = None;
+            if let Some(target) = &target
+                && !approved
+            {
+                match self.log_unseen(&target.path, covered).await {
+                    Ok(state) => earlier = Some(state),
+                    Err(failure) => return error_output(failure.message),
+                }
+            }
+            let output = tools::run(input.clone(), id, &self.thread.context, &self.cancel).await;
+            if let (Some(target), Some(earlier)) = (&target, earlier)
+                && output.is_error
+            {
+                // Without the line the file counts as changed.
+                let _ = self.log_failed(&target.path, earlier).await;
+            }
+            // An approved `edit` shows only a part of the file, so it leaves the rest unseen.
+            if let (Some(target), Input::Write(_)) = (&target, input)
+                && approved
+                && !output.is_error
+            {
+                // Without the line a later review shows the file once more.
+                let _ = self.log_seen(&target.path).await;
+            }
+            return output;
         }
         let mode = self.thread.state.borrow().want.mode;
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
@@ -1815,29 +1863,37 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Asks the sink whether a call may run, unless its tool never asks: a read-only one of
-    /// cielR's, and every one of Ciel's in every mode. Returns the failed result of a call that
-    /// may not. A cancelled permission request interrupts the turn.
-    async fn refusal(&self, call: &Call, callee: &Callee) -> Option<ToolOutput> {
+    /// cielR's, and every one of Ciel's in every mode. Fails with the text of the failed result
+    /// of a call that may not. A cancelled permission request interrupts the turn.
+    async fn granted(&self, call: &Call, callee: &Callee) -> Result<Granted, String> {
         let (owner, free, location) = match callee {
             Callee::Own { tool, location } => (Owner::Cielr, tool.read_only, location.as_deref()),
             Callee::Mcp(found) => (found.owner, found.owner == Owner::Ciel, None),
             Callee::Unknown => (Owner::Cielr, false, None),
         };
         if free {
-            return None;
+            return Ok(Granted::default());
         }
-        let target = match self.target(location).await {
-            Ok(target) => target,
-            Err(error) => return Some(error_output(error)),
-        };
+        let target = self.target(location).await?;
+        let changed = self.named_changes(call).await;
         let mut asked = ToolCall {
             target: target.as_ref(),
+            changed: &changed,
+            writes: self.thread.state.borrow().writes.len(),
             ..event_call(call, callee)
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
-        let review =
-            async |model: &ReviewModel| self.review(call, owner, target.as_ref(), model).await;
+        let reviewed = Cell::new(false);
+        let cited = RefCell::new(Vec::new());
+        let review = async |model: &ReviewModel| {
+            let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
+            cited.replace(files);
+            reviewed.set(
+                verdict == Verdict::Allow && !target.as_ref().is_some_and(Target::is_ordinary),
+            );
+            verdict
+        };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
@@ -1858,8 +1914,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             self.answered(rejection).await;
         }
+        if allowed {
+            self.accept(cited.take()).await;
+        }
+        let covered = matches!(permission, Permission::Covered);
         // A command still running in the background may have moved a symlink meanwhile.
-        if (allowed || matches!(permission, Permission::Allow))
+        if (allowed || covered || matches!(permission, Permission::Allow))
             && self.target(location).await != Ok(target.clone())
         {
             permission = Permission::Refuse(MOVED.to_owned());
@@ -1869,14 +1929,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             permission = Permission::Cancel;
         }
         match permission {
-            Permission::Allow | Permission::AllowOnce | Permission::AllowAlways => None,
+            Permission::Allow
+            | Permission::Covered
+            | Permission::AllowOnce
+            | Permission::AllowAlways => Ok(Granted {
+                target,
+                approved: allowed || reviewed.get(),
+                covered,
+            }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
-                self.rejected.borrow_mut().push(call.call_id.clone());
-                Some(error_output(reason))
+                let refused = Record::Acted(review::acted(call, true));
+                // A log that takes no more lines fails the turn at the call's result.
+                let _ = self.append(vec![refused], false).await;
+                Err(reason)
             }
             Permission::Cancel => {
                 self.thread.interrupt();
-                Some(error_output(CANCELLED.to_owned()))
+                Err(CANCELLED.to_owned())
             }
         }
     }
@@ -1925,6 +1994,8 @@ fn event_call<'a>(call: &'a Call, callee: &'a Callee) -> ToolCall<'a> {
         location,
         target: None,
         rejected: false,
+        changed: &[],
+        writes: 0,
     }
 }
 

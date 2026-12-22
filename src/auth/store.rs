@@ -221,15 +221,20 @@ impl Locked {
     }
 }
 
-/// Renames `from` over `to`. On Windows the rename fails while another process has `to`
-/// open, so a refused rename is tried again for up to `AUTH_RENAME_RETRY`.
+/// Renames `from` over `to`. On Windows the rename fails while another process, such as a virus
+/// scanner, has either file open, so a refused rename is tried again for up to
+/// `AUTH_RENAME_RETRY`.
 pub(crate) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    /// Windows' ERROR_SHARING_VIOLATION, which std gives no kind. It is about `from`.
+    const IN_USE: i32 = 32;
     let give_up = Instant::now() + limits::AUTH_RENAME_RETRY;
+    let refused = |error: &io::Error| {
+        error.kind() == io::ErrorKind::PermissionDenied
+            || (cfg!(windows) && error.raw_os_error() == Some(IN_USE))
+    };
     loop {
         match fs::rename(from, to) {
-            Err(error)
-                if error.kind() == io::ErrorKind::PermissionDenied && Instant::now() < give_up =>
-            {
+            Err(error) if refused(&error) && Instant::now() < give_up => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             other => return other,

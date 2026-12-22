@@ -140,8 +140,8 @@ impl Commands {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, String> {
         self.check_room()?;
-        let command = bash::command(script, &ctx.cwd).await?;
         let path = output_path(&ctx.output_dir, call_id);
+        let (command, command_file) = bash::command(script, &ctx.cwd, &path).await?;
         let file = OutputFile::open(&ctx.output_dir, &path).await?;
         // Another call may have started one meanwhile. Nothing waits from here on.
         self.check_room()?;
@@ -169,6 +169,7 @@ impl Commands {
         });
         let (commands, id) = (self.clone(), task_id.clone());
         tokio::spawn(async move {
+            let _command_file = command_file;
             let (exit_code, reason) = follow(child, file, &written, timeout, &stop).await;
             let written = lock(&written).clone();
             let output = written.last(path, BACKGROUND_EXIT_OUTPUT_BYTES).await;

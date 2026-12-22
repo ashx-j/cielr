@@ -33,6 +33,11 @@ pub const CLAUDE_PATH_ENV: &str = "CIELR_CLAUDE_PATH";
 /// The Claude route's Claude config folder. An empty value counts as unset.
 pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 
+/// The `bash.exe` the `bash` tool runs on Windows, in place of the one cielR finds. An empty
+/// value counts as unset.
+#[cfg(windows)]
+pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
+
 /// Test builds only: the Responses endpoint of `cielr run`, a test's fake server. Release
 /// builds never read it.
 #[cfg(test)]

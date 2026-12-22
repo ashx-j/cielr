@@ -12,9 +12,10 @@ use super::bodies::{
     ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
+use super::review::acted_before;
 use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
-use crate::approvals::{LastAsked, Mode, Rejections};
+use crate::approvals::{LastAsked, Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
@@ -323,6 +324,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let rejections = Rejections::read(&entries[..cut]).into_records();
                 start.extend(rejections.into_iter().map(Record::Rejection));
                 start.extend(background::carried(entries, cut));
+                start.extend(acted_before(entries, cut));
+                let changed = files::latest(&entries[..cut]).into_iter().cloned();
+                start.extend(changed.map(Record::Changed));
                 start.extend(
                     entries[cut..]
                         .iter()

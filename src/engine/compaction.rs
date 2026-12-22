@@ -262,6 +262,8 @@ fn body(record: &Record) -> Option<&RawValue> {
         | Record::Asked(_)
         | Record::Rejection(_)
         | Record::Review(_)
+        | Record::Changed(_)
+        | Record::Acted(_)
         | Record::Recovery(_) => None,
     }
 }
