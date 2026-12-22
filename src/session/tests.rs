@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::fork::{ForkCopy, fork};
+use super::fork::{ForkCopy, fork, source_compacted};
 use super::history::{History, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -697,39 +697,37 @@ fn a_fork_of_a_fork_starts_from_an_inherited_turn() {
 }
 
 #[test]
-fn a_claude_fork_copies_only_turn_ends() {
+fn a_claude_fork_hands_the_settings_after_its_turn_to_the_engine() {
     within(LIMIT, || {
         let home = TempHome::new();
-        let end = Record::TurnEnd(TurnEnd {
-            turn_id: "t1".to_owned(),
-            used: None,
-            used_seq: None,
-            claude: Some(ClaudeTurn {
-                resume_at: "a1".to_owned(),
-                claude_session_id: "cc1".to_owned(),
-            }),
-        });
-        drop(session(&home, "src", vec![user("one"), end]));
-
-        let forked = fork(
-            &home,
-            "src",
-            header("fk"),
-            None,
-            ForkCopy::TurnEnds,
-            interrupted,
-        )
-        .unwrap();
-        let [
-            Entry {
-                record: Record::TurnEnd(end),
-                ..
-            },
-        ] = forked.entries()
-        else {
-            panic!("the fork holds more than the turn end");
+        let config = |text: &str| Record::Config(to_raw_value(text).unwrap());
+        let records = vec![
+            config("before"),
+            user("one"),
+            claude_end("t1", "a1"),
+            config("between"),
+            user("two"),
+            claude_end("t2", "a2"),
+            config("after"),
+            user("three"),
+        ];
+        drop(session(&home, "src", records));
+        let claude_fork = |id: &str, turn: Option<&str>| {
+            let mut later = Vec::new();
+            let copy = ForkCopy::SinceCompaction(&mut later);
+            let forked = fork(&home, "src", header(id), turn, copy, interrupted).unwrap();
+            let configs = forked.entries().iter();
+            let configs = configs.filter(|entry| matches!(entry.record, Record::Config(_)));
+            assert_eq!(configs.count(), 1 + usize::from(turn.is_none()));
+            let later: Vec<String> = later.iter().map(|body| body.get().to_owned()).collect();
+            (summary(&forked), later)
         };
-        assert_eq!(end.claude.as_ref().unwrap().claude_session_id, "cc1");
+        let (held, later) = claude_fork("f1", Some("t1"));
+        assert_eq!(held, ["one", "end t1"]);
+        assert_eq!(later, [r#""between""#, r#""after""#]);
+        let (held, later) = claude_fork("f2", None);
+        assert_eq!(held, ["one", "end t1", "two", "end t2"]);
+        assert_eq!(later, [r#""after""#]);
     });
 }
 
@@ -763,7 +761,7 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
                 source,
                 header(id),
                 turn,
-                ForkCopy::TurnEnds,
+                ForkCopy::SinceCompaction(&mut Vec::new()),
                 interrupted,
             )
         };
@@ -781,13 +779,47 @@ fn a_claude_fork_cannot_start_before_a_compaction() {
             .iter()
             .map(|entry| matches!(entry.record, Record::Compaction(_)))
             .collect();
-        assert_eq!(kinds, [true, false]);
+        assert_eq!(kinds, [true, false, false]);
         assert!(matches!(
             claude_fork("f1", "f2", Some("t1")),
             Err(Error::NoTurn(_))
         ));
         let second = claude_fork("f1", "f3", Some("t2")).unwrap();
-        assert_eq!(summary(&second), ["end t2"]);
+        assert_eq!(summary(&second), ["two", "end t2"]);
+    });
+}
+
+#[test]
+fn a_fork_sees_a_compaction_of_any_thread_it_came_from_after_the_last_turn_they_share() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            user("one"),
+            claude_end("t1", "a1"),
+            compaction(Vec::new()),
+            user("two"),
+            claude_end("t2", "a2"),
+        ];
+        let (mut source, mut writer) = session(&home, "src", records);
+        let claude_fork = |source: &str, id: &str| {
+            let header = Header {
+                parent: Some(source.to_owned()),
+                ..header(id)
+            };
+            let copy = ForkCopy::SinceCompaction(&mut Vec::new());
+            fork(&home, source, header, None, copy, interrupted).unwrap()
+        };
+        let mut first = claude_fork("src", "f1");
+        let own = vec![user("three"), claude_end("t3", "a3")];
+        first.lock().unwrap().append_all(&mut first, own).unwrap();
+        let second = claude_fork("f1", "f2");
+        assert!(!source_compacted(&home, &first) && !source_compacted(&home, &second));
+
+        writer.append(&mut source, user("later")).unwrap();
+        writer.append(&mut source, claude_end("t4", "a4")).unwrap();
+        writer.append(&mut source, compaction(Vec::new())).unwrap();
+        assert!(source_compacted(&home, &first) && source_compacted(&home, &second));
+        assert!(!source_compacted(&home, &source));
     });
 }
 
@@ -809,7 +841,7 @@ fn a_claude_fork_fails_when_a_compaction_follows_the_last_finished_turn() {
             "src",
             header("fk"),
             None,
-            ForkCopy::TurnEnds,
+            ForkCopy::SinceCompaction(&mut Vec::new()),
             interrupted,
         );
         assert!(matches!(forked, Err(Error::NoTurn(_))));
