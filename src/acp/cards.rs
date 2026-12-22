@@ -21,7 +21,12 @@ pub fn tool_call<'a>(call: &engine::ToolCall<'a>) -> ToolCall<'a> {
     ToolCall {
         tool_call_id: ToolCallId(Cow::Borrowed(call.call_id)),
         title: Cow::Owned(title(call) + &target_note(call)),
-        kind: call.tool.map_or(ToolKind::Other, |tool| kind(tool.kind)),
+        kind: match (call.tool, call.namespace, call.name) {
+            (Some(tool), _, _) => kind(tool.kind),
+            // Claude Code's own.
+            (None, None, "WebSearch" | "WebFetch") => ToolKind::Fetch,
+            _ => ToolKind::Other,
+        },
         status: ToolCallStatus::Pending,
         locations: call
             .location

@@ -50,8 +50,9 @@ use crate::limits::{
 pub const URL: &str = "https://api.openai.com/v1/responses";
 
 /// The endpoint `cielr acp` and `cielr run` send `api`'s requests to. Test builds read it from
-/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches a
-/// provider. Fails only there, with a message that names the variable.
+/// `identity::TEST_RESPONSES_URL_ENV` and have no default, so no test reaches a provider, except
+/// `approvals::cases::live`, which someone starts by hand. Fails only there, with a message that
+/// names the variable.
 pub fn url(api: Api) -> Result<String, String> {
     #[cfg(test)]
     {

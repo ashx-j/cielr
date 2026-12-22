@@ -1,0 +1,1122 @@
+//! One turn on the Claude route: the prompt goes to Claude Code as a user frame, and the turn
+//! follows Claude Code's lines to its end, running the calls that arrive.
+//!
+//! - **Frames.** Each prompt is one frame with a uuid of its own. Its echo says Claude Code
+//!   took it into the history, which makes the prompt kept. Claude Code answers a frame that
+//!   came during its final answer as a turn of its own, so the cielR turn ends at the first
+//!   `result` after which no frame waits for its echo.
+//! - **Cards.** A call is announced when its block in the model's answer is complete. Claude
+//!   Code asks for it at once, before the answer has ended, so `Live::early` holds it until the
+//!   answer's usage is known, which the contract sends first.
+//! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
+//!   not started, then waits until it has let go of every frame. A Claude Code that does not
+//!   is killed.
+//! - **Unsettled turns.** Claude Code writes a frame to its transcript before the echo, and
+//!   some lines only 100 ms after it sent them. So after a turn whose end Claude Code did not
+//!   reach, the log is what happened, and the next start goes back to a line whose place in the
+//!   log is known (`Inner::start`). `Turn::note_point` logs such lines: each finished round of
+//!   calls and each answer without calls. A `config` record before the first frame marks the
+//!   turn, so this also holds when cielR dies.
+
+use std::cell::{Cell, RefCell};
+use std::future::poll_fn;
+use std::mem;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::Poll;
+
+use serde_json::value::RawValue;
+use tokio::sync::{MutexGuard, Notify};
+use tokio::time::{Instant, sleep_until};
+
+use super::process::{self, Output, Process, SessionFlags};
+use super::record::Recovered;
+use super::wire::{
+    self, AssistantLine, BlockStart, Control, Delta, Lifecycle, Line, MessageUsage, RateLimit,
+    ResultLine, StreamEvent, UserLine,
+};
+use super::{Inner, record};
+use crate::acp::ErrorClass;
+use crate::approvals::Verdict;
+use crate::engine::log::{Log, lock, log_failure};
+use crate::engine::{
+    Event, Failure, MOVED, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
+};
+use crate::identity::NAME;
+use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
+use crate::mcp::sdk_server::{self, Reply, SERVER, TOOL_PREFIX};
+use crate::model::Usage;
+use crate::model::responses::iso_8601;
+use crate::session::record::{Asked, ClaudeTurn, Held, Record, Rejection, Subject, TurnEnd};
+use crate::tools::{self, CancelSignal, Content, Input, Lane, Tool, ToolOutput, failure, user};
+
+/// The result of a call whose permission request the user cancelled.
+const CANCELLED: &str = "Cancelled by the user.";
+
+/// The outcome of a call Claude Code never asked cielR to run, or stopped by itself.
+const NOT_RUN: &str = "The call did not run.";
+
+/// Why a call in mode `auto` goes to the user.
+const NO_REVIEWER: &str = "cielR has no reviewer on this route yet";
+
+/// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
+/// leaves Claude Code in the middle of something, so the process is killed.
+pub(super) struct Lease<'t> {
+    pub slot: MutexGuard<'t, Option<Process>>,
+    clean: bool,
+}
+
+impl<'t> Lease<'t> {
+    /// `slot` holds a running process.
+    pub fn new(slot: MutexGuard<'t, Option<Process>>) -> Lease<'t> {
+        Lease { slot, clean: true }
+    }
+
+    fn process(&mut self) -> &mut Process {
+        self.slot.as_mut().expect("a lease holds a process")
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if !self.clean {
+            *self.slot = None;
+        }
+    }
+}
+
+/// A running turn.
+pub(super) struct Turn<'t, S> {
+    pub thread: &'t Inner,
+    pub id: String,
+    pub cancel: CancelSignal,
+    /// Signalled when a steering message or a new thinking level waits.
+    pub wake: Rc<Notify>,
+    pub sink: &'t S,
+    /// The turn appended to the log, so it ends with a `turn_end` record.
+    pub wrote: Cell<bool>,
+    /// Claude Code let go of every frame, and its session holds what the log does.
+    pub settled: Cell<bool>,
+    /// A log write during a call failed. The turn ends with it.
+    pub broken: RefCell<Option<Failure>>,
+}
+
+/// A user frame Claude Code has.
+struct Frame {
+    uuid: String,
+    prompt: u64,
+    /// The prompt's size as `steer` counted it.
+    bytes: usize,
+    /// The prompt's log records, until its echo.
+    unlogged: Option<Vec<Record>>,
+    /// A `result` came after the echo, or Claude Code dropped the frame.
+    done: bool,
+    /// Claude Code let go of it.
+    over: bool,
+}
+
+/// The model's answer while it streams.
+#[derive(Default)]
+struct Answer {
+    usage: MessageUsage,
+    stop_reason: Option<String>,
+    /// The text of the blocks Claude Code has in the history.
+    text: String,
+    /// The text that streamed since.
+    streaming: String,
+    /// The message's id, when it came without a stream: Claude Code asked again without one
+    /// after a stream that broke.
+    whole: Option<String>,
+    /// The call whose input streams: its id, name and input so far.
+    call: Option<(String, String, String)>,
+}
+
+/// A call the client has a card for.
+struct Card {
+    id: String,
+    /// It is Claude Code's own tool, which cielR only watches.
+    built_in: bool,
+    state: CardState,
+}
+
+#[derive(PartialEq)]
+enum CardState {
+    Announced,
+    /// cielR runs it, or Claude Code its own.
+    Running,
+    Done,
+}
+
+/// What the turn knows of Claude Code's side.
+#[derive(Default)]
+struct Live {
+    frames: Vec<Frame>,
+    answer: Option<Answer>,
+    /// The ids of the last message that streamed, and of the last one that came without a stream.
+    streamed: String,
+    whole: String,
+    /// The usage of the last finished answer, held until it is known whether it ends the turn.
+    unsent_usage: Option<(Usage, u64)>,
+    cards: Vec<Card>,
+    /// Calls that arrived while their answer still streamed, with their control request's id.
+    early: Vec<(String, sdk_server::Call)>,
+    /// The calls of the last answer whose result Claude Code has not written into the history.
+    unwritten: Vec<String>,
+    /// The uuid of the last line that went into the history, until it is logged.
+    last_line: Option<String>,
+    /// The session holds what the log does.
+    in_step: bool,
+    /// The kind of the failure Claude Code last wrote about, such as `authentication_failed`.
+    error: Option<String>,
+    /// The plan limit the provider refused for.
+    limit: Option<RateLimit>,
+    /// Claude Code let go of a frame it never echoed, so its session may hold the prompt.
+    untold: bool,
+    /// Set once the turn is on its way out.
+    ending: Option<Ending>,
+}
+
+struct Ending {
+    result: Result<Stop, Failure>,
+    /// When a Claude Code that has not let go of every frame is killed.
+    deadline: Instant,
+}
+
+impl Live {
+    fn end(&mut self, result: Result<Stop, Failure>) {
+        self.ending.get_or_insert(Ending {
+            result,
+            deadline: Instant::now() + CLAUDE_CODE_INTERRUPT_WAIT,
+        });
+    }
+
+    fn card(&mut self, id: &str) -> Option<&mut Card> {
+        self.cards.iter_mut().find(|card| card.id == id)
+    }
+}
+
+/// A call that runs. `run` ends once the call's result is logged and its card is done.
+struct Running<'c> {
+    request_id: String,
+    rpc_id: String,
+    cancel: CancelSignal,
+    call_id: String,
+    run: Pin<Box<dyn Future<Output = ToolOutput> + 'c>>,
+}
+
+/// Waits for the first of `calls` to end, and takes it out.
+async fn next_done<'c>(calls: &mut Vec<Running<'c>>) -> (Running<'c>, ToolOutput) {
+    poll_fn(|cx| {
+        for index in 0..calls.len() {
+            if let Poll::Ready(output) = calls[index].run.as_mut().poll(cx) {
+                return Poll::Ready((calls.swap_remove(index), output));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+impl<S: Sink> Turn<'_, S> {
+    fn emit(&self, event: Event<'_>) {
+        self.sink.event(event);
+    }
+
+    /// Runs the turn on `lease`'s process, from the prompt's frame to the turn's end.
+    pub async fn run(&self, prompt: Prompt, mut lease: Lease<'_>) -> Result<Stop, Failure> {
+        lease.clean = false;
+        self.log_start(lease.process()).await?;
+        let mut live = Live {
+            in_step: !lease.process().behind,
+            ..Live::default()
+        };
+        let mut calls: Vec<Running<'_>> = Vec::new();
+        let recovered = {
+            let process = lease.process();
+            let since = match &process.session {
+                SessionFlags::Fork { from, .. } => Some(from.through),
+                SessionFlags::New(_) | SessionFlags::Resume(_) => None,
+            };
+            let log = lock(&self.thread.log);
+            (process.behind).then(|| record::recovered(&log.history, since))
+        };
+        let recovered = recovered.flatten();
+        self.send(prompt, recovered, &mut live, lease.process());
+        let mut alive = true;
+        loop {
+            let settled = !alive || live.frames.iter().all(|frame| frame.done);
+            if live.ending.is_some() && settled && calls.is_empty() {
+                break;
+            }
+            let deadline = (live.ending.as_ref())
+                .filter(|_| !settled)
+                .map(|ending| ending.deadline);
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled(), if live.ending.is_none() => {
+                    live.end(Ok(Stop::Cancelled));
+                    self.stop(&live, &calls, lease.process());
+                }
+                () = self.wake.notified(), if live.ending.is_none() => {
+                    for prompt in self.thread.take_steering() {
+                        self.send(prompt, None, &mut live, lease.process());
+                    }
+                    let effort = self.thread.state.borrow().want.effort.clone();
+                    lease.process().set_effort(effort.as_deref());
+                }
+                (call, output) = next_done(&mut calls), if !calls.is_empty() => {
+                    if let Some(card) = live.card(&call.call_id) {
+                        card.state = CardState::Done;
+                    }
+                    let reply = Reply::of_call(&call.rpc_id, &output);
+                    lease.process().send(wire::mcp_answer(&call.request_id, &reply));
+                    let broken = self.broken.borrow_mut().take();
+                    if let Some(failure) = broken {
+                        self.fail(failure, &mut live, &calls, lease.process());
+                    }
+                }
+                output = lease.process().next(), if alive => match output {
+                    Output::Line(line) => {
+                        let read = self.line(line, &mut live, &mut calls, lease.process()).await;
+                        if let Err(failure) = read {
+                            self.fail(failure, &mut live, &calls, lease.process());
+                        }
+                    }
+                    end @ (Output::Exited | Output::TooLong) => {
+                        alive = false;
+                        let failure = match end {
+                            Output::TooLong => Failure::internal(format!(
+                                "Claude Code sent a line longer than {CLAUDE_CODE_LINE_MAX_BYTES} bytes."
+                            )),
+                            _ => lease.process().exit_failure().await,
+                        };
+                        self.fail(failure, &mut live, &calls, lease.process());
+                    }
+                },
+                () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                    alive = false;
+                }
+            }
+        }
+        lease.clean = alive && !live.untold;
+        self.settled.set(lease.clean && !lease.process().behind);
+        let cut = match live.answer.take() {
+            Some(answer) => self.log_text(answer.text + &answer.streaming).await,
+            None => Ok(()),
+        };
+        for card in &mut live.cards {
+            if card.state != CardState::Done {
+                card.state = CardState::Done;
+                self.emit(Event::ToolDone {
+                    call_id: &card.id,
+                    output: &failure(NOT_RUN.to_owned()),
+                });
+            }
+        }
+        self.report_usage(&mut live, false);
+        let ending = live
+            .ending
+            .expect("the loop ends once an ending is settled");
+        let result = ending.result.and_then(|stop| cut.map(|()| stop));
+        match self.cancel.is_cancelled() {
+            true => result.and(Ok(Stop::Cancelled)),
+            false => result,
+        }
+    }
+
+    /// Logs what this start of the turn changed: the prefix at the thread's first prompt, the
+    /// settings, and the Claude Code session, which a restart after a crash needs on disk. Then
+    /// marks the session as unsettled.
+    async fn log_start(&self, process: &Process) -> Result<(), Failure> {
+        let (records, mark) = {
+            let has_prefix = lock(&self.thread.log).history.prefix().is_some();
+            let state = &mut *self.thread.state.borrow_mut();
+            let prefix = state.prefix.as_ref().filter(|_| !has_prefix);
+            let mut records: Vec<Record> = prefix
+                .map(|prefix| Record::Prefix(record::raw(prefix)))
+                .into_iter()
+                .collect();
+            records.extend(state.logged.change(&state.want));
+            let session = process.session.id();
+            if state.logged.claude_session.as_deref() != Some(session) {
+                let fork = matches!(process.session, SessionFlags::Fork { .. });
+                records.push(state.logged.move_to(session, fork));
+            }
+            state.in_step = false;
+            let mark = (!state.logged.unsettled).then(|| state.logged.settle(false));
+            (records, mark)
+        };
+        let sync = !records.is_empty();
+        self.append(records, sync).await?;
+        match mark {
+            Some(mark) => self.log(vec![mark], false).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Writes records that are part of the turn.
+    async fn append(&self, records: Vec<Record>, sync: bool) -> Result<(), Failure> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.log(records, sync).await?;
+        self.wrote.set(true);
+        Ok(())
+    }
+
+    async fn log(&self, records: Vec<Record>, sync: bool) -> Result<(), Failure> {
+        let write = move |log: &mut Log| log.append(records, sync);
+        self.thread.with_log(write).await.map_err(log_failure)
+    }
+
+    /// Logs text of the model's.
+    async fn log_text(&self, text: String) -> Result<(), Failure> {
+        match text.is_empty() {
+            true => Ok(()),
+            false => self.append(vec![record::assistant(&text)], false).await,
+        }
+    }
+
+    /// Writes the turn's `turn_end` record when the turn wrote anything.
+    pub async fn end(&self) -> Result<(), Failure> {
+        let end = {
+            let state = &mut *self.thread.state.borrow_mut();
+            state.in_step = self.settled.get();
+            let point = state.logged.resume_points.last();
+            TurnEnd {
+                turn_id: self.id.clone(),
+                used: Some(state.used),
+                used_seq: None,
+                claude: point.filter(|_| state.in_step).map(|point| ClaudeTurn {
+                    resume_at: point.line.clone(),
+                    claude_session_id: point.session.clone(),
+                }),
+            }
+        };
+        match self.wrote.get() {
+            true => self.log(vec![Record::TurnEnd(end)], true).await,
+            false => Ok(()),
+        }
+    }
+
+    /// Logs `Live::last_line` as a line to go back to, when the session holds up to it what the log
+    /// holds now: no answer streams and no call waits for its result.
+    async fn note_point(&self, live: &mut Live) -> Result<(), Failure> {
+        if live.answer.is_some() || !live.unwritten.is_empty() || !live.in_step {
+            return Ok(());
+        }
+        let Some(line) = live.last_line.take() else {
+            return Ok(());
+        };
+        let point = record::resume_at(&line);
+        let write = move |log: &mut Log| {
+            log.append(vec![point], false)?;
+            Ok(log.history.entries().last().map_or(0, |entry| entry.seq))
+        };
+        let seq = self.thread.with_log(write).await.map_err(log_failure)?;
+        self.thread.state.borrow_mut().logged.push_point(line, seq);
+        Ok(())
+    }
+
+    /// Tells the user that the turn goes past the plan and costs extra, once in each window of the
+    /// plan's limit.
+    async fn extra_usage(&self, limit: &RateLimit) -> Result<(), Failure> {
+        let resets_at = limit.resets_at.map(iso_8601);
+        let kind = limit.rate_limit_type.as_deref().unwrap_or_default();
+        let window = format!("{kind} {}", resets_at.as_deref().unwrap_or_default());
+        let told = (self.thread.state.borrow_mut().logged).told_extra_usage(window);
+        let Some(told) = told else {
+            return Ok(());
+        };
+        let until = resets_at.map_or(String::new(), |at| format!(" until {at}"));
+        self.emit(Event::Notice {
+            title: "This turn is billed as extra usage",
+            description: &format!(
+                "Your Claude plan's limit is reached{until}. Your account allows extra usage, so Anthropic bills requests on top of the plan."
+            ),
+        });
+        self.log(vec![told], false).await
+    }
+
+    /// Sends a prompt as a user frame, with `before` in front of it.
+    fn send(
+        &self,
+        mut prompt: Prompt,
+        before: Option<Recovered>,
+        live: &mut Live,
+        process: &Process,
+    ) {
+        let bytes = prompt.size();
+        let mut records = Vec::new();
+        if before.as_ref().is_some_and(|before| before.shortened) {
+            self.thread.state.borrow_mut().latest.clear();
+            records.push(record::shortened());
+        }
+        prompt.restore(&self.thread.state.borrow().latest);
+        records.push(record::user(&prompt.parts));
+        if !prompt.held.is_empty() {
+            records.push(Record::Held(Held {
+                blocks: prompt.held,
+            }));
+        }
+        // Only a compaction by cielR reads the opening, and Claude Code compacts by itself.
+        let asked = prompt.asked.map(|asked| Asked {
+            opening: None,
+            ..asked
+        });
+        records.extend(asked.map(Record::Asked));
+        let uuid = new_id();
+        let before = before.map(|before| before.text);
+        process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
+        live.frames.push(Frame {
+            uuid,
+            prompt: prompt.id,
+            bytes,
+            unlogged: Some(records),
+            done: false,
+            over: false,
+        });
+    }
+
+    /// Stops the turn's calls and Claude Code's turn, and drops the frames it has not started.
+    fn stop(&self, live: &Live, calls: &[Running<'_>], process: &mut Process) {
+        self.thread.close_steering();
+        calls.iter().for_each(|call| call.cancel.cancel());
+        if live.frames.iter().any(|frame| !frame.done) {
+            process.control(&Control::Interrupt {
+                cancel_queued: true,
+            });
+        }
+    }
+
+    fn fail(
+        &self,
+        failure: Failure,
+        live: &mut Live,
+        calls: &[Running<'_>],
+        process: &mut Process,
+    ) {
+        if live.ending.is_none() {
+            live.end(Err(failure));
+            self.stop(live, calls, process);
+        }
+    }
+
+    async fn line<'c>(
+        &'c self,
+        line: Line,
+        live: &mut Live,
+        calls: &mut Vec<Running<'c>>,
+        process: &mut Process,
+    ) -> Result<(), Failure> {
+        match line {
+            Line::Stream(event) => {
+                self.stream(event, live).await?;
+                if live.answer.is_none() {
+                    for (request_id, call) in mem::take(&mut live.early) {
+                        calls.push(self.call(request_id, call, live));
+                    }
+                }
+            }
+            Line::Init { api_key } if api_key.as_deref() != Some(wire::NO_API_KEY) => {
+                process.kill();
+                return Err(process::api_key_failure(api_key.as_deref()));
+            }
+            Line::Assistant(line) => self.assistant(line, live).await?,
+            Line::User(UserLine {
+                uuid: Some(uuid),
+                is_replay: true,
+                ..
+            }) => {
+                process.behind = false;
+                live.in_step = true;
+                self.echoed(&uuid, live).await?;
+            }
+            Line::User(line) => {
+                self.answered_whole(live).await?;
+                self.results(line, live);
+                self.note_point(live).await?;
+            }
+            Line::Result(result) => {
+                self.answered_whole(live).await?;
+                self.result(result, live, calls, process);
+            }
+            Line::Lifecycle { frame, state } => self.let_go(&frame, state, live)?,
+            // The account allows it, so the request goes on and says nothing about a failure.
+            Line::RateLimit(limit) if limit.is_using_overage => {
+                live.limit = None;
+                self.extra_usage(&limit).await?;
+            }
+            Line::RateLimit(limit) => {
+                let plan_limit = limit.status == "rejected" && limit.rate_limit_type.is_some();
+                live.limit = plan_limit.then_some(limit);
+            }
+            Line::Call { request_id, call } => {
+                self.answered_whole(live).await?;
+                match live.answer {
+                    Some(_) => live.early.push((request_id, call)),
+                    None => calls.push(self.call(request_id, call, live)),
+                }
+            }
+            Line::CallCancelled { rpc_id } => {
+                if let Some(call) = calls.iter().find(|call| call.rpc_id == rpc_id) {
+                    call.cancel.cancel();
+                }
+                live.early.retain(|(_, call)| call.rpc_id != rpc_id);
+            }
+            Line::Init { .. }
+            | Line::Mcp { .. }
+            | Line::UnknownRequest { .. }
+            | Line::UnreadableRequest { .. }
+            | Line::ControlAnswer { .. }
+            | Line::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Claude Code took a frame into the history: its prompt is kept.
+    async fn echoed(&self, uuid: &str, live: &mut Live) -> Result<(), Failure> {
+        let mut frames = live.frames.iter_mut().enumerate();
+        let Some((index, frame)) = frames.find(|(_, frame)| frame.uuid == uuid) else {
+            return Ok(());
+        };
+        let Some(records) = frame.unlogged.take() else {
+            return Ok(());
+        };
+        let held: Vec<(String, String)> = (records.iter())
+            .filter_map(|record| match record {
+                Record::Held(held) => Some(&held.blocks),
+                _ => None,
+            })
+            .flatten()
+            .map(|block| (block.name.clone(), block.hash.clone()))
+            .collect();
+        // The first frame is the prompt that started the turn.
+        if index > 0 {
+            self.thread.forget_steering(frame.bytes);
+        }
+        let prompt = frame.prompt;
+        self.append(records, false).await?;
+        self.thread.state.borrow_mut().latest.extend(held);
+        self.emit(Event::Kept { prompt });
+        Ok(())
+    }
+
+    /// Claude Code let go of a frame, some time after the `result` of its turn. When it holds no
+    /// other and the `result` never came, the turn ends here.
+    fn let_go(&self, uuid: &str, state: Lifecycle, live: &mut Live) -> Result<(), Failure> {
+        let Some(frame) = live.frames.iter_mut().find(|frame| frame.uuid == uuid) else {
+            return Ok(());
+        };
+        frame.over = state != Lifecycle::Other;
+        frame.done |= state == Lifecycle::Cancelled;
+        let open = live.frames.iter().any(|frame| !frame.done);
+        if !open || live.frames.iter().any(|frame| !frame.over) {
+            return Ok(());
+        }
+        for frame in live.frames.iter_mut().filter(|frame| !frame.done) {
+            live.untold |= frame.unlogged.is_some();
+            frame.done = true;
+        }
+        Err(Failure::internal(
+            "Claude Code ended the turn without a result.",
+        ))
+    }
+
+    /// A finished block of the model's answer. One that did not stream is shown here.
+    async fn assistant(&self, line: AssistantLine, live: &mut Live) -> Result<(), Failure> {
+        let AssistantLine {
+            uuid,
+            message,
+            error,
+        } = line;
+        if error.is_some() {
+            live.error = error;
+            return Ok(());
+        }
+        if message.model == wire::SYNTHETIC {
+            return Ok(());
+        }
+        live.last_line = Some(uuid);
+        let whole = match &live.answer {
+            Some(answer) => answer.whole.is_some(),
+            None if live.streamed == message.id => return Ok(()),
+            None => true,
+        };
+        if whole && live.answer.as_ref().and_then(|a| a.whole.as_ref()) != Some(&message.id) {
+            self.answered_whole(live).await?;
+            self.report_usage(live, false);
+            // A message can go on after a call of its came in between. Its usage counts once.
+            let usage = match live.whole == message.id {
+                true => MessageUsage::default(),
+                false => message.usage,
+            };
+            if live.whole != message.id {
+                live.unwritten.clear();
+            }
+            live.whole.clone_from(&message.id);
+            live.answer = Some(Answer {
+                usage,
+                whole: Some(message.id),
+                ..Answer::default()
+            });
+        }
+        for block in message.content {
+            if whole {
+                match block.kind.as_str() {
+                    "text" => self.emit(Event::Text(&block.text)),
+                    "thinking" if !block.thinking.is_empty() => {
+                        self.emit(Event::Thinking(&block.thinking));
+                    }
+                    "tool_use" => {
+                        let input = block.input.as_deref().map_or("{}", RawValue::get);
+                        self.announce(&block.id, &block.name, input, live);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(answer) = &mut live.answer {
+                if block.kind == "tool_use" {
+                    answer.stop_reason = Some("tool_use".to_owned());
+                }
+                if block.kind == "text" {
+                    answer.text.push_str(&block.text);
+                    answer.streaming.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends an answer that came without a stream, which has no line of its own for that.
+    async fn answered_whole(&self, live: &mut Live) -> Result<(), Failure> {
+        match live.answer.take_if(|answer| answer.whole.is_some()) {
+            Some(answer) => self.answered(answer, live).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn stream(&self, event: StreamEvent, live: &mut Live) -> Result<(), Failure> {
+        if let StreamEvent::MessageStart { message } = event {
+            self.answered_whole(live).await?;
+            self.report_usage(live, false);
+            live.streamed = message.id;
+            live.unwritten.clear();
+            live.answer = Some(Answer {
+                usage: message.usage,
+                ..Answer::default()
+            });
+            return Ok(());
+        }
+        let Some(answer) = &mut live.answer else {
+            return Ok(());
+        };
+        match event {
+            StreamEvent::ContentBlockStart {
+                content_block: BlockStart::ToolUse { id, name },
+            } => answer.call = Some((id, name, String::new())),
+            StreamEvent::ContentBlockDelta { delta } => match delta {
+                Delta::Text { text } => {
+                    answer.streaming.push_str(&text);
+                    self.emit(Event::Text(&text));
+                }
+                Delta::Thinking { thinking } if !thinking.is_empty() => {
+                    self.emit(Event::Thinking(&thinking));
+                }
+                Delta::Input { partial_json } => {
+                    if let Some((_, _, input)) = &mut answer.call {
+                        input.push_str(&partial_json);
+                    }
+                }
+                Delta::Thinking { .. } | Delta::Other => {}
+            },
+            StreamEvent::ContentBlockStop => {
+                if let Some((id, name, input)) = answer.call.take() {
+                    self.announce(&id, &name, &input, live);
+                }
+            }
+            StreamEvent::MessageDelta { delta, usage } => {
+                answer.usage.update(usage);
+                answer.stop_reason = delta.stop_reason.or(answer.stop_reason.take());
+            }
+            StreamEvent::MessageStop { cut } => {
+                let answer = live.answer.take().expect("an answer streams");
+                match cut {
+                    true => self.log_text(answer.text).await?,
+                    false => self.answered(answer, live).await?,
+                }
+            }
+            StreamEvent::MessageStart { .. }
+            | StreamEvent::ContentBlockStart { .. }
+            | StreamEvent::Other => {}
+        }
+        Ok(())
+    }
+
+    /// The model's answer is complete.
+    async fn answered(&self, answer: Answer, live: &mut Live) -> Result<(), Failure> {
+        let counts = answer.usage;
+        let usage = Usage {
+            uncached_input: counts.input_tokens.unwrap_or(0)
+                + counts.cache_creation_input_tokens.unwrap_or(0),
+            cached_input: counts.cache_read_input_tokens.unwrap_or(0),
+            output: counts.output_tokens.unwrap_or(0),
+            reasoning: (counts.output_tokens_details)
+                .and_then(|details| details.thinking_tokens)
+                .unwrap_or(0),
+        };
+        let used = usage.uncached_input + usage.cached_input + usage.output;
+        if used > 0 {
+            live.unsent_usage = Some((usage, used));
+        }
+        self.log_text(answer.text + &answer.streaming).await?;
+        if answer.stop_reason.as_deref() == Some("tool_use") {
+            self.report_usage(live, false);
+        }
+        for card in &mut live.cards {
+            if card.built_in && card.state == CardState::Announced {
+                card.state = CardState::Running;
+                self.emit(Event::ToolRunning { call_id: &card.id });
+            }
+        }
+        self.note_point(live).await
+    }
+
+    fn report_usage(&self, live: &mut Live, turn_end: bool) {
+        if let Some((usage, used)) = live.unsent_usage.take() {
+            self.thread.state.borrow_mut().used = used;
+            self.emit(Event::Usage {
+                usage,
+                used,
+                turn_end,
+            });
+        }
+    }
+
+    /// Sends the card of the call `id` of the tool Claude Code names `name`.
+    fn announce(&self, id: &str, name: &str, arguments: &str, live: &mut Live) {
+        if live.card(id).is_some() {
+            return;
+        }
+        let own = name.strip_prefix(TOOL_PREFIX);
+        let (tool, input) = resolve(own, arguments);
+        let location = input.location(&self.thread.context.cwd);
+        self.emit(Event::ToolCall(ToolCall {
+            call_id: id,
+            namespace: own.map(|_| SERVER),
+            name: own.unwrap_or(name),
+            input: &input,
+            tool,
+            location: location.as_deref(),
+            target: None,
+            rejected: false,
+            changed: &[],
+            writes: 0,
+            grant: None,
+        }));
+        live.unwritten.push(id.to_owned());
+        live.cards.push(Card {
+            id: id.to_owned(),
+            built_in: own.is_none(),
+            state: CardState::Announced,
+        });
+    }
+
+    /// The results Claude Code wrote into the history: those of its own tools, and of a call
+    /// it refused without asking cielR.
+    fn results(&self, line: UserLine, live: &mut Live) {
+        for block in line.blocks {
+            let Some(id) = block.tool_use_id.as_deref() else {
+                continue;
+            };
+            live.last_line.clone_from(&line.uuid);
+            live.unwritten.retain(|unwritten| unwritten != id);
+            let Some(card) = live.card(id) else {
+                continue;
+            };
+            // A call of cielR's own reports its end itself.
+            if card.state == CardState::Done || (!card.built_in && card.state == CardState::Running)
+            {
+                continue;
+            }
+            card.state = CardState::Done;
+            let output = ToolOutput {
+                content: vec![Content::Text(block.text())],
+                is_error: block.is_error,
+                ..ToolOutput::default()
+            };
+            self.emit(Event::ToolDone {
+                call_id: &card.id,
+                output: &output,
+            });
+        }
+    }
+
+    /// The end of one of Claude Code's turns.
+    fn result(
+        &self,
+        result: ResultLine,
+        live: &mut Live,
+        calls: &[Running<'_>],
+        process: &mut Process,
+    ) {
+        for frame in &mut live.frames {
+            frame.done |= frame.unlogged.is_none();
+        }
+        if live.ending.is_some() {
+            return;
+        }
+        if result.is_error || result.subtype != "success" {
+            return self.fail(failed(result, live), live, calls, process);
+        }
+        // A steer that came during the final answer runs as Claude Code's next turn.
+        if live.frames.iter().all(|frame| frame.done) && self.thread.close_if_no_steering() {
+            self.report_usage(live, true);
+            live.end(Ok(match result.stop_reason.as_deref() {
+                Some("max_tokens") => Stop::MaxTokens,
+                Some("refusal") => Stop::Refusal,
+                _ => Stop::EndTurn,
+            }));
+        }
+    }
+
+    /// Starts a call Claude Code asked for. Claude Code decides which calls run at once: those
+    /// of read-only tools do.
+    fn call<'c>(
+        &'c self,
+        request_id: String,
+        call: sdk_server::Call,
+        live: &mut Live,
+    ) -> Running<'c> {
+        let sdk_server::Call {
+            rpc_id,
+            tool_use_id,
+            name,
+            arguments,
+        } = call;
+        let call_id = tool_use_id.unwrap_or_else(new_id);
+        self.announce(&call_id, &format!("{TOOL_PREFIX}{name}"), &arguments, live);
+        if let Some(card) = live.card(&call_id) {
+            card.state = CardState::Running;
+        }
+        let cancel = CancelSignal::default();
+        if live.ending.is_some() {
+            cancel.cancel();
+        }
+        let run = self.run_call(call_id.clone(), name, arguments, cancel.clone());
+        Running {
+            request_id,
+            rpc_id,
+            cancel,
+            call_id,
+            run: Box::pin(run),
+        }
+    }
+
+    async fn run_call(
+        &self,
+        call_id: String,
+        name: String,
+        arguments: String,
+        cancel: CancelSignal,
+    ) -> ToolOutput {
+        let (tool, input) = resolve(Some(&name), &arguments);
+        let output = match tool {
+            None => failure(format!("Tool {name} does not exist.")),
+            // A call that never runs is never `in_progress`.
+            Some(_) if cancel.is_cancelled() => failure("Operation aborted".to_owned()),
+            Some(tool) => {
+                let location = input.location(&self.thread.context.cwd);
+                let asked = ToolCall {
+                    call_id: &call_id,
+                    namespace: Some(SERVER),
+                    name: &name,
+                    input: &input,
+                    tool: Some(tool),
+                    location: location.as_deref(),
+                    target: None,
+                    rejected: false,
+                    changed: &[],
+                    writes: 0,
+                    grant: None,
+                };
+                self.run_tool(tool, &asked, &cancel).await
+            }
+        };
+        self.emit(Event::ToolDone {
+            call_id: &call_id,
+            output: &output,
+        });
+        output
+    }
+
+    /// Logs a call, asks whether it may run, runs it and logs how it ended.
+    async fn run_tool(
+        &self,
+        tool: &'static Tool,
+        call: &ToolCall<'_>,
+        cancel: &CancelSignal,
+    ) -> ToolOutput {
+        let made = record::tool_call(call.call_id, call.name, &call.input.json());
+        if let Err(broken) = self.append(vec![made], !tool.read_only).await {
+            let message = broken.message.clone();
+            *self.broken.borrow_mut() = Some(broken);
+            return failure(message);
+        }
+        let run = async {
+            if let Input::Invalid { error, .. } = call.input {
+                return failure(error.clone());
+            }
+            if let Some(refused) = self.refusal(tool, call, cancel).await {
+                return refused;
+            }
+            self.emit(Event::ToolRunning {
+                call_id: call.call_id,
+            });
+            if tool.talks_to_user() {
+                let mode = self.thread.state.borrow().want.mode;
+                let (id, input) = (call.call_id, call.input);
+                let (output, asked) = user::run(id, input, mode, self.sink, cancel).await;
+                let asked = asked.map(Record::Asked).into_iter().collect();
+                match self.append(asked, false).await {
+                    Ok(()) => output,
+                    Err(broken) => failure(broken.message),
+                }
+            } else {
+                let context = &self.thread.context;
+                tools::run(call.input.clone(), call.call_id, context, cancel).await
+            }
+        };
+        let lane = match tool.read_only {
+            true => Lane::Read,
+            false => Lane::Alone,
+        };
+        let scheduler = &self.thread.shared.scheduler;
+        let mut outputs = scheduler.run_in_order(vec![(lane, run)]).await;
+        let output = outputs.pop().expect("one call has one output");
+        let ended = record::tool_result(call.call_id, output.is_error);
+        if let Err(broken) = self.append(vec![ended], false).await {
+            *self.broken.borrow_mut() = Some(broken);
+        }
+        output
+    }
+
+    /// Asks the sink whether a call that is not read-only may run. Returns the failed result
+    /// of a call that may not. A cancelled permission request interrupts the turn.
+    async fn refusal(
+        &self,
+        tool: &'static Tool,
+        call: &ToolCall<'_>,
+        cancel: &CancelSignal,
+    ) -> Option<ToolOutput> {
+        if tool.read_only {
+            return None;
+        }
+        let review = async |_: &_| Verdict::block(NO_REVIEWER);
+        let cwd = &self.thread.context.cwd;
+        let target = match lands_in(call.location, cwd).await {
+            Ok(target) => target,
+            Err(reason) => return Some(failure(reason)),
+        };
+        let mut asked = ToolCall {
+            target: target.as_ref(),
+            ..*call
+        };
+        let subject = Subject::of(&asked);
+        asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
+        // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
+        let mut permission = tokio::select! {
+            biased;
+            permission = self.sink.permission(&asked, review) => permission,
+            () = self.cancel.cancelled() => Permission::Cancel,
+            () = cancel.cancelled() => Permission::Refuse(CANCELLED.to_owned()),
+        };
+        // Before the cancel below, which may have come together with the answer.
+        let (ended, allowed_once) = (
+            permission == Permission::AllowAlways,
+            permission == Permission::AllowOnce,
+        );
+        if matches!(permission, Permission::Reject(_))
+            || ((ended || allowed_once) && asked.rejected)
+        {
+            let rejection = Rejection {
+                subject,
+                ended,
+                allowed_once,
+            };
+            self.thread.state.borrow_mut().rejections.apply(&rejection);
+            // A log that takes no more lines fails the turn at the call's result.
+            let _ = self.append(vec![Record::Rejection(rejection)], false).await;
+        }
+        let allowed =
+            ended || allowed_once || matches!(permission, Permission::Allow | Permission::Covered);
+        // A command still running in the background may have moved a symlink meanwhile.
+        if allowed && lands_in(call.location, cwd).await != Ok(target.clone()) {
+            permission = Permission::Refuse(MOVED.to_owned());
+        }
+        // An allow read in the same batch as a cancel resolves before the cancel is seen.
+        if self.cancel.is_cancelled() {
+            permission = Permission::Cancel;
+        }
+        match permission {
+            Permission::Allow
+            | Permission::Covered
+            | Permission::AllowOnce
+            | Permission::AllowAlways => None,
+            Permission::Reject(reason) | Permission::Refuse(reason) => Some(failure(reason)),
+            Permission::Cancel => {
+                self.thread.interrupt();
+                Some(failure(CANCELLED.to_owned()))
+            }
+        }
+    }
+}
+
+/// The cielR tool named `own`, and what the call gives it.
+fn resolve(own: Option<&str>, arguments: &str) -> (Option<&'static Tool>, Input) {
+    let tool = own.and_then(tools::find);
+    let arguments = match arguments.trim() {
+        "" => "{}",
+        arguments => arguments,
+    };
+    (tool, Input::parse(tool, arguments))
+}
+
+/// The failure a `result` line reports, in the contract's classes.
+fn failed(result: ResultLine, live: &Live) -> Failure {
+    let status = result.api_error_status;
+    let text = result.result.unwrap_or_else(|| {
+        let reason = result.terminal_reason.as_deref().unwrap_or(&result.subtype);
+        format!("Claude Code's turn failed ({reason}).")
+    });
+    let refused = matches!(status, None | Some(429));
+    let class = if live.error.as_deref() == Some("authentication_failed") {
+        ErrorClass::Auth
+    } else if refused && (live.limit.is_some() || text.starts_with("You've hit your")) {
+        ErrorClass::UsageLimit
+    } else if result.terminal_reason.as_deref() == Some("prompt_too_long") {
+        ErrorClass::ContextOverflow
+    } else {
+        match status {
+            Some(429) => ErrorClass::RateLimit,
+            Some(503 | 529) => ErrorClass::Overloaded,
+            _ => ErrorClass::Internal,
+        }
+    };
+    let resets_at = live.limit.as_ref().and_then(|limit| limit.resets_at);
+    Failure {
+        message: match class {
+            // Signing in again does not help a 403, whose text says why.
+            ErrorClass::Auth if status != Some(403) => format!(
+                "Claude Code is signed out or its sign-in was refused. Run `{NAME} login claude`."
+            ),
+            _ => text,
+        },
+        retryable: matches!(class, ErrorClass::RateLimit | ErrorClass::Overloaded),
+        reset_at: match class {
+            ErrorClass::UsageLimit => resets_at.map(iso_8601),
+            _ => None,
+        },
+        class,
+    }
+}
