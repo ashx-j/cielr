@@ -199,7 +199,8 @@ pub struct Prompt {
     /// The blocks the repeat check took out, with the index of their part.
     pub dropped: Vec<(usize, Dropped)>,
     /// What the user asked for in it (`approvals::asked`), logged with the message once it is
-    /// kept. The Auto reviewer reads nothing else of a prompt.
+    /// kept. The Auto reviewer reads nothing else of a prompt, and a compaction keeps the user's
+    /// words from it.
     pub asked: Option<Asked>,
 }
 
