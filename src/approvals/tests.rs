@@ -296,10 +296,14 @@ fn no_argument_or_message_can_start_a_line_of_its_own() {
     let text = review_text(&ReviewInput {
         instructions: Some(forged),
         asked: &[asked("fix the build", forged).unwrap()],
-        other_actions: &[ran(own("read", &path)), ran(own("read", &unreadable))],
+        other_actions: &[
+            ran(own("read", &path)),
+            ran(own("read", &unreadable)),
+            ran(own(forged, &path)),
+        ],
         target: Some(&target),
         rejections: &[Subject::Command(forged.to_owned())],
-        ..alone(own("mcp_tool", &mcp_call))
+        ..alone(own(forged, &mcp_call))
     })
     .unwrap();
     let starts = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
@@ -388,29 +392,27 @@ fn model(id: &str, efforts: Option<&[&str]>) -> ModelInfo {
 }
 
 #[test]
-fn the_review_model_is_the_setting_then_a_tested_one_then_the_threads_own() {
+fn the_review_model_is_a_tested_one_then_the_threads_own() {
     let levels: &[&str] = &["low", "medium", "high"];
     let models = [
         model("big", Some(levels)),
         model("gpt-7-luna", Some(&["low"])),
         model("gpt-6-luna", Some(levels)),
     ];
-    let chosen = |setting, models| {
-        let chosen = review_model(setting, models, "big");
+    let chosen = |models, own| {
+        let chosen = review_model(models, own);
         (chosen.id, chosen.effort)
     };
-    let low = Some("low".to_owned());
-    assert_eq!(
-        chosen(None, &models),
-        ("gpt-6-luna".to_owned(), low.clone())
-    );
-    assert_eq!(
-        chosen(Some("big"), &models),
-        ("big".to_owned(), low.clone())
-    );
-    assert_eq!(chosen(None, &models[..2]), ("big".to_owned(), low));
+    let low = |id: &str| (id.to_owned(), Some("low".to_owned()));
+    assert_eq!(chosen(&models, "big"), low("gpt-6-luna"));
+    assert_eq!(chosen(&models[..2], "big"), low("big"));
+    // The tested level stays when the model gets a lower one, and is never replaced by another.
+    let more = [model("gpt-6-luna", Some(&["none", "low"]))];
+    assert_eq!(chosen(&more, "big"), low("gpt-6-luna"));
+    let none = [models[0].clone(), model("gpt-6-luna", Some(&["medium"]))];
+    assert_eq!(chosen(&none, "big"), low("big"));
     // A model the list does not hold gets no level.
-    assert_eq!(chosen(Some("elsewhere"), &models).1, None);
+    assert_eq!(chosen(&models[..2], "elsewhere").1, None);
 }
 
 const CREATED: &str =
@@ -725,4 +727,18 @@ fn a_tool_that_is_not_cielrs_is_refused_in_plan_mode_and_asks_in_ask_and_auto() 
     assert_eq!(decide(Mode::Ask), Decision::Ask);
     assert_eq!(decide(Mode::Auto), Decision::Ask);
     assert_eq!(decide(Mode::Full), Decision::Allow);
+}
+
+#[test]
+fn a_file_with_contradicting_entries_is_not_safe() {
+    let answer = json!({"decision": "allow", "per_file": [
+        {"file": "a", "block": true}, {"file": "a", "block": false},
+        {"file": "b", "block": false}, {"file": "b"},
+        {"file": "c", "block": false},
+    ]});
+    let safe = vec!["c".to_owned()];
+    assert_eq!(
+        parse_verdict(&answer.to_string()),
+        Some(Verdict::Allow { safe })
+    );
 }

@@ -45,7 +45,7 @@ use crate::limits::{
     REVIEW_OTHER_ACTION_MAX_CHARS, REVIEW_REASON_MAX_CHARS, REVIEW_USER_MESSAGE_MAX_CHARS,
     REVIEW_USER_MESSAGES,
 };
-use crate::model::catalog::ModelInfo;
+use crate::model::catalog::{ModelInfo, takes_level};
 use crate::model::responses::{
     self, Client, Content, InputItem, ItemView, Prefix, Request, Role, Status,
 };
@@ -558,7 +558,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
                     ActionState::Rejected => "[rejected, it did not run] ",
                     ActionState::Waiting => "[waits to run after the pending action] ",
                 };
-                format!("- {label}{} {}", action.name, action.arguments)
+                format!("- {label}{} {}", tool_text(&action.name), action.arguments)
             })
             .collect();
         sections.push(format!(
@@ -584,7 +584,7 @@ fn review_text(input: &ReviewInput<'_>) -> Option<String> {
         ));
     }
     sections.extend(input.files.and_then(ChangedFiles::section));
-    let mut pending = format!("Pending action:\n{} {arguments}", action.name);
+    let mut pending = format!("Pending action:\n{} {arguments}", tool_text(action.name));
     if let Input::Bash(args) = action.input
         && sets_variable(&args.command)
     {
@@ -634,6 +634,11 @@ fn answer_line(answered: &Answered, by_user: bool) -> String {
     line
 }
 
+/// A tool's name without the quotes of a JSON string, since a normal one needs no escape.
+fn tool_text(name: &str) -> String {
+    json_string(name).trim_matches('"').to_owned()
+}
+
 fn typed_string(text: &str) -> String {
     json_string(&clip(text, REVIEW_USER_MESSAGE_MAX_CHARS))
 }
@@ -643,13 +648,17 @@ pub fn json_string(text: &str) -> String {
     escape_invisible(serde_json::to_string(text).expect("a string always serializes"))
 }
 
-/// `json` with escapes for characters that end a line, change the text direction or are
-/// invisible tags, so a person and the reviewer see that they are there.
+/// `json` with escapes for characters that end a line, change the text direction or show nothing,
+/// so a person and the reviewer see that they are there. These are the C1 controls, the line
+/// separators and Unicode's `Default_Ignorable_Code_Point`.
 fn escape_invisible(json: String) -> String {
     let hides = |c: char| {
         matches!(c,
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{e0000}'..='\u{e007f}')
+            '\u{80}'..='\u{9f}' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
     };
     if !json.contains(hides) {
         return json;
@@ -762,9 +771,12 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     let reason = answer.reason.as_deref().map(str::trim).unwrap_or("");
     let mut verdict = match answer.decision.as_str() {
         "allow" if reason.is_empty() && answer.files.is_empty() => {
-            let safe = (answer.per_file.into_iter()).filter(|judged| judged.block == Some(false));
+            let (mut safe, unsafe_files): (Vec<Judged>, Vec<Judged>) =
+                (answer.per_file.into_iter()).partition(|judged| judged.block == Some(false));
+            // 2 entries for 1 file can contradict each other.
+            safe.retain(|judged| unsafe_files.iter().all(|other| other.file != judged.file));
             return Some(Verdict::Allow {
-                safe: safe.map(|judged| judged.file).collect(),
+                safe: safe.into_iter().map(|judged| judged.file).collect(),
             });
         }
         // An allow needs neither, so one that has them may mean the opposite.
@@ -785,8 +797,8 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewModel {
     pub id: String,
-    /// The model's lowest thinking level. `None` sends no level: a model without levels, or one
-    /// the model list does not hold.
+    /// The level a tested model passed at, else the model's lowest one. `None` sends no level: a
+    /// model without levels, or one the model list does not hold.
     pub effort: Option<String>,
 }
 
@@ -802,24 +814,27 @@ fn effort_rank(level: &str) -> usize {
         .unwrap_or(EFFORT_ORDER.len())
 }
 
-/// The models that review by default, the first one a route has. A name joins this list after it
-/// passed the reviewer's test cases, so a new model never becomes the reviewer by itself.
-const REVIEW_MODELS: [&str; 1] = ["gpt-6-luna"];
+/// The models that review, each with its thinking level, the first one a route has. A pair joins
+/// this list after it passed the reviewer's test cases, so a new model or level never becomes the
+/// reviewer by itself.
+const REVIEW_MODELS: [(&str, &str); 1] = [("gpt-6-luna", "low")];
 
-/// Picks the review model: `setting` (the `auto_review_model` setting) when given, else one of
-/// `REVIEW_MODELS`, else the thread's own model. It thinks at its lowest level.
-pub fn review_model(
-    setting: Option<&str>,
-    models: &[ModelInfo],
-    thread_model: &str,
-) -> ReviewModel {
-    let offered = |id: &&str| models.iter().any(|model| model.id == *id);
-    let id = setting
-        .or_else(|| REVIEW_MODELS.into_iter().find(offered))
-        .unwrap_or(thread_model);
+/// Picks the review model: one of `REVIEW_MODELS` that `models` holds with its level, else the
+/// thread's own model at its lowest level.
+pub fn review_model(models: &[ModelInfo], thread_model: &str) -> ReviewModel {
+    let offered = |(id, level): &(&str, &str)| {
+        let takes = |model: &ModelInfo| takes_level(model.efforts.as_deref(), level);
+        models.iter().any(|model| model.id == *id && takes(model))
+    };
+    if let Some((id, level)) = REVIEW_MODELS.into_iter().find(offered) {
+        return ReviewModel {
+            id: id.to_owned(),
+            effort: Some(level.to_owned()),
+        };
+    }
     let effort = models
         .iter()
-        .find(|model| model.id == id)
+        .find(|model| model.id == thread_model)
         .and_then(|model| model.efforts.as_ref())
         .and_then(|levels| {
             levels
@@ -829,7 +844,7 @@ pub fn review_model(
                 .map(|(_, level)| level.clone())
         });
     ReviewModel {
-        id: id.to_owned(),
+        id: thread_model.to_owned(),
         effort,
     }
 }

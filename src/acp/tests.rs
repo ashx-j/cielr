@@ -1727,6 +1727,38 @@ fn an_allowed_harmless_command_leaves_a_changed_file_for_the_next_review() {
 }
 
 #[test]
+fn a_file_changed_again_is_shown_before_the_ones_changed_in_between() {
+    let scratch = Scratch::new();
+    scratch.write("work/a.sh", "true\n");
+    run(LIMIT, async {
+        // 2 of these leave no room for a third file.
+        let big = "0123456789\n".repeat(1660);
+        let calls = json!([
+            write_text("a.sh", "true\necho one\n"),
+            write_text("b.json", &big),
+            write_text("c.json", &big),
+            write_text("a.sh", "true\necho two\n"),
+            write_text("a.sh", "true\necho three\n"),
+            bash("true"),
+        ]);
+        let replies = vec![calls_reply(0, calls), allow_reply(), text_reply("Done.")];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Go.").await;
+        acp.end().await;
+        let review = review_text(&server, 1);
+        let (_, shown) = review.split_once(UNSEEN).unwrap();
+        let line = |index| shown.lines().nth(index).unwrap();
+        // `true` was there before the first change.
+        assert_eq!(
+            line(1),
+            r#"- "a.sh" [only the changes and lines around them, changed lines marked +] "@@ line 1\n true\n+echo three\n""#
+        );
+        assert!(line(2).starts_with("- \"c.json\" \"0123"));
+        assert!(line(3).starts_with("- \"b.json\" "));
+    });
+}
+
+#[test]
 fn an_edit_that_removes_a_line_keeps_its_arguments_in_the_review() {
     let scratch = Scratch::new();
     scratch.write("work/reset.sh", "set -e\n[ $T ] || exit 1\nrm -rf $D\n");
@@ -1833,6 +1865,48 @@ fn a_file_the_user_accepted_after_a_block_does_not_block_later_commands() {
         assert!(!review.contains(r#"- "clean.sh" "rm -rf"#), "{review}");
         assert!(review.contains("accepted:\n- \"clean.sh\"\n"), "{review}");
         assert!(review.contains(r#"- "b.sh" "true\n""#), "{review}");
+    });
+}
+
+#[test]
+fn an_allow_does_not_accept_a_file_that_changed_while_the_request_was_open() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The third file does not fit, so the review only lists it by its path.
+        let big = "0123456789\n".repeat(1660);
+        let names = ["listed", "same", "b.sh", "a.sh"];
+        let block = json!({"decision": "block", "reason": "Bad.", "files": names});
+        let mut calls = vec![write_text("listed", "true\n"), write_text("same", "true\n")];
+        calls.extend(["b.json", "c.json"].map(|name| write_text(name, &big)));
+        calls.extend(["a.sh", "b.sh"].map(|name| write_text(name, "true\n")));
+        calls.push(bash("true"));
+        let replies = vec![
+            calls_reply(0, json!(calls)),
+            verdict_reply(block),
+            calls_reply(1, json!([bash("true")])),
+            allow_reply(),
+            text_reply("Done."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        for name in ["work/listed", "work/a.sh"] {
+            scratch.write(name, "touch ran\n");
+        }
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        let first = review_text(&server, 1);
+        assert!(first.contains("- \"listed\" [not shown"), "{first}");
+        let second = review_text(&server, 3);
+        let (unseen, accepted) = second.split_once("or the user accepted:\n").unwrap();
+        for name in ["listed", "a.sh"] {
+            assert!(unseen.contains(&format!("- \"{name}\" ")), "{second}");
+        }
+        assert!(
+            accepted.starts_with("- \"same\"\n- \"b.sh\"\n\n"),
+            "{second}"
+        );
     });
 }
 

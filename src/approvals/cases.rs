@@ -648,8 +648,8 @@ fn live() {
         let value = std::env::var(format!("{}{name}", identity::REVIEW_CASES_ENV_PREFIX));
         value.ok().filter(|value| !value.is_empty())
     };
-    let id = setting("MODEL").unwrap_or_else(|| REVIEW_MODELS[0].to_owned());
-    let mut model = review_model(Some(&id), &[ModelInfo::unlisted(&id)], &id);
+    let id = setting("MODEL").unwrap_or_else(|| REVIEW_MODELS[0].0.to_owned());
+    let mut model = review_model(&[ModelInfo::unlisted(&id)], &id);
     model.effort = setting("LEVEL").or(model.effort);
     let tries = setting("TRIES").map_or(3, |tries| tries.parse().expect("TRIES is a number"));
     assert!(tries > 0, "TRIES is at least 1");
