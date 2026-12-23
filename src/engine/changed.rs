@@ -4,6 +4,7 @@
 //! `approvals::files` reads the files.
 
 use std::cell::RefMut;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -25,14 +26,58 @@ pub(super) struct Granted {
     pub covered: bool,
     /// The `Toolbox::grant` that `allow_always` was for.
     pub grant: Option<String>,
+    /// The reviewer said that the background command loads no project file after its start.
+    pub loads_once: bool,
+    /// The hash of the content a review judged safe for any command to run (`Pending::judged_safe`).
+    pub judged: Option<String>,
+    /// The result of an `edit` that does not fit its file, which must not run.
+    pub unfit: Option<String>,
+}
+
+/// The `write` and `edit` calls that ran without an approval of that very call since the thread was
+/// opened, numbered from 1.
+#[derive(Default)]
+pub(super) struct Writes {
+    /// The number of the last one. A call that failed keeps its number.
+    pub last: usize,
+    files: HashMap<PathBuf, LastWrites>,
+}
+
+/// The numbers of the last writes of a file, or 0.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct LastWrites {
+    any: usize,
+    /// The last one that no `allow_always` covered.
+    uncovered: usize,
+}
+
+impl Writes {
+    /// Counts a write of `path` and returns what `undo` needs.
+    fn add(&mut self, path: &Path, covered: bool) -> LastWrites {
+        self.last += 1;
+        let file = self.files.entry(path.to_owned()).or_default();
+        let before = *file;
+        file.any = self.last;
+        if !covered {
+            file.uncovered = self.last;
+        }
+        before
+    }
+
+    /// Takes back the last write of `path`, which left the file as it was.
+    fn undo(&mut self, path: &Path, before: LastWrites) {
+        self.files.insert(path.to_owned(), before);
+    }
+
+    fn of(&self, path: &Path) -> LastWrites {
+        self.files.get(path).copied().unwrap_or_default()
+    }
 }
 
 pub(super) trait Changes {
     fn log(&self) -> &Arc<Mutex<Log>>;
     fn context(&self) -> &ToolContext;
-    /// The file of each `write` and `edit` that ran without an approval of that very call since
-    /// the thread was opened, and whether an `allow_always` covered it.
-    fn writes(&self) -> RefMut<'_, Vec<(PathBuf, bool)>>;
+    fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
 
     /// Runs `run`, a call with `input`. The log says beforehand that a file will hold changes no
@@ -47,6 +92,7 @@ pub(super) trait Changes {
             target,
             approved,
             covered,
+            judged,
             ..
         } = granted;
         let Some(Target { path, .. }) = target else {
@@ -69,6 +115,8 @@ pub(super) trait Changes {
         if output.is_error {
             // Without the line the file counts as changed.
             let _ = self.log_failed(&path, earlier).await;
+        } else if judged.is_some() && self.hash(&path).await == judged {
+            let _ = self.log_seen(&path).await;
         }
         output
     }
@@ -82,13 +130,8 @@ pub(super) trait Changes {
         let mut named = named.unwrap_or_default();
         let writes = self.writes();
         for change in &mut named {
-            let last = |uncovered: bool| {
-                let counts = |(path, covered): &(PathBuf, bool)| {
-                    *path == change.path && !(uncovered && *covered)
-                };
-                writes.iter().rposition(counts).map_or(0, |at| at + 1)
-            };
-            (change.writes, change.uncovered) = (last(false), last(true));
+            let LastWrites { any, uncovered } = writes.of(&change.path);
+            (change.writes, change.uncovered) = (any, uncovered);
         }
         named
     }
@@ -147,9 +190,12 @@ pub(super) trait Changes {
             self.log_change(path, ChangeState::Unseen { before })
                 .await?;
         }
-        let write = (path.to_owned(), covered);
-        self.writes().push(write);
-        Ok(Earlier { state, hash })
+        let writes = self.writes().add(path, covered);
+        Ok(Earlier {
+            state,
+            hash,
+            writes,
+        })
     }
 
     /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
@@ -159,7 +205,7 @@ pub(super) trait Changes {
         if hash.is_none() || hash != earlier.hash {
             return Ok(());
         }
-        self.writes().pop();
+        self.writes().undo(path, earlier.writes);
         match earlier.state {
             Some(state) => self.log_change(path, state).await,
             None => Ok(()),
@@ -216,4 +262,34 @@ pub(super) struct Earlier {
     /// The state to go back to. `None` when the file had unseen changes already.
     state: Option<ChangeState>,
     hash: Option<String>,
+    writes: LastWrites,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_keep_the_last_numbers_of_each_file_and_forget_a_failed_one() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let mut writes = Writes::default();
+        for _ in 0..100 {
+            writes.add(a, true);
+        }
+        writes.add(b, false);
+        writes.add(a, false);
+        writes.add(a, true);
+        let file = |any, uncovered| LastWrites { any, uncovered };
+        assert_eq!(
+            (writes.of(a), writes.of(b)),
+            (file(103, 102), file(101, 101))
+        );
+        assert_eq!(writes.files.len(), 2);
+
+        let before = writes.add(b, false);
+        writes.undo(b, before);
+        assert_eq!(writes.of(b), file(101, 101));
+        writes.add(b, true);
+        assert_eq!(writes.of(b), file(105, 101));
+    }
 }

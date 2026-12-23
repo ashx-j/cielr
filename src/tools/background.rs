@@ -63,6 +63,8 @@ struct Shared {
     list: Mutex<Vec<Command>>,
     /// Signalled when a command ends.
     changed: Notify,
+    /// The foreground commands that left processes running, each with its process group.
+    left: Mutex<Vec<(u32, String)>>,
 }
 
 #[derive(Debug)]
@@ -74,6 +76,8 @@ struct Command {
     written: Arc<Mutex<Written>>,
     stop: CancelSignal,
     stopped_by_user: bool,
+    /// It may run or load project files again after it started. True until a review says no.
+    reruns: bool,
     ended: Option<Ended>,
 }
 
@@ -174,6 +178,7 @@ impl Commands {
             written: Arc::clone(&written),
             stop: stop.clone(),
             stopped_by_user: false,
+            reruns: true,
             ended: None,
         });
         let (commands, id) = (self.clone(), task_id.clone());
@@ -317,6 +322,34 @@ impl Commands {
         (self.list().iter())
             .filter(|command| command.ended.is_none())
             .map(|command| (command.task_id.clone(), command.command.clone()))
+            .collect()
+    }
+
+    /// A review said that this command runs and loads no project file again after it started.
+    pub fn loads_once(&self, task_id: &str) {
+        let mut list = self.list();
+        for command in list.iter_mut().filter(|c| c.task_id == task_id) {
+            command.reruns = false;
+        }
+    }
+
+    /// The foreground command `script` ended. Its process group `group` may still run something.
+    pub(super) fn left(&self, group: u32, script: &str) {
+        if proc::group_runs(group) {
+            lock(&self.0.left).push((group, script.to_owned()));
+        }
+    }
+
+    /// The commands that run and may run or load a project file that changes now, with those whose
+    /// foreground call ended and left something running.
+    pub fn rerunning(&self) -> Vec<String> {
+        let mut left = lock(&self.0.left);
+        left.retain(|(group, _)| proc::group_runs(*group));
+        let left = left.iter().map(|(_, script)| script.clone());
+        (self.list().iter())
+            .filter(|command| command.ended.is_none() && command.reruns)
+            .map(|command| command.command.clone())
+            .chain(left)
             .collect()
     }
 
@@ -660,6 +693,24 @@ mod tests {
             assert_eq!(exit.output, "up\n");
             for name in ["held", "free"] {
                 gone(pid(&scratch.path(name)).await).await;
+            }
+        });
+    }
+
+    #[test]
+    fn what_a_foreground_command_leaves_running_may_load_files_until_it_ends() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let ctx = scratch.context();
+            let command = "while [ ! -e go ]; do sleep 0.05; done > /dev/null 2>&1 &";
+            let output = call("bash", json!({"command": command}), &ctx).await;
+            assert!(!output.is_error, "{}", text(&output));
+            // On Windows it ends with the call.
+            let left = if cfg!(windows) { vec![] } else { vec![command] };
+            assert_eq!(ctx.commands.rerunning(), left);
+            std::fs::write(scratch.path("go"), "").unwrap();
+            while !ctx.commands.rerunning().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
     }

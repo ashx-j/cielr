@@ -4,14 +4,16 @@
 //!
 //! Each step runs a turn with some rounds of calls that ends as `End` says, then a plain turn
 //! whose request is checked, and cielR's log too. Compactions run in between, by request and
-//! because an answer fills the context, and a requested one can break off too.
+//! because an answer fills the context, and a requested one can break off too. Some turns propose a
+//! plan, and the mode may change during a turn: a restart brings back the mode cielR confirmed.
 //!
 //! Background commands run through all of it, and end at any moment. The model hears of each end
 //! exactly once, by the next request after it at the latest.
 //!
-//! `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads than the suite's, and a failure prints its
-//! seed and steps.
+//! `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads than the suite's, and a failure prints
+//! its seed and steps.
 
+use std::cell::Cell;
 use std::mem;
 
 use super::super::background::stop_request;
@@ -139,6 +141,8 @@ struct Thread {
     since_full: usize,
     /// How often a checked request told of a command that ended.
     told: usize,
+    /// The mode cielR last confirmed, and one it was asked for since. The log holds one of them.
+    modes: Vec<&'static str>,
 }
 
 /// One call of a turn: its texts are `command`, and `output` in the result.
@@ -171,7 +175,14 @@ impl Thread {
             order: Vec::new(),
             since_full: 0,
             told: 0,
+            modes: vec!["full"],
         }
+    }
+
+    async fn set_mode(&mut self, mode: &'static str) {
+        let (id, session) = (self.id(), self.session.clone());
+        self.cielr.acp.set_option(id, &session, "mode", mode).await;
+        self.modes = vec![mode];
     }
 
     /// The tokens an answer says it read, sometimes as many as make Claude Code compact.
@@ -265,6 +276,9 @@ impl Thread {
         let id = self.id();
         let answer = self.cielr.acp.resume(id, &self.session).await;
         assert!(answer.get("result").is_some(), "{answer}");
+        let mode = mode_of(&answer);
+        assert!(self.modes.contains(&mode), "{mode}, not {:?}", self.modes);
+        self.modes.retain(|held| *held == mode);
     }
 
     /// Goes on in a fork of the thread, in a new cielR.
@@ -277,11 +291,7 @@ impl Thread {
             .await;
         self.session = fork["result"]["sessionId"].as_str().unwrap().to_owned();
         mem::replace(&mut self.cielr, new).rest().await;
-        let (id, session) = (self.id(), self.session.clone());
-        self.cielr
-            .acp
-            .set_option(id, &session, "mode", "full")
-            .await;
+        self.set_mode("full").await;
     }
 
     /// Kills Claude Code, and gives cielR the time to see it when no turn runs.
@@ -329,7 +339,8 @@ impl Thread {
         }
     }
 
-    /// Waits for a turn that a command which ended starts, and breaks some off.
+    /// Waits for a turn that a command which ended starts. The mode may change in it, and some break
+    /// off.
     async fn wait_for_wake(&mut self) {
         let wakes = || requests(&self.server).iter().filter(|r| is_wake(r)).count();
         let (before, started) = (wakes(), Instant::now());
@@ -339,16 +350,19 @@ impl Thread {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let what = (self.random).pick(&["", "kill Claude Code", "cancel", "kill cielR"]);
+        let ends = [End::Answer, End::KillClaude, End::Cancel, End::KillCielr];
+        let end = self.random.pick(&ends);
         let delay = self.random.pick(&[0, 20, 90, 110, 300]);
-        println!("  a wake, {what} after {delay} ms");
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        match what {
-            "kill Claude Code" => self.kill_claude().await,
-            "cancel" => self.cielr.acp.send(&[cancel(&self.session)]).await,
-            "kill cielR" => self.kill_cielr().await,
-            _ => {}
+        println!("  a wake, {end:?} after {delay} ms");
+        let mut lines = Vec::new();
+        let mut switch = None;
+        if self.random.below(2) == 0 {
+            switch = Some(self.switch("plan", &mut lines).await);
         }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        self.break_off(end, &mut lines).await;
+        let killed = end == End::KillCielr;
+        (self.finish(killed, std::iter::empty(), switch, &mut lines)).await;
     }
 
     async fn kill_cielr(&mut self) {
@@ -487,6 +501,7 @@ impl Thread {
         let prompt = prompt_request(first, &session, &prompts[0].1);
         self.cielr.acp.send(&[prompt]).await;
         let mut lines = Vec::new();
+        let mut switch = None;
         if steers {
             tokio::time::sleep(Duration::from_millis(self.random.pick(&[1, 50, 400, 600]))).await;
             let id = self.id();
@@ -514,33 +529,15 @@ impl Thread {
                     }
                 }
             }
+            // No call that would ask starts from here on.
+            if at != At::Start && self.random.below(2) == 0 {
+                switch = Some(self.switch("plan", &mut lines).await);
+            }
             tokio::time::sleep(delay).await;
-            match end {
-                End::Cancel => self.cielr.acp.send(&[cancel(&session)]).await,
-                End::KillClaude => self.kill_claude().await,
-                _ => {
-                    let claude = self.cielr.processes();
-                    self.cielr.acp.child.kill().await.unwrap();
-                    for process in claude {
-                        wait_until_gone(process).await;
-                    }
-                    while let Ok(Some(line)) = self.cielr.acp.stdout.next_line().await {
-                        // The last line can be cut.
-                        lines.extend(serde_json::from_str::<Value>(&line));
-                    }
-                }
-            }
+            self.break_off(end, &mut lines).await;
         }
-        let killed = breaks && end == End::KillCielr;
-        for (id, _) in &prompts {
-            if !killed && !lines.iter().any(answers(*id)) {
-                let read = self.cielr.acp.lines_until(answers(*id)).await;
-                lines.extend(read);
-            }
-        }
-        if killed {
-            self.restart(false).await;
-        }
+        let open = prompts.iter().map(|(id, _)| *id);
+        (self.finish(breaks && end == End::KillCielr, open, switch, &mut lines)).await;
         let died = matches!(end, End::KillClaude | End::KillCielr);
         // A round that ended this shortly before the end may lack in the transcript, and so may
         // the finished calls of the round that was not.
@@ -589,6 +586,130 @@ impl Thread {
             };
             self.texts.push((answer, times));
         }
+    }
+
+    /// Asks for `mode` during a turn, and maybe waits for the answer. Returns the request's id.
+    async fn switch(&mut self, mode: &'static str, lines: &mut Vec<Value>) -> u64 {
+        let id = self.id();
+        println!("  switch to {mode}");
+        let set = set_mode(id, &self.session, mode);
+        self.cielr.acp.send(&[set]).await;
+        self.modes.push(mode);
+        if self.random.below(2) == 0 {
+            lines.extend(self.cielr.acp.lines_until(answers(id)).await);
+        }
+        id
+    }
+
+    async fn break_off(&mut self, end: End, lines: &mut Vec<Value>) {
+        match end {
+            End::Answer | End::Refusal => {}
+            End::Cancel => self.cielr.acp.send(&[cancel(&self.session)]).await,
+            End::KillClaude => self.kill_claude().await,
+            End::KillCielr => {
+                let claude = self.cielr.processes();
+                self.cielr.acp.child.kill().await.unwrap();
+                for process in claude {
+                    wait_until_gone(process).await;
+                }
+                while let Ok(Some(line)) = self.cielr.acp.stdout.next_line().await {
+                    // The last line can be cut.
+                    lines.extend(serde_json::from_str::<Value>(&line));
+                }
+            }
+        }
+    }
+
+    /// Reads the answers to the `prompts` and to the `switch` of the mode, or restarts a cielR that
+    /// was `killed`. The mode is `full` after it.
+    async fn finish(
+        &mut self,
+        killed: bool,
+        prompts: impl Iterator<Item = u64>,
+        switch: Option<u64>,
+        lines: &mut Vec<Value>,
+    ) {
+        for id in prompts.chain(switch) {
+            if !killed && !lines.iter().any(answers(id)) {
+                lines.extend(self.cielr.acp.lines_until(answers(id)).await);
+            }
+        }
+        if switch.is_some_and(|id| lines.iter().any(answers(id))) {
+            self.modes.drain(..self.modes.len() - 1);
+        }
+        if killed {
+            self.restart(false).await;
+        }
+        if self.modes != ["full"] {
+            self.set_mode("full").await;
+        }
+    }
+
+    /// A turn in mode `plan` that proposes one, and what may happen as soon as the user sees it.
+    async fn plan_turn(&mut self) {
+        let end = self.random.pick(&[
+            End::Answer,
+            End::Answer,
+            End::Cancel,
+            End::KillClaude,
+            End::KillCielr,
+        ]);
+        let delay = Duration::from_millis(self.random.pick(&[0, 1, 3, 10, 40, 500]));
+        let steers = self.random.below(3) == 0;
+        println!("  plan: {end:?} after {delay:?}, steer {steers}");
+        self.set_mode("plan").await;
+        let (first, call, late) = (self.id(), self.id(), self.id());
+        let (plan, late) = (format!("plan-{call}."), format!("answer-{late}."));
+        let (call, beside) = (format!("toolu_{call}"), format!("toolu_{call}b"));
+        let mut calls = vec![(&*call, "propose_plan", json!({"plan": plan}))];
+        if self.random.below(2) == 0 {
+            calls.push((&beside, "bash", json!({"command": "echo ran > beside"})));
+        }
+        let reply = call_at(self.cached(), &calls);
+        self.server.script(vec![reply, say(&late)]);
+        let before = self.requests().len();
+        let session = self.session.clone();
+        let mut prompts = vec![(first, format!("prompt-{first}."))];
+        let prompt = prompt_request(first, &session, &prompts[0].1);
+        self.cielr.acp.send(&[prompt]).await;
+        let shown = |line: &Value| kind(line) == "plan_update";
+        let mut lines = self.cielr.acp.lines_until(shown).await;
+        let mut switch = None;
+        if self.random.below(2) == 0 {
+            switch = Some(self.switch("full", &mut lines).await);
+        }
+        if steers {
+            let id = self.id();
+            prompts.push((id, format!("prompt-{id}.")));
+            let steer = prompt_request(id, &session, &prompts[1].1);
+            self.cielr.acp.send(&[steer]).await;
+        }
+        tokio::time::sleep(delay).await;
+        self.break_off(end, &mut lines).await;
+        let open = prompts.iter().map(|(id, _)| *id);
+        (self.finish(end == End::KillCielr, open, switch, &mut lines)).await;
+
+        if end == End::Answer {
+            let answer = lines.iter().find(|line| answers(first)(line)).unwrap();
+            assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+            let turns = 1 + usize::from(steers);
+            assert_eq!(self.requests().len(), before + turns, "{lines:#?}");
+        }
+        assert!(!self.scratch.work().join("beside").exists());
+        self.order.extend([prompts[0].1.clone(), plan.clone()]);
+        for (id, text) in prompts {
+            let answer = lines.iter().find(|line| answers(id)(line));
+            let times = answer.map_or(Times::Unsure, |line| Times::Exactly(kept(line).into()));
+            self.texts.push((text, times));
+        }
+        self.texts.push((plan, Times::Exactly(1)));
+        let whole = text(&lines).contains(&late) && end == End::Answer;
+        let times = if whole {
+            Times::Exactly(1)
+        } else {
+            Times::Unsure
+        };
+        self.texts.push((late, times));
     }
 
     /// Checks the messages and calls in cielR's log, which stand in for a lost transcript.
@@ -691,6 +812,8 @@ fn the_history_survives_random_crashes_and_cancels() {
         }
         Err(_) => SEEDS.into(),
     };
+    // Over all threads, since one may start no command. `None` without Claude Code.
+    let told = Cell::new(None);
     for seed in seeds {
         with_claude(2, async |binary| {
             let mut thread = Thread::start(seed, &binary).await;
@@ -699,7 +822,10 @@ fn the_history_survives_random_crashes_and_cancels() {
             for step in 0..STEPS {
                 println!("step {step}");
                 thread.pause().await;
-                thread.broken_turn().await;
+                match thread.random.below(3) {
+                    0 => thread.plan_turn().await,
+                    _ => thread.broken_turn().await,
+                }
                 thread.check().await;
             }
             // The commands that end by themselves have ended by then.
@@ -708,11 +834,16 @@ fn the_history_survives_random_crashes_and_cancels() {
             thread.check().await;
             let [started, ended] = thread.commands();
             assert!(started.iter().all(|id| ended.contains(id)));
-            println!("{} ends in checked requests", thread.told);
-            assert!(thread.told > 0);
+            let commands = started.len();
+            println!(
+                "{} ends in checked requests, {commands} commands in the log",
+                thread.told
+            );
+            told.set(Some(told.get().unwrap_or(0) + thread.told));
             thread.cielr.rest().await;
         });
     }
+    assert_ne!(told.get(), Some(0));
 }
 
 /// The transcript of the newest Claude Code session.

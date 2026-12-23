@@ -156,12 +156,17 @@ impl<S: Sink> Turn<'_, S> {
     }
 
     /// Tells the model while an answer's calls run, once none of cielR's own can tell it any more.
+    /// Not after a proposed plan, which ends the turn: a notice would start one more request, so
+    /// the wake tells it.
     pub async fn tell_with_results(
         &self,
         live: &mut Live,
         process: &Process,
     ) -> Result<(), Failure> {
         if live.ending.is_some() || !live.awaits_results() || live.own_calls_open() {
+            return Ok(());
+        }
+        if self.proposed.get() && !live.frame_waits() {
             return Ok(());
         }
         if let Some((text, records)) = self.notice(live, None).await? {

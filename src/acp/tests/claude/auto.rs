@@ -383,6 +383,7 @@ fn the_check_decides_about_a_write_while_a_background_command_runs() {
             (id, "mcp__cielr__write", input, check)
         };
         let serve = json!({"command": "sleep 300", "background": true});
+        let leaves = json!({"command": "sleep 20 > /dev/null 2>&1 &"});
         let replies = vec![
             checked(&[write("toolu_1", None)], Duration::ZERO),
             checked(&[("toolu_2", BASH, serve, Some(Ok(())))], Duration::ZERO),
@@ -396,6 +397,8 @@ fn the_check_decides_about_a_write_while_a_background_command_runs() {
             ),
             say("Written."),
             checked(&[write("toolu_6", None)], Duration::ZERO),
+            checked(&[("toolu_7", BASH, leaves, Some(Ok(())))], Duration::ZERO),
+            checked(&[write("toolu_8", None)], Duration::ZERO),
             say("Written."),
         ];
         let server = FakeServer::start(replies).await;
@@ -415,8 +418,13 @@ fn the_check_decides_about_a_write_while_a_background_command_runs() {
         let stop = stop_request(3, &session, &task);
         cielr.acp.send(&[stop]).await;
         cielr.acp.next_where(answers(3)).await;
-        let lines = cielr.turn(4, &session, "One more.").await;
-        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+        let prompt = prompt_request(4, &session, "Two more.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["toolCallId"], "toolu_8");
+        let reject = permission_answer(&asked, "reject_once");
+        cielr.acp.send(&[reject]).await;
+        cielr.acp.next_where(answers(4)).await;
         let made =
             [1, 3, 4, 5, 6].map(|id| scratch.work().join(format!("toolu_{id}.txt")).exists());
         assert_eq!(made, [true, true, false, false, true]);

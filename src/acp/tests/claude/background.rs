@@ -717,3 +717,111 @@ fn a_command_the_user_stops_wakes_nobody_and_is_told_with_the_next_request() {
         case.cielr.end().await;
     });
 }
+
+/// The exit in the round of the plan does not keep the turn going. The mode changes while the next
+/// wake runs, and the thread, a fork of it and a resume after a kill go on from there.
+#[test]
+fn a_plan_proposed_in_a_wake_ends_it_and_a_mode_change_in_the_next_one_holds() {
+    with_claude(2, async |binary| {
+        let plan = ("toolu_5", "propose_plan", json!({"plan": "Check."}));
+        let replies = vec![
+            call(&[
+                held("toolu_1", "one"),
+                held("toolu_2", "two"),
+                start("toolu_3", "sleep 300"),
+            ]),
+            say("They run."),
+            call(&[now("toolu_4", &wait_for("round")), plan]),
+            say_slowly("Two ended.", Duration::from_millis(500)),
+            say("Not here."),
+            say("It is lost."),
+        ];
+        let mut case = Case::new(&binary, &["one", "two", "round"], None, replies).await;
+        let session = case.session.clone();
+        case.turn(2, "Start them.").await;
+        case.cielr.acp.set_option(3, &session, "mode", "plan").await;
+        case.release("one").await;
+        let asked = case.cielr.acp.next_where(asks_permission).await;
+        let allow = permission_answer(&asked, "allow_once");
+        case.cielr.acp.send(&[allow]).await;
+        let running = has_status("toolu_4", "in_progress");
+        case.cielr.acp.lines_until(running).await;
+        case.release("two").await;
+        case.cielr.acp.next_where(exited).await;
+        case.release("round").await;
+        let lines = case.wake().await;
+        assert_eq!(statuses(&lines, "toolu_5").last(), Some(&"completed"));
+        assert_eq!(requests(&case.server).len(), 3);
+
+        wait_for_requests(&case.server, 4).await;
+        case.cielr.acp.send(&[set_mode(4, &session, "full")]).await;
+        let mut lines = case.cielr.acp.lines_until(answers(4)).await;
+        assert!(!lines.iter().any(turn_end), "{lines:#?}");
+        lines.extend(case.wake().await);
+        assert_eq!(text(&lines), "Two ended.");
+        assert_eq!(notices(&case.last()), 2);
+
+        let mut fork = Cielr::start(&case.scratch, &case.server, &binary, None).await;
+        let work = case.scratch.work();
+        let answer = fork.acp.fork(&case.scratch, &session, &work, None).await;
+        let forked = answer["result"]["sessionId"].as_str().unwrap().to_owned();
+        fork.turn(5, &forked, "Is it up?").await;
+        let request = case.last();
+        let says = "belongs to the thread this one was forked from";
+        assert_eq!((count(&request, says), notices(&request)), (1, 3));
+        fork.end().await;
+
+        case.cielr.acp.child.kill().await.unwrap();
+        case.cielr = Cielr::start(&case.scratch, &case.server, &binary, None).await;
+        let resumed = case.cielr.acp.resume(6, &session).await;
+        assert_eq!(mode_of(&resumed), "full");
+        case.turn(7, "Is it up?").await;
+        let request = requests(&case.server).pop().unwrap();
+        assert_eq!((count(&request, " was lost,"), notices(&request)), (1, 3));
+        case.cielr.end().await;
+    });
+}
+
+/// The thread is open in 2 cielR processes, and its command runs in the first. The second has a
+/// Claude Code from before the command, and a mode change is what takes the lock there.
+#[test]
+fn a_mode_change_that_takes_the_lock_first_keeps_the_exits_of_the_other_process() {
+    with_claude(2, async |binary| {
+        for killed in [false, true] {
+            let replies = vec![
+                say("Hello."),
+                call(&[start("toolu_1", "sleep 300")]),
+                say("It runs."),
+                say("It is gone."),
+                say("Yes."),
+            ];
+            let mut case = Case::new(&binary, &[], None, replies).await;
+            let session = case.session.clone();
+            case.turn(2, "Hi.").await;
+            let mut other = Cielr::start(&case.scratch, &case.server, &binary, None).await;
+            other.acp.resume(3, &session).await;
+            other.wait_for(1, SOON).await;
+            case.turn(4, "Start it.").await;
+            // The first process holds the lock, so this one cannot log it yet.
+            other.acp.set_option(5, &session, "mode", "plan").await;
+            let first = std::mem::replace(&mut case.cielr, other);
+            let how = if killed {
+                let mut acp = first.acp;
+                acp.child.kill().await.unwrap();
+                " was lost,"
+            } else {
+                first.rest().await;
+                " was stopped."
+            };
+            case.cielr.acp.set_option(6, &session, "mode", "ask").await;
+            stays_quiet(&mut case.cielr.acp).await;
+            case.turn(7, "Is it up?").await;
+            let request = requests(&case.server).pop().unwrap();
+            assert_eq!((count(&request, how), notices(&request)), (1, 1));
+            assert_eq!(count(&request, "It runs."), 1);
+            case.turn(8, "Sure?").await;
+            assert_eq!(notices(&requests(&case.server).pop().unwrap()), 1);
+            case.cielr.end().await;
+        }
+    });
+}
