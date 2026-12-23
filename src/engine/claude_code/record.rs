@@ -569,12 +569,20 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
     });
     let mut left = CLAUDE_RECOVERED_MAX_BYTES.saturating_sub(summary.len());
     let (mut cut, mut shortened) = (false, false);
+    let message = |body: &RawValue| {
+        serde_json::from_str::<Message>(body.get())
+            .map(|message| message.text.into_owned())
+            .unwrap_or_default()
+    };
+    let shown = |line: &str| cut_middle(line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS).into_owned();
+    // A notice that is cut may lack some of its commands.
+    let in_notice = |id: &str| {
+        entries.iter().any(|entry| match &entry.record {
+            Record::User(body) => background::notice_names(&shown(&message(body)), id),
+            _ => false,
+        })
+    };
     for entry in entries.iter().rev() {
-        let message = |body: &RawValue| {
-            serde_json::from_str::<Message>(body.get())
-                .map(|message| message.text.into_owned())
-                .unwrap_or_default()
-        };
         let line = match &entry.record {
             Record::User(body) => match message(body) {
                 notice if background::is_notice(&notice) => notice,
@@ -585,6 +593,10 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
                 let arguments = serde_json::from_str::<Arguments>(call.item.get());
                 let arguments = arguments.map(|a| a.arguments).unwrap_or_default();
                 format!("You called {} {arguments}: {}", call.name, outcome(call))
+            }
+            // A result told it, and results are not recorded.
+            Record::BackgroundExit(exit) if exit.told && !in_notice(&exit.command_id) => {
+                background::told_before(exit)
             }
             _ => continue,
         };

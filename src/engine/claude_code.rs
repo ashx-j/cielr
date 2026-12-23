@@ -762,7 +762,7 @@ impl Inner {
             return Err(compact::nothing());
         }
         let start = async {
-            if matches!(work, Work::Prompt(_)) {
+            if !matches!(work, Work::Compact(_)) {
                 self.offer(self.mcp.connect().await).await?;
             }
             self.lease().await

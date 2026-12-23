@@ -427,6 +427,68 @@ fn claude_code_killed_before_and_during_a_wake_neither_loses_nor_repeats_an_exit
     });
 }
 
+/// The result with the end is in no transcript yet when Claude Code dies, since the call beside
+/// it still runs, and the log keeps no results.
+#[test]
+fn an_end_told_in_a_result_that_a_crash_took_is_in_the_recovered_text() {
+    with_claude(1, async |binary| {
+        let fails = format!("{}; exit 7", wait_for("one"));
+        let replies = vec![call(&[start("toolu_1", &fails)]), say("It runs.")];
+        let mut case = Case::new(&binary, &["one"], None, replies).await;
+        case.turn(2, "Start it.").await;
+        case.server.answer_first(|seen| {
+            let body = String::from_utf8_lossy(&seen.last()?.body).into_owned();
+            let task = started_tasks(&body).next()?;
+            let look = ("toolu_2", "bash_output", json!({"taskId": task}));
+            let calls = [
+                now("toolu_3", "sleep 0.5"),
+                look,
+                now("toolu_4", "sleep 30"),
+            ];
+            (seen.len() == 3).then(|| call(&calls))
+        });
+        case.send(3, "Look.").await;
+        case.release("one").await;
+        let running = has_status("toolu_4", "in_progress");
+        case.cielr.acp.lines_until(running).await;
+        kill(case.cielr.process());
+        case.cielr.acp.next_where(answers(3)).await;
+        case.server.script(vec![say("It failed.")]);
+        case.turn(4, "And?").await;
+        let request = requests(&case.server).pop().unwrap();
+        assert_eq!(count(&request, "exited with code 7."), 1);
+        assert_eq!(notices(&request), 1);
+        case.cielr.end().await;
+    });
+}
+
+#[test]
+fn a_recovered_notice_too_long_to_keep_whole_still_tells_every_end() {
+    with_claude(1, async |binary| {
+        let ids: Vec<String> = (0..8).map(|n| format!("toolu_{n}")).collect();
+        let calls: Vec<_> = (ids.iter())
+            .map(|id| start(id, &format!("{}; yes | head -c 4000", wait_for(id))))
+            .collect();
+        let replies = vec![call(&calls), say("They run."), say("Ended."), say("Yes.")];
+        let holds: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut case = Case::new(&binary, &holds, None, replies).await;
+        case.turn(2, "Start them.").await;
+        for id in &ids {
+            case.release(id).await;
+        }
+        case.wake().await;
+        assert_eq!(notices(&case.last()), 8);
+        let binary = case.cielr.binary.clone();
+        let new = Cielr::start(&case.scratch, &case.server, &binary, None).await;
+        std::mem::replace(&mut case.cielr, new).end().await;
+        fs::remove_dir_all(case.scratch.dir.join("claude/projects")).unwrap();
+        case.cielr.acp.resume(3, &case.session).await;
+        case.turn(4, "Did they end?").await;
+        assert_eq!(notices(&requests(&case.server).pop().unwrap()), 8);
+        case.cielr.end().await;
+    });
+}
+
 #[test]
 fn a_fork_has_no_command_of_its_source_and_says_so() {
     with_claude(2, async |binary| {
