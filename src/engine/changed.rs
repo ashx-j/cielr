@@ -25,6 +25,12 @@ pub(super) struct Granted {
     pub covered: bool,
     /// The `Toolbox::grant` that `allow_always` was for.
     pub grant: Option<String>,
+    /// The reviewer said that the background command loads no project file after its start.
+    pub loads_once: bool,
+    /// The hash of the content a review judged safe for any command to run (`Pending::judged_safe`).
+    pub judged: Option<String>,
+    /// The result of an `edit` that does not fit its file, which must not run.
+    pub unfit: Option<String>,
 }
 
 pub(super) trait Changes {
@@ -47,6 +53,7 @@ pub(super) trait Changes {
             target,
             approved,
             covered,
+            judged,
             ..
         } = granted;
         let Some(Target { path, .. }) = target else {
@@ -69,6 +76,8 @@ pub(super) trait Changes {
         if output.is_error {
             // Without the line the file counts as changed.
             let _ = self.log_failed(&path, earlier).await;
+        } else if judged.is_some() && self.hash(&path).await == judged {
+            let _ = self.log_seen(&path).await;
         }
         output
     }

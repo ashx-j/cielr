@@ -1540,7 +1540,10 @@ impl<S: Sink> Turn<'_, S> {
                 input: call.input,
             };
             if !needs_review(&action, target.as_ref()) {
-                return Verdict::Allow { safe: Vec::new() };
+                return Verdict::Allow {
+                    safe: Vec::new(),
+                    reruns: true,
+                };
             }
             let check = check.and_then(|()| match &target {
                 Some(target) if !target.as_named => Err(wire::LED_ELSEWHERE.to_owned()),
@@ -1553,7 +1556,10 @@ impl<S: Sink> Turn<'_, S> {
             }
             reviewed.set(check.is_ok() && !target.as_ref().is_some_and(Target::is_ordinary));
             let verdict = match check {
-                Ok(()) => Verdict::Allow { safe: Vec::new() },
+                Ok(()) => Verdict::Allow {
+                    safe: Vec::new(),
+                    reruns: true,
+                },
                 Err(reason) => Verdict::block(reason),
             };
             let record = Record::Review(verdict.record(call.call_id, Duration::ZERO));
@@ -1605,6 +1611,7 @@ impl<S: Sink> Turn<'_, S> {
                 approved: by_user || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
+                ..Granted::default()
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => Err(reason),
             Permission::Cancel => {

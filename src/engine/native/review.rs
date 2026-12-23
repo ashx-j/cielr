@@ -6,34 +6,63 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
-use super::{CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, lock, named};
-use crate::approvals::files::{ChangedFiles, Content};
+use super::{
+    CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
+};
+use crate::approvals::files::{ChangedFiles, Content, Pending};
 use crate::approvals::{
-    self, Action, ActionState, LastAsked, Owner, ReviewInput, ReviewModel, Target, Verdict,
-    needs_review,
+    self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
+    Verdict, needs_review,
 };
 use crate::engine::changed::Changes;
 use crate::engine::{Prompt, Sink};
-use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS, REVIEW_TIMEOUT};
+use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
 use crate::session::record::{Acted, Asked, Entry, Record, Subject};
-use crate::tools::Input;
+use crate::tools::{self, Input, Private};
+
+/// What `Turn::review` made of a call.
+pub(super) struct Reviewed {
+    pub verdict: Verdict,
+    /// The changed files the block is about, which `Verdict::Block` names.
+    pub cited: Vec<Content>,
+    /// The hash of the content the call would give its file, when any command may run that.
+    pub judged: Option<String>,
+    /// The result of an `edit` that does not fit its file, which must not run: the file may change
+    /// so that it fits.
+    pub unfit: Option<String>,
+}
+
+impl Reviewed {
+    /// Allowed without a review.
+    fn unasked(unfit: Option<String>) -> Reviewed {
+        Reviewed {
+            verdict: Verdict::Allow {
+                safe: Vec::new(),
+                reruns: true,
+            },
+            cited: Vec::new(),
+            judged: None,
+            unfit,
+        }
+    }
+}
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
-    /// that needs no review is allowed. A steering message that arrives while a review runs may
+    /// that needs no review is allowed, but a `write` or `edit` always gets one while a background
+    /// command runs that may load the file later. A steering message that arrives while a review runs may
     /// change what the user wants, so the call is reviewed again with it. Each decision is
-    /// logged with the time its review took. A block comes with the changed files it is about,
-    /// which `Verdict::Block` names.
+    /// logged with the time its review took.
     pub(super) async fn review(
         &self,
         call: &Call,
         owner: Owner,
         target: Option<&Target>,
         model: &ReviewModel,
-    ) -> (Verdict, Vec<Content>) {
+    ) -> Reviewed {
         let thread = self.thread;
         let name = tool_name(call.namespace.as_deref(), &call.name);
         let action = approvals::Call {
@@ -41,9 +70,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             name: &name,
             input: &call.input,
         };
-        if !needs_review(&action, target) {
-            return (Verdict::Allow { safe: Vec::new() }, Vec::new());
+        let rerunning = thread.context.commands.rerunning();
+        let loaded =
+            matches!(call.input, Input::Write(_) | Input::Edit(_)) && !rerunning.is_empty();
+        if !needs_review(&action, target) && !loaded {
+            return Reviewed::unasked(None);
         }
+        let lands = target.filter(|target| loaded && target.is_ordinary());
+        let namespace = call.namespace.as_deref().unwrap_or_default();
+        let description = (thread.mcp).with_offers(|offers| {
+            let tool = offers.get(namespace, &call.name)?;
+            tool.description.clone()
+        });
         // A `write` or `edit` runs no file, so its review shows none and leaves them unseen.
         let command = match &call.input {
             Input::Write(_) | Input::Edit(_) => None,
@@ -71,25 +109,35 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
             };
+            let pending = match self.pending(&call.input, lands).await {
+                Ok(pending) => pending,
+                Err(unfit) => return Reviewed::unasked(Some(unfit)),
+            };
             let input = ReviewInput {
                 workspace: &thread.context.cwd,
                 instructions: seen.instructions.as_deref(),
                 asked: &seen.asked,
                 other_actions: &seen.actions,
                 action,
+                description: description.as_deref(),
                 target,
+                rerunning: &rerunning,
                 rejections: &seen.rejections,
                 files: Some(&files),
+                pending: pending.as_ref(),
             };
             let started = Instant::now();
             let mut verdict =
-                approvals::review(&thread.client, model, &input, REVIEW_TIMEOUT).await;
+                approvals::review(&thread.client, model, &input, Patience::default()).await;
             // A process an earlier command left running may have changed them during the review.
-            if let Some(command) = &command
-                && matches!(verdict, Verdict::Allow { .. })
-                && self.changed_files(command).await != files
-            {
-                verdict = Verdict::block(CHANGED_MEANWHILE);
+            if matches!(verdict, Verdict::Allow { .. }) {
+                let changed = match &command {
+                    Some(command) => self.changed_files(command).await != files,
+                    None => self.pending(&call.input, lands).await.as_ref() != Ok(&pending),
+                };
+                if changed {
+                    verdict = Verdict::block(CHANGED_MEANWHILE);
+                }
             }
             let mut cited = files.cited(&verdict);
             // `accept` compares it, also for a file that was only listed by its path.
@@ -108,7 +156,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 continue;
             }
             let logged = match &verdict {
-                Verdict::Allow { safe } if logged.is_ok() => {
+                Verdict::Allow { safe, .. } if logged.is_ok() => {
                     self.append(files.judged_safe(safe), false).await
                 }
                 _ => logged,
@@ -121,7 +169,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if let Verdict::Block { files, .. } = &mut verdict {
                 *files = cited.iter().map(|content| content.name.clone()).collect();
             }
-            return (verdict, cited);
+            let judged = match &verdict {
+                Verdict::Allow { safe, .. } => pending.and_then(|file| file.judged_safe(safe)),
+                Verdict::Block { .. } => None,
+            };
+            return Reviewed {
+                verdict,
+                cited,
+                judged,
+                unfit: None,
+            };
         }
     }
 
@@ -138,6 +195,25 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn changed_files(&self, command: &str) -> ChangedFiles {
         let files = self.read_changed(command, ChangedFiles::read).await;
         files.unwrap_or_default()
+    }
+
+    /// `Pending::read` for the file `input` changes at `target`.
+    async fn pending(
+        &self,
+        input: &Input,
+        target: Option<&Target>,
+    ) -> Result<Option<Pending>, String> {
+        let Some(Target { path, .. }) = target else {
+            return Ok(None);
+        };
+        let state = self.change_state(path);
+        let (input, path, context) = (input.clone(), path.to_owned(), self.thread.context.clone());
+        let read = blocking(move || {
+            let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
+            let private = Private::of(&context);
+            Ok(Pending::read(&input, &path, state, &workspace, &private))
+        });
+        read.await.unwrap_or(Ok(None))
     }
 }
 

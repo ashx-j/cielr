@@ -74,6 +74,7 @@ pub async fn run(
         counts: Counts::default(),
     };
     let mut child = proc::spawn(command).map_err(could_not_start)?;
+    let group = child.id();
     let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
     let (mut out_buffer, mut err_buffer) = (vec![0; 32 * 1024], vec![0; 32 * 1024]);
     let deadline = tokio::time::sleep(timeout);
@@ -118,6 +119,10 @@ pub async fn run(
     if exited.is_none() {
         child.kill_group();
         let _ = child.wait().await;
+    }
+    drop(child);
+    if let Some(group) = group {
+        ctx.commands.left(group, &args.command);
     }
     Ok(sink.finish(exited, stop, &output_path).await)
 }

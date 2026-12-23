@@ -17,6 +17,7 @@
 //! usage limits never retried, and 1 token refresh after a 401.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
@@ -1208,6 +1209,18 @@ pub struct Client<C> {
     api: Api,
 }
 
+/// What an attempt of a request goes out on.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    http: &'a reqwest::Client,
+    /// `Client::session`.
+    session: Option<&'a str>,
+    /// Another request may use the connection after this one.
+    kept: bool,
+    /// Set when the provider's rate limit was hit or it asked for a wait before the next attempt.
+    limited: Option<&'a Cell<bool>>,
+}
+
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
     /// An image file could not be read.
@@ -1271,6 +1284,57 @@ impl<C: Credentials> Client<C> {
     pub async fn send(
         &self,
         request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        self.send_on(self.way(), request, on_event).await
+    }
+
+    /// Like `send`. Sets `limited` when the provider's rate limit was hit or it asked for a wait,
+    /// so the caller does not send another request meanwhile.
+    pub async fn send_limited(
+        &self,
+        request: &Request<'_>,
+        limited: &Cell<bool>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        let way = Way {
+            limited: Some(limited),
+            ..self.way()
+        };
+        self.send_on(way, request, on_event).await
+    }
+
+    fn way(&self) -> Way<'_> {
+        Way {
+            http: &self.http,
+            session: self.session.as_deref(),
+            kept: true,
+            limited: None,
+        }
+    }
+
+    /// Like `send`, on a connection of its own and without the thread's session, for a second try
+    /// next to one that hangs: another connection, and most likely another machine of the
+    /// provider.
+    pub async fn send_apart(
+        &self,
+        request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        let http = http_client().map_err(|error| internal(error.to_string()))?;
+        let way = Way {
+            http: &http,
+            session: None,
+            kept: false,
+            limited: None,
+        };
+        self.send_on(way, request, on_event).await
+    }
+
+    async fn send_on(
+        &self,
+        way: Way<'_>,
+        request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
         let mut token = self
@@ -1281,7 +1345,7 @@ impl<C: Credentials> Client<C> {
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
         loop {
-            let mut failure = match self.attempt(request, &token, &mut on_event).await {
+            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
@@ -1296,6 +1360,10 @@ impl<C: Credentials> Client<C> {
                         .map_err(|error| before_stream(error, reached))?;
                 }
                 Next::Retry(asked) if retries < self.timing.max_retries => {
+                    let asks = asked.is_some() || failure.error.class == ErrorClass::RateLimit;
+                    if let Some(limited) = way.limited.filter(|_| asks) {
+                        limited.set(true);
+                    }
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
                 }
@@ -1324,18 +1392,19 @@ impl<C: Credentials> Client<C> {
 
     async fn attempt(
         &self,
+        way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
-        let (mut response, mut stream) =
-            self.open(request, token, first_event)
-                .await
-                .map_err(|mut failure| {
-                    failure.error.before_stream = true;
-                    failure
-                })?;
+        let (mut response, mut stream) = self
+            .open(way, request, token, first_event)
+            .await
+            .map_err(|mut failure| {
+                failure.error.before_stream = true;
+                failure
+            })?;
 
         let mut decoder = SseDecoder::default();
         loop {
@@ -1365,7 +1434,9 @@ impl<C: Credentials> Client<C> {
                 got_event = true;
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
-                    drain(response, self.timing.between_events);
+                    if way.kept {
+                        drain(response, self.timing.between_events);
+                    }
                     return Ok(finished);
                 }
             }
@@ -1379,6 +1450,7 @@ impl<C: Credentials> Client<C> {
     /// Every failure here comes before the stream started.
     async fn open(
         &self,
+        way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
@@ -1394,12 +1466,12 @@ impl<C: Credentials> Client<C> {
                 polled: polled.clone(),
             };
             let mut post = (self.api)
-                .sign(self.http.post(&self.url), token)
+                .sign(way.http.post(&self.url), token)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(reqwest::header::ACCEPT, "text/event-stream");
             if self.api == Api::Anthropic {
                 post = post.header("anthropic-beta", anthropic::BETAS);
-            } else if let Some(session) = &self.session {
+            } else if let Some(session) = way.session {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
