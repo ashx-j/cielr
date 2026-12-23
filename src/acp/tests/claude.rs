@@ -10,6 +10,7 @@
 //! their own `cielr`, never by name, and `Cielr::end` checks that none is left.
 
 mod auto;
+mod background;
 mod commands;
 mod compaction;
 
@@ -180,15 +181,22 @@ impl Cielr {
     /// Closes stdin and checks that cielR is gone, with its Claude Code processes and all they
     /// started.
     async fn end(self) {
+        let rest = self.rest().await;
+        assert!(rest.is_empty(), "lines after the exchange: {rest:?}");
+    }
+
+    /// `end`, for a thread that may start turns by itself. Returns the lines not read before.
+    async fn rest(self) -> Vec<String> {
         let claude = self.processes();
         let mut ids: Vec<u32> = claude.iter().copied().flat_map(group).collect();
-        self.acp.end().await;
+        let rest = self.acp.rest().await;
         if cfg!(unix) {
             ids.extend(claude.into_iter().flat_map(group));
         }
         for id in ids {
             wait_until_gone(id).await;
         }
+        rest
     }
 }
 
@@ -586,26 +594,6 @@ fn a_long_result_reaches_the_model_whole() {
         for line in ["0001-3f9a", "0500-3f9a", "1000-3f9a"] {
             assert_eq!(count(request, line), 1, "{line}");
         }
-        cielr.end().await;
-    });
-}
-
-#[test]
-fn a_background_command_fails_without_asking_the_user() {
-    with_claude(1, async |binary| {
-        let scratch = Scratch::new();
-        let command = json!({"command": "touch started", "background": true});
-        let replies = vec![call(&[("toolu_1", "bash", command)]), say("I run it here.")];
-        let server = FakeServer::start(replies).await;
-        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
-        let session = cielr.acp.new_session(&scratch).await;
-        let lines = cielr.turn(1, &session, "Start it.").await;
-        assert_eq!(statuses(&lines, "toolu_1"), ["pending", "failed"]);
-        assert!(!lines.iter().any(asks_permission));
-        assert!(!scratch.work().join("started").exists());
-        let requests: Vec<String> = requests(&server).iter().map(Value::to_string).collect();
-        assert!(!requests[0].contains("bash_output") && !requests[0].contains("bash_stop"));
-        assert!(requests[1].contains("cannot run commands in the background"));
         cielr.end().await;
     });
 }

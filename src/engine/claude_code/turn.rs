@@ -12,6 +12,7 @@
 //!   comes with the end of the answer (`Live::checks`), so a call held in `Live::early` has it when
 //!   it starts. It is the verdict of the review that `Sink::permission` asks for.
 //! - **Compactions.** `compact` handles their lines.
+//! - **Background commands.** `commands` tells Ciel and the model of the ones that ended.
 //! - **MCP tools.** A call of one runs here too (`Callee`), so Claude Code sees only its result.
 //! - **Plans.** A hook lets Claude Code end its turn after `propose_plan` (`Line::AfterPlan`).
 //! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
@@ -25,7 +26,7 @@
 //!   turn, so this also holds when cielR dies.
 
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::{pending, poll_fn};
 use std::mem;
 use std::pin::Pin;
@@ -39,6 +40,7 @@ use serde_json::value::RawValue;
 use tokio::sync::{MutexGuard, Notify};
 use tokio::time::{Instant, sleep_until};
 
+use super::commands::told_in;
 use super::compact::Compactions;
 use super::process::{self, Offering, Output, Process, SessionFlags};
 use super::record::Recovered;
@@ -48,6 +50,7 @@ use super::wire::{
 };
 use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
+use crate::approvals::files::{self, NamedChange};
 use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_review};
 use crate::engine::changed::{Changes, Granted, Writes};
 use crate::engine::log::{Log, lock, log_failure};
@@ -68,7 +71,8 @@ use crate::session::record::{
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
-    self, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput, failure, user,
+    self, Background, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput,
+    failure, user,
 };
 
 /// The result of a call whose permission request the user cancelled.
@@ -98,7 +102,6 @@ const WEB_FETCH: &str = "WebFetch";
 
 /// The kind of a failure for want of a sign-in.
 const SIGNED_OUT: &str = "authentication_failed";
-const NO_BACKGROUND: &str = "This thread cannot run commands in the background yet. Run it without background, with a timeout.";
 
 /// The process a turn drives. A turn that ends without `clean`, such as one that was dropped,
 /// leaves Claude Code in the middle of something, so the process is killed.
@@ -143,22 +146,44 @@ pub(super) struct Turn<'t, S> {
     pub proposed: Cell<bool>,
     /// A log write during a call failed. The turn ends with it.
     pub broken: RefCell<Option<Failure>>,
+    /// The last event is out, so a background command that ends now is the next turn's to report.
+    pub closed: Cell<bool>,
 }
 
 /// A user frame Claude Code has.
+#[derive(Default)]
 pub(super) struct Frame {
     pub uuid: String,
-    prompt: u64,
-    /// The prompt's size as `steer` counted it.
-    bytes: usize,
-    /// The prompt's log records, until its echo. `None` for `/compact`, which has none.
+    /// The prompt it brings. `None` for `/compact` and for a notice of cielR's own.
+    prompt: Option<u64>,
+    /// The size of a steering message as `steer` counted it.
+    steered: Option<usize>,
+    /// The log records of what it brings, until Claude Code took it into the history. `None` for
+    /// `/compact`, which has none.
     pub unlogged: Option<Vec<Record>>,
     /// The instruction blocks its text holds.
     pub held: Vec<HeldBlock>,
+    /// Claude Code took it up, by itself or into the running turn.
+    pub started: bool,
     /// A `result` came after the echo, or Claude Code dropped the frame.
     done: bool,
     /// Claude Code let go of it.
     over: bool,
+}
+
+impl Frame {
+    pub fn notice(uuid: String, records: Vec<Record>) -> Frame {
+        Frame {
+            uuid,
+            unlogged: Some(records),
+            ..Frame::default()
+        }
+    }
+
+    /// Whether it is a notice Claude Code has not taken into the history, as far as is known.
+    pub fn is_untaken_notice(&self) -> bool {
+        self.prompt.is_none() && self.unlogged.is_some()
+    }
 }
 
 /// The model's answer while it streams.
@@ -250,6 +275,32 @@ impl Live {
     fn card(&mut self, id: &str) -> Option<&mut Card> {
         self.cards.iter_mut().find(|card| card.id == id)
     }
+
+    /// Whether the last answer made a call of cielR's tools that has no result yet.
+    pub fn own_calls_open(&self) -> bool {
+        self.waits_for(|card| !card.built_in)
+    }
+
+    /// Whether a model request follows, because the last answer made calls.
+    pub fn awaits_results(&self) -> bool {
+        self.answer.is_none() && !self.unwritten.is_empty()
+    }
+
+    /// Whether Claude Code has a frame it did not take into the history yet.
+    pub fn frame_waits(&self) -> bool {
+        self.frames.iter().any(|frame| frame.unlogged.is_some())
+    }
+
+    /// Whether Claude Code's own tools, and no others, keep the last answer's round open.
+    fn only_built_in_run(&self) -> bool {
+        self.awaits_results() && self.waits_for(|card| card.built_in) && !self.own_calls_open()
+    }
+
+    fn waits_for(&self, which: impl Fn(&Card) -> bool) -> bool {
+        (self.cards.iter()).any(|card| {
+            which(card) && card.state != CardState::Done && self.unwritten.contains(&card.id)
+        })
+    }
 }
 
 /// Whether a call's arguments are those that streamed. Claude Code fits them to the tool's schema
@@ -326,19 +377,39 @@ impl<S: Sink> Turn<'_, S> {
         self.sink.event(event);
     }
 
-    /// Runs the turn on `lease`'s process, from the prompt's frame to the turn's end.
-    pub async fn run(&self, prompt: Prompt, mut lease: Lease<'_>) -> Result<Stop, Failure> {
+    /// Runs the turn on `lease`'s process, from its first frame to the turn's end. Without a
+    /// prompt it is wake number `wake`, and the messages that came since the wake began are its
+    /// prompts.
+    pub async fn run(
+        &self,
+        prompt: Option<Prompt>,
+        wake: Option<u32>,
+        mut lease: Lease<'_>,
+    ) -> Result<Stop, Failure> {
         lease.clean = false;
         self.log_start(lease.process()).await?;
         let mut live = Live {
             in_step: !lease.process().behind,
             ..Live::default()
         };
-        let recovered = self.recovered(lease.process());
+        let mut recovered = self.recovered(lease.process());
         if recovered.is_none() {
             self.forget_summarized_blocks(lease.process()).await?;
         }
-        self.send(prompt, recovered, &mut live, lease.process());
+        let steered = prompt.is_none();
+        let prompts = match prompt {
+            Some(prompt) => VecDeque::from([prompt]),
+            None => self.thread.take_steering(),
+        };
+        if prompts.is_empty() {
+            self.tell_alone(wake, recovered.take(), &mut live, lease.process())
+                .await?;
+        }
+        for prompt in prompts {
+            let before = recovered.take();
+            self.send(prompt, steered, before, &mut live, lease.process())
+                .await?;
+        }
         self.follow(live, lease).await
     }
 
@@ -400,12 +471,7 @@ impl<S: Sink> Turn<'_, S> {
         lease.process().send(frame);
         live.frames.push(Frame {
             uuid,
-            prompt: 0,
-            bytes: 0,
-            unlogged: None,
-            held: Vec::new(),
-            done: false,
-            over: false,
+            ..Frame::default()
         });
         self.follow(live, lease).await
     }
@@ -419,6 +485,11 @@ impl<S: Sink> Turn<'_, S> {
             if live.ending.is_some() && settled && calls.is_empty() {
                 break;
             }
+            if live.only_built_in_run()
+                && let Err(failure) = self.tell_with_results(&mut live, lease.process()).await
+            {
+                self.fail(failure, &mut live, &calls, lease.process());
+            }
             let deadline = (live.ending.as_ref())
                 .filter(|_| !settled)
                 .map(|ending| ending.deadline);
@@ -430,7 +501,10 @@ impl<S: Sink> Turn<'_, S> {
                 }
                 () = self.wake.notified(), if live.ending.is_none() => {
                     for prompt in self.thread.take_steering() {
-                        self.send(prompt, None, &mut live, lease.process());
+                        let sent = self.send(prompt, true, None, &mut live, lease.process()).await;
+                        if let Err(failure) = sent {
+                            self.fail(failure, &mut live, &calls, lease.process());
+                        }
                     }
                     let effort = self.thread.state.borrow().want.effort.clone();
                     lease.process().set_effort(effort.as_deref());
@@ -443,10 +517,11 @@ impl<S: Sink> Turn<'_, S> {
                             false => CardState::Done,
                         };
                     }
+                    let told = self.tell_with_results(&mut live, lease.process()).await;
                     // Before the result, so the next request tells the check what the user rejected.
                     self.thread.set_checks(lease.process());
                     lease.process().send(reply);
-                    let broken = self.broken.borrow_mut().take();
+                    let broken = self.broken.borrow_mut().take().or(told.err());
                     if let Some(failure) = broken {
                         self.fail(failure, &mut live, &calls, lease.process());
                     }
@@ -473,6 +548,10 @@ impl<S: Sink> Turn<'_, S> {
                     alive = false;
                 }
             }
+        }
+        if live.frames.iter().any(Frame::is_untaken_notice) {
+            // The dropped notice may have named the commands that run.
+            self.thread.forgot_running.set(true);
         }
         lease.clean = alive && !live.untold;
         self.settled.set(lease.clean && !lease.process().behind);
@@ -519,6 +598,7 @@ impl<S: Sink> Turn<'_, S> {
                 records.push(state.logged.move_to(session, fork));
             }
             state.in_step = false;
+            self.settled.set(false);
             let mark = (!state.logged.unsettled).then(|| state.logged.unsettle());
             let notice = state.logged.not_loaded_notice(&process.prefix.not_loaded);
             (records, notice, mark)
@@ -630,20 +710,22 @@ impl<S: Sink> Turn<'_, S> {
     /// compact before goes with the blocks the repeat check took out: the summary replaces the
     /// messages that hold them. That can be any prompt that waits for a tool, whose output may be
     /// long.
-    fn send(
+    async fn send(
         &self,
         mut prompt: Prompt,
+        steered: bool,
         before: Option<Recovered>,
         live: &mut Live,
         process: &Process,
-    ) {
-        let bytes = prompt.size();
+    ) -> Result<(), Failure> {
+        let steered = steered.then(|| prompt.size());
         let mut records = Vec::new();
-        if before.as_ref().is_some_and(|before| before.shortened) {
-            self.thread.state.borrow_mut().latest.clear();
-            records.push(record::shortened());
+        let recovers = before.is_some();
+        if let Some(before) = &before {
+            self.recovering(before, &mut records);
         }
-        if before.is_some() || !live.unwritten.is_empty() || self.compaction_near(&prompt) {
+        let before = (self.tell_with_prompt(before, &mut records, live, process)).await?;
+        if recovers || !live.unwritten.is_empty() || self.compaction_near(&prompt) {
             prompt.restore(&Latest::new());
         } else {
             prompt.restore(&self.thread.state.borrow().latest);
@@ -668,13 +750,23 @@ impl<S: Sink> Turn<'_, S> {
         process.send(wire::user_frame(&uuid, before.as_deref(), &prompt.parts));
         live.frames.push(Frame {
             uuid,
-            prompt: prompt.id,
-            bytes,
+            prompt: Some(prompt.id),
+            steered,
             unlogged: Some(records),
             held: prompt.held,
-            done: false,
-            over: false,
+            ..Frame::default()
         });
+        Ok(())
+    }
+
+    /// Notes what the text of `before` lacks: instruction blocks, and the ids of the commands that
+    /// run.
+    pub fn recovering(&self, before: &Recovered, records: &mut Vec<Record>) {
+        self.thread.forgot_running.set(true);
+        if before.shortened {
+            self.thread.state.borrow_mut().latest.clear();
+            records.push(record::shortened());
+        }
     }
 
     /// Stops the turn's calls and Claude Code's turn, and drops the frames it has not started.
@@ -704,8 +796,7 @@ impl<S: Sink> Turn<'_, S> {
     /// Whether the turn ends after a proposed plan: unless a steering message waits, also one
     /// Claude Code has but did not take into the history yet.
     fn ends_after_plan(&self, live: &Live) -> bool {
-        let steered = live.frames.iter().any(|frame| frame.unlogged.is_some());
-        self.proposed.get() && !steered && self.thread.close_if_no_steering()
+        self.proposed.get() && !live.frame_waits() && self.thread.close_if_no_steering()
     }
 
     async fn line<'c>(
@@ -717,6 +808,9 @@ impl<S: Sink> Turn<'_, S> {
     ) -> Result<(), Failure> {
         match line {
             Line::Stream(event) => {
+                if matches!(event, StreamEvent::MessageStart { .. }) {
+                    self.take_started(live, process).await?;
+                }
                 self.stream(event, live).await?;
                 if live.answer.is_none() {
                     for (request_id, wanted) in mem::take(&mut live.early) {
@@ -731,16 +825,17 @@ impl<S: Sink> Turn<'_, S> {
                     &ClaudeEnv::from_process(),
                 ));
             }
-            Line::Assistant(line) => self.assistant(line, live).await?,
+            Line::Assistant(line) => {
+                if line.error.is_none() && line.message.model != wire::SYNTHETIC {
+                    self.take_started(live, process).await?;
+                }
+                self.assistant(line, live).await?;
+            }
             Line::User(UserLine {
                 uuid: Some(uuid),
                 is_replay: true,
                 ..
-            }) => {
-                process.behind = false;
-                live.in_step = true;
-                self.echoed(&uuid, live).await?;
-            }
+            }) => self.taken(&uuid, live, process).await?,
             Line::User(UserLine {
                 uuid,
                 synthetic: Some(text),
@@ -756,6 +851,7 @@ impl<S: Sink> Turn<'_, S> {
             }
             Line::Result(result) => {
                 self.answered_whole(live).await?;
+                self.take_started(live, process).await?;
                 self.result(result, live, calls, process);
             }
             Line::Lifecycle { frame, state } => self.let_go(&frame, state, live)?,
@@ -814,26 +910,38 @@ impl<S: Sink> Turn<'_, S> {
         Ok(())
     }
 
-    /// Claude Code took a frame into the history: its prompt is kept.
-    async fn echoed(&self, uuid: &str, live: &mut Live) -> Result<(), Failure> {
-        let mut frames = live.frames.iter_mut().enumerate();
-        let Some((index, frame)) = frames.find(|(_, frame)| frame.uuid == uuid) else {
+    /// Claude Code took a frame into the history: its prompt is kept, and what its notice says is
+    /// told.
+    pub async fn taken(
+        &self,
+        uuid: &str,
+        live: &mut Live,
+        process: &mut Process,
+    ) -> Result<(), Failure> {
+        let frame = live.frames.iter_mut().find(|frame| frame.uuid == uuid);
+        process.behind = false;
+        live.in_step = true;
+        let Some(frame) = frame else {
             return Ok(());
         };
-        let Some(records) = frame.unlogged.take() else {
+        let Some(mut records) = frame.unlogged.take() else {
             return Ok(());
         };
         let held: Vec<(String, String)> = (frame.held.iter())
             .map(|block| (block.name.clone(), block.hash.clone()))
             .collect();
-        // The first frame is the prompt that started the turn.
-        if index > 0 {
-            self.thread.forget_steering(frame.bytes);
+        if let Some(bytes) = frame.steered {
+            self.thread.forget_steering(bytes);
         }
         let prompt = frame.prompt;
+        self.still_new(&mut records);
+        let told: Vec<String> = told_in(records.iter()).map(str::to_owned).collect();
         self.append(records, false).await?;
+        self.told(&told);
         self.thread.state.borrow_mut().latest.extend(held);
-        self.emit(Event::Kept { prompt });
+        if let Some(prompt) = prompt {
+            self.emit(Event::Kept { prompt });
+        }
         Ok(())
     }
 
@@ -843,7 +951,8 @@ impl<S: Sink> Turn<'_, S> {
         let Some(frame) = live.frames.iter_mut().find(|frame| frame.uuid == uuid) else {
             return Ok(());
         };
-        frame.over = state != Lifecycle::Other;
+        frame.started |= state == Lifecycle::Started;
+        frame.over = matches!(state, Lifecycle::Completed | Lifecycle::Cancelled);
         frame.done |= state == Lifecycle::Cancelled;
         let open = live.frames.iter().any(|frame| !frame.done);
         if !open || live.frames.iter().any(|frame| !frame.over) {
@@ -1059,6 +1168,7 @@ impl<S: Sink> Turn<'_, S> {
     pub fn report_usage(&self, live: &mut Live, turn_end: bool) {
         if let Some((usage, used)) = live.unsent_usage.take() {
             self.thread.state.borrow_mut().used = used;
+            self.closed.set(turn_end);
             self.emit(Event::Usage {
                 usage,
                 used,
@@ -1362,6 +1472,20 @@ impl<S: Sink> Turn<'_, S> {
                     .await
             }
         };
+        match &output.background {
+            // Its card stays open until the command ends.
+            Some(Background::Started { task_id }) => {
+                self.emit(Event::BackgroundStarted {
+                    call_id: &call_id,
+                    task_id,
+                });
+                return output;
+            }
+            // The command's final update comes before the result that tells of its end. A log that
+            // takes no more lines fails the turn at that result.
+            Some(Background::Told { .. }) => drop(self.show_exits().await),
+            None => {}
+        }
         self.emit(Event::ToolDone {
             call_id: &call_id,
             output: &output,
@@ -1392,16 +1516,15 @@ impl<S: Sink> Turn<'_, S> {
             if let Input::Invalid { error, .. } = call.input {
                 return failure(error.clone());
             }
-            if call.input.is_background() {
-                return failure(NO_BACKGROUND.to_owned());
-            }
             let granted = match self.permitted(callee, call, check, cancel).await {
                 Ok(granted) => granted,
                 Err(refused) => return failure(refused),
             };
-            self.emit(Event::ToolRunning {
-                call_id: call.call_id,
-            });
+            if !call.input.is_background() {
+                self.emit(Event::ToolRunning {
+                    call_id: call.call_id,
+                });
+            }
             let Callee::Own(tool) = callee else {
                 return (self.run_mcp(call, granted.grant.as_deref(), offering, cancel)).await;
             };
@@ -1431,9 +1554,22 @@ impl<S: Sink> Turn<'_, S> {
         let scheduler = &self.thread.shared.scheduler;
         let mut outputs = scheduler.run_in_order(vec![(lane, run)]).await;
         let output = outputs.pop().expect("one call has one output");
-        let ended = record::tool_result(call.call_id, output.is_error);
-        if let Err(broken) = self.append(vec![ended], false).await {
-            *self.broken.borrow_mut() = Some(broken);
+        let mut ended = vec![record::tool_result(call.call_id, output.is_error)];
+        let mut told = Vec::new();
+        let commands = &self.thread.context.commands;
+        match &output.background {
+            Some(Background::Started { task_id }) => {
+                ended.extend(commands.started(task_id).map(Record::BackgroundStart));
+            }
+            Some(Background::Told { task_id }) => {
+                ended.extend(commands.told_record(task_id).map(Record::BackgroundExit));
+                told.push(task_id.clone());
+            }
+            None => {}
+        }
+        match self.append(ended, false).await {
+            Ok(()) => self.told(&told),
+            Err(broken) => *self.broken.borrow_mut() = Some(broken),
         }
         output
     }
@@ -1531,7 +1667,9 @@ impl<S: Sink> Turn<'_, S> {
         let changed = self.named_changes(call.input).await;
         let namespace = call.namespace.unwrap_or_default();
         let grant = self.thread.mcp.grant(namespace, call.name);
+        let stops = self.stopped_by(call.input);
         let mut asked = ToolCall {
+            stops: stops.as_deref(),
             target: target.as_ref(),
             changed: &changed,
             writes: self.writes().last,
@@ -1541,13 +1679,17 @@ impl<S: Sink> Turn<'_, S> {
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
         let (reviewed, steered) = (Cell::new(false), Notify::new());
+        let cited = RefCell::new(Vec::new());
         let review = async |_: &ReviewModel| {
             let action = approvals::Call {
                 owner,
                 name: call.name,
                 input: call.input,
             };
-            if !needs_review(&action, target.as_ref()) {
+            // Such a command may load the file later, when no check looks at it any more.
+            let loaded = matches!(call.input, Input::Write(_) | Input::Edit(_))
+                && !self.thread.context.commands.rerunning().is_empty();
+            if !needs_review(&action, target.as_ref()) && !loaded {
                 return Verdict::Allow {
                     safe: Vec::new(),
                     reruns: true,
@@ -1557,19 +1699,28 @@ impl<S: Sink> Turn<'_, S> {
                 Some(target) if !target.as_named => Err(wire::LED_ELSEWHERE.to_owned()),
                 _ => Ok(()),
             });
+            let gone = self.out_of_sight(&changed).await;
             self.sink.delivered().await;
             if check.is_ok() && self.thread.has_steering() {
                 steered.notify_one();
                 return pending().await;
             }
+            let check = check.and_then(|()| match gone.is_empty() {
+                true => Ok(()),
+                false => Err(wire::SUMMARIZED.to_owned()),
+            });
             reviewed.set(check.is_ok() && !target.as_ref().is_some_and(Target::is_ordinary));
-            let verdict = match check {
+            let mut verdict = match check {
                 Ok(()) => Verdict::Allow {
                     safe: Vec::new(),
                     reruns: true,
                 },
                 Err(reason) => Verdict::block(reason),
             };
+            if let Verdict::Block { files, .. } = &mut verdict {
+                *files = gone.iter().map(|content| content.name.clone()).collect();
+            }
+            cited.replace(gone);
             let record = Record::Review(verdict.record(call.call_id, Duration::ZERO));
             // A log that takes no more lines fails the turn at the call's result.
             let _ = self.append(vec![record], false).await;
@@ -1599,6 +1750,9 @@ impl<S: Sink> Turn<'_, S> {
             // A log that takes no more lines fails the turn at the call's result.
             let _ = self.append(vec![Record::Rejection(rejection)], false).await;
         }
+        if by_user {
+            self.accept(cited.take()).await;
+        }
         let covered = permission == Permission::Covered;
         // A command still running in the background may have moved a symlink meanwhile.
         if (by_user || covered || permission == Permission::Allow)
@@ -1627,6 +1781,21 @@ impl<S: Sink> Turn<'_, S> {
                 Err(CANCELLED.to_owned())
             }
         }
+    }
+
+    /// The files of `changed` whose changes the safety check no longer sees, as they are now.
+    async fn out_of_sight(&self, changed: &[NamedChange]) -> Vec<files::Content> {
+        let mut gone = Vec::new();
+        for NamedChange { path, name, .. } in changed {
+            if record::changed_out_of_sight(&lock(&self.thread.log).history, path) {
+                gone.push(files::Content {
+                    path: path.clone(),
+                    name: name.clone(),
+                    hash: self.hash(path).await,
+                });
+            }
+        }
+        gone
     }
 }
 

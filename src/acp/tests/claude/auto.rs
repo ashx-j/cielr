@@ -1,6 +1,7 @@
 //! Mode `auto`: Claude Code's safety check decides, whose results the fake server makes up, and
 //! the record of the files the agent changed without a review.
 
+use super::super::background::{next_task, stop_request};
 use super::*;
 use crate::engine::claude_code::wire::{self, Line, StreamEvent};
 
@@ -304,6 +305,129 @@ fn a_file_changed_without_a_review_ends_an_allow_always_also_after_a_compaction(
         let allow = permission_answer(&asked, "allow_once");
         cielr.acp.send(&[allow]).await;
         cielr.acp.next_where(answers(8)).await;
+        cielr.end().await;
+    });
+}
+
+/// The check approves each command here. It read the `write` only in the conversation, so a
+/// compaction and a fork from an earlier turn take it out of its sight.
+#[test]
+fn a_command_that_names_a_file_whose_change_the_check_no_longer_sees_goes_to_the_user() {
+    with_claude(2, async |binary| {
+        let scratch = Scratch::new();
+        let run = |id| {
+            let calls = [(id, BASH, json!({"command": "sh s.sh"}), Some(Ok(())))];
+            checked(&calls, Duration::ZERO)
+        };
+        let input = json!({"path": "s.sh", "content": "echo ran >> runs\n"});
+        let write = [("toolu_1", "mcp__cielr__write", input, None)];
+        let replies = vec![
+            say("Hello."),
+            checked(&write, Duration::ZERO),
+            run("toolu_2"),
+            say("Ran."),
+            run("toolu_3"),
+            say("Not here."),
+            say("<summary>\nA script was written.\n</summary>"),
+            run("toolu_4"),
+            run("toolu_5"),
+            say("Ran."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        let hello = cielr.turn(2, &session, "Hi.").await;
+        let lines = cielr.turn(3, &session, "Write and run it.").await;
+        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+
+        let mut other = Cielr::start(&scratch, &server, &binary, None).await;
+        let work = scratch.work();
+        let forked = (other
+            .acp
+            .fork(&scratch, &session, &work, Some(turn_id(&hello))))
+        .await;
+        let fork = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+        let because = r#" (an allow also accepts the present content of "s.sh") (not approved by the reviewer: Claude Code's safety check no longer sees all of the agent's changes to a file this command names)"#;
+        other.acp.set_option(1, &fork, "mode", "auto").await;
+        let run_it = prompt_request(4, &fork, "Run it.");
+        other.acp.send(&[run_it]).await;
+        let asked = other.acp.next_where(asks_permission).await;
+        assert!(title(&asked).ends_with(because), "{asked:#}");
+        let reject = permission_answer(&asked, "reject_once");
+        other.acp.send(&[reject]).await;
+        other.acp.next_where(answers(4)).await;
+        other.end().await;
+
+        cielr.turn(5, &session, "/compact").await;
+        let run_it = prompt_request(6, &session, "Run it twice.");
+        cielr.acp.send(&[run_it]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert!(title(&asked).ends_with(because), "{asked:#}");
+        let allow = permission_answer(&asked, "allow_once");
+        cielr.acp.send(&[allow]).await;
+        let lines = cielr.acp.lines_until(answers(6)).await;
+        assert!(!lines.iter().any(asks_permission), "{lines:#?}");
+        let runs = fs::read_to_string(work.join("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 3);
+        cielr.end().await;
+    });
+}
+
+#[test]
+fn the_check_decides_about_a_write_while_a_background_command_runs() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let write = |id, check| {
+            let input = json!({"path": format!("{id}.txt"), "content": "new\n"});
+            (id, "mcp__cielr__write", input, check)
+        };
+        let serve = json!({"command": "sleep 300", "background": true});
+        let leaves = json!({"command": "sleep 20 > /dev/null 2>&1 &"});
+        let replies = vec![
+            checked(&[write("toolu_1", None)], Duration::ZERO),
+            checked(&[("toolu_2", BASH, serve, Some(Ok(())))], Duration::ZERO),
+            checked(
+                &[
+                    write("toolu_3", Some(Ok(()))),
+                    write("toolu_4", Some(Err("[Data Loss]"))),
+                    write("toolu_5", None),
+                ],
+                Duration::ZERO,
+            ),
+            say("Written."),
+            checked(&[write("toolu_6", None)], Duration::ZERO),
+            checked(&[("toolu_7", BASH, leaves, Some(Ok(())))], Duration::ZERO),
+            checked(&[write("toolu_8", None)], Duration::ZERO),
+            say("Written."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "auto").await;
+        let prompt = prompt_request(2, &session, "Serve them.");
+        cielr.acp.send(&[prompt]).await;
+        let task = next_task(&mut cielr.acp).await;
+        for id in ["toolu_4", "toolu_5"] {
+            let asked = cielr.acp.next_where(asks_permission).await;
+            assert_eq!(asked["params"]["toolCall"]["toolCallId"], id);
+            let reject = permission_answer(&asked, "reject_once");
+            cielr.acp.send(&[reject]).await;
+        }
+        cielr.acp.next_where(answers(2)).await;
+        let stop = stop_request(3, &session, &task);
+        cielr.acp.send(&[stop]).await;
+        cielr.acp.next_where(answers(3)).await;
+        let prompt = prompt_request(4, &session, "Two more.");
+        cielr.acp.send(&[prompt]).await;
+        let asked = cielr.acp.next_where(asks_permission).await;
+        assert_eq!(asked["params"]["toolCall"]["toolCallId"], "toolu_8");
+        let reject = permission_answer(&asked, "reject_once");
+        cielr.acp.send(&[reject]).await;
+        cielr.acp.next_where(answers(4)).await;
+        let made =
+            [1, 3, 4, 5, 6].map(|id| scratch.work().join(format!("toolu_{id}.txt")).exists());
+        assert_eq!(made, [true, true, false, false, true]);
         cielr.end().await;
     });
 }

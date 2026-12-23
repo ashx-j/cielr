@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ops::Add;
+use std::ops::{Add, Not};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,8 @@ pub struct Account {
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifecycle {
+    /// It runs as a turn, or joined the running one.
+    Started,
     Completed,
     /// Its turn was interrupted, or an interrupt dropped it before its turn started.
     Cancelled,
@@ -260,6 +262,8 @@ pub const UNCHECKED: &str = "Claude Code's safety check did not run for this cal
 /// Why a call is not approved whose arguments are not those in the model's answer, such as after
 /// a hook of the machine's administrator.
 pub const REWRITTEN: &str = "The arguments changed after Claude Code's safety check";
+/// Why a command is not approved that names a file whose changes the conversation no longer has.
+pub const SUMMARIZED: &str = "Claude Code's safety check no longer sees all of the agent's changes to a file this command names";
 /// Why a file change is not approved that a symlink leads elsewhere.
 pub const LED_ELSEWHERE: &str = "Claude Code's safety check did not see where this path leads";
 
@@ -924,6 +928,10 @@ fn control_answer(request_id: &str, response: &impl Serialize) -> Vec<u8> {
 struct Frame<'a, C> {
     r#type: &'static str,
     uuid: &'a str,
+    #[serde(rename = "isSynthetic", skip_serializing_if = "Not::not")]
+    synthetic: bool,
+    #[serde(rename = "shouldQuery", skip_serializing_if = "Option::is_none")]
+    query: Option<bool>,
     message: FrameMessage<C>,
 }
 
@@ -934,13 +942,29 @@ struct FrameMessage<C> {
 }
 
 fn frame(uuid: &str, content: impl Serialize) -> Vec<u8> {
-    line(&Frame {
+    line(&frame_of(uuid, content))
+}
+
+fn frame_of<C>(uuid: &str, content: C) -> Frame<'_, C> {
+    Frame {
         r#type: "user",
         uuid,
+        synthetic: false,
+        query: None,
         message: FrameMessage {
             role: "user",
             content,
         },
+    }
+}
+
+/// A user frame with text of cielR's own. Claude Code marks it for the model as not from the user.
+/// With `silent` it asks the model nothing and waits in the history for the next frame.
+pub fn notice_frame(uuid: &str, text: &str, silent: bool) -> Vec<u8> {
+    line(&Frame {
+        synthetic: true,
+        query: silent.then_some(false),
+        ..frame_of(uuid, text)
     })
 }
 

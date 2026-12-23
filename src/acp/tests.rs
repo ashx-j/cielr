@@ -3699,7 +3699,13 @@ impl Acp {
     }
 
     /// Closes stdin and waits for the process to end. cielR may send nothing more.
-    async fn end(mut self) {
+    async fn end(self) {
+        let rest = self.rest().await;
+        assert!(rest.is_empty(), "lines after the exchange: {rest:?}");
+    }
+
+    /// Closes stdin, waits for the process to end, and returns the lines not read before.
+    async fn rest(mut self) -> Vec<String> {
         drop(self.stdin.take());
         let rest = tokio::time::timeout(LINE_WAIT, async {
             let mut rest = Vec::new();
@@ -3710,12 +3716,12 @@ impl Acp {
         })
         .await
         .expect("stdout closes");
-        assert!(rest.is_empty(), "lines after the exchange: {rest:?}");
         let status = tokio::time::timeout(LINE_WAIT, self.child.wait())
             .await
             .expect("the process ends")
             .unwrap();
         assert!(status.success(), "{status}");
+        rest
     }
 
     /// `initialize` and `session/new` in `scratch`'s working folder. Returns the session id.

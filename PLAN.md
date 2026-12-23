@@ -413,7 +413,7 @@ Done when:
 
 ## Phase 6: background shell
 
-The ChatGPT route has all of it. The Claude route needs rule 11 of `reference/claude-route.md`.
+Both routes have all of it.
 
 1. `bash` gains `background: true`. Add `bash_output {taskId}` (read-only) and `bash_stop {taskId}`.
 2. The contract's background updates, with the ACP tool call `in_progress` while the command runs.

@@ -6,11 +6,13 @@
 
 use std::borrow::Cow;
 use std::mem;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::approvals::{Mode, Rejections, files};
+use crate::engine::background;
 use crate::engine::compaction::{asked_before, cut_middle};
 use crate::engine::log::blocks_in;
 use crate::engine::{Part, Settings};
@@ -23,8 +25,8 @@ use crate::model::Usage;
 use crate::prompt::{self, repeats::Latest};
 use crate::session::history::History;
 use crate::session::record::{
-    Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult, ToolsOffered,
-    TurnEnd,
+    ChangeState, Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult,
+    ToolsOffered, TurnEnd,
 };
 
 /// The `prefix` record: the system prompt the thread runs with, and its tools.
@@ -371,6 +373,7 @@ pub fn compaction(
     start.extend(rejections.into_iter().map(Record::Rejection));
     let changed = files::latest(&entries[..cut]).into_iter().cloned();
     start.extend(changed.map(Record::Changed));
+    start.extend(background::carried(entries, cut));
     let still_there = |entry: &Entry| match &entry.record {
         Record::Config(_) => kept_point(entry).map(|line| resume_at(&line)),
         Record::Prefix(_) | Record::Compaction(_) | Record::Held(_) | Record::ToolsOffered(_) => {
@@ -528,6 +531,11 @@ pub fn user(parts: &[Part]) -> Record {
     Record::User(raw(&Message { text }))
 }
 
+/// A notice of cielR's own to the model.
+pub fn notice(text: &str) -> Record {
+    Record::User(raw(&Message { text: text.into() }))
+}
+
 pub fn assistant(text: &str) -> Record {
     Record::Assistant(raw(&Message { text: text.into() }))
 }
@@ -587,19 +595,34 @@ pub fn recovered(history: &History, since: Option<usize>) -> Option<Recovered> {
     });
     let mut left = CLAUDE_RECOVERED_MAX_BYTES.saturating_sub(summary.len());
     let (mut cut, mut shortened) = (false, false);
+    let message = |body: &RawValue| {
+        serde_json::from_str::<Message>(body.get())
+            .map(|message| message.text.into_owned())
+            .unwrap_or_default()
+    };
+    let shown = |line: &str| cut_middle(line, CLAUDE_RECOVERED_MESSAGE_MAX_CHARS).into_owned();
+    // A notice that is cut may lack some of its commands.
+    let in_notice = |id: &str| {
+        entries.iter().any(|entry| match &entry.record {
+            Record::User(body) => background::notice_names(&shown(&message(body)), id),
+            _ => false,
+        })
+    };
     for entry in entries.iter().rev() {
-        let message = |body: &RawValue| {
-            serde_json::from_str::<Message>(body.get())
-                .map(|message| message.text.into_owned())
-                .unwrap_or_default()
-        };
         let line = match &entry.record {
-            Record::User(body) => format!("User: {}", message(body)),
+            Record::User(body) => match message(body) {
+                notice if background::is_notice(&notice) => notice,
+                text => format!("User: {text}"),
+            },
             Record::Assistant(body) => format!("You: {}", message(body)),
             Record::ToolCall(call) => {
                 let arguments = serde_json::from_str::<Arguments>(call.item.get());
                 let arguments = arguments.map(|a| a.arguments).unwrap_or_default();
                 format!("You called {} {arguments}: {}", call.name, outcome(call))
+            }
+            // A result told it, and results are not recorded.
+            Record::BackgroundExit(exit) if exit.told && !in_notice(&exit.command_id) => {
+                background::told_before(exit)
             }
             _ => continue,
         };
@@ -648,6 +671,26 @@ pub struct Recovered {
     pub shortened: bool,
 }
 
+/// Whether the conversation lacks a change of the file at `path` that nobody approved since: a
+/// summary or a cut took the call out, or a thread this one was forked from made it later.
+pub fn changed_out_of_sight(history: &History, path: &Path) -> bool {
+    let (mut unseen, mut out_of_sight, mut in_turn) = (false, false, false);
+    for entry in history.entries() {
+        match &entry.record {
+            Record::ToolCall(_) => in_turn = true,
+            // The `changed` records a compaction or a fork carries over follow no call.
+            Record::TurnEnd(_) | Record::Compaction(_) => in_turn = false,
+            Record::Changed(changed) if changed.path == path => {
+                unseen = matches!(changed.state, ChangeState::Unseen { .. });
+                out_of_sight = unseen && (out_of_sight || !in_turn);
+            }
+            Record::Config(_) if is_shortened(entry) => out_of_sight = unseen,
+            _ => {}
+        }
+    }
+    out_of_sight
+}
+
 /// The `config` record that the session may lack the instruction blocks held so far.
 pub fn shortened() -> Record {
     Record::Config(raw(&Config {
@@ -659,13 +702,17 @@ pub fn shortened() -> Record {
 /// The latest instruction block of each name that the Claude Code session holds.
 pub fn held(history: &History) -> Latest {
     let entries = history.entries();
-    let is_mark = |entry: &Entry| match &entry.record {
+    blocks_in(&entries[entries.iter().rposition(is_shortened).unwrap_or(0)..])
+}
+
+/// Whether the entry is a `shortened`.
+fn is_shortened(entry: &Entry) -> bool {
+    match &entry.record {
         Record::Config(body) => {
             serde_json::from_str::<Config>(body.get()).is_ok_and(|config| config.shortened)
         }
         _ => false,
-    };
-    blocks_in(&entries[entries.iter().rposition(is_mark).unwrap_or(0)..])
+    }
 }
 
 pub fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {
