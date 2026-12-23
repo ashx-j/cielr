@@ -1864,8 +1864,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
         let (id, input) = (&call.call_id, &call.input);
         if !tool.talks_to_user() {
+            let Granted {
+                loads_once, unfit, ..
+            } = &granted;
+            if let Some(unfit) = unfit {
+                return error_output(unfit.clone());
+            }
+            let loads_once = *loads_once;
             let run = tools::run(input.clone(), id, &self.thread.context, &self.cancel);
-            return self.run_changing(input, granted, run).await;
+            let output = self.run_changing(input, granted, run).await;
+            if loads_once && let Some(Background::Started { task_id }) = &output.background {
+                self.thread.context.commands.loads_once(task_id);
+            }
+            return output;
         }
         let mode = self.thread.state.borrow().want.mode;
         let (mut output, asked) = user::run(id, input, mode, self.sink, &self.cancel).await;
@@ -1952,16 +1963,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let subject = Subject::of(&asked);
         asked.rejected = self.thread.state.borrow().rejections.contains(&subject);
-        let reviewed = Cell::new(false);
-        let cited = RefCell::new(Vec::new());
+        let (reviewed, loads_once) = (Cell::new(false), Cell::new(false));
+        let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
+        let unfit = RefCell::new(None);
         let review = async |model: &ReviewModel| {
-            let (verdict, files) = self.review(call, owner, target.as_ref(), model).await;
-            cited.replace(files);
-            reviewed.set(
-                matches!(verdict, Verdict::Allow { .. })
-                    && !target.as_ref().is_some_and(Target::is_ordinary),
-            );
-            verdict
+            let review = self.review(call, owner, target.as_ref(), model).await;
+            cited.replace(review.cited);
+            judged.replace(review.judged);
+            unfit.replace(review.unfit);
+            if let Verdict::Allow { reruns, .. } = review.verdict {
+                // The decision about an ordinary file asks what the running commands would do with
+                // it, not what another command would. `judged` does.
+                reviewed.set(!target.as_ref().is_some_and(Target::is_ordinary));
+                loads_once.set(!reruns);
+            }
+            review.verdict
         };
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
@@ -2009,6 +2025,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 approved: allowed || reviewed.get(),
                 covered,
                 grant: grant.filter(|_| covered),
+                loads_once: loads_once.get() && !allowed,
+                judged: judged.take(),
+                unfit: unfit.take(),
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));
