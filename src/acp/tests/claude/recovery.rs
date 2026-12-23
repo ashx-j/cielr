@@ -180,8 +180,12 @@ impl Thread {
     }
 
     async fn set_mode(&mut self, mode: &'static str) {
-        let (id, session) = (self.id(), self.session.clone());
-        self.cielr.acp.set_option(id, &session, "mode", mode).await;
+        let id = self.id();
+        let set = set_mode(id, &self.session, mode);
+        self.cielr.acp.send(&[set]).await;
+        // A turn that a command started may still send its lines.
+        let answer = self.cielr.acp.next_where(answers(id)).await;
+        assert!(answer.get("result").is_some(), "{answer}");
         self.modes = vec![mode];
     }
 
@@ -339,13 +343,23 @@ impl Thread {
         }
     }
 
-    /// Waits for a turn that a command which ended starts. The mode may change in it, and some break
-    /// off.
+    /// Starts a short command and waits for the turn its end starts. The mode may change in that turn,
+    /// and it may break off.
     async fn wait_for_wake(&mut self) {
+        let (id, session) = (self.id(), self.session.clone());
+        let (call, prompt) = (format!("toolu_{id}"), format!("prompt-{id}."));
+        let input = json!({"command": "sleep 0.7", "background": true});
+        let started = call_at(self.cached(), &[(&call, "bash", input)]);
+        self.server.script(vec![started, say("It runs.")]);
+        self.cielr.turn(id, &session, &prompt).await;
+        self.order.push(prompt.clone());
+        self.texts.push((prompt, Times::Exactly(1)));
         let wakes = || requests(&self.server).iter().filter(|r| is_wake(r)).count();
         let (before, started) = (wakes(), Instant::now());
         while wakes() == before {
-            if started.elapsed() > Duration::from_secs(2) {
+            // A compaction can take so long that the turn itself told of the end.
+            if started.elapsed() > Duration::from_secs(3) {
+                println!("  no wake");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
