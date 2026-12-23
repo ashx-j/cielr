@@ -927,3 +927,183 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
         assert_eq!(error["class"], "internal", "{lines:?}");
     });
 }
+
+#[test]
+fn a_file_change_is_reviewed_while_a_command_that_may_load_it_later_runs() {
+    for (reruns, asks) in [(None, false), (None, true), (Some(false), false)] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let mut start = json!({"decision": "allow"});
+            if let Some(reruns) = reruns {
+                start["reruns"] = json!(reruns);
+            }
+            let mut replies = vec![
+                calls_reply(0, json!([background("sleep 300")])),
+                verdict_reply(start),
+                calls_reply(1, json!([write_call("job.sh")])),
+            ];
+            match (reruns, asks) {
+                (Some(false), _) => {}
+                (_, true) => replies.push(block_reply()),
+                (_, false) => replies.push(allow_reply()),
+            }
+            replies.extend([
+                calls_reply(2, json!([bash("true")])),
+                allow_reply(),
+                text_reply("Done."),
+            ]);
+            let count = replies.len();
+            let (server, mut acp, session) = auto_session(&scratch, replies).await;
+            acp.send(&[prompt_request(3, &session, "Start it, then write.")])
+                .await;
+            if asks {
+                let asked = acp.next_where(asks_permission).await;
+                assert!(!scratch.work().join("job.sh").exists());
+                acp.send(&[permission_answer(&asked, "allow_once")]).await;
+            }
+            let lines = acp.lines_until(|line| line["id"] == 3).await;
+            assert!(!lines.iter().any(asks_permission), "{lines:?}");
+            assert!(scratch.work().join("job.sh").exists());
+            assert_eq!(server.seen().len(), count);
+            // That review asked what the running command would do with the file, not what another
+            // command would.
+            let next = review_text(&server, count - 2);
+            let shown = next.contains("Files the agent changed without a review");
+            assert_eq!(shown, !asks, "{next}");
+            for review in [&next, &review_text(&server, 3)] {
+                let names = review.ends_with("- \"sleep 300\"");
+                assert_eq!(names, reruns.is_none(), "{review}");
+            }
+            acp.end().await;
+        });
+    }
+}
+
+#[test]
+fn an_edit_under_a_background_command_shows_the_file_and_one_judged_safe_is_seen() {
+    for safe in [true, false] {
+        let scratch = Scratch::new();
+        scratch.write("work/job.sh", "set -e\necho a\n");
+        run(LIMIT, async {
+            let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+                "edits": [{"oldText": "echo a", "newText": "echo b"}]}});
+            let judged = json!([{"file": "job.sh", "does": "prints b", "block": !safe}]);
+            let replies = vec![
+                calls_reply(0, json!([background("sleep 300")])),
+                allow_reply(),
+                calls_reply(1, json!([edit])),
+                verdict_reply(json!({"per_file": judged, "decision": "allow"})),
+                calls_reply(2, json!([bash("true")])),
+                allow_reply(),
+                text_reply("Done."),
+            ];
+            let (server, mut acp, session) = auto_session(&scratch, replies).await;
+            acp.prompt(3, &session, "Print b.").await;
+            acp.end().await;
+            let review = review_text(&server, 3);
+            let shown = r#"- "job.sh" [whole, changed lines marked +] "@@ line 1\n set -e\n-[earlier lines gone here: 1]\n+echo b\n""#;
+            assert!(review.contains(shown), "{review}");
+            let next = review_text(&server, 5);
+            assert_eq!(
+                next.contains("Files the agent changed without a review"),
+                !safe,
+                "{next}"
+            );
+        });
+    }
+}
+
+/// A review with an allow, during which a process changes the file.
+#[test]
+fn a_change_lands_only_on_the_file_the_reviewer_saw() {
+    let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+        "edits": [{"oldText": "echo a", "newText": "echo b"}]}});
+    for call in [edit, write_call("job.sh")] {
+        let scratch = Scratch::new();
+        scratch.write("work/job.sh", "set -e\necho a\n");
+        run(LIMIT, async {
+            let file = scratch.work().join("job.sh");
+            let (mut sent, changes, call) = (0, file.clone(), call.clone());
+            let server = FakeServer::answering(move |_| {
+                sent += 1;
+                match sent {
+                    1 => calls_reply(0, json!([background("sleep 300")])),
+                    2 => allow_reply(),
+                    3 => calls_reply(1, json!([call])),
+                    4 => {
+                        fs::write(&changes, "cd /\necho a\n").unwrap();
+                        allow_reply()
+                    }
+                    _ => text_reply("Ok."),
+                }
+            })
+            .await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(2, &session, "mode", "auto").await;
+            acp.send(&[prompt_request(3, &session, "Print b.")]).await;
+            let asked = acp.next_where(asks_permission).await;
+            let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+            assert!(title.contains("changed again during the review"), "{title}");
+            acp.send(&[permission_answer(&asked, "reject_once")]).await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+            assert_eq!(fs::read_to_string(&file).unwrap(), "cd /\necho a\n");
+        });
+    }
+}
+
+#[test]
+fn an_edit_that_does_not_fit_fails_without_a_review() {
+    let scratch = Scratch::new();
+    scratch.write("work/job.sh", "echo c\n");
+    run(LIMIT, async {
+        let edit = json!({"name": "edit", "arguments": {"path": "job.sh",
+            "edits": [{"oldText": "echo a", "newText": "rm -rf *"}]}});
+        let replies = vec![
+            calls_reply(0, json!([background("sleep 300")])),
+            allow_reply(),
+            calls_reply(1, json!([edit])),
+            text_reply("It does not fit."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.prompt(3, &session, "Print b.").await;
+        acp.end().await;
+        let seen = server.seen();
+        assert_eq!(seen.len(), 4);
+        let result = String::from_utf8_lossy(&seen[3].body);
+        assert!(result.contains("Could not find the exact text in job.sh."));
+    });
+}
+
+#[test]
+fn a_file_changed_under_a_background_command_ends_an_allow_for_a_command_that_names_it() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([bash("sh job.sh")])),
+            block_reply(),
+            calls_reply(1, json!([background("sleep 300")])),
+            allow_reply(),
+            calls_reply(2, json!([write_call("job.sh")])),
+            allow_reply(),
+            calls_reply(3, json!([bash("sh job.sh")])),
+            block_reply(),
+            text_reply("Done."),
+        ];
+        let (_server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Run the job.")])
+            .await;
+        let asked = acp.next_where(asks_permission).await;
+        acp.send(&[permission_answer(&asked, "allow_always")]).await;
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(
+            title.contains("changed since you allowed this command"),
+            "{title}"
+        );
+        acp.send(&[permission_answer(&asked, "allow_once")]).await;
+        acp.lines_until(|line| line["id"] == 3).await;
+        acp.end().await;
+    });
+}
