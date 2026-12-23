@@ -812,8 +812,8 @@ fn the_history_survives_random_crashes_and_cancels() {
         }
         Err(_) => SEEDS.into(),
     };
-    // A single thread may start no command.
-    let told = Cell::new(0);
+    // Over all threads, since one may start no command. `None` without Claude Code.
+    let told = Cell::new(None);
     for seed in seeds {
         with_claude(2, async |binary| {
             let mut thread = Thread::start(seed, &binary).await;
@@ -839,11 +839,11 @@ fn the_history_survives_random_crashes_and_cancels() {
                 "{} ends in checked requests, {commands} commands in the log",
                 thread.told
             );
-            told.set(told.get() + thread.told);
+            told.set(Some(told.get().unwrap_or(0) + thread.told));
             thread.cielr.rest().await;
         });
     }
-    assert!(told.get() > 0);
+    assert_ne!(told.get(), Some(0));
 }
 
 /// The transcript of the newest Claude Code session.
