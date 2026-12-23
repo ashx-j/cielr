@@ -18,10 +18,10 @@ It is an experiment, for the author's own machines. Expect it to change without 
 ```sh
 cielr login chatgpt
 cielr status --json --route chatgpt --refresh
-echo "What does this project do?" | cielr run --route chatgpt --model <model id> --read-only
+echo "What does this project do?" | cielr run --print --route chatgpt --model <model id> --read-only
 ```
 
-`cielr status` lists the model ids of a route. Sessions, settings and sign-ins are in `~/.cielr`, or in the folder that `CIELR_HOME` names.
+`cielr status --json` lists the model ids of a route. `--print` prints only the answer and keeps no session. Without it, cielR prints each event and the session id. Sessions, settings and sign-ins are in `~/.cielr`, or in the folder that `CIELR_HOME` names.
 
 ## Build and docs
 
