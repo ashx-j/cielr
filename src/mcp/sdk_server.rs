@@ -29,8 +29,8 @@ pub const SERVER: &str = "cielr";
 /// What Claude Code puts in front of the name of a tool of `SERVER`.
 pub const TOOL_PREFIX: &str = "mcp__cielr__";
 
-/// Between an MCP tool's namespace and its name. No tool of cielR's own has it in its name, and the
-/// toolbox offers no tool whose namespace has.
+/// Between an MCP tool's namespace and its name. No tool of cielR's own has it in its name. A
+/// namespace or an MCP tool's name can.
 const NAMESPACE_END: &str = "__";
 
 /// The MCP version cielR answers when Claude Code names none.
@@ -333,7 +333,7 @@ fn is_search(entry: &RawValue) -> bool {
         name: Cow<'a, str>,
     }
     serde_json::from_str::<Named>(entry.get())
-        .is_ok_and(|entry| mcp_tool(&entry.name) == Some((SEARCH, FIND_TOOLS)))
+        .is_ok_and(|entry| entry.name == full_name(SEARCH, FIND_TOOLS)[TOOL_PREFIX.len()..])
 }
 
 /// Whether Claude takes the name `full_name` gives.
@@ -346,9 +346,22 @@ pub fn full_name(namespace: &str, name: &str) -> String {
     format!("{TOOL_PREFIX}{namespace}{NAMESPACE_END}{name}")
 }
 
-/// The namespace and the name of the MCP tool that `with_offers` calls `name`.
-pub fn mcp_tool(name: &str) -> Option<(&str, &str)> {
-    name.split_once(NAMESPACE_END)
+/// The namespace and the name of the tool in `offers` that `with_offers` calls `name`. Both can
+/// hold `NAMESPACE_END` themselves, so `name` alone does not say where one ends. The toolbox offers
+/// only 1 tool of each full name (`is_taken`).
+pub fn mcp_tool<'n>(name: &'n str, offers: &Offers) -> Option<(&'n str, &'n str)> {
+    offers.namespaces().iter().find_map(|namespace| {
+        let tool = (name.strip_prefix(&*namespace.name)?).strip_prefix(NAMESPACE_END)?;
+        let offered = namespace.tools.iter().any(|offered| offered.name == tool);
+        offered.then_some((&name[..namespace.name.len()], tool))
+    })
+}
+
+/// Whether the full name of a tool leads to another one in `offers`, as that of `server__add` in `my`
+/// leads to `add` in `my__server`.
+pub fn is_taken(namespace: &str, name: &str, offers: &Offers) -> bool {
+    let full = full_name(namespace, name);
+    mcp_tool(&full[TOOL_PREFIX.len()..], offers).is_some_and(|tool| tool != (namespace, name))
 }
 
 fn raw<T: Serialize + ?Sized>(value: &T) -> Box<RawValue> {

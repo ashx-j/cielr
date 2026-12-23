@@ -11,8 +11,7 @@
 //! folder the entries are read in file name order, so the same files give the same lists.
 //! A name holds only ASCII letters, digits, `.`, `_`, `:` and `-`, and `compact` is the
 //! built-in's, so a skill or command with another name is left out. So is one whose file
-//! resolves to a path the file tools refuse (`tools::Private`), and `expand` checks the file
-//! again before it reads it.
+//! may not load (`guard`), and `expand` checks the file again before it reads it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +20,7 @@ use std::process::ExitCode;
 use serde_json::{Value, json};
 
 use super::frontmatter::{self, Frontmatter};
+use super::guard::Guard;
 use super::instructions::{Homes, read_start, real};
 use crate::acp::{AvailableCommand, CommandInput};
 use crate::identity::NAME;
@@ -28,7 +28,6 @@ use crate::limits::{
     COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FOLDER_ENTRIES_MAX, FRONTMATTER_MAX_BYTES,
     LOADED_FILE_MAX_BYTES, SKILLS_MAX,
 };
-use crate::tools::Private;
 
 /// The built-in command that compacts the thread. Skills and user commands of that name are
 /// left out.
@@ -74,6 +73,8 @@ pub struct Catalog {
     pub skills: Skills,
     /// The user's commands, sorted by name. None is named `compact`.
     pub commands: Vec<Command>,
+    cwd: PathBuf,
+    homes: Homes,
 }
 
 /// What `Catalog::expand` made of a prompt's command text.
@@ -92,9 +93,12 @@ pub enum Expanded<'a> {
 impl Catalog {
     /// Reads the skills and commands of a thread in `cwd`. Reads files and blocks.
     pub fn read(cwd: &Path, homes: &Homes) -> Catalog {
+        let guard = Guard::new(cwd, homes);
         Catalog {
-            skills: skills(cwd, homes),
-            commands: commands(cwd, homes),
+            skills: skills(cwd, homes, &guard),
+            commands: commands(cwd, homes, &guard),
+            cwd: cwd.to_owned(),
+            homes: homes.clone(),
         }
     }
 
@@ -122,13 +126,14 @@ impl Catalog {
         if name == COMPACT && text.starts_with('/') {
             return Expanded::Compact(args);
         }
+        let guard = || Guard::new(&self.cwd, &self.homes);
         let expanded = if let Some(command) = self.commands.iter().find(|c| c.name == name) {
-            loaded_body(&command.path, &Private::of_catalog())
+            loaded_body(&command.path, &guard())
                 .filter(|template| !template.is_empty())
                 .map(|template| fill(&template, args))
                 .filter(|text| !text.trim().is_empty())
         } else if let Some(skill) = self.skills.list.iter().find(|s| s.name == name) {
-            loaded_body(&skill.path, &Private::of_catalog()).map(|body| {
+            loaded_body(&skill.path, &guard()).map(|body| {
                 let path = skill.path.display();
                 let mut text = format!("<skill name=\"{name}\" path=\"{path}\">\n{body}\n</skill>");
                 if !args.is_empty() {
@@ -204,7 +209,7 @@ impl Catalog {
 /// The skills of a thread in `cwd`, from `<cielR home>/skills`, `~/.claude/skills`,
 /// `~/.agents/skills`, `<cwd>/.claude/skills` and `<cwd>/.agents/skills`, in that order.
 /// Reads files and blocks.
-pub fn skills(cwd: &Path, homes: &Homes) -> Skills {
+pub fn skills(cwd: &Path, homes: &Homes, guard: &Guard) -> Skills {
     let cwd = real(cwd);
     let mut roots = vec![real(&homes.cielr).join("skills")];
     if let Some(user) = &homes.user {
@@ -218,8 +223,7 @@ pub fn skills(cwd: &Path, homes: &Homes) -> Skills {
         cwd.join(".claude").join("skills"),
         cwd.join(".agents").join("skills"),
     ]);
-    let private = Private::of_catalog();
-    let read = |folder: &Path| read_skill(folder, &private);
+    let read = |folder: &Path| read_skill(folder, guard);
     let (mut list, more) = collect(&roots, SKILLS_MAX, read, |skill| &skill.name);
     list.sort_by(|a, b| a.name.cmp(&b.name));
     Skills { list, more }
@@ -227,7 +231,7 @@ pub fn skills(cwd: &Path, homes: &Homes) -> Skills {
 
 /// The user commands of a thread in `cwd`, from `<cielR home>/commands`, `~/.claude/commands`,
 /// `<cwd>/.cielr/commands` and `<cwd>/.claude/commands`, in that order. Reads files and blocks.
-fn commands(cwd: &Path, homes: &Homes) -> Vec<Command> {
+fn commands(cwd: &Path, homes: &Homes, guard: &Guard) -> Vec<Command> {
     let cwd = real(cwd);
     let mut roots = vec![real(&homes.cielr).join("commands")];
     if let Some(user) = &homes.user {
@@ -237,8 +241,7 @@ fn commands(cwd: &Path, homes: &Homes) -> Vec<Command> {
         cwd.join(".cielr").join("commands"),
         cwd.join(".claude").join("commands"),
     ]);
-    let private = Private::of_catalog();
-    let read = |file: &Path| read_command(file, &private);
+    let read = |file: &Path| read_command(file, guard);
     let (mut list, _) = collect(&roots, COMMANDS_MAX, read, |command| &command.name);
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list
@@ -285,9 +288,9 @@ pub(super) fn collect<T>(
 
 /// The skill in `folder`, if it has a `SKILL.md`. Its name is the frontmatter's, or the
 /// folder's when the frontmatter has none.
-fn read_skill(folder: &Path, private: &Private) -> Option<Skill> {
+fn read_skill(folder: &Path, guard: &Guard) -> Option<Skill> {
     let path = folder.join("SKILL.md");
-    let (start, _) = read_allowed(&path, FRONTMATTER_MAX_BYTES, private)?;
+    let (start, _) = read_allowed(&path, FRONTMATTER_MAX_BYTES, guard)?;
     let (mut fields, body) = frontmatter::split(&start);
     let name = match fields.name.take() {
         Some(name) => name,
@@ -301,7 +304,7 @@ fn read_skill(folder: &Path, private: &Private) -> Option<Skill> {
 }
 
 /// The command in `file`, if it is a `.md` file. Its name is the file's name without `.md`.
-fn read_command(file: &Path, private: &Private) -> Option<Command> {
+fn read_command(file: &Path, guard: &Guard) -> Option<Command> {
     if file.extension()? != "md" {
         return None;
     }
@@ -309,7 +312,7 @@ fn read_command(file: &Path, private: &Private) -> Option<Command> {
     if !valid_name(&name) {
         return None;
     }
-    let (start, _) = read_allowed(file, FRONTMATTER_MAX_BYTES, private)?;
+    let (start, _) = read_allowed(file, FRONTMATTER_MAX_BYTES, guard)?;
     let (fields, body) = frontmatter::split(&start);
     Some(Command {
         name,
@@ -362,8 +365,8 @@ fn is_field(line: &str) -> bool {
 
 /// A skill's or command's file without its frontmatter, trimmed, with a note at the end when
 /// the file is longer than `LOADED_FILE_MAX_BYTES`. `None` when it cannot be read.
-fn loaded_body(path: &Path, private: &Private) -> Option<String> {
-    let (text, cut) = read_allowed(path, LOADED_FILE_MAX_BYTES, private)?;
+fn loaded_body(path: &Path, guard: &Guard) -> Option<String> {
+    let (text, cut) = read_allowed(path, LOADED_FILE_MAX_BYTES, guard)?;
     let mut body = frontmatter::split(&text).1.trim().to_owned();
     if cut {
         body.push_str(&format!(
@@ -374,9 +377,9 @@ fn loaded_body(path: &Path, private: &Private) -> Option<String> {
     Some(body)
 }
 
-/// The start of `path`, as `read_start` gives it, unless it is private.
-fn read_allowed(path: &Path, limit: usize, private: &Private) -> Option<(String, bool)> {
-    if private.denies(path) {
+/// The start of `path`, as `read_start` gives it, unless `guard` refuses it.
+fn read_allowed(path: &Path, limit: usize, guard: &Guard) -> Option<(String, bool)> {
+    if guard.refuses(path) {
         return None;
     }
     read_start(path, limit).ok()

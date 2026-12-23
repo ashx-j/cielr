@@ -119,7 +119,7 @@ impl Api {
         }
     }
 
-    /// Whether the model can call an MCP server's tool `name` of `namespace`.
+    /// Whether a native route's model can call an MCP server's tool `name` of `namespace`.
     pub fn takes_tool(self, namespace: &str, name: &str) -> bool {
         match self {
             Api::ChatGpt | Api::OpenAi => true,

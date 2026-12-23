@@ -40,7 +40,7 @@ impl KeyRoute {
         self.api().provider()
     }
 
-    /// The variable that supplies the key. `proc::SECRET_ENV` keeps it from children.
+    /// The variable that supplies the key. `proc::secret_env` keeps it from children.
     pub fn variable(self) -> &'static str {
         match self {
             KeyRoute::OpenAi => "OPENAI_API_KEY",

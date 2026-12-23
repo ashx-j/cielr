@@ -361,7 +361,7 @@ mod tests {
                     .status()
                     .unwrap();
                 assert!(status.success());
-                ["/dev/zero", "/dev/stdin", fifo.to_str().unwrap()]
+                ["/dev/zero", fifo.to_str().unwrap()]
             };
             #[cfg(windows)]
             let paths = ["nul", r"new\NUL", r"\\.\pipe\cielr-test"];

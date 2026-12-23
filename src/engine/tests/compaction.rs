@@ -1529,6 +1529,52 @@ fn a_compacted_thread_forked_into_another_cwd_goes_on_there_and_compacts_again()
 }
 
 #[test]
+#[cfg(unix)]
+fn a_file_left_out_of_the_prompt_is_announced_once_also_after_a_compaction_a_resume_and_a_fork() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new();
+    let other = scratch.0.join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(scratch.0.join("key"), "KEY").unwrap();
+    for folder in [&scratch.cwd(), &other] {
+        symlink(scratch.0.join("key"), folder.join("AGENTS.md")).unwrap();
+    }
+    run(LIMIT, async {
+        let answers = ["One.", "SUMMARY", "Two.", "Three.", "Four.", "Five."];
+        let server = FakeServer::start(answers.map(|text| answer(text, 100)).into()).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        let notices = || {
+            let events = sink.take().into_iter();
+            events.filter(|event| event.starts_with("notice")).count()
+        };
+        assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(notices(), 1);
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+        let id = thread.id().to_owned();
+        thread.close().await.unwrap();
+        let thread = engine.resume(&id, settings(None)).await.unwrap();
+        assert_eq!(say(&thread, "third", &sink).await, Ok(Stop::EndTurn));
+        assert_eq!(notices(), 0);
+
+        // The fork reads other files.
+        let new = crate::engine::NewThread {
+            id: crate::engine::new_id(),
+            cwd: other.to_string_lossy().into_owned(),
+            registration: None,
+            settings: settings(None),
+        };
+        let fork = engine.fork(&id, None, new).await.unwrap();
+        for expected in [1, 0] {
+            assert_eq!(say(&fork, "go on", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(notices(), expected);
+        }
+    });
+}
+
+#[test]
 fn a_thread_that_compacts_in_plan_mode_stays_in_it() {
     let scratch = Scratch::new();
     run(LIMIT, async {

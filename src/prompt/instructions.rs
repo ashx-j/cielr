@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use super::guard::Guard;
 use crate::identity;
 use crate::limits::{INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES};
 
@@ -50,19 +51,19 @@ pub enum Cut {
 }
 
 /// The global file: `<cielR home>/AGENTS.md`, or `~/.claude/CLAUDE.md` when that one is missing.
-pub fn global(homes: &Homes) -> Option<InstructionFile> {
+pub fn global(homes: &Homes, guard: &Guard) -> Option<InstructionFile> {
     let mut candidates = vec![real(&homes.cielr).join("AGENTS.md")];
     if let Some(user) = &homes.user {
         candidates.push(real(user).join(".claude").join("CLAUDE.md"));
     }
-    first_present(candidates)
+    first_present(candidates, guard)
 }
 
 /// The project's files, outermost first: one per folder from the repository root down to
 /// `cwd`, `AGENTS.md` before `CLAUDE.md` in the same folder. Outside a repository only `cwd`
 /// itself is read, so a thread in a loose folder never picks up files from the folders above.
 /// The walk follows `cwd` with its symlinks resolved, so the paths are the real ones.
-pub fn project(cwd: &Path) -> Vec<InstructionFile> {
+pub fn project(cwd: &Path, guard: &Guard) -> Vec<InstructionFile> {
     let cwd = real(cwd);
     let folders: Vec<&Path> = match repo_root(&cwd) {
         Some(root) => {
@@ -74,7 +75,7 @@ pub fn project(cwd: &Path) -> Vec<InstructionFile> {
     folders
         .into_iter()
         .rev()
-        .filter_map(|folder| first_present(FILE_NAMES.map(|name| folder.join(name))))
+        .filter_map(|folder| first_present(FILE_NAMES.map(|name| folder.join(name)), guard))
         .collect()
 }
 
@@ -130,11 +131,14 @@ pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 /// The first of `candidates` that exists. Only a missing file lets the next one be tried. A
-/// file that exists wins even when it is empty or cannot be read, and then gives `None`, so an
-/// empty `AGENTS.md` hides its folder's `CLAUDE.md`.
-fn first_present(candidates: impl IntoIterator<Item = PathBuf>) -> Option<InstructionFile> {
+/// file that exists wins even when it is empty, may not load or cannot be read, and then gives `None`,
+/// so an empty `AGENTS.md` hides its folder's `CLAUDE.md`.
+fn first_present(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    guard: &Guard,
+) -> Option<InstructionFile> {
     for path in candidates {
-        match read(&path) {
+        match read(&path, guard) {
             Ok(file) if file.text.is_empty() => return None,
             Ok(file) => return Some(file),
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -145,8 +149,12 @@ fn first_present(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Instru
 }
 
 /// Reads one instruction file, at most `INSTRUCTION_FILE_MAX_BYTES` of it, without a leading
-/// BOM and trailing whitespace. A path that is not a file is an error other than `NotFound`.
-fn read(path: &Path) -> io::Result<InstructionFile> {
+/// BOM and trailing whitespace. A path that is not a file, or that `guard` refuses, is an error
+/// other than `NotFound`.
+fn read(path: &Path, guard: &Guard) -> io::Result<InstructionFile> {
+    if guard.refuses(path) {
+        return Err(io::Error::other("refused"));
+    }
     let (text, cut) = read_start(path, INSTRUCTION_FILE_MAX_BYTES)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).trim_end();
     Ok(InstructionFile {

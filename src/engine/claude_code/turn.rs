@@ -505,7 +505,7 @@ impl<S: Sink> Turn<'_, S> {
     /// session its id, which a restart after a crash needs on disk, and the prefix it runs with.
     /// Then marks the session as unsettled.
     async fn log_start(&self, process: &Process) -> Result<(), Failure> {
-        let (records, mark) = {
+        let (records, notice, mark) = {
             let state = &mut *self.thread.state.borrow_mut();
             let session = process.session.id();
             let moved = state.logged.claude_session.as_deref() != Some(session);
@@ -520,10 +520,18 @@ impl<S: Sink> Turn<'_, S> {
             }
             state.in_step = false;
             let mark = (!state.logged.unsettled).then(|| state.logged.unsettle());
-            (records, mark)
+            let notice = state.logged.not_loaded_notice(&process.prefix.not_loaded);
+            (records, notice, mark)
         };
         let sync = !records.is_empty();
         self.append(records, sync).await?;
+        if let Some((title, description, told)) = notice {
+            self.emit(Event::Notice {
+                title,
+                description: &description,
+            });
+            self.log(vec![told], false).await?;
+        }
         match mark {
             Some(mark) => self.log(vec![mark], false).await,
             None => Ok(()),
@@ -1102,7 +1110,8 @@ impl<S: Sink> Turn<'_, S> {
         if let Some(tool) = tools::find(name) {
             return of_server(Callee::Own(tool));
         }
-        let mcp = sdk_server::mcp_tool(name).and_then(|(namespace, name)| {
+        let mcp = (self.thread.mcp).with_offers(|offers| sdk_server::mcp_tool(name, offers));
+        let mcp = mcp.and_then(|(namespace, name)| {
             let found = self.thread.mcp.find(namespace, name)?;
             Some(Named {
                 namespace,

@@ -53,7 +53,7 @@ pub use input::Input;
 
 pub use saved::cut_result;
 
-pub use private::{Private, UNREACHABLE, file_key, real, same_path};
+pub use private::{Private, UNREACHABLE, file_key, leads_out, real, same_path};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -304,7 +304,7 @@ fn with_notices(mut text: String, notices: &[String]) -> String {
 }
 
 /// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
-/// device such as `/dev/zero` or `/dev/stdin` could block a pool thread forever, and Windows
+/// device such as `/dev/zero` could block a pool thread forever, and Windows
 /// throws away what is written to `nul`. A missing path passes, for the caller to report or
 /// create.
 fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {

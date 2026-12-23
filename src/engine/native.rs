@@ -99,10 +99,10 @@ use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
 use crate::model::{Api, Credentials};
-use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
+use crate::prompt::{self, SystemPrompt};
 use crate::session::fork::{self, ForkCopy};
 use crate::session::history::{self, History};
 use crate::session::record::{
@@ -406,6 +406,9 @@ struct Logged {
     effort: Option<String>,
     /// `Ask` until a `config` record says otherwise.
     mode: Mode,
+    /// The files left out of the system prompt, and all those the user was told of.
+    not_loaded: Vec<String>,
+    told_not_loaded: Vec<String>,
 }
 
 impl Logged {
@@ -420,10 +423,28 @@ impl Logged {
         self.mode = want.mode;
         let body = raw(&ConfigBody {
             model,
-            reasoning: None,
             mode,
+            ..ConfigBody::default()
         });
         Some(Record::Config(body))
+    }
+
+    /// The notice of files left out of the system prompt that the user was not told of, and the
+    /// `config` record of all they were told of. Marks them told.
+    fn not_loaded_notice(&mut self) -> Option<(&'static str, String, Record)> {
+        let (title, description) =
+            prompt::not_loaded_notice(&self.not_loaded, &mut self.told_not_loaded)?;
+        Some((title, description, self.told_record()?))
+    }
+
+    fn told_record(&self) -> Option<Record> {
+        let told_not_loaded = self.told_not_loaded.clone();
+        (!told_not_loaded.is_empty()).then(|| {
+            Record::Config(raw(&ConfigBody {
+                told_not_loaded,
+                ..ConfigBody::default()
+            }))
+        })
     }
 
     /// The `configuration_update` item of a thinking level `want` changed, and marks it
@@ -460,6 +481,7 @@ impl Logged {
                     if let Ok(prefix) = serde_json::from_str::<PrefixBody>(body.get()) {
                         logged.model = Some(prefix.model.into_owned());
                         logged.effort = prefix.effort.map(Cow::into_owned);
+                        logged.not_loaded = prefix.not_loaded;
                     }
                 }
                 Record::Config(body) => {
@@ -472,6 +494,9 @@ impl Logged {
                         }
                         if let Some(mode) = config.mode {
                             logged.mode = mode;
+                        }
+                        if !config.told_not_loaded.is_empty() {
+                            logged.told_not_loaded = config.told_not_loaded;
                         }
                     }
                 }
@@ -548,6 +573,7 @@ fn fork_records(
         let cwd = Path::new(&header.cwd);
         let prompt = SystemPrompt::read(cwd, homes);
         body.system_prompt = Cow::Borrowed(prompt.as_str());
+        body.not_loaded = prompt.not_loaded().to_vec();
         body.prompt_cache_key = Some(Cow::Borrowed(&header.session_id));
         if let Some(model) = &logged.model {
             body.model = Cow::Borrowed(model);
@@ -565,9 +591,8 @@ fn fork_records(
     }
     if logged.mode != mode {
         records.push(Record::Config(raw(&ConfigBody {
-            model: None,
-            reasoning: None,
             mode: Some(mode),
+            ..ConfigBody::default()
         })));
     }
     Ok(records)
@@ -1350,19 +1375,28 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             let cache_key = thread.paths.id();
             let mcp = stored_offers(&new, |_, _| true);
-            let prefix = prefix_body(&want, prompt.as_str(), cache_key, mcp);
+            let prefix = prefix_body(&want, &prompt, cache_key, mcp);
             self.append(vec![Record::Prefix(prefix)], false).await?;
             thread.mcp.offer(new);
             let logged = &mut thread.state.borrow_mut().logged;
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
+            logged.not_loaded = prompt.not_loaded().to_vec();
         }
-        let changes = {
+        let (mut changes, notice) = {
             let state = &mut *thread.state.borrow_mut();
             // `log_settings` wrote nothing while the log had no prefix.
             want.mode = state.want.mode;
-            state.logged.changes(&want)
+            let logged = &mut state.logged;
+            (logged.changes(&want), logged.not_loaded_notice())
         };
+        if let Some((title, description, told)) = notice {
+            self.sink.event(Event::Notice {
+                title,
+                description: &description,
+            });
+            changes.push(told);
+        }
         self.append(changes, false).await?;
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
