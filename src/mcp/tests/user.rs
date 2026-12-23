@@ -548,6 +548,18 @@ fn a_command_that_is_not_found_does_not_show_the_value_of_its_variable() {
     });
 }
 
+/// serde_json's own map would sort `x.y` first.
+#[test]
+fn of_2_names_that_become_the_same_the_first_in_the_file_wins() {
+    let place = Place::new();
+    let servers = r#"{"mcpServers": {
+        "x_y": {"command": "first"}, "x.y": {"command": "second"},
+        "b": {"command": "third"}, "a": {"command": "fourth"}}}"#;
+    fs::write(place.home().join("mcp.json"), servers).unwrap();
+    let names: Vec<String> = place.read().into_iter().map(|entry| entry.name).collect();
+    assert_eq!(names, ["x_y", "b", "a"]);
+}
+
 #[test]
 fn a_project_with_too_many_servers_leaves_the_users_own() {
     let place = Place::new();

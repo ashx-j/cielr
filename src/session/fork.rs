@@ -1,5 +1,6 @@
 //! `session/fork`: a new session's log copied from another's, up to a finished turn.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -28,8 +29,8 @@ pub enum ForkCopy<'a> {
 /// The fork holds the source's lines up to the `turn_end` of `turn`, or of the source's last
 /// finished turn when `turn` is `None`, so a half-written turn never enters it. The `changed`
 /// lines after it follow, since the files stay as the later turns left them. `ForkCopy` says what
-/// becomes of the `config` lines after it. The source's images are hard-linked into the fork's folder, or copied where linking fails. Its
-/// shell output (`<id>.out/`) is not: the fork inherits no command.
+/// becomes of the `config` lines after it. The images the fork's lines name are hard-linked into its
+/// folder, or copied where linking fails. The source's shell output (`<id>.out/`) is not: the fork inherits no command.
 ///
 /// Fails with `NoTurn` when the source has no turn `turn`, or with `ForkCopy::SinceCompaction` when a
 /// compaction follows the turn. Fails with `Missing` when the source has no readable log, or a
@@ -49,12 +50,13 @@ pub fn fork(
     let (mut reader, _) = LogReader::open(&from)?;
     let header_line = Line::header(&header);
     let written = write_new_log(&to, &header_line, |file| {
-        let (kept, after) = copy_lines(&mut reader, file, turn, copy, &from)?;
+        let mut images = HashSet::new();
+        let (kept, after) = copy_lines(&mut reader, file, turn, copy, &from, &mut images)?;
         file.set_len(header_line.0.len() as u64 + kept)?;
         file.seek(SeekFrom::End(0))?;
         file.write_all(&after)?;
         // Before the log is renamed into place, so a fork's log never names a missing image.
-        link_blobs(&from, &to)
+        link_blobs(&from, &to, &images)
     });
     // A failed `write_new_log` leaves no log. A load can fail on a copied line that the
     // source's own load skipped, one before the source's last compaction.
@@ -148,12 +150,14 @@ fn compacted_since(home: &Path, id: &str, turns: &[&str]) -> Result<(bool, Optio
 
 /// Appends the source's lines to `file` and returns how many bytes of them the fork keeps:
 /// those up to the end of the turn it starts from. Then the lines it takes from after that turn.
+/// `images` gets the image files the kept lines name.
 fn copy_lines(
     reader: &mut LogReader,
     file: &mut File,
     turn: Option<&str>,
     copy: ForkCopy<'_>,
     from: &Paths,
+    images: &mut HashSet<String>,
 ) -> Result<(u64, Vec<u8>), Error> {
     let mut later = match copy {
         ForkCopy::History => None,
@@ -167,6 +171,7 @@ fn copy_lines(
     // The named turn ended.
     let mut found = false;
     let mut after = Vec::new();
+    let mut unfinished = Vec::new();
     while let Some(peek) = reader.next()? {
         if peek.kind == Kind::Changed {
             after.extend_from_slice(reader.line());
@@ -191,6 +196,7 @@ fn copy_lines(
         }
         out.write_all(reader.line())?;
         written += reader.line().len() as u64;
+        unfinished.extend(images_in(reader.line()));
         match peek.kind {
             Kind::Compaction => compacted = true,
             Kind::TurnEnd => {
@@ -199,6 +205,7 @@ fn copy_lines(
                 };
                 if turn.is_none_or(|wanted| end.turn_id == wanted) {
                     kept = Some(written);
+                    images.extend(unfinished.drain(..));
                     compacted = false;
                     found = turn.is_some();
                     after.clear();
@@ -230,9 +237,20 @@ fn copy_lines(
     Ok((kept.unwrap_or(0), after))
 }
 
-/// Hard-links every image of `from` into the folder of `to`, or copies it where the file
+/// The image files a line of a log names. A text that holds the same has its quotes escaped.
+fn images_in(line: &[u8]) -> Vec<String> {
+    let line = str::from_utf8(line).unwrap_or_default();
+    let after = line.split("\"blob\":\"").skip(1);
+    let names = after.filter_map(|rest| rest.split_once('"'));
+    names.map(|(name, _)| name.to_owned()).collect()
+}
+
+/// Hard-links the `images` of `from` into the folder of `to`, or copies it where the file
 /// system cannot link, then syncs the folder.
-fn link_blobs(from: &Paths, to: &Paths) -> Result<(), Error> {
+fn link_blobs(from: &Paths, to: &Paths, images: &HashSet<String>) -> Result<(), Error> {
+    if images.is_empty() {
+        return Ok(());
+    }
     let source = from.blobs();
     let failed = |path: &Path, error: io::Error| {
         Error::Missing(format!("cannot link image {}: {error}", path.display()))
@@ -244,6 +262,9 @@ fn link_blobs(from: &Paths, to: &Paths) -> Result<(), Error> {
     private_dir(&to.blobs()).map_err(|error| failed(&to.blobs(), error))?;
     for entry in entries {
         let entry = entry.map_err(|error| failed(&source, error))?;
+        if !(entry.file_name().to_str()).is_some_and(|name| images.contains(name)) {
+            continue;
+        }
         let path = entry.path();
         let target = to.blobs().join(entry.file_name());
         let linked = ignore_missing(fs::remove_file(&target)).and_then(|()| {

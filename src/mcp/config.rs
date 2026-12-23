@@ -14,13 +14,14 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::client::Tool;
@@ -135,19 +136,19 @@ enum Scope<'a> {
     },
 }
 
-/// The entries of one file, none when it is missing or unusable.
-fn servers_of(path: &Path) -> Map<String, Value> {
+/// The entries of one file in its order, none when it is missing or unusable.
+fn servers_of(path: &Path) -> Vec<(String, Value)> {
     #[derive(Deserialize)]
     struct Servers {
-        #[serde(rename = "mcpServers", default)]
-        servers: Map<String, Value>,
+        #[serde(rename = "mcpServers", default, deserialize_with = "in_order")]
+        servers: Vec<(String, Value)>,
     }
     let bytes = match read_file(path, MCP_CONFIG_MAX_BYTES) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Map::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             warn(&format!("leaving out {}: {error}", path.display()));
-            return Map::new();
+            return Vec::new();
         }
     };
     match serde_json::from_slice::<Servers>(&bytes) {
@@ -160,9 +161,30 @@ fn servers_of(path: &Path) -> Map<String, Value> {
                 error.line(),
                 error.column()
             ));
-            Map::new()
+            Vec::new()
         }
     }
+}
+
+/// Reads an object's fields in the order of the file. serde_json's `Map` sorts them.
+fn in_order<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<(String, Value)>, D::Error> {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Vec<(String, Value)>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = Vec::new();
+            while let Some(field) = map.next_entry()? {
+                fields.push(field);
+            }
+            Ok(fields)
+        }
+    }
+    from.deserialize_map(Fields)
 }
 
 /// The bytes of a regular file of at most `max` bytes. A FIFO or a device could block forever.

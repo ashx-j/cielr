@@ -435,6 +435,13 @@ impl LogWriter {
         }
         written.map(|()| name)
     }
+
+    /// Deletes images that no log item will name. One that stays only takes space.
+    pub fn remove_blobs(&self, names: &[String]) {
+        for name in names {
+            let _ = fs::remove_file(self.blobs.join(name));
+        }
+    }
 }
 
 /// The highest number among the image files, or 0.

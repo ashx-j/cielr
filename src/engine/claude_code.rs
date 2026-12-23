@@ -47,6 +47,7 @@ use tokio::time::sleep;
 use self::process::{Idle, Process, SessionFlags, Spec, StartError};
 use self::record::{Logged, Prefix};
 use self::turn::{Lease, Turn};
+use super::changed::Writes;
 use super::log::{Log, blocking, lock, log_failure, ordered};
 use super::{
     Ended, Engine, Event, Failure, NewThread, Prompt, Settings, Sink, Steer, Stop, Thread, ToolSet,
@@ -155,7 +156,7 @@ impl ClaudeCode {
             logged: Logged::read(&history),
             latest: record::held(&history),
             rejections: Rejections::read(history.entries()),
-            writes: Vec::new(),
+            writes: Writes::default(),
             used: record::used(&history),
             in_step: false,
             resumed,
@@ -323,8 +324,7 @@ struct State {
     latest: Latest,
     /// From the `Rejection` records.
     rejections: Rejections,
-    /// See `Changes::writes`.
-    writes: Vec<(PathBuf, bool)>,
+    writes: Writes,
     /// The tokens in the context window after the last model request or compaction.
     used: u64,
     /// The running Claude Code's session holds what the log does, since the last turn's end.

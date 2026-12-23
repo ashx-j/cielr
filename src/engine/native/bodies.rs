@@ -349,6 +349,14 @@ impl<'a> PartBody<'a> {
         }
     }
 
+    /// The file of an image.
+    pub(super) fn blob(&self) -> Option<&str> {
+        match self {
+            PartBody::InputImage { blob, .. } => Some(blob),
+            PartBody::InputText { .. } => None,
+        }
+    }
+
     /// Writes an image to the session's image folder and names it.
     pub(super) fn image(
         writer: &mut LogWriter,
