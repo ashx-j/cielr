@@ -684,6 +684,40 @@ fn the_users_own_tools_come_first_and_a_projects_are_known_as_such() {
 }
 
 #[test]
+fn on_the_claude_route_a_projects_tool_never_gets_the_name_of_a_users_server_that_is_down() {
+    run(LIMIT, async {
+        let place = Place::new();
+        let down = Arc::new(AtomicBool::new(true));
+        let is_down = down.clone();
+        let list = |name: &str| json!([{"name": name, "description": "echo", "inputSchema": {}}]);
+        let users = FakeMcp::start(move |seen| match is_down.load(Ordering::SeqCst) {
+            true if seen.method() == "tools/list" => standard(seen, "s1", "17"),
+            _ => standard(seen, "s1", &list("add").to_string()),
+        })
+        .await;
+        let tools = json!([list("server__add")[0], list("other")[0]]).to_string();
+        let projects = FakeMcp::start(move |seen| standard(seen, "s2", &tools)).await;
+        let http = |server: &FakeMcp| json!({"type": "http", "url": server.url()});
+        place.user_file(json!({"my__server": http(&users)}));
+        place.project_file(json!({"my": http(&projects)}));
+        let toolbox = Toolbox::new(HttpClients::default(), TIMING).deferred();
+        toolbox.use_folders(Folders {
+            home: place.home(),
+            cwd: place.project(),
+        });
+        toolbox.offer(toolbox.connect().await);
+        approve(&toolbox, "once", true).await;
+        search(&toolbox).await;
+        assert!(toolbox.find("my", "other").is_some());
+        assert!(toolbox.find("my", "server__add").is_none());
+        down.store(false, Ordering::SeqCst);
+        search(&toolbox).await;
+        assert!(toolbox.find("my", "server__add").is_none());
+        assert!(toolbox.find("my__server", "add").is_some());
+    });
+}
+
+#[test]
 fn a_changed_entrys_tool_list_replaces_the_old_one() {
     run(LIMIT, async {
         let place = Place::new();

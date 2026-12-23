@@ -15,7 +15,7 @@ pub struct Guard {
     private: Private,
     /// The user's own files and folders, which may lead anywhere but to a private path.
     own: Vec<PathBuf>,
-    /// The repository, or the thread's folder outside of one.
+    /// The repository, or the thread's folder outside of one and when it is the home folder.
     project: PathBuf,
     refused: RefCell<Vec<String>>,
 }
@@ -39,10 +39,16 @@ impl Guard {
         global.extend_from_slice(&own_folders);
         own.extend(own_folders);
         let cwd = real(cwd);
+        let home = homes.user.as_deref().map(real);
+        // With dotfiles in git, the home folder is a repository around every other project.
+        let project = repo_root(&cwd).filter(|root| Some(*root) != home.as_deref());
+        let project = project.unwrap_or(&cwd).to_owned();
+        // A repository cloned into `~/.claude/skills` is still a project's.
+        own.retain(|own| !project.starts_with(own));
         Guard {
             private: Private::of_prompt(&global),
             own,
-            project: repo_root(&cwd).unwrap_or(&cwd).to_owned(),
+            project,
             refused: RefCell::default(),
         }
     }

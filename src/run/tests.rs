@@ -411,6 +411,36 @@ fn an_instruction_file_that_leads_to_a_private_file_is_left_out_with_a_warning()
 
 #[test]
 #[cfg(unix)]
+fn a_link_out_of_a_project_inside_the_users_own_folders_is_left_out() {
+    // The home folder as a repository, and a repository among the user's skills.
+    for (repository, project) in [
+        ("user", "user/code/project"),
+        ("user/.claude/skills/project", "user/.claude/skills/project"),
+    ] {
+        let scratch = Scratch::new();
+        scratch.sign_in();
+        let (user, project) = (scratch.dir.join("user"), scratch.dir.join(project));
+        fs::create_dir_all(user.join(".ssh")).unwrap();
+        fs::write(user.join(".ssh/id_ed25519"), "ssh-secret-1").unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(scratch.dir.join(repository).join(".git")).unwrap();
+        let link = project.join("AGENTS.md");
+        std::os::unix::fs::symlink(user.join(".ssh/id_ed25519"), &link).unwrap();
+        fs::remove_dir(scratch.work()).unwrap();
+        std::os::unix::fs::symlink(&project, scratch.work()).unwrap();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![text_answer("Done.")]).await;
+            let args = ["--route", "chatgpt", "--model", "gpt-6.2"];
+            let ran = cielr_run(&scratch, &server, &args, "Go.").await;
+            assert_eq!(ran.code, 0, "{ran:?}");
+            assert!(ran.stderr.contains("leaving out"), "{repository}: {ran:?}");
+            assert!(!request(&server, 0).to_string().contains("ssh-secret-1"));
+        });
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn a_2nd_cielr_home_can_share_the_global_instruction_file_of_the_default_one() {
     let scratch = Scratch::new();
     scratch.sign_in();

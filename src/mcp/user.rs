@@ -398,6 +398,14 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// Whether the full name of a project's tool could be one of a user's own server's. That counts also
+/// while the server does not answer, since a tool that was offered under a name keeps it.
+fn looks_like_the_users(servers: &[UserServer], namespace: &str, name: &str) -> bool {
+    let full = sdk_server::full_name(namespace, name);
+    let mut own = servers.iter().filter(|server| !server.is_projects());
+    own.any(|own| full.starts_with(&sdk_server::full_name(&own.namespace, "")))
+}
+
 /// Runs `find_tools`: the result for the model of `api`, and the tools it found. `is_taken` says
 /// whether the model already calls another tool by the name it would have for this one.
 pub async fn search(
@@ -432,6 +440,9 @@ pub async fn search(
                 let why = if !reach.takes(api, namespace, name) {
                     "this model cannot call it by that name"
                 } else if is_taken(namespace, name)
+                    || (matches!(reach, Reach::ToolSearch)
+                        && server.is_projects()
+                        && looks_like_the_users(servers, namespace, name))
                     || (matches!(reach, Reach::ToolSearch)
                         && !listed.insert(sdk_server::full_name(namespace, name)))
                 {
