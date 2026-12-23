@@ -38,7 +38,7 @@ use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
 use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
 use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
-use super::peer::Peer;
+use super::peer::{Peer, Received};
 use super::prompt::{self, Built};
 use super::questions;
 use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
@@ -152,8 +152,8 @@ struct View {
     named: Cell<bool>,
     /// The turn's marker was sent.
     ended: Cell<bool>,
-    /// A cancel arrived while the turn had not finished.
-    cancelled: Cell<bool>,
+    /// When the first cancel arrived while the turn had not finished, as `Asked::order`.
+    cancelled: Cell<Option<u64>>,
     started: Cell<bool>,
     on_start: Notify,
     /// The turn's model, set when the turn starts.
@@ -213,7 +213,7 @@ impl View {
             id: RefCell::new(None),
             named: Cell::new(false),
             ended: Cell::new(false),
-            cancelled: Cell::new(false),
+            cancelled: Cell::new(None),
             started: Cell::new(false),
             on_start: Notify::new(),
             model: OnceCell::new(),
@@ -244,6 +244,12 @@ impl View {
             }
             notified.await;
         }
+    }
+
+    /// Whether `answer` was read after a cancel, which had settled the request already. Both can
+    /// come in one batch, before the turn sees the cancel.
+    fn too_late(&self, answer: &Received) -> bool {
+        (self.cancelled.get()).is_some_and(|cancelled| cancelled < answer.order)
     }
 
     /// The turn id an answer carries now.
@@ -308,6 +314,11 @@ impl<T: Thread + 'static> Session<T> {
         &self.id
     }
 
+    /// Drops every `allow_always`, for a `session/resume` of the open session.
+    pub fn forget_allows(&self) {
+        self.answers.take();
+    }
+
     /// Sends `available_commands_update`, once per activation.
     pub fn send_commands(&self) {
         self.send(
@@ -364,7 +375,7 @@ impl<T: Thread + 'static> Session<T> {
     }
 
     /// `session/set_config_option`. A value the option does not offer fails with `-32602`.
-    pub fn set_option(&self, id: &str, value: &str) -> Result<Vec<ConfigOption>, RpcError> {
+    pub fn set_option(&self, id: &str, value: &str) -> Result<(), RpcError> {
         let offers_not = |name: &str| {
             Err(RpcError::InvalidParams(format!(
                 "The {name} option does not offer {value}."
@@ -412,7 +423,7 @@ impl<T: Thread + 'static> Session<T> {
                 )));
             }
         }
-        Ok(self.config_options())
+        Ok(())
     }
 
     /// `session/prompt`: answers request `request` once its turn ends, or once a later prompt
@@ -646,8 +657,9 @@ impl<T: Thread + 'static> Session<T> {
     /// itself sends no request.
     pub fn cancel(&self) {
         self.cancels.set(self.cancels.get() + 1);
+        let order = arrived();
         for view in self.live.borrow().iter() {
-            view.cancelled.set(true);
+            view.cancelled.set(view.cancelled.get().or(Some(order)));
         }
         self.thread.interrupt();
     }
@@ -777,7 +789,7 @@ impl<T: Thread + 'static> Session<T> {
         call: &ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        if view.cancelled.get() {
+        if view.cancelled.get().is_some() {
             return Permission::Cancel;
         }
         let settled = |mode| match self.answers.borrow().decide(mode, call) {
@@ -859,6 +871,9 @@ impl<T: Thread + 'static> Session<T> {
             .peer
             .request(AgentRequest::RequestPermission(request))
             .await;
+        if answer.as_ref().is_some_and(|answer| view.too_late(answer)) {
+            return Permission::Cancel;
+        }
         let outcome = answer
             .and_then(|answer| {
                 serde_json::from_str::<RequestPermissionResponse>(answer.result.get()).ok()
@@ -888,12 +903,12 @@ impl<T: Thread + 'static> Session<T> {
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
     async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
-        if view.cancelled.get() || !self.peer.forms.get() {
+        if view.cancelled.get().is_some() || !self.peer.forms.get() {
             return None;
         }
         let form = questions::request(&self.id, call_id, questions);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
-        questions::answers(&answer, questions)
+        questions::answers(&answer, questions).filter(|_| !view.too_late(&answer))
     }
 }
 
@@ -944,7 +959,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 }
                 view.mark_started();
                 // A cancel that came before the turn had started.
-                if view.cancelled.get() {
+                if view.cancelled.get().is_some() {
                     session.thread.interrupt();
                 }
             }

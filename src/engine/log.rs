@@ -17,6 +17,8 @@ pub(super) struct Log {
     /// The highest `Asked::order` the log held when this process took its lock. What the client
     /// sent comes after it in the order it arrived.
     pub(super) order_base: u64,
+    /// Another process added records before this one took its lock, and no turn has read this yet.
+    pub(super) moved: bool,
 }
 
 impl Log {
@@ -25,7 +27,10 @@ impl Log {
         if self.writer.is_some() {
             return Ok(());
         }
+        let last = |history: &History| history.entries().last().map(|entry| entry.seq);
+        let before = last(&self.history);
         self.writer = Some(self.history.lock()?);
+        self.moved = last(&self.history) != before;
         #[cfg(windows)]
         crate::tools::remove_command_files(&self.history.paths().out());
         let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {

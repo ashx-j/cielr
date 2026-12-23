@@ -159,6 +159,7 @@ impl ClaudeCode {
             used: record::used(&history),
             in_step: false,
             resumed,
+            moved: false,
             turn: None,
         };
         let mcp = Toolbox::new(self.shared.mcp.clone(), client::Timing::default());
@@ -179,6 +180,7 @@ impl ClaudeCode {
                 history,
                 writer: None,
                 order_base: 0,
+                moved: false,
             })),
             log_order: Arc::default(),
             state: RefCell::new(state),
@@ -329,6 +331,9 @@ struct State {
     in_step: bool,
     /// A `session/resume` or `session/fork` opened the thread, and nothing has started its Claude Code since.
     resumed: bool,
+    /// Another cielR process ran turns before this one took the session lock, so a Claude Code
+    /// started before the lock lacks them.
+    moved: bool,
     turn: Option<Running>,
 }
 
@@ -371,14 +376,11 @@ impl Inner {
     }
 
     /// Takes the session lock at the thread's first prompt, and reads the log's settings again.
-    /// Returns whether another process ran turns since this one read the log: Claude Code's
-    /// transcript grew too, so a Claude Code started before the lock lacks them.
-    async fn lock_log(&self) -> Result<bool, Failure> {
+    async fn lock_log(&self) -> Result<(), Failure> {
         let (logged, latest, offers, rejections, used, moved) = self
             .with_log(|log| {
-                let last = |history: &History| history.entries().last().map(|entry| entry.seq);
-                let before = last(&log.history);
                 log.lock()?;
+                let moved = mem::take(&mut log.moved);
                 let history = &log.history;
                 Ok::<_, session::Error>((
                     Logged::read(history),
@@ -386,7 +388,7 @@ impl Inner {
                     record::offers(history),
                     Rejections::read(history.entries()),
                     record::used(history),
-                    last(history) != before,
+                    moved,
                 ))
             })
             .await?;
@@ -395,9 +397,9 @@ impl Inner {
         (state.logged, state.latest) = (logged, latest);
         state.rejections = rejections;
         if moved {
-            state.used = used;
+            (state.used, state.moved) = (used, true);
         }
-        Ok(moved)
+        Ok(())
     }
 
     /// Offers the thread MCP tools it did not have. A process gets them from `Offering::update`.
@@ -641,17 +643,20 @@ impl Inner {
         *slot = None;
     }
 
-    /// The process for a turn: the running one when it fits, else a new one. `moved` says that
-    /// another cielR process ran turns since it started.
-    async fn lease(&self, moved: bool) -> Result<Lease<'_>, Failure> {
+    /// The process for a turn: the running one when it fits, else a new one.
+    async fn lease(&self) -> Result<Lease<'_>, Failure> {
         let mut slot: MutexGuard<'_, _> = self.process.lock().await;
         self.set_upkeep(None);
-        let want = self.state.borrow().want.clone();
+        let (want, moved) = {
+            let state = self.state.borrow();
+            (state.want.clone(), state.moved)
+        };
         let fits = slot.as_mut().is_some_and(|process| {
             process.idle() == Idle::Ready && process.model == want.model && !moved
         });
         if !fits {
             self.retire(&mut slot).await;
+            self.state.borrow_mut().moved = false;
             *slot = Some(self.start().await?);
         }
         if let Some(process) = slot.as_mut() {
@@ -722,7 +727,7 @@ impl Inner {
         if !self.starting.get() {
             self.set_upkeep(None);
         }
-        let moved = self.lock_log().await?;
+        self.lock_log().await?;
         let empty = self.state.borrow().logged.claude_session.is_none();
         if empty && matches!(work, Work::Compact(_)) {
             return Err(compact::nothing());
@@ -731,7 +736,7 @@ impl Inner {
             if matches!(work, Work::Prompt(_)) {
                 self.offer(self.mcp.connect().await).await?;
             }
-            self.lease(moved).await
+            self.lease().await
         };
         let lease = tokio::select! {
             biased;
@@ -790,6 +795,7 @@ impl Inner {
             sink,
             wrote: Cell::new(false),
             settled: Cell::new(false),
+            proposed: Cell::new(false),
             broken: RefCell::new(None),
         };
         turn.sink.event(Event::TurnStarted { turn_id: &turn.id });
@@ -799,7 +805,7 @@ impl Inner {
         let ended = turn.end().await;
         drop(running);
         self.rest();
-        // A model or mode change made during the turn is logged only once the turn is over.
+        // A model or level change made during the turn is logged only once the turn is over.
         let _ = self.log_settings().await;
         Ended {
             result: result.and_then(|stop| ended.map(|()| stop)),
@@ -807,25 +813,29 @@ impl Inner {
         }
     }
 
-    /// Logs a setting that changed since the last turn, for a thread that has had one.
+    /// See `Thread::log_settings`.
     async fn log_settings(&self) -> Result<(), Failure> {
-        let want = {
+        let (want, in_turn) = {
             let state = self.state.borrow();
-            if state.turn.is_some() {
-                return Ok(());
+            (state.want.clone(), state.turn.is_some())
+        };
+        let change = move |history: &History| {
+            let mut logged = Logged::read(history);
+            match in_turn {
+                true => logged.change(&logged.mode_only(&want)),
+                false => logged.change(&want),
             }
-            state.want.clone()
         };
         self.with_log(move |log| {
             if log.history.prefix().is_none() {
                 return Ok(());
             }
-            let mut change = Logged::read(&log.history).change(&want);
-            if change.is_some() && log.writer.is_none() {
+            let mut changed = change(&log.history);
+            if changed.is_some() && log.writer.is_none() {
                 log.lock()?;
-                change = Logged::read(&log.history).change(&want);
+                changed = change(&log.history);
             }
-            match change {
+            match changed {
                 Some(record) => Ok(log.append(vec![record], true)?),
                 None => Ok::<_, session::Error>(()),
             }

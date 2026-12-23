@@ -63,6 +63,10 @@ pub enum Line {
     CallCancelled {
         rpc_id: String,
     },
+    /// A `propose_plan` call ended. Claude Code waits for `after_plan_answer`.
+    AfterPlan {
+        request_id: String,
+    },
     /// A control request cielR has no answer for.
     UnknownRequest {
         request_id: String,
@@ -623,6 +627,8 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
         #[serde(default)]
         message: Option<sdk_server::Message>,
         /// Of a `hook_callback`.
+        #[serde(default)]
+        callback_id: Option<String>,
         #[serde(default, rename = "input")]
         hooked: Option<HookCall>,
     }
@@ -712,6 +718,10 @@ fn try_read(line: &[u8]) -> serde_json::Result<Line> {
                     message,
                 },
                 Ok(Request {
+                    callback_id: Some(id),
+                    ..
+                }) if id == AFTER_PLAN => Line::AfterPlan { request_id },
+                Ok(Request {
                     hooked: Some(call), ..
                 }) => Line::Hook { request_id, call },
                 Ok(_) => Line::UnknownRequest { request_id },
@@ -785,11 +795,12 @@ pub struct AutoMode<'a> {
 /// own, and `WebFetch`.
 const HOOKED_TOOLS: &str = "mcp__cielr__.*|WebFetch";
 
-/// Registers the hook behind `Line::Hook`.
+/// Registers the hooks behind `Line::Hook` and `Line::AfterPlan`.
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Hooks {
     pre_tool_use: [Matcher; 1],
+    post_tool_use: [Matcher; 1],
 }
 
 #[derive(Serialize)]
@@ -797,7 +808,7 @@ pub struct Hooks {
 struct Matcher {
     matcher: &'static str,
     hook_callback_ids: [&'static str; 1],
-    /// In seconds. The answer can wait for the user.
+    /// In seconds. The answer of `may_run` can wait for the user.
     timeout: u32,
 }
 
@@ -809,9 +820,17 @@ impl Hooks {
                 hook_callback_ids: ["may_run"],
                 timeout: 24 * 60 * 60,
             }],
+            post_tool_use: [Matcher {
+                matcher: "mcp__cielr__propose_plan",
+                hook_callback_ids: [AFTER_PLAN],
+                timeout: 60,
+            }],
         }
     }
 }
+
+/// The id of the hook behind `Line::AfterPlan`.
+const AFTER_PLAN: &str = "after_plan";
 
 /// A control request as a line.
 pub fn control(request_id: &str, request: &Control<'_>) -> Vec<u8> {
@@ -853,6 +872,15 @@ pub fn hook_answer(request_id: &str, refused: Option<&str>) -> Vec<u8> {
     };
     let mut answer = serde_json::json!({"hookSpecificOutput": decision});
     answer["hookSpecificOutput"]["hookEventName"] = "PreToolUse".into();
+    control_answer(request_id, &answer)
+}
+
+/// The answer to `Line::AfterPlan`, as a line. With `ends`, Claude Code ends its turn once the
+/// answer's other calls have their results, with a `result` as after a final answer.
+pub fn after_plan_answer(request_id: &str, ends: bool) -> Vec<u8> {
+    // The model reads the reason after the user's next message.
+    let answer =
+        serde_json::json!({"continue": !ends, "stopReason": "The turn ended with the plan."});
     control_answer(request_id, &answer)
 }
 

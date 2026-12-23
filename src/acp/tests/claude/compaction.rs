@@ -702,3 +702,34 @@ fn a_context_that_fills_after_each_compaction_ends_the_turn_with_advice_for_ciel
         cielr.end().await;
     });
 }
+
+#[test]
+fn a_mode_changed_while_claude_code_compacts_is_the_one_the_compaction_keeps() {
+    with_claude(2, async |binary| {
+        let scratch = Scratch::new();
+        let text = format!("<summary>\n{SUMMARY}\n</summary>");
+        let replies = vec![
+            say("Teal."),
+            say_full("Amber."),
+            say_slowly(&text, Duration::from_secs(1)),
+            say_slowly("3", Duration::from_secs(60)),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.turn(2, &session, "First prompt.").await;
+        cielr.turn(3, &session, "Second prompt.").await;
+        let prompt = prompt_request(4, &session, "Third prompt.");
+        cielr.acp.send(&[prompt]).await;
+        cielr.acp.lines_until(compacting).await;
+        cielr.acp.send(&[set_mode(5, &session, "plan")]).await;
+        cielr.acp.lines_until(answers(5)).await;
+        wait_for_requests(&server, 4).await;
+        cielr.acp.child.kill().await.unwrap();
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        assert_eq!(mode_of(&cielr.acp.resume(6, &session).await), "plan");
+        cielr.end().await;
+    });
+}
