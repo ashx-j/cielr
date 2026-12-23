@@ -13,6 +13,7 @@
 //! `CIELR_RECOVERY_SEEDS=<from>..<to>` runs other threads than the suite's, and a failure prints
 //! its seed and steps.
 
+use std::cell::Cell;
 use std::mem;
 
 use super::super::background::stop_request;
@@ -811,6 +812,8 @@ fn the_history_survives_random_crashes_and_cancels() {
         }
         Err(_) => SEEDS.into(),
     };
+    // A single thread may start no command.
+    let told = Cell::new(0);
     for seed in seeds {
         with_claude(2, async |binary| {
             let mut thread = Thread::start(seed, &binary).await;
@@ -831,11 +834,16 @@ fn the_history_survives_random_crashes_and_cancels() {
             thread.check().await;
             let [started, ended] = thread.commands();
             assert!(started.iter().all(|id| ended.contains(id)));
-            println!("{} ends in checked requests", thread.told);
-            assert!(thread.told > 0);
+            let commands = started.len();
+            println!(
+                "{} ends in checked requests, {commands} commands in the log",
+                thread.told
+            );
+            told.set(told.get() + thread.told);
             thread.cielr.rest().await;
         });
     }
+    assert!(told.get() > 0);
 }
 
 /// The transcript of the newest Claude Code session.

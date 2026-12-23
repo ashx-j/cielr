@@ -78,7 +78,7 @@ use self::bodies::{
     tools_offered,
 };
 use self::compact::{Fit, Room};
-use super::changed::{Changes, Granted};
+use super::changed::{Changes, Granted, Writes};
 use super::compaction;
 use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
@@ -226,7 +226,7 @@ impl<C: Credentials> Native<C> {
                 used,
                 used_seq,
                 turn: None,
-                writes: Vec::new(),
+                writes: Writes::default(),
             }),
             turn_ended: Notify::new(),
             warming: RefCell::new(None),
@@ -369,8 +369,7 @@ struct State {
     /// after it.
     used_seq: u64,
     turn: Option<Running>,
-    /// See `Changes::writes`.
-    writes: Vec<(PathBuf, bool)>,
+    writes: Writes,
 }
 
 impl State {
@@ -737,6 +736,7 @@ impl<C: Credentials> NativeThread<C> {
         let committed = if turn.answered.get() {
             turn.commit(Vec::new(), false).await
         } else {
+            turn.drop_pending().await;
             Ok(())
         };
         let ended = turn.end().await;
@@ -1040,7 +1040,7 @@ impl<C: Credentials, S: Sink> Changes for Turn<'_, C, S> {
         &self.thread.context
     }
 
-    fn writes(&self) -> RefMut<'_, Vec<(PathBuf, bool)>> {
+    fn writes(&self) -> RefMut<'_, Writes> {
         RefMut::map(self.thread.state.borrow_mut(), |state| &mut state.writes)
     }
 
@@ -1193,7 +1193,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
-                    self.pending.borrow_mut().clear();
+                    self.drop_pending().await;
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1414,10 +1414,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .with_log(move |log| {
                 let writer = log.writer()?;
                 let mut parts = Vec::with_capacity(prompt.parts.len());
+                let mut images = Vec::new();
                 for part in &prompt.parts {
                     parts.push(match part {
                         Part::Text(text) => PartBody::text(text),
-                        Part::Image { data, mime } => PartBody::image(writer, data, mime)?,
+                        Part::Image { data, mime } => {
+                            let image = PartBody::image(writer, data, mime)
+                                .inspect_err(|_| writer.remove_blobs(&images))?;
+                            images.extend(image.blob().map(str::to_owned));
+                            image
+                        }
                     });
                 }
                 Ok::<_, io::Error>(message_body("user", &parts))
@@ -1443,6 +1449,19 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             dropped: Vec::new(),
         }));
         Ok(())
+    }
+
+    /// Drops the new input, which the thread does not keep, and deletes the images of its prompts.
+    async fn drop_pending(&self) {
+        let pending = self.pending.take();
+        let images: Vec<String> = (pending.iter())
+            .flat_map(|pending| images::names(&pending.record))
+            .collect();
+        if images.is_empty() {
+            return;
+        }
+        let remove = move |log: &mut Log| log.writer().map(|writer| writer.remove_blobs(&images));
+        let _ = self.thread.with_log(remove).await;
     }
 
     /// Puts back into each staged prompt the dropped blocks the thread no longer holds after a
@@ -1957,7 +1976,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             stops: stops.as_deref(),
             target: target.as_ref(),
             changed: &changed,
-            writes: self.thread.state.borrow().writes.len(),
+            writes: self.thread.state.borrow().writes.last,
             grant: grant.as_deref(),
             ..event_call(call, callee)
         };

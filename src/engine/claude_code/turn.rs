@@ -29,7 +29,6 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::future::{pending, poll_fn};
 use std::mem;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -53,7 +52,7 @@ use super::{Inner, compact, record};
 use crate::acp::ErrorClass;
 use crate::approvals::files::{self, NamedChange};
 use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_review};
-use crate::engine::changed::{Changes, Granted};
+use crate::engine::changed::{Changes, Granted, Writes};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
     AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in,
@@ -1668,7 +1667,7 @@ impl<S: Sink> Turn<'_, S> {
             stops: stops.as_deref(),
             target: target.as_ref(),
             changed: &changed,
-            writes: self.writes().len(),
+            writes: self.writes().last,
             grant: grant.as_deref(),
             ..*call
         };
@@ -1804,7 +1803,7 @@ impl<S: Sink> Changes for Turn<'_, S> {
         &self.thread.context
     }
 
-    fn writes(&self) -> RefMut<'_, Vec<(PathBuf, bool)>> {
+    fn writes(&self) -> RefMut<'_, Writes> {
         RefMut::map(self.thread.state.borrow_mut(), |state| &mut state.writes)
     }
 
