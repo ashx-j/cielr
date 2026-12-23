@@ -207,6 +207,15 @@ impl Logged {
         Some(Record::Config(raw(&config)))
     }
 
+    /// `want` with only its mode changed, for a running turn, which logs the others itself.
+    pub fn mode_only(&self, want: &Settings) -> Settings {
+        Settings {
+            model: self.model.clone().unwrap_or_else(|| want.model.clone()),
+            effort: self.effort.clone(),
+            ..want.clone()
+        }
+    }
+
     /// The `config` record of a new Claude Code session, and marks it logged.
     pub fn move_to(&mut self, session: &str, fork: bool) -> Record {
         self.claude_session = Some(session.to_owned());

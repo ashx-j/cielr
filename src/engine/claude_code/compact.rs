@@ -186,6 +186,11 @@ impl<S: Sink> Turn<'_, S> {
         let in_step = live.in_step;
         let (info, logged, written) = (self.thread)
             .with_log(move |log| {
+                let logged = Logged {
+                    // The turn's copy lacks a change made since it started.
+                    mode: Logged::read(&log.history).mode,
+                    ..logged
+                };
                 let from = logged.resume_points.last();
                 let remains = Remains {
                     covered: match in_step {

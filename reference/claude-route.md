@@ -121,10 +121,10 @@ Besides user frames, cielR and Claude Code exchange `control_request` and `contr
 **cielR sends first, before any user frame:**
 
 ```json
-{"type":"control_request","request_id":"cielr-1","request":{"subtype":"initialize","sdkMcpServers":["cielr"],"systemPrompt":"<cielr's system prompt>"}}
+{"type":"control_request","request_id":"cielr-1","request":{"subtype":"initialize","sdkMcpServers":["cielr"],"systemPrompt":"<cielr's system prompt>","hooks":{"PostToolUse":[{"matcher":"mcp__cielr__propose_plan","hookCallbackIds":["after_plan"]}]}}}
 ```
 
-The answer lists the account's models. The system prompt travels here, so no prompt file exists. The request also registers a `PreToolUse` hook for cielR's tools and `WebFetch`, see "Mode `auto`".
+The answer lists the account's models. The system prompt travels here, so no prompt file exists. The `PostToolUse` hook ends a plan turn (rule 12). The request also registers a `PreToolUse` hook for cielR's tools and `WebFetch`, see "Mode `auto`".
 
 **The answer's `account` decides whether the thread may run.** With a subscription it holds `apiProvider: "firstParty"` and a `subscriptionType`, such as `Claude Max`, and no `apiKeySource`. cielR refuses anything else, because it would cost API money:
 
@@ -211,6 +211,7 @@ cielR is the client of every MCP server (`mcp/toolbox.rs`, as on the native rout
   - A frame written right before the result of a tool call joins that turn: 80 of 80 on each version, with 1 `result`, and after the results in the request.
   - `--resume` sends it as before, so the prompt cache holds.
 - **Interrupt.** The turn ends with `result.subtype = "error_during_execution"` within 20 ms, and the process stays usable. An interrupt while no turn runs does nothing. For a tool call that was still held, Claude Code sends `notifications/cancelled` with the call's request id. cielR must stop that command itself: Claude Code does not wait for it.
+- **Stop after a tool.** A `PostToolUse` hook that answers `{"continue": false, "stopReason": "<text>"}` ends the turn after the round of calls, with `result.subtype = "success"` and no further model request. The answer's later calls still arrive first. Every call keeps its own result, and the history gets 1 more message: `PostToolUse:<tool> hook stopped continuation: <text>`. The same on 2.1.306, 2.1.311, 2.1.322 and 2.1.354. An interrupt cannot do this. Sent right after the call's answer, the history says that the user rejected the call. Sent after the call's `user` line, the next model request is often out already.
 - **Thinking level.** `--effort` sets `output_config.effort`. `apply_flag_settings` changes it for the next request and adds no text.
 - **Model switch.** `{"subtype":"set_model"}` works and adds 3 text blocks about a `/model` command to the conversation. A restart with `--resume` and a new `--model` adds nothing. cielR restarts.
 - **Slash commands.** A prompt that starts with `/` runs a Claude Code command. `/clear` wipes the thread's history without any error. A space in front sends the text to the model unchanged. In a frame of several text blocks only the last one can run as a command.
@@ -291,12 +292,12 @@ Usage: `result.usage` sums every request of the turn. The context in use comes f
 11. **Wake on a background exit.** When a background command ends by itself and no turn is running, write a user frame with the exit notice, starting Claude Code first if it is stopped. That is the one case where cielR starts a turn. Its updates go to Ciel with no prompt open. The commands are cielR's children, so an idle stop or a crash of Claude Code leaves them running.
     - **A notice is a synthetic frame of its own,** never part of a prompt's. So the model is told that a command's output is not the user's words.
     - **Before a prompt** it has `shouldQuery: false` and goes right in front of the prompt's frame, so both are in 1 request. A steering message during the final answer brings one the same way.
-    - **During a turn** cielR writes it just before the result of the answer's last call that runs in cielR, so it joins the turn after the results. A `bash_output` or `bash_stop` of the same answer can no longer tell of the exit then. When only Claude Code's own tools run, cielR writes it at once. An exit during the final answer waits for the wake, since a frame would start a request at once and pass by the limits on wakes.
+    - **During a turn** cielR writes it just before the result of the answer's last call that runs in cielR, so it joins the turn after the results. A `bash_output` or `bash_stop` of the same answer can no longer tell of the exit then. When only Claude Code's own tools run, cielR writes it at once. An exit during the final answer waits for the wake, since a frame would start a request at once and pass by the limits on wakes. So does one in the round of a proposed plan, which ends the turn (rule 12).
     - **Told when taken.** The log gets the notice and a `background_exit` record with `told: true` for each command once Claude Code has the frame in the history ("Verified"). Before that a crash or an interrupt leaves the exit untold, rule 4 takes the frame out of the session, and the next turn tells it. After that a crash brings the notice back with the messages of the log.
     - **A silent wake starts no Claude Code.** That is one after a cancel, after a stop by the user or past the limit in a row.
     - **The ids of running commands.** A compaction or a lost session can drop them. The next notice, or one of its own before the next prompt, lists the commands that run. After a compaction in the middle of a turn it comes with the next results.
     - A fork copies the `background_start` and `background_exit` lines, and `background::forked` adds an exit for each command that still ran there. A compaction's `start` carries the ones the model has not been told of (`background::carried`).
-12. **End a plan turn.** After answering the `propose_plan` tool call, send `interrupt`, and report the turn to Ciel as `end_turn`.
+12. **End a plan turn.** `initialize` registers a `PostToolUse` hook for `propose_plan` (`wire::Hooks`). When a plan was proposed and no steering message waits, answer it with `"continue": false` (`Line::AfterPlan`), and fail the later calls of the same model answer. The turn then ends with its `result`, as after a final answer.
 13. **Name the failure.** Port how Ciel's native adapter reads Claude Code's failures (`apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`): `api_error_status` 429, 529 and 503 and the usage-limit text (lines 4973-5220, 5392), a `rate_limit_event` whose status is `rejected` (11230-11262), and `authentication_failed` (11662, 12646-12653). Map them to the contract's classes `usage_limit`, `rate_limit`, `overloaded` and `auth`.
 14. **Say when a turn costs extra.** A `rate_limit_event` with `isUsingOverage: true` means that the plan's limit is reached and the request goes on as extra usage, which the user turned on in their account. The turn goes on too. cielR sends a `notice` once per thread and window of the limit, and does not take the line's `rejected` for a refusal.
 
