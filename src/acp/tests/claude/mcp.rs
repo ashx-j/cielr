@@ -3,6 +3,7 @@
 
 mod user;
 
+use super::super::background::{turn_end, wait_for};
 use super::auto::checked;
 use super::*;
 use crate::mcp::testkit::{Reply as McpReply, Seen};
@@ -179,6 +180,38 @@ fn a_ciel_tool_is_found_by_search_and_runs_unasked_and_its_server_stays_unknown_
             assert!(requests.iter().all(|r| !r.to_string().contains(secret)));
         }
         assert_eq!(ciel.methods().last().unwrap(), "DELETE");
+    });
+}
+
+/// Ciel activates the open session again while its command runs.
+#[test]
+fn a_wake_offers_the_tools_of_a_server_that_came_since_the_last_prompt() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        scratch.fifo("holds/one");
+        let ciel = FakeMcp::start(|seen| standard(seen, "s1", DELEGATE)).await;
+        let command = json!({"command": wait_for("one"), "background": true});
+        let replies = vec![
+            call(&[("toolu_1", "bash", command)]),
+            say("It runs."),
+            say("It ended."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        let session = open(&mut cielr, &scratch, None, &[]).await;
+        cielr.acp.set_option(1, &session, "mode", "full").await;
+        cielr.turn(2, &session, "Start it.").await;
+        let servers = json!([entry("ciel", &ciel)]);
+        let params = json!({"sessionId": session, "cwd": scratch.work(), "mcpServers": servers});
+        let again =
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/resume", "params": params});
+        cielr.acp.send(&[again]).await;
+        cielr.acp.next_where(answers(3)).await;
+        scratch.release("holds/one").await;
+        cielr.acp.lines_until(turn_end).await;
+        let last = requests(&server).pop().unwrap();
+        assert_eq!(count(&last, "mcp__cielr__ciel__delegate_task"), 1);
+        cielr.end().await;
     });
 }
 
