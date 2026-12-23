@@ -693,9 +693,10 @@ fn a_plan_proposed_in_a_wake_ends_it_and_a_mode_change_in_the_next_one_holds() {
 
         wait_for_requests(&case.server, 4).await;
         case.cielr.acp.send(&[set_mode(4, &session, "full")]).await;
-        let lines = case.cielr.acp.lines_until(answers(4)).await;
+        let mut lines = case.cielr.acp.lines_until(answers(4)).await;
         assert!(!lines.iter().any(turn_end), "{lines:#?}");
-        assert_eq!(text(&case.wake().await), "Two ended.");
+        lines.extend(case.wake().await);
+        assert_eq!(text(&lines), "Two ended.");
         assert_eq!(notices(&case.last()), 2);
 
         let mut fork = Cielr::start(&case.scratch, &case.server, &binary, None).await;
