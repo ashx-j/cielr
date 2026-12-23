@@ -13,6 +13,7 @@
 //!   it starts. It is the verdict of the review that `Sink::permission` asks for.
 //! - **Compactions.** `compact` handles their lines.
 //! - **MCP tools.** A call of one runs here too (`Callee`), so Claude Code sees only its result.
+//! - **Plans.** A hook lets Claude Code end its turn after `propose_plan` (`Line::AfterPlan`).
 //! - **Ends.** An interrupt or a failure tells Claude Code to stop and to drop the frames it has
 //!   not started, then waits until it has let go of every frame. A Claude Code that does not
 //!   is killed.
@@ -52,7 +53,8 @@ use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_re
 use crate::engine::changed::{Changes, Granted};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
-    Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in, new_id,
+    AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in,
+    new_id,
 };
 use crate::identity::NAME;
 use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
@@ -67,7 +69,7 @@ use crate::session::record::{
 };
 use crate::status::{self, ClaudeEnv};
 use crate::tools::{
-    self, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolOutput, failure, user,
+    self, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput, failure, user,
 };
 
 /// The result of a call whose permission request the user cancelled.
@@ -137,6 +139,9 @@ pub(super) struct Turn<'t, S> {
     pub wrote: Cell<bool>,
     /// Claude Code let go of every frame, and its session holds what the log does.
     pub settled: Cell<bool>,
+    /// A `propose_plan` call of the model's last answer succeeded. The answer's later calls fail
+    /// without running, and the turn ends unless a steering message waits.
+    pub proposed: Cell<bool>,
     /// A log write during a call failed. The turn ends with it.
     pub broken: RefCell<Option<Failure>>,
 }
@@ -697,6 +702,13 @@ impl<S: Sink> Turn<'_, S> {
         }
     }
 
+    /// Whether the turn ends after a proposed plan: unless a steering message waits, also one
+    /// Claude Code has but did not take into the history yet.
+    fn ends_after_plan(&self, live: &Live) -> bool {
+        let steered = live.frames.iter().any(|frame| frame.unlogged.is_some());
+        self.proposed.get() && !steered && self.thread.close_if_no_steering()
+    }
+
     async fn line<'c>(
         &'c self,
         line: Line,
@@ -764,6 +776,10 @@ impl<S: Sink> Turn<'_, S> {
             }
             Line::Hook { request_id, call } => {
                 (self.wanted(request_id, Wanted::Fetch(call), live, calls, process)).await?;
+            }
+            Line::AfterPlan { request_id } => {
+                let answer = wire::after_plan_answer(&request_id, self.ends_after_plan(live));
+                process.send(answer);
             }
             Line::CallCancelled { rpc_id } => {
                 let rpc_id = Some(&*rpc_id);
@@ -874,6 +890,7 @@ impl<S: Sink> Turn<'_, S> {
                 false => message.usage,
             };
             if live.whole != message.id {
+                self.proposed.set(false);
                 live.unwritten.clear();
                 live.checks.clear();
                 live.inputs.clear();
@@ -925,6 +942,7 @@ impl<S: Sink> Turn<'_, S> {
             self.answered_whole(live).await?;
             self.report_usage(live, false);
             live.streamed = message.id;
+            self.proposed.set(false);
             live.unwritten.clear();
             live.checks.clear();
             live.inputs.clear();
@@ -1298,6 +1316,7 @@ impl<S: Sink> Turn<'_, S> {
         };
         let mode = self.thread.state.borrow().want.mode;
         let refused = match mode {
+            _ if self.proposed.get() => Some(AFTER_PLAN.to_owned()),
             _ if cancel.is_cancelled() => Some(CANCELLED.to_owned()),
             Mode::Auto => (self.granted(Callee::Unknown, &asked, check, &cancel).await).err(),
             Mode::Ask | Mode::Full | Mode::Plan => None,
@@ -1321,6 +1340,7 @@ impl<S: Sink> Turn<'_, S> {
         let input = read(named.callee.own(), &arguments);
         let output = match named.callee {
             Callee::Unknown => failure(format!("Tool {name} does not exist.")),
+            _ if self.proposed.get() => failure(AFTER_PLAN.to_owned()),
             // A call that never runs is never `in_progress`.
             _ if cancel.is_cancelled() => failure("Operation aborted".to_owned()),
             callee => {
@@ -1390,6 +1410,9 @@ impl<S: Sink> Turn<'_, S> {
                 let mode = self.thread.state.borrow().want.mode;
                 let (id, input) = (call.call_id, call.input);
                 let (output, asked) = user::run(id, input, mode, self.sink, cancel).await;
+                if tool.id == ToolId::ProposePlan && !output.is_error {
+                    self.proposed.set(true);
+                }
                 let asked = asked.map(Record::Asked).into_iter().collect();
                 match self.append(asked, false).await {
                     Ok(()) => output,

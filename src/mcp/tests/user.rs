@@ -123,6 +123,7 @@ fn the_users_own_server_wins_and_unusable_entries_leave_the_others() {
         "old": {"type": "sse", "url": "http://x.test"},
         "unset": {"command": "${UNSET}"},
         "takes a key": {"command": "x", "args": ["${OPENAI_API_KEY:-}"]},
+        "sends a token": {"url": "https://x.test", "headers": {"A": "Bearer ${ANTHROPIC_IDENTITY_TOKEN:-}"}},
         "wrong": {"command": 1},
         "bad address": {"url": "x.test"},
         "relative": {"command": "./own"},
