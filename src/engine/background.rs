@@ -270,6 +270,17 @@ pub fn is_notice(text: &str) -> bool {
     text.starts_with(LEAD)
 }
 
+/// Whether `text` is a notice that tells how the command `id` ended.
+pub fn notice_names(text: &str, id: &str) -> bool {
+    is_notice(text) && text.contains(&format!("\n\nBackground command {id} "))
+}
+
+/// How a command ended, for a model that lost the text that told it.
+pub fn told_before(exit: &BackgroundExit) -> String {
+    let ended = exit.reason.describe(exit.exit_code);
+    format!("Background command {} {ended}.", exit.command_id)
+}
+
 /// `Thread::wake_due` of any engine. `turn_runs` says whether a turn runs, `turn_ended` is
 /// signalled when one ended, and `log_exits` writes the exits the log does not hold yet.
 pub async fn wake_due(
