@@ -22,7 +22,7 @@ use crate::limits::{
 };
 use crate::mcp::toolbox::Offers;
 use crate::model::Usage;
-use crate::prompt::repeats::Latest;
+use crate::prompt::{self, repeats::Latest};
 use crate::session::history::History;
 use crate::session::record::{
     ChangeState, Compaction, Entry, Held, HeldBlock, INTERRUPTED, Record, ToolCall, ToolResult,
@@ -47,6 +47,9 @@ pub struct Prefix {
     /// of that one. This one goes out in its place, always the same, until a compaction.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaces: bool,
+    /// `SystemPrompt::not_loaded`, for the turn that logs the prefix.
+    #[serde(skip)]
+    pub not_loaded: Vec<String>,
 }
 
 fn on() -> bool {
@@ -87,6 +90,9 @@ struct Config {
     /// The user knows that requests are billed as extra usage in this window of a plan limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     extra_usage: Option<String>,
+    /// The user was told that these files were left out of the system prompt.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    told_not_loaded: Vec<String>,
     /// The session got the thread back in a shortened text, or a compaction of the thread it was
     /// forked from, so it may lack any instruction block held before this record.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -110,6 +116,7 @@ pub struct Logged {
     /// What Claude Code had counted for the session when it last exited by itself.
     pub used_so_far: Usage,
     pub extra_usage: Option<String>,
+    pub told_not_loaded: Vec<String>,
 }
 
 /// A line of a Claude Code session, and how much of the log the session holds up to it.
@@ -144,6 +151,9 @@ impl Logged {
             logged.unsettled = config.unsettled.unwrap_or(logged.unsettled);
             logged.used_so_far = config.used_so_far.unwrap_or(logged.used_so_far);
             logged.extra_usage = config.extra_usage.or(logged.extra_usage);
+            if !config.told_not_loaded.is_empty() {
+                logged.told_not_loaded = config.told_not_loaded;
+            }
             if let Some(line) = config.resume_at {
                 logged.push_point(line, index + 1);
             }
@@ -188,6 +198,21 @@ impl Logged {
             extra_usage: Some(window),
             ..Config::default()
         })))
+    }
+
+    /// The notice of the files in `not_loaded` that the user was not told of, and the `config` record
+    /// of all they were told of. Marks them told.
+    pub fn not_loaded_notice(
+        &mut self,
+        not_loaded: &[String],
+    ) -> Option<(&'static str, String, Record)> {
+        let (title, description) =
+            prompt::not_loaded_notice(not_loaded, &mut self.told_not_loaded)?;
+        let told = Record::Config(raw(&Config {
+            told_not_loaded: self.told_not_loaded.clone(),
+            ..Config::default()
+        }));
+        Some((title, description, told))
     }
 
     /// The `config` record of what `want` changed, if anything, and marks it logged.
@@ -258,6 +283,7 @@ impl Logged {
             claude_session: self.claude_session.clone(),
             unsettled: Some(self.unsettled),
             extra_usage: self.extra_usage.clone(),
+            told_not_loaded: self.told_not_loaded.clone(),
             ..Config::default()
         }))
     }

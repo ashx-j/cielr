@@ -21,6 +21,7 @@ use crate::model::Api;
 use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
+use crate::prompt::SystemPrompt;
 use crate::session::Paths;
 use crate::session::history::{History, LogWriter};
 use crate::session::record::{self, Entry, Record, ToolResult, ToolsOffered};
@@ -264,6 +265,9 @@ pub(super) struct PrefixBody<'a> {
     pub(super) prompt_cache_key: Option<Cow<'a, str>>,
     #[serde(borrow)]
     pub(super) system_prompt: Cow<'a, str>,
+    /// `SystemPrompt::not_loaded`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) not_loaded: Vec<String>,
     #[serde(borrow)]
     tools: Vec<StoredNamespace<'a>>,
 }
@@ -302,7 +306,7 @@ fn borrowed<'de: 'a, 'a, D: Deserializer<'de>>(from: D) -> Result<Cow<'a, RawVal
 
 /// A `config` record that is not a provider item: a model or mode change. Read back from a
 /// `configuration_update` item too, for its thinking level.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 pub(super) struct ConfigBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<String>,
@@ -310,6 +314,9 @@ pub(super) struct ConfigBody {
     pub(super) reasoning: Option<ReasoningBody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) mode: Option<Mode>,
+    /// The user was told that these files were left out of the system prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) told_not_loaded: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -601,7 +608,7 @@ fn with_namespaces<R>(tools: &[StoredNamespace], encode: impl FnOnce(&[Namespace
 /// A `prefix` record that offers cielR's own tools and `mcp`.
 pub(super) fn prefix_body(
     settings: &Settings,
-    system_prompt: &str,
+    system_prompt: &SystemPrompt,
     cache_key: &str,
     mcp: Vec<StoredNamespace>,
 ) -> Box<RawValue> {
@@ -631,7 +638,8 @@ pub(super) fn prefix_body(
         model: Cow::Borrowed(&settings.model),
         effort: settings.effort.as_deref().map(Cow::Borrowed),
         prompt_cache_key: Some(Cow::Borrowed(cache_key)),
-        system_prompt: Cow::Borrowed(system_prompt),
+        system_prompt: Cow::Borrowed(system_prompt.as_str()),
+        not_loaded: system_prompt.not_loaded().to_vec(),
         tools: own.into_iter().chain(mcp).collect(),
     })
 }

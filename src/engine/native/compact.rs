@@ -329,7 +329,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let kept = stored_offers(offers, in_prefix);
                 let found = stored_offers(offers, |namespace, name| !in_prefix(namespace, name));
                 let id = thread.paths.id();
-                let prefix = prefix_body(&settings, system_prompt.as_str(), id, kept);
+                let prefix = prefix_body(&settings, &system_prompt, id, kept);
                 (prefix, tools_offered(&found))
             })
         };
@@ -357,15 +357,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     .filter_map(|(index, entry)| kept(&entry.record, index >= last_round))
                     .collect();
                 // The turn does not know of a change `log_settings` wrote since it started.
-                let mode = Logged::read(&log.history).mode;
+                let logged = Logged::read(&log.history);
                 let mut around = vec![Record::User(environment_item)];
-                around.extend((mode != Mode::default()).then(|| {
+                around.extend((logged.mode != Mode::default()).then(|| {
                     Record::Config(raw(&ConfigBody {
-                        model: None,
-                        reasoning: None,
-                        mode: Some(mode),
+                        mode: Some(logged.mode),
+                        ..ConfigBody::default()
                     }))
                 }));
+                around.extend(logged.told_record());
                 let rest: u64 = (found.iter().chain(&around).chain(&tail))
                     .map(compaction::estimate)
                     .sum();

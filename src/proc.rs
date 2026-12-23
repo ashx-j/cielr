@@ -31,20 +31,46 @@ pub type Stderr = Stdout;
 #[cfg(windows)]
 pub type Stdin = Stdout;
 
-/// Environment variables removed from every child: provider keys and sign-in tokens.
-/// The Anthropic names are the credentials of lunR's Claude Code conflict list
-/// (`packages/ai/src/api/claude-code-process.ts`). The route switches on that list carry no secret
-/// and are the Claude route's own check (`reference/claude-route.md`).
-pub const SECRET_ENV: [&str; 8] = [
+/// Claude's sign-ins: the variables of Claude Code 2.1.322 that hold a credential and decide who gets
+/// a request and who pays for it. The Claude route empties them too.
+pub const CLAUDE_SIGN_IN_ENV: [&str; 11] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_AWS_API_KEY",
     "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    // Can hold an `Authorization` header.
+    "ANTHROPIC_CUSTOM_HEADERS",
     "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "OPENAI_ACCESS_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
 ];
+
+/// Other tokens of Claude Code, and the keys and sign-ins of OpenAI and Codex.
+const OTHER_SECRET_ENV: [&str; 14] = [
+    "CLAUDE_BRIDGE_OAUTH_TOKEN",
+    "CLAUDE_CODE_ARTIFACTS_API_TOKEN",
+    "CLAUDE_CODE_HFI_BEARER_TOKEN",
+    "CLAUDE_CODE_MCP_SERVE_AUTH_TOKEN",
+    "CLAUDE_CODE_MEMORY_API_TOKEN",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+    "CLAUDE_CODE_SLACK_TAG_TOKEN",
+    "CLAUDE_TRUSTED_DEVICE_TOKEN",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_API_KEY",
+    "CODEX_GITHUB_PERSONAL_ACCESS_TOKEN",
+    "OPENAI_ACCESS_TOKEN",
+    "OPENAI_API_KEY",
+];
+
+/// The provider keys and sign-in tokens removed from every child's environment. A credential of the
+/// user's own that is not only for an agent, such as `AWS_BEARER_TOKEN_BEDROCK`, stays.
+pub fn secret_env() -> impl Iterator<Item = &'static str> {
+    CLAUDE_SIGN_IN_ENV.into_iter().chain(OTHER_SECRET_ENV)
+}
 
 /// A running child started by [`spawn`]. Its pipes are taken from the public fields.
 ///
@@ -76,7 +102,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
         unsafe { libc::gettid() == libc::getpid() },
         "proc::spawn must run on the main thread"
     );
-    for name in SECRET_ENV {
+    for name in secret_env() {
         command.env_remove(name);
     }
     #[cfg(unix)]
@@ -409,17 +435,34 @@ mod tests {
     #[test]
     fn provider_keys_do_not_reach_a_child() {
         run_test(Duration::from_secs(10), async {
-            // The names are spelled out, not taken from `SECRET_ENV`, so a name dropped from it
+            // The names are spelled out, not taken from `secret_env`, so a name dropped from it
             // fails the test.
             let names = [
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_AUTH_TOKEN",
                 "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_IDENTITY_TOKEN",
+                "ANTHROPIC_AWS_API_KEY",
                 "ANTHROPIC_FOUNDRY_API_KEY",
+                "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+                "ANTHROPIC_CUSTOM_HEADERS",
                 "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+                "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+                "CLAUDE_BRIDGE_OAUTH_TOKEN",
+                "CLAUDE_CODE_ARTIFACTS_API_TOKEN",
+                "CLAUDE_CODE_HFI_BEARER_TOKEN",
+                "CLAUDE_CODE_MCP_SERVE_AUTH_TOKEN",
+                "CLAUDE_CODE_MEMORY_API_TOKEN",
+                "CLAUDE_CODE_MESSAGING_TOKEN",
+                "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+                "CLAUDE_CODE_SLACK_TAG_TOKEN",
+                "CLAUDE_TRUSTED_DEVICE_TOKEN",
                 "OPENAI_API_KEY",
                 "CODEX_API_KEY",
                 "OPENAI_ACCESS_TOKEN",
+                "CODEX_ACCESS_TOKEN",
+                "CODEX_GITHUB_PERSONAL_ACCESS_TOKEN",
             ];
             let mut command = Command::new(crate::tools::shell());
             command.args(["-c", "env"]);
@@ -428,6 +471,7 @@ mod tests {
             }
             command
                 .env("CIEL_THREAD_ID", "thread")
+                .env("AWS_BEARER_TOKEN_BEDROCK", "bedrock")
                 .stdout(Stdio::piped());
             let mut child = super::spawn(command).unwrap();
             let mut out = String::new();
@@ -440,7 +484,9 @@ mod tests {
                 .unwrap();
             child.wait().await.unwrap();
             assert!(!out.contains("leaked"), "{out}");
-            assert!(out.lines().any(|line| line == "CIEL_THREAD_ID=thread"));
+            for kept in ["CIEL_THREAD_ID=thread", "AWS_BEARER_TOKEN_BEDROCK=bedrock"] {
+                assert!(out.lines().any(|line| line == kept), "{out}");
+            }
         });
     }
 

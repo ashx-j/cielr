@@ -5,8 +5,11 @@
 //! `$CODEX_HOME/auth.json`. The thread's own output folder is the one exception, so `read` can
 //! open a cut command's full output. The tools that only read may also open the output folders of
 //! the threads a fork came from, since the history it copied names files there. An output folder
-//! that a command replaced with a link is no exception. The skill and command files a prompt loads
-//! are checked the same way, with cielR's own `skills` and `commands` folders as the exceptions.
+//! that a command replaced with a link is no exception. The instruction, skill and command files a
+//! prompt loads are checked the same way, with cielR's own as the exceptions (`prompt::guard`).
+//!
+//! On Linux a process's files in `/proc` that can hold secrets are private too (`PROCESS_FILES`),
+//! cielR's own above all: its environment has the provider keys.
 //!
 //! The check compares real paths, with symlinks resolved, dangling ones too, so a `~/` path, a
 //! `../` path and a link into the folder all fail. On Windows it ignores case and the dots and
@@ -24,13 +27,18 @@ use crate::{identity, limits};
 /// Codex's variable that moves `~/.codex`.
 const CODEX_HOME_ENV: &str = "CODEX_HOME";
 
+/// The files of a process in `/proc` that are private: its environment, its memory and its
+/// arguments, since cielR fills tokens into those of an MCP server. `maps` gives only addresses
+/// and the paths of files.
+const PROCESS_FILES: [&str; 3] = ["environ", "mem", "cmdline"];
+
 /// The private paths of one call. Resolving paths reads the file system, so `of`, `check` and
 /// `hides` block.
 pub struct Private {
     /// The private paths, resolved.
     denied: Vec<PathBuf>,
-    /// The last part of each private path, as configured and as resolved. A walk resolves only
-    /// an entry with one of these names.
+    /// `PROCESS_FILES` and the last part of each private path, as configured and as resolved. A
+    /// walk resolves only an entry with one of these names.
     names: Vec<OsString>,
     /// The folders inside private paths that stay readable, resolved.
     allowed: Vec<PathBuf>,
@@ -52,12 +60,9 @@ impl Private {
         Private::new(&private_paths(), &own.cloned().collect::<Vec<_>>())
     }
 
-    /// The private paths for the skill and command files a prompt loads.
-    pub fn of_catalog() -> Private {
-        let allowed: Vec<PathBuf> = (identity::home().into_iter())
-            .flat_map(|home| [home.join("skills"), home.join("commands")])
-            .collect();
-        Private::new(&private_paths(), &allowed)
+    /// The private paths for the files a prompt loads, but for the `allowed` ones.
+    pub fn of_prompt(allowed: &[PathBuf]) -> Private {
+        Private::new(&private_paths(), allowed)
     }
 
     /// Resolves `paths` and `allowed` once, for every check of the call.
@@ -69,6 +74,7 @@ impl Private {
             .iter()
             .chain(&denied)
             .filter_map(|path| path.file_name())
+            .chain(PROCESS_FILES.map(OsStr::new))
             .map(OsStr::to_owned)
             .collect();
         Private {
@@ -86,7 +92,7 @@ impl Private {
         };
         match self.holds(&path) {
             true => Err(format!(
-                "Access denied: {shown} is cielR's or a sign-in's private data"
+                "Access denied: {shown} is private data of cielR, a sign-in or a process"
             )),
             false => Ok(()),
         }
@@ -109,9 +115,35 @@ impl Private {
     }
 
     fn holds(&self, real: &Path) -> bool {
-        !self.allowed.iter().any(|allowed| inside(real, allowed))
-            && self.denied.iter().any(|private| inside(real, private))
+        let of_process = |file: &Path| PROCESS_FILES.iter().any(|name| file == Path::new(name));
+        in_process(real).is_some_and(of_process)
+            || !self.allowed.iter().any(|allowed| inside(real, allowed))
+                && self.denied.iter().any(|private| inside(real, private))
     }
+}
+
+/// What `real` names inside the folder of a process (`/proc/<id>`) or a thread
+/// (`/proc/<id>/task/<id>`), if it lies in one.
+fn in_process(real: &Path) -> Option<&Path> {
+    let is_id = |part: &Component| {
+        let part = part.as_os_str().as_encoded_bytes();
+        part.iter().all(u8::is_ascii_digit)
+    };
+    let mut parts = real.strip_prefix("/proc").ok()?.components();
+    parts.next().filter(is_id)?;
+    let process = parts.as_path();
+    let in_thread = parts.next().is_some_and(|part| part.as_os_str() == "task")
+        && parts.next().is_some_and(|part| is_id(&part));
+    Some(if in_thread { parts.as_path() } else { process })
+}
+
+/// Whether `path` leads out of `folder` to a file whose name does not end in `.md`, or nowhere.
+pub fn leads_out(path: &Path, folder: &Path) -> bool {
+    let (Some(path), Some(folder)) = (real(path), real(folder)) else {
+        return true;
+    };
+    let is_md = |end: &OsStr| end.eq_ignore_ascii_case("md");
+    !inside(&path, &folder) && !path.extension().is_some_and(is_md)
 }
 
 /// The private paths, from the environment as the process has it. An empty variable counts as
@@ -137,14 +169,16 @@ fn private_paths() -> Vec<PathBuf> {
 pub const UNREACHABLE: &str = if cfg!(windows) {
     "The path is too long, goes through too many symlinks or names a file stream (`name:stream`), so the call did not run."
 } else {
-    "The path is too long or goes through too many symlinks, so the call did not run."
+    "The path is too long, goes through too many symlinks or through a process's own link in `/proc`, so the call did not run."
 };
 
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
 /// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, and for an
-/// NTFS stream. On Windows the result starts with `\\?\`, and `approvals::path_text` drops that.
+/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an
+/// NTFS stream, and through a link in a process's `/proc` folder, such as `fd/3` or `root`: Linux
+/// opens the file itself there, and the link's text can name another one. On Windows the result
+/// starts with `\\?\`, and `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
     let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
     // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
@@ -186,6 +220,7 @@ pub fn real(path: &Path) -> Option<PathBuf> {
             continue;
         }
         match real.read_link() {
+            Ok(_) if in_process(&real).is_some() => return None,
             Ok(target) => {
                 links += 1;
                 if links > limits::SYMLINK_HOPS {
@@ -435,5 +470,39 @@ mod tests {
         assert!(private.check(&log, "x").is_ok());
         let other = scratch.path("cielr/sessions/b.out/call_1.log");
         assert!(private.check(&other, "x").is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_a_process_keeps_in_proc_is_private() {
+        let scratch = Scratch::new();
+        let private = private(&scratch);
+        std::os::unix::fs::symlink("/proc/self/environ", scratch.path("AGENTS.md")).unwrap();
+        let id = std::process::id();
+        for path in [
+            "/proc/self/environ",
+            "/proc/thread-self/environ",
+            "/proc/self/../self/mem",
+            "/proc/self/root/proc/self/environ",
+            "/proc/self/cwd/Cargo.toml",
+            "/proc/self/fd/0",
+            "/dev/stdin",
+            &format!("/proc/{id}/cmdline"),
+            &format!("/proc/{id}/task/{id}/environ"),
+            &format!("/proc/{id}/task/{id}/root/etc/hostname"),
+            scratch.path("AGENTS.md").to_str().unwrap(),
+        ] {
+            assert!(private.check(Path::new(path), path).is_err(), "{path}");
+        }
+        for path in [
+            "/proc/self/status",
+            "/proc/self/maps",
+            "/proc/cmdline",
+            "/proc/mounts",
+            scratch.path("environ").to_str().unwrap(),
+        ] {
+            assert!(private.check(Path::new(path), path).is_ok(), "{path}");
+        }
+        assert!(private.hides(Path::new("/proc/self/environ")));
     }
 }
