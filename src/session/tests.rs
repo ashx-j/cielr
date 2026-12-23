@@ -88,6 +88,11 @@ fn user(text: &str) -> Record {
     Record::User(raw(json!({"role": "user", "content": text})))
 }
 
+fn image(file: &str) -> Record {
+    let image = json!({"type": "input_image", "blob": file, "mime": "image/png"});
+    Record::User(raw(json!({"role": "user", "content": [image]})))
+}
+
 fn turn_end(id: &str) -> Record {
     Record::TurnEnd(TurnEnd {
         turn_id: id.to_owned(),
@@ -499,7 +504,7 @@ fn a_log_that_cannot_be_read_fails_session_missing_naming_the_file() {
 fn a_fork_whose_images_cannot_be_linked_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
-        drop(session(&home, "src", vec![user("one"), turn_end("t1")]));
+        drop(session(&home, "src", vec![image("odd"), turn_end("t1")]));
         let odd = Paths::new(&home, "src").unwrap().blobs().join("odd");
         // A folder neither links nor copies as a file.
         fs::create_dir_all(&odd).unwrap();
@@ -853,7 +858,8 @@ fn a_claude_fork_fails_when_a_compaction_follows_the_last_finished_turn() {
 fn a_fork_links_the_source_images_and_numbers_new_ones_after_them() {
     within(LIMIT, || {
         let home = TempHome::new();
-        let (_source, mut writer) = session(&home, "src", vec![user("one"), turn_end("t1")]);
+        let records = vec![image("1.png"), turn_end("t1")];
+        let (_source, mut writer) = session(&home, "src", records);
         let name = writer.write_blob(b"png bytes", "png").unwrap();
 
         let mut forked = fork(
@@ -881,6 +887,37 @@ fn a_fork_links_the_source_images_and_numbers_new_ones_after_them() {
         let own = writer.write_blob(b"fork bytes", "png").unwrap();
         assert_ne!(own, name);
         assert_eq!(fs::read(&linked).unwrap(), b"png bytes");
+    });
+}
+
+#[test]
+fn a_fork_links_only_the_images_its_history_names() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![
+            image("1.png"),
+            turn_end("t1"),
+            compaction(vec![user("summary")]),
+            image("2.png"),
+            turn_end("t2"),
+            image("3.png"),
+            user(r#"A text with "blob":"4.png" in it."#),
+        ];
+        let (_source, mut writer) = session(&home, "src", records);
+        for _ in 1..=5 {
+            writer.write_blob(b"png bytes", "png").unwrap();
+        }
+        let images = |id: &str, turn| {
+            let (from, to) = ("src", header(id));
+            let forked = fork(&home, from, to, turn, ForkCopy::History, interrupted).unwrap();
+            let files = fs::read_dir(forked.paths().blobs()).unwrap();
+            let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(images("first", Some("t1")), ["1.png"]);
+        // A fork of the fork may go back past the compaction.
+        assert_eq!(images("last", None), ["1.png", "2.png"]);
     });
 }
 

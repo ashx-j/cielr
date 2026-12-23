@@ -2473,6 +2473,46 @@ fn a_cancel_while_a_permission_request_waits_unanswered_ends_the_turn_and_runs_n
     });
 }
 
+/// The names in the session's image folder.
+fn images(scratch: &Scratch, session: &str) -> Vec<String> {
+    let folder = scratch.home().join(format!("sessions/{session}.blobs"));
+    let files = fs::read_dir(folder).into_iter().flatten();
+    files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn only_the_image_of_a_prompt_that_is_kept_stays() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let slow = after(Duration::from_secs(60), text_reply("Done."));
+        let server = FakeServer::start(vec![text_reply("Seen."), slow]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        // The same image twice.
+        let look = |id| {
+            let mut prompt = prompt_request(id, &session, "Look.");
+            let blocks = prompt["params"]["prompt"].as_array_mut().unwrap();
+            blocks.push(json!({"type": "image", "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="}));
+            prompt
+        };
+        acp.send(&[look(2)]).await;
+        acp.next_where(|line| line["id"] == 2).await;
+        assert_eq!(images(&scratch, &session), ["1.png"]);
+
+        acp.send(&[look(3)]).await;
+        wait_for_requests(&server, 2).await;
+        assert_eq!(images(&scratch, &session).len(), 2);
+        acp.send(&[cancel(&session)]).await;
+        let done = acp.next_where(|line| line["id"] == 3).await;
+        assert_eq!(done["result"]["_meta"]["cielr"]["kept"], false);
+        assert_eq!(images(&scratch, &session), ["1.png"]);
+        acp.end().await;
+    });
+}
+
 #[test]
 fn a_close_during_a_turn_answers_after_the_turn_ended() {
     let scratch = Scratch::new();
