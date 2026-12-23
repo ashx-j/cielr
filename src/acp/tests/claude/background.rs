@@ -825,3 +825,37 @@ fn a_mode_change_that_takes_the_lock_first_keeps_the_exits_of_the_other_process(
         }
     });
 }
+
+/// Claude Code can take the notice and drop the prompt behind it on a cancel, so what the session
+/// lacks has to come with the notice.
+#[test]
+fn a_notice_before_a_prompt_brings_what_the_session_lost() {
+    with_claude(1, async |binary| {
+        let replies = vec![
+            call(&[held("toolu_1", "one")]),
+            say("It runs."),
+            Reply::Hang,
+            say("It ended."),
+            say("Yes."),
+        ];
+        let mut case = Case::new(&binary, &["one"], None, replies).await;
+        case.turn(2, "Start it.").await;
+        case.send(3, "Go on.").await;
+        wait_for_requests(&case.server, 3).await;
+        case.release("one").await;
+        case.cielr.acp.next_where(exited).await;
+        fs::remove_dir_all(case.scratch.dir.join("claude/projects")).unwrap();
+        kill(case.cielr.process());
+        case.cielr.acp.next_where(answers(3)).await;
+        case.turn(4, "And now?").await;
+        let request = requests(&case.server).pop().unwrap();
+        assert_eq!(count(&request, "NOT USER INPUT]\\n<recovered_thread>"), 1);
+        assert_eq!(count(&request, "Start it."), 1);
+        assert_eq!(notices(&request), 1);
+        case.turn(5, "Sure?").await;
+        let requests = requests(&case.server);
+        assert_share_their_prefix(&requests[3..]);
+        assert_eq!(notices(&requests[4]), 1);
+        case.cielr.end().await;
+    });
+}

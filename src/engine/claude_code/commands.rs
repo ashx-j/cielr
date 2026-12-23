@@ -12,6 +12,7 @@
 //! (`Turn::take_started`). A notice that Claude Code dropped is written again.
 
 use std::convert::Infallible;
+use std::mem;
 
 use super::process::Process;
 use super::record::Recovered;
@@ -141,18 +142,27 @@ impl<S: Sink> Turn<'_, S> {
 
     /// Tells the model before a prompt that is sent right after this. Not while a `bash_output` or
     /// `bash_stop` may still tell it in its result: `tell_with_results` comes after those.
+    /// The notice then brings `before`, what the session lacks, with its `records`: Claude Code can
+    /// take the notice and drop the prompt, and the session must hold what the log does. Returns
+    /// what is left for the prompt to bring.
     pub async fn tell_with_prompt(
         &self,
+        before: Option<Recovered>,
+        records: &mut Vec<Record>,
         live: &mut Live,
         process: &Process,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<Recovered>, Failure> {
         if live.own_calls_open() {
-            return Ok(());
+            return Ok(before);
         }
-        if let Some((text, records)) = self.notice(live, None).await? {
-            self.send_notice(&text, records, true, live, process);
-        }
-        Ok(())
+        let Some((notice, told)) = self.notice(live, None).await? else {
+            return Ok(before);
+        };
+        let text = after(before, &notice);
+        let mut records = mem::take(records);
+        records.extend(told);
+        self.send_notice(&text, records, true, live, process);
+        Ok(None)
     }
 
     /// Tells the model while an answer's calls run, once none of cielR's own can tell it any more.
@@ -184,15 +194,12 @@ impl<S: Sink> Turn<'_, S> {
         process: &Process,
     ) -> Result<(), Failure> {
         let mut records = Vec::new();
-        let mut text = String::new();
-        if let Some(before) = before {
-            self.recovering(&before, &mut records);
-            text = before.text + "\n\n";
+        if let Some(before) = &before {
+            self.recovering(before, &mut records);
         }
-        if let Some((notice, told)) = self.notice(live, wake).await? {
-            text.push_str(&notice);
-            records.extend(told);
-        }
+        let (notice, told) = self.notice(live, wake).await?.unwrap_or_default();
+        records.extend(told);
+        let text = after(before, &notice);
         self.send_notice(&text, records, false, live, process);
         Ok(())
     }
@@ -207,7 +214,7 @@ impl<S: Sink> Turn<'_, S> {
     ) {
         let uuid = new_id();
         process.send(wire::notice_frame(&uuid, text, with_prompt));
-        live.frames.push(Frame::notice(uuid, records, with_prompt));
+        live.frames.push(Frame::notice(uuid, records));
     }
 
     /// Notes each notice that started a turn of Claude Code's as taken into the history. Claude
@@ -253,6 +260,11 @@ impl<S: Sink> Turn<'_, S> {
         let started = self.thread.context.commands.started(&args.task_id)?;
         Some(started.command)
     }
+}
+
+/// `notice` with what the session lacks in front.
+fn after(before: Option<Recovered>, notice: &str) -> String {
+    before.map_or_else(String::new, |before| before.text + "\n\n") + notice
 }
 
 /// The commands `records` say the model was told of.

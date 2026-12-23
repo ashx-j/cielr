@@ -163,8 +163,6 @@ pub(super) struct Frame {
     pub unlogged: Option<Vec<Record>>,
     /// The instruction blocks its text holds.
     pub held: Vec<HeldBlock>,
-    /// A notice right before the frame of a prompt, which brings what the session lacks.
-    with_prompt: bool,
     /// Claude Code took it up, by itself or into the running turn.
     pub started: bool,
     /// A `result` came after the echo, or Claude Code dropped the frame.
@@ -174,11 +172,10 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub fn notice(uuid: String, records: Vec<Record>, with_prompt: bool) -> Frame {
+    pub fn notice(uuid: String, records: Vec<Record>) -> Frame {
         Frame {
             uuid,
             unlogged: Some(records),
-            with_prompt,
             ..Frame::default()
         }
     }
@@ -723,11 +720,12 @@ impl<S: Sink> Turn<'_, S> {
     ) -> Result<(), Failure> {
         let steered = steered.then(|| prompt.size());
         let mut records = Vec::new();
+        let recovers = before.is_some();
         if let Some(before) = &before {
             self.recovering(before, &mut records);
         }
-        self.tell_with_prompt(live, process).await?;
-        if before.is_some() || !live.unwritten.is_empty() || self.compaction_near(&prompt) {
+        let before = (self.tell_with_prompt(before, &mut records, live, process)).await?;
+        if recovers || !live.unwritten.is_empty() || self.compaction_near(&prompt) {
             prompt.restore(&Latest::new());
         } else {
             prompt.restore(&self.thread.state.borrow().latest);
@@ -921,10 +919,8 @@ impl<S: Sink> Turn<'_, S> {
         process: &mut Process,
     ) -> Result<(), Failure> {
         let frame = live.frames.iter_mut().find(|frame| frame.uuid == uuid);
-        if !frame.as_ref().is_some_and(|frame| frame.with_prompt) {
-            process.behind = false;
-            live.in_step = true;
-        }
+        process.behind = false;
+        live.in_step = true;
         let Some(frame) = frame else {
             return Ok(());
         };
