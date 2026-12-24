@@ -23,9 +23,9 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
-/// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
-/// back and fault them in again.
+/// The most free pages that hold memory. A request holds a buffer of 16 pages for its body,
+/// and each piece of it takes and drops 4 of 5 for TLS. With less, the pieces could give pages back
+/// and fault them in again.
 const MOST_KEPT: usize = 96;
 /// After so many frees, the kept pages that none of the allocations between them needed go back.
 /// A piece of a request frees about 17 blocks, so the pages of an upload stay until it ends.
