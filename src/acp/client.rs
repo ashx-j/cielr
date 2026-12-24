@@ -13,6 +13,7 @@
     )
 )]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -24,6 +25,9 @@ use serde_json::value::RawValue;
 
 use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
+
+/// A shorter line has no image worth a second look at it (`take_images`).
+const TAKE_IMAGES_FROM_BYTES: usize = 64 * 1024;
 
 /// A request from the client, read by its method with `parse`.
 #[cfg_attr(test, derive(Serialize))]
@@ -305,7 +309,82 @@ pub enum Sender {
     Other,
 }
 
+/// Cuts the data of a prompt's images out of its line, for `PromptRequest::put_images`. The first
+/// image keeps the memory of the line, so a prompt with one image never holds it twice. Any other
+/// line stays as it is, and so does one cielR cannot read, whose fault the types then name.
+pub fn take_images(line: &mut Vec<u8>) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Prompt<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        prompt: Vec<Block<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Block<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: Cow<'a, str>,
+        #[serde(borrow, default)]
+        data: Cow<'a, str>,
+    }
+    if line.len() < TAKE_IMAGES_FROM_BYTES {
+        return Vec::new();
+    }
+    let Ok(prompt) = serde_json::from_slice::<Prompt>(line) else {
+        return Vec::new();
+    };
+    let mut places = Vec::new();
+    for block in prompt.params.prompt {
+        match block.data {
+            _ if block.kind != "image" => {}
+            Cow::Borrowed(data) if !data.is_empty() => {
+                let start = data.as_ptr() as usize - line.as_ptr() as usize;
+                places.push(start..start + data.len());
+            }
+            // Written with escapes, so it is not in the line as it is, or empty.
+            _ => return Vec::new(),
+        }
+    }
+    if places.is_empty() {
+        return Vec::new();
+    }
+    // From the last image on, so every cut copies only what follows it.
+    let mut rest = std::mem::take(line);
+    let (mut texts, mut images) = (Vec::new(), Vec::new());
+    for (index, place) in places.into_iter().enumerate().rev() {
+        texts.push(rest.split_off(place.end));
+        let data = if index == 0 {
+            texts.push(rest[..place.start].to_vec());
+            rest.drain(..place.start);
+            std::mem::take(&mut rest)
+        } else {
+            let data = rest.split_off(place.start);
+            rest.shrink_to_fit();
+            data
+        };
+        images.push(String::from_utf8(data).expect("it was a string in the line"));
+    }
+    texts.reverse();
+    images.reverse();
+    *line = texts.concat();
+    images
+}
+
 impl PromptRequest {
+    /// Puts back what `take_images` cut out of this prompt's line.
+    pub fn put_images(&mut self, images: Vec<String>) {
+        let empty = self.prompt.iter_mut().filter_map(|block| match block {
+            ContentBlock::Image { data, .. } => Some(data),
+            _ => None,
+        });
+        for (data, image) in empty.zip(images) {
+            *data = Cow::Owned(image);
+        }
+    }
+
     pub fn into_parts(self) -> (Vec<ContentBlock<'static>>, Option<Request>) {
         let request = (self.meta.and_then(|meta| meta.cielr)).and_then(|cielr| cielr.request);
         (self.prompt, request)
@@ -410,7 +489,50 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::McpServer;
+    use super::{McpServer, PromptRequest, TAKE_IMAGES_FROM_BYTES, take_images};
+    use crate::acp::jsonrpc::Envelope;
+
+    /// The params of a prompt line, read as the server reads them, and how many images were cut.
+    fn read(line: &str) -> (serde_json::Value, usize) {
+        let mut line = line.as_bytes().to_vec();
+        let images = take_images(&mut line);
+        let count = images.len();
+        let envelope: Envelope = serde_json::from_slice(&line).unwrap();
+        let mut prompt: PromptRequest =
+            serde_json::from_str(envelope.params.unwrap().get()).unwrap();
+        prompt.put_images(images);
+        (serde_json::to_value(prompt).unwrap(), count)
+    }
+
+    #[test]
+    fn images_cut_out_of_a_line_come_back_in_their_places() {
+        let long = "QUJD".repeat(TAKE_IMAGES_FROM_BYTES / 4);
+        let text = r#"{"type":"text","text":"\"data\":\"x\" ü"}"#;
+        let image =
+            |data: &str| format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#);
+        for (blocks, cut) in [
+            (vec![image(&long)], 1),
+            (vec![text.into(), image(&long), text.into()], 1),
+            (
+                vec![image("QQ=="), text.into(), image(&long), image("Qg==")],
+                3,
+            ),
+            // An empty image and one with an escape go the slow way.
+            (vec![image(""), image(&long)], 0),
+            (vec![image(&long.replacen("QUJD", r"\/UJD", 1))], 0),
+            (vec![text.replace("ü", &long)], 0),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{{"sessionId":"s","prompt":[{}]}}}}"#,
+                blocks.join(",")
+            );
+            let whole: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                read(&line) == (whole["params"].clone(), cut),
+                "{cut} images"
+            );
+        }
+    }
 
     #[test]
     fn mcp_servers_other_than_http_are_kept_by_name_and_a_bad_http_entry_fails() {

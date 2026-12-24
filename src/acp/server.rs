@@ -23,7 +23,7 @@ use super::agent::{
     NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
 };
 use super::client::{
-    ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer,
+    ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer, take_images,
 };
 use super::common::{CielrMeta, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
@@ -97,7 +97,7 @@ impl<E: Engine + 'static> Agent<E> {
             };
             for line in batch {
                 match line {
-                    Line::Text(line) => self.dispatch(&line),
+                    Line::Text(line) => self.dispatch(line),
                     Line::TooLong => self.peer.fail(
                         None,
                         RpcError::Failed(error_data(&Failure::internal(format!(
@@ -119,8 +119,9 @@ impl<E: Engine + 'static> Agent<E> {
         self.peer.finish(ACP_EXIT_WAIT);
     }
 
-    fn dispatch(self: &Rc<Self>, line: &[u8]) {
-        let Ok(envelope) = serde_json::from_slice::<Envelope>(line) else {
+    fn dispatch(self: &Rc<Self>, mut line: Vec<u8>) {
+        let images = take_images(&mut line);
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(&line) else {
             let error = RpcError::ParseError("The line is not a JSON-RPC message.".into());
             return self.peer.fail(None, error);
         };
@@ -128,7 +129,12 @@ impl<E: Engine + 'static> Agent<E> {
             (Some(id), Some(method)) => {
                 let params = envelope.params.unwrap_or(empty_params());
                 match ClientRequest::parse(method, params) {
-                    Ok(Some(request)) => self.request(id, request),
+                    Ok(Some(mut request)) => {
+                        if let ClientRequest::Prompt(prompt) = &mut request {
+                            prompt.put_images(images);
+                        }
+                        self.request(id, request);
+                    }
                     Ok(None) => self.peer.fail(
                         Some(id),
                         RpcError::MethodNotFound(format!("cielR has no method {method}.")),
