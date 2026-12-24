@@ -38,17 +38,23 @@ PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 
 
-def cargo(*arguments, **profile):
+def cargo(command, *arguments, **profile):
     """Builds the release profile with these changes to it, and returns the path of the program."""
-    profile = {f"CARGO_PROFILE_RELEASE_{name.upper()}": value for name, value in {"strip": "false", **profile}.items()}
+    profile = {f"CARGO_PROFILE_RELEASE_{name.upper()}": value for name, value in profile.items()}
     done = subprocess.run(
-        [Path.home() / ".cargo/bin/cargo", *arguments, "--release", "--locked", "--target", TARGET,
-         "--target-dir", FOLDER, "--message-format", "json-render-diagnostics"],
+        [Path.home() / ".cargo/bin/cargo", command, "--bin", "cielr", "--release", "--locked", "--target", TARGET,
+         "--target-dir", FOLDER, "--message-format", "json-render-diagnostics", *arguments],
         cwd=ROOT, env={**os.environ, **profile}, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         raise SystemExit(done.returncode)
     built = [json.loads(line) for line in done.stdout.splitlines()]
-    return next(made["executable"] for made in built if made.get("executable") and made["profile"]["test"] == ("test" in arguments))
+    return next(made["executable"] for made in built if made.get("executable") and made["profile"]["test"] == (command == "test"))
+
+
+def shipped():
+    """The shipped binary with its symbols. The profile stays as it is, because cargo hashes it into
+    the names of all crates, and the compiler then makes slightly different code."""
+    return Program(cargo("rustc", "--", "-C", "strip=none"))
 
 
 # What a symbol says besides the path and the types of a function: a crate's hash, which impl block
@@ -86,14 +92,14 @@ def tests(program):
 
 
 def record():
-    shipped = Program(cargo("build"))
+    program = shipped()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
-    suite = Program(cargo("test", "--bin", "cielr", "--no-run", lto="off", codegen_units="16", opt_level="2"))
-    known = names(shipped, shipped.functions)
+    suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2"))
+    known = names(program, program.functions)
     groups = {
-        "Every thread, from its start on.": names(shipped, session(shipped, "open")),
-        "Turns with tools and long threads.": names(shipped, session(shipped, "turns")),
+        "Every thread, from its start on.": names(program, session(program, "open")),
+        "Turns with tools and long threads.": names(program, session(program, "turns")),
     }
     groups["What another processor runs in their place."] = {name for name in known if PROCESSORS.search(name)}
     features = {}
@@ -109,7 +115,7 @@ def record():
         lines += [f"# {title}", *sorted((ran & known) - placed)]
         placed |= ran
     ORDER.write_text("\n".join(lines) + "\n")
-    report(shipped)
+    report(program)
 
 
 def report(program):
@@ -128,7 +134,7 @@ def report(program):
 
 
 def check():
-    if not report(Program(cargo("build"))):
+    if not report(shipped()):
         raise SystemExit("The list is too old. Write it again: agent-build python3 -B scripts/layout/layout.py record")
 
 
