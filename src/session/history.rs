@@ -25,23 +25,27 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. cielR
-/// never changes the bytes a `LogItem` names: a log only grows, and only a line that no history holds
-/// is ever cut off it.
+/// A thread's log or one of its images, open to read any part of it from any thread, also while
+/// `LogWriter` writes. cielR never changes the bytes a `LogItem` names: a log only grows, and only a
+/// line that no history holds is ever cut off it.
 #[derive(Debug)]
-pub struct LogFile {
+pub struct SessionFile {
     path: PathBuf,
     file: File,
 }
 
-impl LogFile {
-    fn open(path: PathBuf) -> io::Result<LogFile> {
+impl SessionFile {
+    pub fn open(path: PathBuf) -> io::Result<SessionFile> {
         let file = File::open(&path)?;
-        Ok(LogFile { path, file })
+        Ok(SessionFile { path, file })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn size(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
     }
 
     /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
@@ -98,7 +102,7 @@ impl LogFile {
         Ok(stamp(&self.file)? != stamp(file)?)
     }
 
-    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
+    /// Fills `buffer` with the file's bytes from `at` on. Fails when the file ends before.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
@@ -128,7 +132,7 @@ impl LogFile {
 /// bytes checks them against `sum`.
 #[derive(Debug, Clone)]
 pub struct LogSlice {
-    pub log: Arc<LogFile>,
+    pub log: Arc<SessionFile>,
     pub at: u64,
     pub len: usize,
     /// `Sum::of` the item.
@@ -136,7 +140,7 @@ pub struct LogSlice {
 }
 
 impl LogSlice {
-    fn new(log: Arc<LogFile>, item: &LogItem) -> LogSlice {
+    fn new(log: Arc<SessionFile>, item: &LogItem) -> LogSlice {
         LogSlice {
             log,
             at: item.at,
@@ -182,7 +186,7 @@ fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
 pub struct History<B = Box<RawValue>> {
     paths: Paths,
     header: Header,
-    log: Arc<LogFile>,
+    log: Arc<SessionFile>,
     entries: Vec<Entry<B>>,
     next_seq: u64,
     /// Lines loading made that are not on disk yet: results for interrupted calls. `lock`
@@ -206,7 +210,7 @@ impl<B: Body> History<B> {
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
-            log: Arc::new(LogFile::open(paths.log())?),
+            log: Arc::new(SessionFile::open(paths.log())?),
             paths,
             header,
             entries: Vec::new(),
@@ -294,7 +298,7 @@ impl<B: Body> History<B> {
             next_seq: reader.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.position().offset,
-            log: Arc::new(LogFile {
+            log: Arc::new(SessionFile {
                 path: paths.log(),
                 file: reader.reader.into_inner(),
             }),
@@ -429,7 +433,7 @@ impl<B: Body> History<B> {
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
         } else {
-            self.log = Arc::new(LogFile { path, file });
+            self.log = Arc::new(SessionFile { path, file });
         }
         let log = self.log.clone();
         let mut changed = false;
@@ -483,7 +487,7 @@ impl History<LogItem> {
 /// Reads items in the order of the log, in pieces of `LOG_READ_AHEAD_BYTES`. Only once
 /// `History::lock` wrote what loading made.
 pub struct Ahead<'h> {
-    log: &'h LogFile,
+    log: &'h SessionFile,
     /// Where the last item ends. Nothing past it is of use.
     end: u64,
     /// The place of `bytes` in the log.
@@ -610,7 +614,7 @@ fn appended_since(file: &mut File, whole_len: u64) -> io::Result<bool> {
 /// Appends to a locked log. Dropping it releases the lock, which `session/close` does.
 pub struct LogWriter {
     /// The file its history reads.
-    log: Arc<LogFile>,
+    log: Arc<SessionFile>,
     /// Bytes of whole lines written. A failed write is cut back to it.
     committed: u64,
     blobs: PathBuf,
@@ -645,7 +649,7 @@ impl LogWriter {
         history: &mut History<B>,
         records: Vec<Record>,
     ) -> io::Result<()> {
-        self.append_with(history, records, LogFile::write_all_at)
+        self.append_with(history, records, SessionFile::write_all_at)
     }
 
     /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
@@ -678,7 +682,7 @@ impl LogWriter {
         &mut self,
         history: &mut History<B>,
         mut records: Vec<Record>,
-        write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
+        write: impl FnOnce(&SessionFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other(
