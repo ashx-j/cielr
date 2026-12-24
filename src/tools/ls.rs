@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::{self, format_size};
+use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, resolve, text_output, walk,
+    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, resolve, text_output,
     with_notices,
 };
 use crate::limits::{LS_DEFAULT_ENTRIES, TOOL_RESULT_MAX_BYTES};
@@ -49,24 +50,19 @@ fn ls(
         .unwrap_or(LS_DEFAULT_ENTRIES)
         .max(1);
 
-    let mut walker = walk(dir, private, false);
-    walker.max_depth(Some(1));
-    let mut entries: Vec<_> = walker
-        .build()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.depth() == 1)
+    let mut entries: Vec<_> = Walk::folder(dir, private)
         .map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.into_path(),
-            )
+            let name = entry.name.to_string_lossy().into_owned();
+            (name, entry.path, entry.kind)
         })
         .collect();
-    entries.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    entries.sort_by_cached_key(|(name, ..)| name.to_lowercase());
 
+    // An entry that cannot be read is left out. For a file only the folder can be the reason.
+    let readable = std::fs::metadata(dir.join(".")).is_ok();
     let mut listed = Vec::new();
     let mut more = false;
-    for (name, path) in entries {
+    for (name, path, kind) in entries {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
@@ -74,14 +70,15 @@ fn ls(
             more = true;
             break;
         }
-        // Follows symlinks, as lunR does; an entry that cannot be read is left out.
-        let Ok(metadata) = std::fs::metadata(&path) else {
-            continue;
+        // Follows symlinks, as lunR does.
+        let is_dir = match kind.is_file() {
+            true => readable.then_some(false),
+            false => std::fs::metadata(&path).ok().map(|found| found.is_dir()),
         };
-        listed.push(if metadata.is_dir() {
-            format!("{name}/")
-        } else {
-            name
+        listed.push(match is_dir {
+            Some(true) => format!("{name}/"),
+            Some(false) => name,
+            None => continue,
         });
     }
     if listed.is_empty() {
