@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -1962,7 +1962,7 @@ mod tests {
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
-        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        std::fs::write(&path, vec![1; 4 * POOLED_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -2953,7 +2953,7 @@ mod tests {
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
         // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..IMAGE_PIECE * 2 + 1000)
+        let image: Vec<u8> = (0..POOLED_PIECE * 2 + 1000)
             .map(|i| (i * 7 % 251) as u8)
             .collect();
         std::fs::write(&path, &image).expect("the image is written");
