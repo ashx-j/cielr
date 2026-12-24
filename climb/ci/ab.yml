@@ -1,0 +1,31 @@
+name: climb ab
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4, 5, 6] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          bash climb/ci/fetch.sh "@BINARIES@"
+          python3 climb/ci/ab.py play out${{ matrix.n }}.jsonl "@ONE@" "@TWO@"
+          python3 climb/ci/ab.py table out${{ matrix.n }}.jsonl
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "out${{ matrix.n }}", path: "out*.jsonl", retention-days: 7 }
+  result:
+    needs: play
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          gh run download ${{ github.run_id }} -R ashx-j/cielr -D out
+          python3 climb/ci/ab.py table out/*/*.jsonl | tee result.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: result, path: result.txt, retention-days: 7 }

@@ -44,16 +44,24 @@ release's, also not by a little.
 ## How to work
 
 - Read `AGENTS.md` and the module docs of what you change. Then branch from `origin/main` under the name the lead gave.
-- Builds are the bottleneck. This machine builds one thing at a time, through `agent-build`, and other attempts wait for
-  the same lock. Use `agent-build cargo check` and single tests here. Leave the full tests, clippy and the release builds to CI: open a **draft** pull
-  request early (repo `ashx-j/cielr`, base `main`), push, and fetch the binary with `gh run download <id> -n cielr`. CI takes
-  about 6 minutes and runs several attempts side by side. Do not sit in a loop: `gh run watch <id> --exit-status` in the
-  background is fine.
-- Measure with the lab: `git show origin/climb/lab:climb/lab.py > /tmp/lab-<attempt>.py`, then
-  `agent-build python3 /tmp/lab-<attempt>.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]`. Compare with the release build of
-  `origin/main` (CI's `cielr` artifact of the newest run on main), in turns A B A B, at least 5 of each, and give medians. `--strace <file>` and
-  `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it needs a build with symbols and
-  frame pointers and never goes into a pull request.
+- **GitHub builds, tests and measures. The laptops do not.** homeserver reached a load of 65 with its swap full, and 26 builds
+  waited in 1 queue. The repo is public, so its runners cost nothing and many run at once. On a laptop run only
+  `agent-build cargo check` and single tests in a debug build, 1 at a time. No release or LTO build, no full test suite, no
+  measuring loop, no stress run that lasts longer than 2 minutes, and never anything heavy outside `agent-build`.
+- Open a **draft** pull request early (repo `ashx-j/cielr`, base `main`) and push. CI runs clippy and all tests and builds the
+  release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
+  run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
+- Measure on the runners: `git show origin/climb/lab:climb/ci/run.sh > /tmp/run-<attempt>.sh`, then
+  `bash /tmp/run-<attempt>.sh ab <attempt> "main=51241728392 new=<your CI run>" "start turn long stream stream+pace fleet" 10`.
+  It plays climb/lab.py on 6 runners, in turns, prints medians and the change with its spread, and leaves the raw results in a
+  folder. Keep it as a background command, so that you get woken. Several of them can run at once. 51241728392 is main at 61688f2.
+- Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
+  climb/differ.py on 8 runners with 25 random seeds each.
+- For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]` also runs on a laptop, once.
+  `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
+  needs a build with symbols and frame pointers and never goes into a pull request.
+- Wait for CI with `gh run watch <id> --exit-status` as a background command, not in a loop, and never end your turn with
+  nothing left that wakes you.
 - The lab is for you. The judge (`scripts/judge.sh`) and the exam run on another machine, only the lead starts them.
 - Commit in clear steps, keep the branch rebased on `origin/main`, and leave the pull request as a draft. The lead merges.
 

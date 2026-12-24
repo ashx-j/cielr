@@ -1,0 +1,30 @@
+#!/bin/bash
+# Measures or compares release binaries of CI runs on GitHub's runners, and prints the result.
+#
+#   run.sh ab <name> "main=51241728392 new=<run id>" "turn long stream+pace" [rounds]
+#   run.sh differ <name> "main=51241728392 new=<run id>" [seeds per runner]
+#
+# A binary is <label>=<CI run id>[/<artifact>], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
+# `ab` plays each scenario of lab.py `rounds` (10) times on 6 runners, in turns, and takes the median of the runners' changes.
+# `differ` plays differ.py's cases with other seeds on each of 8 runners.
+set -euo pipefail
+mode=$1 name=$2 binaries=$3; shift 3
+repo=ashx-j/cielr branch=climb-run/$name-$(date +%s)
+git fetch -q origin climb/lab
+export GIT_INDEX_FILE; GIT_INDEX_FILE=$(mktemp -u)
+trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+git read-tree FETCH_HEAD
+git rm -rq --cached .github/workflows
+job=$(git show "FETCH_HEAD:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
+git update-index --add --cacheinfo "100644,$(git hash-object -w --stdin <<<"$job"),.github/workflows/run.yml"
+commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "Run $mode for $name")
+git push -q origin "$commit:refs/heads/$branch"
+for _ in $(seq 30); do
+  id=$(gh run list -R $repo --branch "$branch" --limit 1 --json databaseId -q '.[].databaseId'); [ -n "$id" ] && break; sleep 4
+done
+echo "https://github.com/$repo/actions/runs/$id"
+gh run watch "$id" -R $repo --interval 20 >/dev/null || true
+git push -q origin --delete "$branch"
+gh run view "$id" -R $repo --json conclusion,jobs -q '.conclusion, (.jobs[]|select(.conclusion!="success")|"\(.name) \(.conclusion)")'
+out=$(mktemp -d); gh run download "$id" -R $repo -D "$out"; echo "raw results: $out"
+cat "$out"/result/result.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
