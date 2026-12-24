@@ -1,0 +1,537 @@
+"""Measures the limits of the climb that lab.py does not: peaks, delays of text, idle, memory that comes back, exit, the
+network, leftovers and the disk. Says for each number whether a candidate is worse than main.
+
+Usage: limits.py <main> <candidate>... [--rounds 6] [--only peak,delay,idle,exit,trace] [--out results.jsonl]
+       limits.py --table <results.jsonl>... [--all]
+
+Each round plays all binaries with the same seed, one after the other, so it gives 1 pair of values for each number. The
+table shows the median of both, the median of the pairs' differences, and between which values 8 of 10 differences lie.
+"worse" means both: the difference is beyond the number's own step (STEPS), and so many pairs agree on its direction that
+chance does it less than once in 10,000 numbers. That takes 14 pairs or more, so 3 runners with 6 rounds each. With fewer
+pairs the table has no verdict.
+
+peak   The highest memory in a phase, each in a process of its own. `own` is anonymous memory, `total` has the file pages too.
+       Exact where kmem:rss_stat can be traced (as on the runners, see ci/limits.yml), else sampled, which misses short peaks.
+       `cgroup` is the kernel's peak for cielR with its commands, its sockets and the files it wrote. Only on the runners.
+delay  From the write of a piece of text by the server to its arrival at the client. Server and client are 2 processes.
+idle   60 s of idle time, from 1 s after the last answer. All rounds idle at once. CPU has threads that came and went, the
+       wakeups and switches do not.
+back   The first prompt after that idle time, until its first request arrived. `regained` is the memory against the end of the
+       idle time, `grown` against its start. Memory that was only dropped while idle shows in `regained` and `faults`.
+exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
+net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
+       `KB told early` is what the client got while a file that cielR syncs held bytes that were not synced yet.
+       `KB told before syncs` is how much the client had when each sync ended, added up, so it grows when one comes later.
+"""
+import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
+from pathlib import Path
+
+import lab
+from lab import coding, small
+
+IDLE = 60
+TRACING = Path("/sys/kernel/tracing/instances/climb")
+CGROUP = Path("/sys/fs/cgroup/climb")
+CLIENT, SERVER = {3}, {2}  # lab.py keeps cielR on processor 0.
+
+# The smallest difference that counts, as (absolute, share of main's value). The larger of both holds.
+STEPS = {
+    "peak.*.cgroup MiB": (0.13, 0.02),
+    "peak.*": (0.016, 0.005),
+    "delay.*p50 us": (3, 0.03),
+    "delay.*p95 us": (8, 0.06),
+    "delay.*p99 us": (15, 0.10),
+    "*wakeups": (0.5, 0),
+    "*switches": (0.5, 0),
+    "idle.*cpu ms": (0.1, 0.05),
+    "idle.*MiB": (0.016, 0.005),
+    "back.*MiB": (0.032, 0.05),
+    "back.*faults": (3, 0.03),
+    "back.*cpu ms": (0.1, 0.04),
+    "exit.* ms": (0.3, 0.1),
+    "net.sent bytes/request": (16, 0.0005),
+    "net.sends/request": (0.05, 0),
+    "net.receives/request": (0.5, 0.02),
+    "disk.bytes": (64, 0.005),
+    "disk.kept bytes": (64, 0.005),
+    "disk.KB told*": (0.05, 0.001),
+    "*": (0, 0),
+}
+# More resumed handshakes are no loss, and fewer or more syncs both are.
+SMALLER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
+
+
+class Model(lab.Model):
+    """lab.py's model, whose script may hold a function that makes an answer from the end of the request."""
+    def answer(self, c, items):
+        super().answer(c, items(self.reqs[-1][2].decode(errors="replace")) if callable(items) else items)
+
+    def drop(self):
+        for c in self.conns:
+            with contextlib.suppress(OSError): c.shutdown(socket.SHUT_RDWR)
+
+
+class Lab(lab.Lab):
+    strace_options = ("-yy", "-s", "0", "-e", "trace=network,desc,fsync,fdatasync,sync,syncfs,sync_file_range,msync,rename,renameat,renameat2,unlink")
+    group = None
+
+    def __init__(self, binary, seed):
+        super().__init__(argparse.Namespace(binary=binary, seed=f"limits {seed}", pace=False, prof=None, strace=None, nopin=False))
+        self.model = Model()
+
+    def before(self):
+        super().before()
+        if self.group: (self.group / "cgroup.procs").write_text("0")
+
+    def open(self):
+        x = self.start(); x.new(); return x
+
+    def close(self): shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def every_tool(l, size=5000):
+    """A turn with every tool that does not wait for the user."""
+    def task(name):
+        def items(body):
+            nonlocal id
+            if found := re.search(r"Started background command ([\w-]+)", body): id = found[1]
+            return [{"call": name, "args": {"taskId": id}}]
+        return items
+    id, path = None, f"src/new/{l.rng.getrandbits(30)}.rs"
+    return [
+        [{"think": l.text(150)}, l.grep(), {"call": "find", "args": {"pattern": "*.rs"}}, {"call": "ls", "args": {"path": "src"}}],
+        [l.read(), l.read()],
+        [{"call": "todo_write", "args": {"todos": [{"content": "Look", "status": "in_progress"}]}}],
+        [l.edit()],
+        [{"call": "write", "args": {"path": path, "content": l.code(size)}}],
+        [l.bash("echo out; sleep 0.05; wc -c src/big.rs")],
+        [{"call": "bash", "args": {"command": "echo begun; exec sleep 300", "background": True}}],
+        task("bash_output"), task("bash_stop"),
+        [{"text": l.text(600)}],
+    ]
+
+
+# The memory of a process.
+
+def rollup(pid):
+    """(total, own) in MiB. `total` counts each page of a file whole, since nobody shares this copy of the binary."""
+    t = Path(f"/proc/{pid}/smaps_rollup").read_text()
+    kib = lambda k: int(re.search(rf"^{k}:\s+(\d+)", t, re.M)[1])
+    return (kib("Rss") + kib("Swap")) / 1024, (kib("Anonymous") + kib("Swap")) / 1024
+
+
+class Peak:
+    """The peak of the process that `start` starts, between `begin` and `end`."""
+    traced = os.access(TRACING / "events/kmem/rss_stat/enable", os.W_OK)
+    grouped = os.access(CGROUP / "cgroup.procs", os.W_OK)
+
+    def __init__(self, l):
+        self.l, self.reset, self.samples, self.done = l, None, [], threading.Event()
+        if self.traced:
+            for name, value in ("tracing_on", 0), ("trace_clock", "mono"), ("trace", ""), ("buffer_size_kb", 16384), ("options/event-fork", 1), ("set_event_pid", threading.get_native_id()), ("events/kmem/rss_stat/enable", 1), ("tracing_on", 1): (TRACING / name).write_text(str(value))
+        if self.grouped:
+            l.group = CGROUP / f"peak-{time.monotonic_ns()}"; l.group.mkdir()
+
+    def begin(self, x):
+        """Counts from here on. Without it the peak has the whole life of the process."""
+        if self.traced: (TRACING / "trace_marker").write_text("climb begins")
+        if self.grouped:
+            self.reset = open(self.l.group / "memory.peak", "r+")
+            with contextlib.suppress(OSError): self.reset.write("0\n"); self.reset.flush()
+        if not self.traced: self.sample(x)
+
+    def sample(self, x):
+        def run():
+            with contextlib.suppress(OSError, TypeError):
+                while not self.done.is_set(): self.samples.append(rollup(x.pid)); time.sleep(0.0005)
+        self.thread = threading.Thread(target=run, daemon=True); self.thread.start()
+
+    def end(self, x):
+        out = {}
+        if self.traced:
+            (TRACING / "tracing_on").write_text("0")
+            total, own = self.read(x.pid)
+        else:
+            self.done.set(); self.thread.join()
+            total, own = (max(s[i] for s in self.samples) for i in (0, 1))
+        out |= {"total MiB": total, "own MiB": own}
+        if self.grouped:
+            source = self.reset or open(self.l.group / "memory.peak")
+            source.seek(0); out["cgroup MiB"] = int(source.read()) / 2**20; source.close()
+        x.end()
+        if self.grouped:
+            for _ in range(100):
+                with contextlib.suppress(OSError): self.l.group.rmdir(); break
+                time.sleep(0.01)
+            self.l.group = None
+        return out
+
+    def read(self, pid):
+        """The kernel writes an event for each change of a process's page counts, so their maximum is exact."""
+        assert all("overrun: 0" in f.read_text() for f in TRACING.glob("per_cpu/cpu*/stats")), "the trace lost events"
+        event = re.compile(r"-(\d+)\s.*(?:rss_stat: mm_id=(\d+) curr=(\d) type=(\w+) size=(-?\d+)B|(climb begins))")
+        found = [m.groups() for m in map(event.search, open(TRACING / "trace")) if m]
+        mm = [f[1] for f in found if f[0] == str(pid) and f[2] == "1"][-1]
+        now, total, own = collections.Counter(), 0, 0
+        for _, id, _, kind, size, begins in found:
+            if begins: total = own = 0
+            elif id == mm: now[kind] = int(size)
+            else: continue
+            mine = now["MM_ANONPAGES"] + now["MM_SWAPENTS"]
+            own, total = max(own, mine), max(total, mine + now["MM_FILEPAGES"] + now["MM_SHMEMPAGES"])
+        return total / 2**20, own / 2**20
+
+
+def peak(l, long):
+    big = "src/huge.rs"; l.files[big] = l.code(4_000_000); (l.dir / "work" / big).write_text(l.files[big])
+    old = l.files[big].splitlines(True)[45_000]
+    edit_huge = {"call": "edit", "args": {"path": big, "edits": [{"oldText": old, "newText": l.code(120)}]}}
+    phases = {
+        "start": None,
+        "coding": lambda x: (x.turn(coding(l)), x.turn(every_tool(l))),
+        "output": lambda x: x.turn([[l.bash("seq 1 2500000")], [{"text": "ok"}]]),
+        "file": lambda x: x.turn([[{"call": "read", "args": {"path": big, "offset": 9000, "limit": 900}}], [edit_huge], [{"text": "ok"}]]),
+        "images": lambda x: x.turn(small(l), images=3),
+        "resume": lambda x: (x.resume(long), x.turn(small(l))),
+        "compact": lambda x: x.turn([[{"text": l.text(3000)}]], text="/compact"),
+    }
+    out = {}
+    for name, play in phases.items():
+        p = Peak(l); x = l.start()
+        if name in ("resume", "compact"): pass
+        elif name != "start": x.new()
+        if name == "compact": x.resume(long); x.turn(small(l))
+        if play: time.sleep(0.1); p.begin(x); play(x)
+        else:
+            if not p.traced: p.sample(x)
+            x.new()
+        time.sleep(0.02)
+        out |= {f"peak.{name}.{k}": v for k, v in p.end(x).items()}
+    l.files.pop(big); (l.dir / "work" / big).unlink()
+    return out
+
+
+class Paced(lab.Model):
+    """A server in a process of its own that sends 1 text in pieces at planned times, and notes when each left."""
+    PATTERNS = {"pace": (1000, 1, 0.004), "burst": (40, 25, 0.1), "pause": (50, 4, 0.15)}  # Groups, pieces in each, seconds between.
+
+    def accept(self): pass
+
+    def fork(self, l):
+        self.pieces = [f"{l.rng.choice(lab.W)[:5]} " for _ in range(100 + sum(n * k for n, k, _ in self.PATTERNS.values()))]
+        self.notes = l.dir / "left.json"
+        self.pid = os.fork()
+        if self.pid: return
+        try: os.sched_setaffinity(0, SERVER); self.script = [None]; super().accept()
+        finally: os._exit(1)
+
+    def answer(self, c, _):
+        text = "".join(self.pieces)
+        first, *_, last, done, completed = lab.events([{"text": text}], 1)
+        added = {"type": "response.output_item.added", "output_index": 0, "item_id": "i1_0", "item": {**done["item"], "content": []}}
+        for ev in first, added: c.sendall(lab.frame(ev))
+        frames, left, kinds = [lab.frame({**last, "delta": p}) for p in self.pieces], [], []
+        at, i = time.monotonic() + 0.05, 0
+        for name, (groups, size, wait) in {"warm": (100, 1, 0.004), **self.PATTERNS}.items():
+            for _ in range(groups):
+                at += wait
+                if (rest := at - time.monotonic()) > 0: time.sleep(rest)
+                for n in range(size):
+                    left.append(time.monotonic()); c.sendall(frames[i]); i += 1
+                    # After a pause only the first piece counts. The others come at a real pace.
+                    kinds.append(name if name != "pause" or n == 0 else "warm")
+                    if name == "pause" and n < size - 1: time.sleep(0.004)
+        time.sleep(0.05)
+        self.notes.write_text(json.dumps([left, kinds]))
+        for ev in done, completed: c.sendall(lab.frame(ev))
+
+
+def delay(l, _):
+    usual, l.model = l.model, Paced(); l.model.fork(l)
+    mine = os.sched_getaffinity(0)
+    try:
+        x = l.open(); time.sleep(0.2)
+        fd = x.p.stdout.fileno(); os.set_blocking(fd, False); x.p.stdout.read(); os.set_blocking(fd, True)
+        os.sched_setaffinity(0, CLIENT & mine or mine)
+        x.ask([]); got = []
+        end = re.compile(rb'"id":%d[,}]' % x.id)
+        while not got or not end.search(got[-1][1][-4000:]):
+            data = os.read(fd, 1 << 20); got.append((time.monotonic(), data))
+            assert data, "cielR ended in the middle of the text"
+        x.end()
+        left, kinds = json.loads(l.model.notes.read_text())
+    finally:
+        os.sched_setaffinity(0, mine); os.kill(l.model.pid, signal.SIGKILL); os.waitpid(l.model.pid, 0)
+        pieces, l.model = l.model.pieces, usual
+    shown, had, rest = [], 0, b""  # How many characters of the text the client had, and when.
+    for at, data in got:
+        *lines, rest = (rest + data).split(b"\n")
+        for line in lines:
+            u = json.loads(line).get("params", {}).get("update", {})
+            if u.get("sessionUpdate") == "agent_message_chunk": had += len(u["content"]["text"]); shown.append((had, at))
+    assert had == sum(map(len, pieces)), "the client did not get the whole text"
+    delays, due, i = collections.defaultdict(list), 0, 0
+    for piece, sent, kind in zip(pieces, left, kinds):
+        due += len(piece)
+        while shown[i][0] < due: i += 1
+        delays[kind].append((shown[i][1] - sent) * 1e6)
+    out = {}
+    for kind in Paced.PATTERNS:
+        d = sorted(delays[kind])
+        out |= {f"delay.{kind} p{p} us": d[min(len(d) - 1, len(d) * p // 100)] for p in (50, 95, 99)}
+    return out
+
+
+# Idle time and what comes after it.
+
+def threads(pid):
+    out = {}
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        with contextlib.suppress(OSError):
+            status = (task / "status").read_text()
+            out[task.name] = int((task / "schedstat").read_text().split()[2]), sum(map(int, re.findall(r"ctxt_switches:\s+(\d+)", status)))
+    return out
+
+
+def children(pid): return [c for t in Path(f"/proc/{pid}/task").iterdir() for c in (t / "children").read_text().split()]
+
+
+def faults(pid):
+    f = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split(); return int(f[7]) + int(f[9])
+
+
+def held(pid): return {"files": len(os.listdir(f"/proc/{pid}/fd")), "threads": len(threads(pid)), "processes": len(children(pid))}
+
+
+class Idler:
+    """1 thread that did something, idles, and goes on."""
+    def __init__(self, l, long, case):
+        self.l, self.case = l, case
+        self.x = x = l.open() if case != "long" else l.start()
+        if case == "turn": x.turn(coding(l)); x.turn(every_tool(l))
+        if case == "long": x.resume(long); x.turn(small(l))
+        time.sleep(1)
+        self.left = held(x.pid)
+        self.memory, self.cpu, self.threads, self.since = rollup(x.pid), x.cpu(), threads(x.pid), time.monotonic()
+
+    def go_on(self, idle):
+        x, l = self.x, self.l
+        time.sleep(max(0, self.since + idle - time.monotonic()))
+        cpu, now, left = x.cpu(), threads(x.pid), held(x.pid)
+        memory = rollup(x.pid)
+        # A thread that is gone woke up at least once more, to end.
+        woke, switched = (sum(now[t][i] - self.threads.get(t, (0, 0))[i] for t in now) + len(self.threads.keys() - now) for i in (0, 1))
+        out = {f"idle.{self.case}.{k}": v for k, v in {"wakeups": woke, "switches": switched, "cpu ms": cpu - self.cpu, "total MiB": memory[0], "own MiB": memory[1]}.items()}
+        count, cpu = faults(x.pid), x.cpu()
+        # The model waits with its answer, so what cielR did until the request is all there is to count.
+        l.model.think = 0.15
+        _, first = x.ask(small(l))
+        while len(l.model.reqs) <= first: time.sleep(0.002)
+        time.sleep(0.05)
+        step = {"faults": faults(x.pid) - count, "cpu ms": x.cpu() - cpu}
+        x.wait(); l.model.think = 0; time.sleep(0.5)
+        after = rollup(x.pid)
+        step |= {"regained total MiB": after[0] - memory[0], "regained own MiB": after[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1]}
+        out |= {f"back.{self.case}.{k}": v for k, v in step.items()}
+        if self.case == "turn":
+            out |= {f"left.after turn {k}": v for k, v in self.left.items()} | {f"left.after idle {k}": v for k, v in left.items()}
+        x.end()
+        return out
+
+
+def outlived():
+    """The processes that lost their parent and came to this one, which kills them."""
+    time.sleep(0.02); found = []
+    for pid in map(int, children(os.getpid())):
+        with contextlib.suppress(OSError): os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); found.append(pid)
+    return len(found)
+
+
+def leave(l, _):
+    out, left = {}, 0
+    for case in "idle", "background", "stream", "command":
+        for way in "eof", "term":
+            times = []
+            for _ in range(3):
+                x = l.open()
+                if case in ("idle", "background"):
+                    x.turn([[{"call": "bash", "args": {"command": "exec sleep 300", "background": True}} if case == "background" else l.read()], [{"text": "ok"}]]); time.sleep(0.3)
+                else:
+                    l.model.piece = 0.004
+                    x.ask([[{"text": l.text(3000)}]] if case == "stream" else [[l.bash("sleep 300; echo")], [{"text": "ok"}]])
+                    seen = b'"agent_message_chunk"' if case == "stream" else b'"in_progress"'
+                    while seen not in x.p.stdout.readline(): pass
+                    time.sleep(0.1)
+                gone = os.pidfd_open(x.pid)
+                # The rest of its output must not hold it up.
+                threading.Thread(target=x.p.stdout.read, daemon=True).start()
+                at = time.monotonic()
+                x.p.stdin.close() if way == "eof" else x.p.send_signal(signal.SIGTERM)
+                assert select.select([gone], [], [], 20)[0], "cielR did not exit within 20 s"
+                times.append((time.monotonic() - at) * 1000)
+                os.close(gone); x.p.wait(); l.model.piece = 0
+                if way == "term": x.p.stdin.close()
+                left += outlived()
+            out[f"exit.{case} {way} ms"] = statistics.median(times)
+    return out | {"exit.left processes": left}
+
+
+# What strace sees: the network and the disk.
+
+def files(folder): return {p: p.stat().st_size for p in folder.rglob("*") if p.is_file()}
+
+
+def bytes_in(c): return struct.unpack_from("Q", c.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256), 128)[0]
+
+
+def trace(l, _):
+    m, log = l.model, l.dir / "strace"
+    homes = [l.dir / "home", l.dir / "user"]
+    old, conns, opened, reqs = {p for h in homes for p in files(h)}, len(m.conns), m.opened, len(m.reqs)
+    l.a.strace, m.piece = str(log), 0.004
+    try:
+        x = l.open(); x.turn(every_tool(l, 600)); m.drop(); time.sleep(0.2); x.turn(small(l)); time.sleep(0.3); x.end()
+    finally: l.a.strace, m.piece = None, 0
+    new, reqs = m.conns[conns:], len(m.reqs) - reqs
+    out = {"net.sent bytes/request": sum(map(bytes_in, new)) / reqs, "net.connections": m.opened - opened,
+           "net.tls full": sum(not c.session_reused for c in new), "net.tls resumed": sum(bool(c.session_reused) for c in new)}
+    seen = calls(log, str(l.dir / "home"))
+    kept = {p: n for h in homes for p, n in files(h).items() if p not in old}
+    elsewhere = [p for p in seen.pop("made") if not p.startswith((str(l.dir), "/dev/", "/proc/")) and os.path.exists(p)]
+    out |= {f"net.{k}/request": seen.pop(k) / reqs for k in ("sends", "receives")}
+    return out | {f"disk.{k}": v for k, v in seen.items()} | {"disk.kept files": len(kept) + len(elsewhere), "disk.kept bytes": sum(kept.values())}
+
+
+def calls(log, home):
+    """Reads cielR's own calls out of the strace log, without those of its commands."""
+    counts, own, begun, commands = collections.Counter(), None, {}, set()
+    client, at_sync, dirty, told, synced, made = 0, [], set(), [], set(), set()
+    call = re.compile(r"(\w+)\((?:(\d+)<((?:TCP(?:v6)?:)?[^>]*(?:->[^>]*)?)>)?.*= (-?\d+)(?:<([^>]*)>)?")
+    for line in open(log, errors="replace"):
+        pid, _, text = line.split(maxsplit=2)
+        own = own or pid
+        # A command's process runs another program. Until then it is a copy of cielR that only prepares that.
+        if text.startswith("execve(") and pid != own: commands.add(pid)
+        if pid in commands: continue
+        # A write counts from its begin and a sync from its end, so what overlaps counts as told early.
+        if text.startswith(("write(1<", "writev(1<")): begun[pid, "dirty"] = set(dirty)
+        if text.endswith("<unfinished ...>\n"): begun[pid] = text[:-len("<unfinished ...>\n")]; continue
+        if text.startswith("<... "): text = begun.pop(pid, "") + text.partition("resumed>")[2]
+        if not (found := call.match(text)) or int(found[4]) < 0: continue
+        name, fd, path, result, opened = found[1], found[2], found[3] or "", int(found[4]), found[5]
+        if path.startswith("TCP"):
+            counts["sends"] += name in ("write", "writev", "sendto", "sendmsg", "sendmmsg", "sendfile")
+            counts["receives"] += name in ("read", "readv", "recvfrom", "recvmsg", "recvmmsg")
+        elif name in ("write", "writev", "pwrite64", "pwritev", "pwritev2", "sendfile", "copy_file_range"):
+            if fd == "1": client += result; told.append((result, begun.pop((pid, "dirty"), set())))
+            elif path.startswith(home): counts["bytes"] += result; dirty.add(path)
+        elif name in ("fsync", "fdatasync", "syncfs", "sync", "sync_file_range", "msync"):
+            at_sync.append(client / 1000); dirty.discard(path); synced.add(path)
+        elif name in ("open", "openat", "creat") and "O_CREAT" in text and opened: made.add(opened)
+    # A file that cielR never syncs, such as a command's output, promises nothing.
+    early = sum(n for n, files in told if files & synced) / 1000
+    return {**{k: counts[k] for k in ("sends", "receives", "bytes")}, "syncs": len(at_sync), "KB told early": early, "KB told before syncs": sum(at_sync), "made": made}
+
+
+PARTS = {"peak": peak, "delay": delay, "exit": leave, "trace": trace}
+
+
+def play(binaries, rounds, only, out, idle, seed):
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER, for `outlived`.
+    threading.excepthook = lambda e: None if issubclass(e.exc_type, (OSError, ValueError)) else threading.__excepthook__(e)
+    sys.setswitchinterval(0.0002)
+    labs, idlers = [], []
+    def note(name, round, part, run):
+        try: result = run()
+        except (Exception, SystemExit) as e: result = f"{type(e).__name__}: {e}"[:600]; print("FAILED", name, round, part, result, file=sys.stderr, flush=True)
+        with open(out, "a") as f: f.write(json.dumps({"binary": name, "round": round, "part": part, "result": result}) + "\n")
+    try:
+        for r in range(rounds):
+            ready = []
+            for name, path in list(binaries.items())[::-1 if r % 2 else 1]:
+                l = Lab(path, seed + r); labs.append(l)
+                b = l.open(); lab.build_long(l, b, 30); b.end()
+                for part, run in PARTS.items():
+                    if not only or part in only: note(name, r, part, lambda: run(l, b.sid))
+                    # Whatever a part used up, the next one starts from the same state with every binary.
+                    l.rng = random.Random(f"{seed + r} {part}")
+                ready.append((name, l, b.sid))
+                print(f"round {r + 1} of {rounds}: {name} played", file=sys.stderr, flush=True)
+            if only and "idle" not in only: continue
+            for case in "empty", "turn", "long":
+                for name, l, long in ready: idlers.append((name, r, case, Idler(l, long, case)))
+        for name, r, case, i in idlers: note(name, r, f"idle {case}", lambda: i.go_on(idle))
+    finally:
+        for l in labs: l.close()
+
+
+# The verdict.
+
+def needed(pairs):
+    """How many of the pairs may disagree with a direction, or None when chance alone could make all agree."""
+    chance, against = 0.0, -1
+    while (chance := chance + math.comb(pairs, against + 1) / 2**pairs) < 1e-4: against += 1
+    return against if against >= 0 else None
+
+
+def step(key, base):
+    absolute, share = next(s for pattern, s in STEPS.items() if fnmatch.fnmatchcase(key, pattern))
+    return max(absolute, share * abs(base))
+
+
+def verdict(key, base, differences):
+    against = needed(len(differences))
+    if against is None: return "?"
+    limit, d = step(key, base), sorted(differences)
+    more, less = d[against] > limit, d[-1 - against] < -limit
+    if key in SMALLER_IS_WORSE: more, less = less, more
+    if key in BOTH_ARE_WORSE: more = more or less
+    return "worse" if more else "better" if less else ""
+
+
+def table(sources, every):
+    values, names, failed = collections.defaultdict(dict), [], []
+    for source in sources:
+        for line in open(source):
+            x = json.loads(line)
+            if x["binary"] not in names: names.append(x["binary"])
+            if isinstance(x["result"], str): failed.append(f"FAILED {source} {x['binary']} round {x['round']} {x['part']}: {x['result']}"); continue
+            for key, value in x["result"].items(): values[key, x["binary"]][source, x["round"]] = value
+    base = "main" if "main" in names else names[0]
+    keys = list(dict.fromkeys(k for k, _ in values))
+    print(*failed, sep="\n", end="\n" if failed else "")
+    for name in (n for n in names if n != base):
+        rows, worse = [], []
+        for key in keys:
+            a, b = values[key, base], values[key, name]
+            both = [p for p in a if p in b]
+            if not both: continue
+            d = [b[p] - a[p] for p in both]; m = statistics.median(a[p] for p in both)
+            says = verdict(key, m, d); change = statistics.median(d); s = sorted(d); cut = len(s) // 10
+            row = f"{key:38}{m:12.3f}{statistics.median(b[p] for p in both):12.3f}{change:+12.3f}" + (f"{100 * change / abs(m):+9.1f}%" if m else " " * 10) + f"{f'{s[cut]:+.3f} to {s[-1 - cut]:+.3f}':>26}  {says}"
+            rows.append((says, row))
+            if says == "worse": worse.append(row)
+        pairs = len({p for k in keys for p in values[k, name]})
+        print(f"\n== {name} against {base}, {pairs} pairs: {len(worse)} of {len(rows)} numbers are worse" + ("" if needed(pairs) is not None else ". Too few pairs for a verdict"))
+        print(f"{'':38}{base[:11]:>12}{name[:11]:>12}{'change':>12}{'':10}{'8 of 10 changes':>26}")
+        print(*worse, sep="\n", end="\n" if worse else "")
+        rest = [row for says, row in rows if says != "worse" and (every or says)]
+        if rest: print("  --", *rest, sep="\n")
+    return bool(failed)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("files", nargs="+"); p.add_argument("--table", action="store_true"); p.add_argument("--all", action="store_true", help="show numbers without a verdict too")
+    p.add_argument("--rounds", type=int, default=6); p.add_argument("--only", default=""); p.add_argument("--out", default="limits.jsonl")
+    p.add_argument("--idle", type=float, default=IDLE); p.add_argument("--seed", type=int, default=1, help="the seed of the first round")
+    a = p.parse_args()
+    if a.table: sys.exit(table(a.files, a.all))
+    names = ["main", *(Path(f).name if Path(f).name not in ("main", "cielr") else f"candidate{i or ''}" for i, f in enumerate(a.files[1:]))]
+    Path(a.out).unlink(missing_ok=True)
+    play(dict(zip(names, a.files, strict=True)), a.rounds, a.only.split(",") if a.only else [], a.out, a.idle, a.seed)
+    sys.exit(table([a.out], True))
+
+
+if __name__ == "__main__":
+    main()

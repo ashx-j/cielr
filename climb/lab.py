@@ -23,13 +23,13 @@ def certs():
 
 class Model:
     def __init__(self, think=0.0, piece=0.0):
-        self.think, self.piece, self.script, self.reqs = think, piece, [], []
+        self.think, self.piece, self.script, self.reqs, self.opened, self.conns = think, piece, [], [], 0, []
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(CERTS / "s.pem", CERTS / "s.key"); self.ctx.set_alpn_protocols(["http/1.1"])
         self.sock = socket.create_server(("127.0.0.1", 0)); self.port = self.sock.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
     def accept(self):
         while True:
-            c, _ = self.sock.accept(); threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            c, _ = self.sock.accept(); self.opened += 1; threading.Thread(target=self.serve, args=(c,), daemon=True).start()
     def serve(self, c):
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         head = b""
@@ -40,6 +40,7 @@ class Model:
         c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         try: c = self.ctx.wrap_socket(c, server_side=True)
         except OSError: return
+        self.conns.append(c)
         f = c.makefile("rb", 1 << 16)
         while True:
             line = f.readline()
@@ -56,14 +57,16 @@ class Model:
             items = self.script.pop(0)
             c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
             if self.think: time.sleep(self.think)
-            for ev in events(items, len(self.reqs)):
-                if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)
-                d = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
-                m = b"%x\r\n%s\r\n" % (len(d), d)
-                if ev["type"] == "response.completed": m += b"0\r\n\r\n"
-                c.sendall(m)
+            self.answer(c, items)
             self.done = time.monotonic()
+    def answer(self, c, items):
+        for ev in events(items, len(self.reqs)):
+            if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)
+            c.sendall(frame(ev))
 
+def frame(ev):
+    d = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
+    return b"%x\r\n%s\r\n" % (len(d), d) + (b"0\r\n\r\n" if ev["type"] == "response.completed" else b"")
 def cut(t, n=6): return [t[i:i + n] for i in range(0, len(t), n)]
 def events(items, no):
     yield {"type": "response.created", "response": {"id": f"r{no}", "status": "in_progress"}}
@@ -123,38 +126,48 @@ class Lab:
         env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str(self.dir / "home"), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
         if self.a.prof: env["CIELR_PROF"] = self.a.prof
         cmd = [str(self.bin), "acp", "--route", "chatgpt"]
-        if self.a.strace: cmd = ["strace", "-f", "-ttt", "-o", self.a.strace, *cmd]
+        if self.a.strace: cmd = ["strace", "-f", "-ttt", *self.strace_options, "-o", self.a.strace, *cmd]
         return Acp(self, cmd, env)
+    strace_options = ()
+    def before(self):
+        """Runs in the child before it becomes cielR."""
+        if not self.a.nopin: os.sched_setaffinity(0, {0})
 
 class Acp:
     def __init__(self, lab, cmd, env):
         self.lab, self.id, self.ups = lab, 0, []
         self.t0 = time.monotonic()
-        self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(lab.dir / "err", "a"), preexec_fn=(lambda: os.sched_setaffinity(0, {0})) if not lab.a.nopin else None)
+        self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
         self.pid = self.p.pid
         self.ready = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
-    def call(self, m, params):
+    def send(self, m, params):
         self.id += 1; s = time.monotonic()
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.id, "method": m, "params": params}).encode() + b"\n"); self.p.stdin.flush()
+        return s
+    def wait(self):
         while True:
             l = self.p.stdout.readline(); at = time.monotonic()
             if not l: raise SystemExit("cielr ended: " + (self.lab.dir / "err").read_text()[-500:])
             j = json.loads(l)
             if j.get("id") == self.id:
-                if "result" not in j: raise SystemExit(f"{m}: {j}")
-                return s, at, j["result"]
+                if "result" not in j: raise SystemExit(f"{j}")
+                return at, j["result"]
             self.ups.append((at, j))
+    def call(self, m, params): s = self.send(m, params); return s, *self.wait()
     def new(self):
         self.sid = self.call("session/new", {"cwd": str(self.lab.dir / "work"), "mcpServers": []})[2]["sessionId"]
         self.call("session/set_config_option", {"sessionId": self.sid, "configId": "mode", "value": "full"})
     def resume(self, sid):
         self.sid = sid; s, a, _ = self.call("session/resume", {"sessionId": sid, "cwd": str(self.lab.dir / "work"), "mcpServers": []}); return s, a
-    def turn(self, script, images=0):
-        m = self.lab.model; m.script = list(script); first = len(m.reqs); t = self.lab.text(250)
+    def ask(self, script, images=0, text=None):
+        """Sends a prompt and does not wait. Returns when, and which request of the model is its first."""
+        m = self.lab.model; m.script = list(script); first = len(m.reqs); t = text or self.lab.text(250)
         c = [{"type": "text", "text": t}] + [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(b"\x89PNG\r\n\x1a\n" + self.lab.rng.randbytes(700_000)).decode()} for _ in range(images)]
-        s, a, r = self.call("session/prompt", {"sessionId": self.sid, "prompt": c, "_meta": {"cielr": {"request": {"from": "user", "text": t}}}})
+        return self.send("session/prompt", {"sessionId": self.sid, "prompt": c, "_meta": {"cielr": {"request": {"from": "user", "text": t}}}}), first
+    def turn(self, script, images=0, text=None):
+        s, first = self.ask(script, images, text); a, r = self.wait()
         assert r["stopReason"] == "end_turn", r
-        return s, m.reqs[first][0], a
+        return s, self.lab.model.reqs[first][0], a
     def mem(self):
         t = Path(f"/proc/{self.pid}/smaps_rollup").read_text(); g = lambda k: int(re.search(rf"^{k}:\s+(\d+)", t, re.M)[1]) / 1024
         return {"rss": g("Rss"), "pss": g("Pss"), "anon": g("Anonymous")}
