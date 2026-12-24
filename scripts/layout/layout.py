@@ -31,19 +31,24 @@ TARGET = "x86_64-unknown-linux-musl"
 FOLDER = ROOT / "target/layout"
 # A function that the tests of so many modules run belongs to no feature.
 MANY = 4
+# Whether a small function runs often depends on timing, and 1 that runs among code that does not
+# costs as much as a large one. So all small ones the tests run are next to each other.
+SMALL_BYTES = 256
 # Code that exists once for each kind of processor. The recording one runs only its own.
 PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
+# Crates with 340 KiB of Unicode tables, of which a thread reads little.
+UNICODE = ["regex_syntax", "idna"]
 # What `check` allows, in percent. 30 pull requests later it was 21 and 7, and a thread held 0.5 MiB
 # more than with a new list.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 
 
-def cargo(command, *arguments, **profile):
+def cargo(command, *arguments, folder=FOLDER, **profile):
     """Builds the release profile with these changes to it, and returns the path of the program."""
     profile = {f"CARGO_PROFILE_RELEASE_{name.upper()}": value for name, value in profile.items()}
     done = subprocess.run(
         [Path.home() / ".cargo/bin/cargo", command, "--bin", "cielr", "--release", "--locked", "--target", TARGET,
-         "--target-dir", FOLDER, "--message-format", "json-render-diagnostics", *arguments],
+         "--target-dir", folder, "--message-format", "json-render-diagnostics", *arguments],
         cwd=ROOT, env={**os.environ, **profile}, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         raise SystemExit(done.returncode)
@@ -73,6 +78,13 @@ def names(program, addresses):
     return {plain(symbol) for address in addresses for symbol in program.functions[address]}
 
 
+def tables():
+    """The sections of the Unicode tables. LLVM names a crate's constants after a hash of the crate's
+    symbols, so only another version of the crate or the compiler changes them."""
+    built = [max((FOLDER / TARGET / "release/deps").glob(f"lib{crate}-*.rlib"), key=os.path.getmtime) for crate in UNICODE]
+    return [f".rodata..L{re.search(rb'anon[.][0-9a-f]{32}[.]', crate.read_bytes())[0].decode()}*" for crate in built]
+
+
 def session(program, what):
     ran, code = trace(program, [sys.executable, "-B", HERE / "session.py", program.path, what], log=FOLDER / f"{what}.log")
     if code:
@@ -95,12 +107,13 @@ def record():
     program = shipped()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
-    suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2"))
+    suite = Program(cargo("test", "--no-run", folder=FOLDER / "suite", strip="none", lto="off", codegen_units="16", opt_level="2"))
     known = names(program, program.functions)
     groups = {
         "Every thread, from its start on.": names(program, session(program, "open")),
         "Turns with tools and long threads.": names(program, session(program, "turns")),
     }
+    small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["What another processor runs in their place."] = {name for name in known if PROCESSORS.search(name)}
     features = {}
     for module, chosen in sorted(tests(suite).items()):
@@ -108,12 +121,14 @@ def record():
         print(f"tests of {module}: {len(ran)} functions" + (f", and some failed: {FOLDER / module}.log" if code else ""), flush=True)
         features[module] = names(suite, ran)
     often = Counter(name for ran in features.values() for name in ran)
+    groups["Small functions of the tests."] = small & often.keys()
     groups["Tests of many modules."] = {name for name, count in often.items() if count >= MANY}
     groups |= {f"Tests of {module}." : ran for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
         lines += [f"# {title}", *sorted((ran & known) - placed)]
         placed |= ran
+    lines += ["# Unicode tables, which go behind all other constants.", *tables()]
     ORDER.write_text("\n".join(lines) + "\n")
     report(program)
 
@@ -121,16 +136,16 @@ def record():
 def report(program):
     """Prints how well the list fits the binary, and returns whether that is good enough."""
     listed = {line for line in ORDER.read_text().splitlines() if not line.startswith("#")}
-    unknown = listed - names(program, program.functions)
+    unknown = listed - names(program, program.functions) - {*tables()}
     ran = [address for what in ("open", "turns") for address in session(program, what)]
     unlisted = [address for address in ran if not names(program, [address]) & listed]
     shares = 100 * len(unknown) / len(listed), 100 * len(unlisted) / len(ran)
-    print(f"{len(listed)} functions are listed, {len(unknown)} of them ({shares[0]:.1f}%) are not in this binary.")
+    print(f"{len(listed)} names are listed, {len(unknown)} of them ({shares[0]:.1f}%) are not in this binary.")
     print(f"{len(ran)} functions ran in the sessions, {len(unlisted)} of them ({shares[1]:.1f}%) are not listed.")
     # Not traced, because the breakpoints make the pages the process's own.
     for what in "open", "turns":
         subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, what], check=True)
-    return shares[0] <= UNKNOWN_MAX and shares[1] <= UNLISTED_MAX
+    return {*tables()} <= listed and shares[0] <= UNKNOWN_MAX and shares[1] <= UNLISTED_MAX
 
 
 def check():
