@@ -533,6 +533,10 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// overflow past that fails the compaction.
 pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
 
+/// The most bytes of the session log that a compaction reads at once. Between two reads it sees that
+/// the user stopped it.
+pub const LOG_READ_AHEAD_BYTES: u64 = 256 * KIB as u64;
+
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.
 pub const COMPACTION_TAIL_RESULT_MAX_BYTES: usize = 20 * KIB;
