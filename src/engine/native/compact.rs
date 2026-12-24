@@ -34,6 +34,7 @@ use crate::model::{Credentials, ModelError, Usage};
 use crate::prompt::SystemPrompt;
 use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
+use crate::session::history::Ahead;
 use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
 use crate::tools;
 
@@ -87,7 +88,7 @@ struct Replaced {
 /// Why `replace_history` left the old history.
 enum Unreplaced {
     NoSummary(Failure),
-    /// The `compaction` record could not be written.
+    /// The kept tail could not be read, or the `compaction` record not written.
     Log(Failure),
 }
 
@@ -229,17 +230,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     ) -> Result<Compacted, Failure> {
         let keep = compaction::budget(self.window()).keep;
         let asked = reason == "request";
+        let cancel = self.cancel.clone();
         let plan = move |log: &mut Log| {
             let history = &log.history;
-            match compaction::plan(history, keep)? {
+            match compaction::plan(history, keep, &cancel)? {
                 None if asked && has_result_images(history.entries()) => {
                     compaction::keep_all(history).map(Some)
                 }
                 plan => Ok(plan),
             }
         };
-        let plan = self.thread.with_log(plan).await.map_err(read_failure)?;
-        let Some(plan) = plan else {
+        let plan = self.thread.with_log(plan).await;
+        if self.cancel.is_cancelled() {
+            return Ok(Compacted::Cancelled);
+        }
+        let Some(plan) = plan.map_err(read_failure)? else {
             return Ok(Compacted::Failed(nothing_to_compact()));
         };
         let id = new_id();
@@ -353,18 +358,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (window, refused) => window.min(refused.unwrap_or(window)),
             }
         };
-        let synced = thread
+        let cancel = self.cancel.clone();
+        let replaced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
                 let last_round = match all_images {
                     true => entries.len(),
                     false => last_round(entries),
                 };
-                let tail: Vec<Record> = (entries.iter().enumerate().skip(cut))
-                    .filter_map(|(index, entry)| {
-                        kept(&log.history, entry, index >= last_round).transpose()
-                    })
-                    .collect::<io::Result<_>>()?;
+                let mut tail = Vec::new();
+                let mut items = log.history.ahead(&entries[cut..]);
+                for (index, entry) in entries.iter().enumerate().skip(cut) {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let record = kept(&mut items, entry, index >= last_round);
+                    tail.extend(record.map_err(read_failure)?);
+                }
                 // The turn does not know of a change `log_settings` wrote since it started.
                 let logged = Logged::read(&log.history);
                 let mut around = vec![Record::User(environment_item)];
@@ -398,16 +408,20 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     names.sort();
                     start.push(Record::ImagesLeftOut(names));
                 }
-                start.extend(acted_before(&log.history, cut)?);
+                start.extend(acted_before(&log.history, cut).map_err(read_failure)?);
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
                 start.extend(tail);
                 let compaction = record::Compaction { info, start };
-                log.append(vec![Record::Compaction(compaction)], false)?;
-                Ok(log.writer()?.sync())
+                log.append(vec![Record::Compaction(compaction)], false)
+                    .and_then(|()| Ok(Some(log.writer()?.sync())))
+                    .map_err(log_failure)
             })
             .await
-            .map_err(|error| Unreplaced::Log(log_failure(error)))?;
+            .map_err(Unreplaced::Log)?;
+        let Some(synced) = replaced else {
+            return Ok(None);
+        };
         self.wrote.set(true);
 
         let (logged, latest) = {
@@ -598,7 +612,7 @@ fn last_round(entries: &[Entry]) -> usize {
 /// without `images` holds a line of text for each image. So an image the provider refuses does
 /// not stay in the thread. The prefix environment item, offered tools and images left out are
 /// written anew in front of the tail.
-fn kept(history: &History, entry: &Entry, images: bool) -> io::Result<Option<Record>> {
+fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Record>> {
     Ok(match &entry.record {
         Record::Prefix(_)
         | Record::Compaction(_)
@@ -615,7 +629,7 @@ fn kept(history: &History, entry: &Entry, images: bool) -> io::Result<Option<Rec
         Record::User(item) if item.environment => None,
         Record::ToolResult(result) => {
             let long = result.item.bytes() > COMPACTION_TAIL_RESULT_MAX_BYTES;
-            let item = history.read(&result.item)?;
+            let item = log.item(&result.item)?;
             let short = match long || !(images || result.item.images.is_empty()) {
                 true => shortened(&item, long, images),
                 false => None,
@@ -626,7 +640,7 @@ fn kept(history: &History, entry: &Entry, images: bool) -> io::Result<Option<Rec
                 interrupted: result.interrupted,
             }))
         }
-        _ => Some(history.read_record(entry)?),
+        _ => Some(log.record(entry)?),
     })
 }
 

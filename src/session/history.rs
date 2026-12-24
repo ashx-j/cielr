@@ -15,6 +15,7 @@ use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
     ToolResult,
 };
+use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
 use crate::limits;
@@ -24,8 +25,9 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's log, open to read any part of it from any thread. The bytes a `LogItem` names never
-/// change: a log only grows, and only a line that no history holds is ever cut off it.
+/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. cielR
+/// never changes the bytes a `LogItem` names: a log only grows, and only a line that no history holds
+/// is ever cut off it.
 #[derive(Debug)]
 pub struct LogFile {
     path: PathBuf,
@@ -64,6 +66,38 @@ impl LogFile {
         }
     }
 
+    /// Writes `bytes` from `at` on.
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at);
+        #[cfg(windows)]
+        {
+            let (mut bytes, mut at) = (bytes, at);
+            while !bytes.is_empty() {
+                match std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => {
+                        bytes = &bytes[written..];
+                        at += written as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Whether `file`, just opened by the same path, is another file with other bytes, by what the
+    /// file system says about both. A copy that kept the time counts as the same.
+    fn was_replaced(&self, file: &File) -> io::Result<bool> {
+        let stamp = |file: &File| {
+            let metadata = file.metadata()?;
+            Ok::<_, io::Error>((metadata.len(), metadata.modified()?))
+        };
+        Ok(stamp(&self.file)? != stamp(file)?)
+    }
+
     /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
@@ -90,27 +124,52 @@ impl LogFile {
     }
 }
 
-/// A request item for `model::responses`, which reads it as the request goes out.
+/// A request item for `model::responses`, which reads it as the request goes out. Whoever reads the
+/// bytes checks them against `sum`.
 #[derive(Debug, Clone)]
 pub struct LogSlice {
     pub log: Arc<LogFile>,
     pub at: u64,
     pub len: usize,
+    /// `Sum::of` the item.
+    pub sum: u64,
 }
 
 impl LogSlice {
+    fn new(log: Arc<LogFile>, item: &LogItem) -> LogSlice {
+        LogSlice {
+            log,
+            at: item.at,
+            len: item.len as usize,
+            sum: item.sum,
+        }
+    }
+
     pub fn read(&self) -> io::Result<Box<RawValue>> {
         let mut bytes = vec![0; self.len];
         self.log.read_exact_at(&mut bytes, self.at)?;
-        json(bytes)
+        checked(bytes, self.sum)
     }
 
     /// The item when the page cache holds all of it.
     pub fn cached(&self) -> Option<Box<RawValue>> {
         let mut bytes = vec![0; self.len];
         let whole = self.log.read_cached(&mut bytes, self.at) == self.len;
-        whole.then(|| json(bytes).ok()).flatten()
+        whole.then(|| checked(bytes, self.sum).ok()).flatten()
     }
+}
+
+/// The item in `bytes`, unless something changed it since cielR made `sum`.
+fn checked(bytes: Vec<u8>, sum: u64) -> io::Result<Box<RawValue>> {
+    match Sum::of(&bytes) == sum {
+        true => json(bytes),
+        false => Err(changed()),
+    }
+}
+
+/// The error of an item in the log with another checksum than the one cielR knows.
+pub fn changed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "it was changed")
 }
 
 fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
@@ -170,11 +229,18 @@ impl<B: Body> History<B> {
     /// call. The Responses API pairs a result with its call by id, and the
     /// Anthropic key route moves it right after its call when it writes the request.
     pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<Self, Error> {
-        Self::load_paths(Paths::new(home, id)?, interrupted)
+        let paths = Paths::new(home, id)?;
+        let reader = LogReader::open(&paths)?;
+        Self::read_all(paths, reader, interrupted)
     }
 
-    fn load_paths(paths: Paths, interrupted: InterruptedResult) -> Result<Self, Error> {
-        let (mut reader, header) = LogReader::open(&paths)?;
+    /// Reads the log `reader` is at the start of. The history then reads its items through the same
+    /// open file.
+    fn read_all(
+        paths: Paths,
+        (mut reader, header): (LogReader, Header),
+        interrupted: InterruptedResult,
+    ) -> Result<Self, Error> {
         if !B::IN_LOG {
             // A first pass finds the last compaction and keeps no line, so loading holds the
             // current history and not every line of the log.
@@ -297,25 +363,13 @@ impl<B: Body> History<B> {
 
     /// A request item's JSON.
     pub fn read(&self, item: &B) -> io::Result<Box<RawValue>> {
-        item.json(|at, len| match at.checked_sub(self.whole_len) {
+        item.json(|item| match item.at.checked_sub(self.whole_len) {
             // A result loading made, which `lock` has not written yet.
             Some(at) if !self.unwritten.is_empty() => {
-                json(self.unwritten[at as usize..][..len].to_vec())
+                json(self.unwritten[at as usize..][..item.len as usize].to_vec())
             }
-            _ => {
-                let log = self.log.clone();
-                LogSlice { log, at, len }.read()
-            }
+            _ => LogSlice::new(self.log.clone(), item).read(),
         })
-    }
-
-    /// A record with the JSON of its request item.
-    pub fn read_record(&self, entry: &Entry<B>) -> io::Result<Record>
-    where
-        B: Clone,
-    {
-        let record = entry.record.clone();
-        record.try_map(&mut |_, item| self.read(&item))
     }
 
     pub fn header(&self) -> &Header {
@@ -358,8 +412,9 @@ impl<B: Body> History<B> {
     /// `limits::SESSION_LOCK_WAIT`, and returns the writer that holds it. Fails with `Busy`
     /// and leaves the log untouched when another process holds it.
     ///
-    /// Under the lock it reads the log again if another process appended since `load`, cuts
-    /// off a partial last line, and writes the results loading made for interrupted calls.
+    /// Under the lock it reads the log again if another process appended to it or replaced it since
+    /// `load`, cuts off a partial last line, and writes the results loading made for interrupted
+    /// calls. From here on the history reads the file it writes.
     pub fn lock(&mut self) -> Result<LogWriter, Error> {
         let lock = SessionLock::acquire(&self.paths.lock(), limits::SESSION_LOCK_WAIT)?;
         let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
@@ -368,26 +423,31 @@ impl<B: Body> History<B> {
             }
             other => other?,
         };
-        if appended_since(&mut file, self.whole_len)? {
-            *self = Self::load_paths(self.paths.clone(), self.interrupted)?;
+        let path = self.paths.log();
+        if self.log.was_replaced(&file)? || appended_since(&mut file, self.whole_len)? {
+            file.rewind()?;
+            let reader = LogReader::over(path, file)?;
+            *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
+        } else {
+            self.log = Arc::new(LogFile { path, file });
         }
+        let log = self.log.clone();
         let mut changed = false;
-        if file.metadata()?.len() > self.whole_len {
-            file.set_len(self.whole_len)?;
+        if log.file.metadata()?.len() > self.whole_len {
+            log.file.set_len(self.whole_len)?;
             changed = true;
         }
-        file.seek(SeekFrom::Start(self.whole_len))?;
         if !self.unwritten.is_empty() {
-            file.write_all(&self.unwritten)?;
+            log.write_all_at(&self.unwritten, self.whole_len)?;
             changed = true;
         }
         if changed {
-            file.sync_data()?;
+            log.file.sync_data()?;
         }
         self.whole_len += self.unwritten.len() as u64;
         self.unwritten = Vec::new();
         Ok(LogWriter {
-            file,
+            log,
             committed: self.whole_len,
             blobs: self.paths.blobs(),
             sessions: self.paths.dir.clone(),
@@ -404,11 +464,52 @@ impl History<LogItem> {
     /// `item` for a request, which reads it as it goes out. Only once `lock` wrote what loading
     /// made.
     pub fn slice(&self, item: &LogItem) -> LogSlice {
-        LogSlice {
-            log: self.log.clone(),
-            at: item.at,
-            len: item.len as usize,
+        LogSlice::new(self.log.clone(), item)
+    }
+
+    /// Reads the items of `entries`, entries of this history, one after the other.
+    pub fn ahead(&self, entries: &[Entry<LogItem>]) -> Ahead<'_> {
+        let items = entries.iter().filter_map(|entry| entry.record.item());
+        let ends = items.map(|item| item.at + u64::from(item.len));
+        Ahead {
+            log: &self.log,
+            end: ends.max().unwrap_or(0),
+            at: 0,
+            bytes: Vec::new(),
         }
+    }
+}
+
+/// Reads items in the order of the log, in pieces of `LOG_READ_AHEAD_BYTES`. Only once
+/// `History::lock` wrote what loading made.
+pub struct Ahead<'h> {
+    log: &'h LogFile,
+    /// Where the last item ends. Nothing past it is of use.
+    end: u64,
+    /// The place of `bytes` in the log.
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ahead<'_> {
+    pub fn item(&mut self, item: &LogItem) -> io::Result<Box<RawValue>> {
+        let len = item.len as usize;
+        if item.at < self.at || item.at + len as u64 > self.at + self.bytes.len() as u64 {
+            let ahead = self.end.saturating_sub(item.at);
+            let piece = ahead.min(limits::LOG_READ_AHEAD_BYTES) as usize;
+            self.bytes.clear();
+            self.bytes.resize(piece.max(len), 0);
+            self.log.read_exact_at(&mut self.bytes, item.at)?;
+            self.at = item.at;
+        }
+        let from = (item.at - self.at) as usize;
+        checked(self.bytes[from..][..len].to_vec(), item.sum)
+    }
+
+    /// A record with the JSON of its request item.
+    pub fn record(&mut self, entry: &Entry<LogItem>) -> io::Result<Record> {
+        let record = entry.record.clone();
+        record.try_map(&mut |_, item| self.item(&item))
     }
 }
 
@@ -508,7 +609,8 @@ fn appended_since(file: &mut File, whole_len: u64) -> io::Result<bool> {
 
 /// Appends to a locked log. Dropping it releases the lock, which `session/close` does.
 pub struct LogWriter {
-    file: File,
+    /// The file its history reads.
+    log: Arc<LogFile>,
     /// Bytes of whole lines written. A failed write is cut back to it.
     committed: u64,
     blobs: PathBuf,
@@ -543,7 +645,7 @@ impl LogWriter {
         history: &mut History<B>,
         records: Vec<Record>,
     ) -> io::Result<()> {
-        self.append_with(history, records, |file, lines| file.write_all(lines))
+        self.append_with(history, records, LogFile::write_all_at)
     }
 
     /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
@@ -555,8 +657,8 @@ impl LogWriter {
         records: Vec<Record>,
         keep: usize,
     ) -> io::Result<()> {
-        self.append_with(history, records, |file, lines| {
-            file.write_all(&lines[..keep.min(lines.len())])?;
+        self.append_with(history, records, |log, lines, at| {
+            log.write_all_at(&lines[..keep.min(lines.len())], at)?;
             Err(io::Error::other("disk full"))
         })
     }
@@ -576,7 +678,7 @@ impl LogWriter {
         &mut self,
         history: &mut History<B>,
         mut records: Vec<Record>,
-        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other(
@@ -584,10 +686,8 @@ impl LogWriter {
             ));
         }
         let lines = encode(history.next_seq, &mut records);
-        if let Err(error) = write(&mut self.file, &lines) {
-            let cut = self.file.set_len(self.committed);
-            let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
-            self.broken = cut.is_err();
+        if let Err(error) = write(&self.log, &lines, self.committed) {
+            self.broken = self.log.file.set_len(self.committed).is_err();
             return Err(error);
         }
         history.push(records, &lines, self.committed);
@@ -598,7 +698,7 @@ impl LogWriter {
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
     /// unsynced lines, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
-        let synced = self.file.sync_data();
+        let synced = self.log.file.sync_data();
         #[cfg(test)]
         let synced = match mem::take(&mut self.fail_sync) {
             true => Err(io::Error::other("the disk failed")),
@@ -693,6 +793,11 @@ impl LogReader {
             }
             other => other.map_err(|error| unreadable(&path, &error))?,
         };
+        LogReader::over(path, file)
+    }
+
+    /// Reads the header of the log at `path`, which `file` is at the start of.
+    fn over(path: PathBuf, file: File) -> Result<(LogReader, Header), Error> {
         let mut reader = LogReader {
             path,
             reader: BufReader::new(file),

@@ -46,7 +46,8 @@ use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
-use crate::session::history::{LogFile, LogSlice};
+use crate::session::history::{LogFile, LogSlice, changed};
+use crate::session::sum::Sum;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -289,8 +290,12 @@ pub enum InputItem {
     /// Sent byte for byte: a finished item from `Finished::items` (reasoning items replay whole
     /// this way), or one made by `configuration_update` or `additional_tools`.
     Raw(Box<RawValue>),
-    /// The same in the session log, read when the request is sent.
-    Logged(LogSlice),
+    /// The same in the session log, read when the request is sent. Route `anthropic` sends an item
+    /// by its `kind`, and reads one without a `kind` twice to find it.
+    Logged {
+        slice: LogSlice,
+        kind: Option<anthropic::Kind>,
+    },
     /// A user message, or a developer one such as the environment item.
     Message { role: Role, content: Vec<Content> },
     /// A tool's result. It carries the call's `call_id`, `namespace` and `name`.
@@ -372,14 +377,13 @@ async fn read_log(
     Ok(len)
 }
 
-/// The start or the end of an item, as it came from the log. Every item is a JSON object, and a log
-/// that something else changed must not go out.
-fn check_item(log: &LogFile, starts: Option<&u8>, ends: Option<&u8>) -> Result<(), Stop> {
-    if starts.is_none_or(|byte| *byte == b'{') && ends.is_none_or(|byte| *byte == b'}') {
-        return Ok(());
+/// Fails unless `sum`, of the bytes that came from the log, is the item's. A log that something else
+/// changed must not go out.
+fn check(slice: &LogSlice, sum: u64) -> Result<(), Stop> {
+    match sum == slice.sum {
+        true => Ok(()),
+        false => Err(Stop::Io(slice.log.path().to_owned(), changed())),
     }
-    let changed = io::Error::new(io::ErrorKind::InvalidData, "it was changed");
-    Err(Stop::Io(log.path().to_owned(), changed))
 }
 
 /// The part of the session log the `anthropic` route read last. Items mostly follow each other in
@@ -397,7 +401,7 @@ pub(super) struct LogWindow {
 impl LogWindow {
     fn over(items: &[InputItem]) -> LogWindow {
         let ends = items.iter().filter_map(|item| match item {
-            InputItem::Logged(slice) => Some(slice.at + slice.len as u64),
+            InputItem::Logged { slice, .. } => Some(slice.at + slice.len as u64),
             _ => None,
         });
         LogWindow {
@@ -416,7 +420,7 @@ impl LogWindow {
     ) -> Result<Option<&'w [u8]>, Stop> {
         let slice = match item {
             InputItem::Raw(raw) => return Ok(Some(raw.get().as_bytes())),
-            InputItem::Logged(slice) => slice,
+            InputItem::Logged { slice, .. } => slice,
             InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
         };
         if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
@@ -427,7 +431,7 @@ impl LogWindow {
         }
         let from = (slice.at - self.start) as usize;
         let json = &self.buffer.bytes[from..from + slice.len];
-        check_item(&slice.log, json.first(), json.last())?;
+        check(slice, Sum::of(json))?;
         Ok(Some(json))
     }
 }
@@ -636,8 +640,8 @@ impl BodyWriter {
         let Some(end) = slices.last().map(|last| last.at + last.len as u64) else {
             return Ok(());
         };
-        // The item to write next, and how many of its bytes are written.
-        let (mut index, mut written) = (0, 0);
+        // The item to write next, how many of its bytes are written, and their sum.
+        let (mut index, mut written, mut sum) = (0, 0, Sum::default());
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
@@ -660,9 +664,7 @@ impl BodyWriter {
                 }
                 let from = start + (place - at) as usize;
                 let len = (slice.len - written).min(end - from);
-                let starts = (written == 0).then(|| &bytes[from]);
-                let ends = (written + len == slice.len).then(|| &bytes[from + len - 1]);
-                check_item(&slice.log, starts, ends)?;
+                sum.add(&bytes[from..from + len]);
                 if from > start {
                     // The log has more than this 1 byte between two items.
                     bytes[*filled] = b',';
@@ -674,6 +676,7 @@ impl BodyWriter {
                 if written < slice.len {
                     break;
                 }
+                check(slice, std::mem::take(&mut sum).finish())?;
                 (index, written) = (index + 1, 0);
             }
             self.flush_full().await?;
@@ -685,7 +688,7 @@ impl BodyWriter {
     async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
         let mut logged = Vec::new();
         for item in items {
-            if let InputItem::Logged(slice) = item {
+            if let InputItem::Logged { slice, .. } = item {
                 logged.push(slice);
                 continue;
             }
@@ -699,7 +702,7 @@ impl BodyWriter {
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
         match item {
-            InputItem::Logged(_) => unreachable!("`write_items` writes them"),
+            InputItem::Logged { .. } => unreachable!("`write_items` writes them"),
             InputItem::Raw(raw) => self.write(raw.get().as_bytes()).await,
             InputItem::Message { role, content } => {
                 self.write(match role {
@@ -2971,7 +2974,10 @@ mod tests {
         let (_home, history) = history_of(records);
         let logged: Vec<InputItem> = (history.entries().iter())
             .filter_map(|entry| entry.record.item())
-            .map(|item| InputItem::Logged(history.slice(item)))
+            .map(|item| InputItem::Logged {
+                slice: history.slice(item),
+                kind: None,
+            })
             .collect();
         let raw: Vec<InputItem> = bodies.into_iter().map(InputItem::Raw).collect();
         run(LIMIT, async {

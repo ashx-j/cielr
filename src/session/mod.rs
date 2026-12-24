@@ -13,7 +13,9 @@
 //!   thread that has one, and returns the `LogWriter`.
 //!   The engine then calls `LogWriter::append` for each finished item, which writes its line
 //!   and only then adds it to the `History`. A native thread's `History` holds the item's place in
-//!   the log (`record::LogItem`) and not the item. A request reads it as a `history::LogSlice`.
+//!   the log and its checksum (`record::LogItem`) and not the item. A request reads it as a
+//!   `history::LogSlice`, and a compaction through `history::Ahead`. Both fail when the checksum
+//!   says that something else changed the item.
 //! - `prune::prune_if_due` runs when `cielr acp` starts, after it answered `initialize`, so
 //!   the answer stays within its 20 ms budget. `prune::delete` serves `cielr sessions delete`,
 //!   and the ACP layer uses it to delete the header-only log of a `session/new` that a fork
@@ -33,6 +35,7 @@ pub mod history;
 mod lock;
 pub mod prune;
 pub mod record;
+pub mod sum;
 #[cfg(test)]
 pub mod tests;
 

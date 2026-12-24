@@ -19,12 +19,13 @@ use crate::engine::{Failure, Settings, ToolSet};
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers, SEARCH};
 use crate::model::Api;
+use crate::model::anthropic::{Block, Kind};
 use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::prompt::SystemPrompt;
 use crate::session::history::{LogSlice, LogWriter};
-use crate::session::record::{self, IMAGE_KEY, Record, ToolResult, ToolsOffered};
+use crate::session::record::{self, IMAGE_KEY, LogItem, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
 /// The image types a stored item may name. A request needs the type as a `&'static str`.
@@ -52,7 +53,7 @@ pub(super) struct Items {
 impl Items {
     /// The history's items, which the request reads from the log as it goes out. `read_images` has
     /// to follow. `takes` says whether the turn's model takes a thinking level.
-    pub(super) fn of(history: &History, takes: impl Fn(&str) -> bool) -> Items {
+    pub(super) fn of(history: &History, api: Api, takes: impl Fn(&str) -> bool) -> Items {
         let mut items = Items {
             list: Vec::with_capacity(history.entries().len()),
             with_images: Vec::new(),
@@ -72,7 +73,11 @@ impl Items {
             if !item.images.is_empty() {
                 items.with_images.push((items.list.len(), slice.clone()));
             }
-            items.list.push(InputItem::Logged(slice));
+            let kind = match api {
+                Api::Anthropic => kind(&entry.record),
+                _ => None,
+            };
+            items.list.push(InputItem::Logged { slice, kind });
         }
         items
     }
@@ -104,6 +109,19 @@ impl Items {
         }
         Ok(())
     }
+}
+
+/// What a record's item is to route `anthropic`, if that takes no look into the item.
+fn kind(record: &Record<LogItem>) -> Option<Kind> {
+    Some(match record {
+        Record::User(_) => Kind::Input,
+        Record::Assistant(item) if item.search => return None,
+        Record::Assistant(_) | Record::Thinking(_) => Kind::Block(Block::Other),
+        Record::ToolCall(call) => Kind::Block(Block::Call(call.call_id.as_str().into())),
+        Record::ToolResult(result) => Kind::Result(result.call_id.as_str().into()),
+        Record::ToolsOffered(_) => Kind::Tools,
+        _ => return None,
+    })
 }
 
 /// Whether a `config` record is a change to a thinking level the model takes. The API refuses a
@@ -758,7 +776,7 @@ mod tests {
             assert_eq!(estimate(&entry.record), estimate(record), "{case}");
         }
         let expected = sent(api, &from_memory(records, &history.paths().blobs())).await;
-        let mut items = Items::of(history, takes);
+        let mut items = Items::of(history, api, takes);
         items.read_images(&history.paths().blobs()).await.unwrap();
         // Not `assert_eq`, which would print both bodies.
         assert!(sent(api, &items.list).await == expected, "{case}");
@@ -796,6 +814,16 @@ mod tests {
                 read_only: Vec::new(),
             })],
             3 => vec![Record::User(message_body("user", &random.parts(writer)))],
+            4 if anthropic && random.below(2) == 0 => {
+                let search = json!({"type": "server_tool_use", "id": id, "name": "tool_search",
+                    "input": {"query": text}});
+                let found = json!({"type": "tool_search_tool_result", "tool_use_id": id,
+                    "content": {"tool_references": []}});
+                vec![
+                    Record::Assistant(raw(&search)),
+                    Record::Assistant(raw(&found)),
+                ]
+            }
             4 => vec![Record::Assistant(raw(&match anthropic {
                 true => json!({"type": "text", "text": text}),
                 false => json!({"type": "message", "role": "assistant", "content": [

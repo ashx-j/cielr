@@ -22,6 +22,7 @@ use crate::limits::{
 };
 use crate::model::responses::{self, ItemView};
 use crate::session::record::{self, Asked, Body, Record, Recovery};
+use crate::tools::CancelSignal;
 
 /// The estimate of one image, lunR's.
 pub const IMAGE_TOKENS: u64 = 1_200;
@@ -314,8 +315,9 @@ pub struct Plan {
 /// provider counts far more tokens than the bytes suggest, it cuts at the last possible cut
 /// instead of keeping everything, so the compaction still makes room. It does the same when
 /// nothing before its cut can be summarized, as when the history starts with a message larger
-/// than `keep`. A history that is only such a message is summarized whole.
-pub fn plan(history: &History, keep: u64) -> io::Result<Option<Plan>> {
+/// than `keep`. A history that is only such a message is summarized whole. `None` when there is
+/// nothing to summarize, and once `cancel` says so.
+pub fn plan(history: &History, keep: u64, cancel: &CancelSignal) -> io::Result<Option<Plan>> {
     let entries = history.entries();
     let (start, previous, kept_words) = match previous_summary(history)? {
         Some((index, summary, words)) => (index + 1, summary, words),
@@ -342,8 +344,12 @@ pub fn plan(history: &History, keep: u64) -> io::Result<Option<Plan>> {
     let mut found = None;
     for cut in [Some(cut), Some(last), whole].into_iter().flatten() {
         let mut parts = Vec::new();
+        let mut log = history.ahead(&entries[start..cut]);
         for entry in &entries[start..cut] {
-            parts.extend(serialize(&history.read_record(entry)?));
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            parts.extend(serialize(&log.record(entry)?));
         }
         if !parts.is_empty() {
             found = Some((cut, parts));
@@ -782,6 +788,7 @@ mod tests {
     };
     use crate::session::record::{Answer, Answered, Asked, Record, ToolCall, ToolResult};
     use crate::session::tests::history_of;
+    use crate::tools::CancelSignal;
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_owned()).unwrap()
@@ -953,9 +960,14 @@ mod tests {
             [false, true, true, false, false, false, true, false]
         );
         // The kept tokens pass the budget inside the calls' results, so the cut comes after them.
-        let plan = plan(&history, 1).unwrap().unwrap();
+        let plan = plan(&history, 1, &CancelSignal::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.cut, 6);
         assert_eq!(plan.parts.len(), 5);
+        let stopped = CancelSignal::default();
+        stopped.cancel();
+        assert!(super::plan(&history, 1, &stopped).unwrap().is_none());
     }
 
     #[test]
@@ -967,14 +979,17 @@ mod tests {
             user("again"),
             assistant("hello again"),
         ]);
-        let plan = plan(&history, COMPACTION_KEEP_TOKENS).unwrap().unwrap();
+        let plan = plan(&history, COMPACTION_KEEP_TOKENS, &CancelSignal::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.cut, 4);
         assert_eq!(
             plan.parts,
             ["[User]: hi", "[Assistant]: hello", "[User]: again"]
         );
         let (_home, unanswered) = history_of(vec![Record::Prefix(raw("{}")), user("hi")]);
-        let plan = super::plan(&unanswered, COMPACTION_KEEP_TOKENS).unwrap();
+        let going = CancelSignal::default();
+        let plan = super::plan(&unanswered, COMPACTION_KEEP_TOKENS, &going).unwrap();
         assert!(plan.is_none());
     }
 }

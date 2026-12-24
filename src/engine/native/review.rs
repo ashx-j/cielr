@@ -5,6 +5,8 @@ use std::borrow::Cow;
 use std::io;
 use std::time::Instant;
 
+use serde_json::value::RawValue;
+
 use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Entry, History, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
@@ -279,7 +281,7 @@ impl ReviewContext {
             .skip(from)
             .take(REVIEW_OTHER_ACTIONS)
             .map(|(index, call)| {
-                let acted = call.read(&log.history)?;
+                let acted = call.read(|item| log.history.read(item))?;
                 Ok(Action {
                     name: acted.name,
                     arguments: acted.arguments,
@@ -315,11 +317,12 @@ enum CallSource<'e> {
 }
 
 impl TurnCall<'_> {
-    fn read(&self, history: &History) -> io::Result<Acted> {
+    /// `read` reads its item from the log.
+    fn read(&self, read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>) -> io::Result<Acted> {
         let acted = match self.source {
             CallSource::Cut(acted) => acted.clone(),
             CallSource::Item(item) => {
-                let item = history.read(item)?;
+                let item = read(item)?;
                 let Ok(ItemView::FunctionCall {
                     call_id,
                     namespace,
@@ -378,9 +381,10 @@ fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
 pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Record>> {
     let calls = turn_calls(history.entries());
     let from = calls.len().saturating_sub(REVIEW_OTHER_ACTIONS);
+    let mut log = history.ahead(&history.entries()[..cut]);
     (calls.into_iter().skip(from))
         .filter(|call| call.index < cut)
-        .map(|call| call.read(history).map(Record::Acted))
+        .map(|call| call.read(|item| log.item(item)).map(Record::Acted))
         .collect()
 }
 

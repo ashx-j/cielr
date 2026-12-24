@@ -1624,7 +1624,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let efforts = self.sink.efforts();
             let takes = |level: &str| has_level && takes_level(efforts, level);
             let blobs = self.thread.paths.blobs();
-            let mut items = Items::of(&lock(&self.thread.log).history, takes);
+            let api = self.thread.shared.config.api;
+            let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
             let Some(read) = self.uninterrupted(items.read_images(&blobs)).await else {
                 return Ok(None);
             };

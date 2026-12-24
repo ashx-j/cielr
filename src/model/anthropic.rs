@@ -222,14 +222,16 @@ pub fn can_name(namespace: &str, name: &str) -> bool {
     joined.len() <= TOOL_NAME_MAX && split_name(&joined) == (namespace, name)
 }
 
-/// One item of the log, as this API sends it. Its JSON is read again as the body goes out, one item
-/// at a time, so a request never holds the thread.
+/// One item of the log, as this API sends it. Its JSON is read as the body goes out, one item at a
+/// time, so a request never holds the thread.
 struct Item<'a> {
     from: &'a InputItem,
-    kind: Kind,
+    kind: Cow<'a, Kind>,
 }
 
-enum Kind {
+/// What an item is to this API.
+#[derive(Clone)]
+pub enum Kind {
     /// A content block of the model.
     Block(Block),
     /// With the id of the call it answers.
@@ -240,7 +242,8 @@ enum Kind {
 }
 
 /// What `write_messages` has to know of a content block.
-enum Block {
+#[derive(Clone)]
+pub enum Block {
     Call(Box<str>),
     /// The API's own search for tools, which it answers itself.
     Search(Box<str>),
@@ -251,7 +254,9 @@ enum Block {
 
 /// An item's texts and images.
 enum Parts<'a> {
-    Stored(Vec<Cow<'a, str>>),
+    /// The texts of a stored item, each still a JSON string. cielR wrote them all, so they go out as
+    /// they are.
+    Stored(Vec<&'a RawValue>),
     Lent(&'a [Content]),
 }
 
@@ -293,11 +298,19 @@ impl<'a> Item<'a> {
             #[serde(borrow)]
             effort: Cow<'a, str>,
         }
+        if let InputItem::Logged {
+            kind: Some(kind), ..
+        } = from
+        {
+            let kind = Cow::Borrowed(kind);
+            return Ok(Item { from, kind });
+        }
         let Some(json) = log.json(from).await? else {
             let kind = match from {
                 InputItem::ToolOutput { call_id, .. } => Kind::Result(call_id.clone()),
                 _ => Kind::Input,
             };
+            let kind = Cow::Owned(kind);
             return Ok(Item { from, kind });
         };
         let fields: Fields = serde_json::from_slice(json).map_err(malformed)?;
@@ -314,6 +327,7 @@ impl<'a> Item<'a> {
             "tool_search_tool_result" => Kind::Block(Block::Found(fields.tool_use_id.into())),
             _ => Kind::Block(Block::Other),
         };
+        let kind = Cow::Owned(kind);
         Ok(Item { from, kind })
     }
 }
@@ -324,18 +338,12 @@ impl<'a> Parts<'a> {
         #[derive(Deserialize)]
         struct Fields<'a> {
             #[serde(default, borrow, alias = "output")]
-            content: Option<Stored<'a>>,
+            content: Option<&'a RawValue>,
         }
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored<'a> {
-            Text(#[serde(borrow)] Cow<'a, str>),
-            Parts(#[serde(borrow)] Vec<Text<'a>>),
-        }
-        #[derive(Deserialize)]
-        struct Text<'a> {
+        struct Part<'a> {
             #[serde(default, borrow)]
-            text: Cow<'a, str>,
+            text: Option<&'a RawValue>,
         }
         if let InputItem::Message { content, .. }
         | InputItem::ToolOutput {
@@ -348,9 +356,10 @@ impl<'a> Parts<'a> {
         let fields: Fields = serde_json::from_slice(json).map_err(malformed)?;
         Ok(match fields.content {
             None => Parts::Lent(&[]),
-            Some(Stored::Text(text)) => Parts::Stored(vec![text]),
-            Some(Stored::Parts(parts)) => {
-                Parts::Stored(parts.into_iter().map(|part| part.text).collect())
+            Some(text) if text.get().starts_with('"') => Parts::Stored(vec![text]),
+            Some(parts) => {
+                let parts: Vec<Part> = serde_json::from_str(parts.get()).map_err(malformed)?;
+                Parts::Stored(parts.into_iter().filter_map(|part| part.text).collect())
             }
         })
     }
@@ -360,12 +369,26 @@ fn malformed(error: serde_json::Error) -> Stop {
     Stop::Io("a stored item".into(), error.into())
 }
 
+/// Whether `text`, a JSON string, has nothing but white space.
+fn is_blank(text: &RawValue) -> bool {
+    let inner = text.get()[1..].trim_start();
+    match inner.as_bytes().first() {
+        Some(b'"') => true,
+        // The escape may stand for a white space.
+        Some(b'\\') => {
+            let text = serde_json::from_str::<String>(text.get());
+            text.is_ok_and(|text| text.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 impl Parts<'_> {
     fn is_empty(&self) -> bool {
         // The API refuses an empty text.
         let blank = |text: &str| text.trim().is_empty();
         match self {
-            Parts::Stored(texts) => texts.iter().all(|text| blank(text)),
+            Parts::Stored(texts) => texts.iter().all(|text| is_blank(text)),
             Parts::Lent(content) => (content.iter()).all(|part| match part {
                 Content::Text(text) => blank(text),
                 Content::Image { .. } => false,
@@ -388,7 +411,7 @@ pub(super) async fn write_messages(
     let mut results = HashMap::new();
     let (mut searches, mut searched) = (HashSet::new(), HashSet::new());
     for item in &items {
-        match &item.kind {
+        match &*item.kind {
             Kind::Result(call) => {
                 results.insert(&**call, item.from);
             }
@@ -410,7 +433,7 @@ pub(super) async fn write_messages(
     let mut messages = Separated::default();
     let mut rest = &items[..];
     while !rest.is_empty() {
-        let is_block = |item: &Item| matches!(item.kind, Kind::Block(_));
+        let is_block = |item: &Item| matches!(*item.kind, Kind::Block(_));
         let end = rest.iter().position(|item| !is_block(item));
         let (blocks, after) = rest.split_at(end.unwrap_or(rest.len()));
         let end = after.iter().position(is_block);
@@ -421,8 +444,8 @@ pub(super) async fn write_messages(
         // back. The API takes nothing but results then, so with more to say the search goes.
         let only_results = between
             .iter()
-            .all(|item| matches!(item.kind, Kind::Result(_)));
-        let sent = blocks.iter().filter(|item| match &item.kind {
+            .all(|item| matches!(*item.kind, Kind::Result(_)));
+        let sent = blocks.iter().filter(|item| match &*item.kind {
             Kind::Block(Block::Search(id)) => only_results || searched.contains(&**id),
             // A compaction may have cut its search away.
             Kind::Block(Block::Found(id)) => searches.contains(&**id),
@@ -444,7 +467,7 @@ pub(super) async fn write_messages(
             writer.write(b"]}").await?;
         }
 
-        let calls = blocks.iter().filter_map(|item| match &item.kind {
+        let calls = blocks.iter().filter_map(|item| match &*item.kind {
             Kind::Block(Block::Call(id)) => Some(&**id),
             _ => None,
         });
@@ -484,7 +507,7 @@ async fn write_user<'a>(
         writer.write(b"}").await?;
     }
     for item in between {
-        if !matches!(item.kind, Kind::Input) {
+        if !matches!(*item.kind, Kind::Input) {
             continue;
         }
         let parts = &Parts::read(item.from, log).await?;
@@ -509,20 +532,27 @@ async fn write_parts(
     content: &mut Separated,
     parts: &Parts<'_>,
 ) -> Result<(), Stop> {
-    let texts: &[Cow<str>] = match parts {
-        Parts::Stored(texts) => texts,
-        Parts::Lent(_) => &[],
+    let lent = match parts {
+        Parts::Stored(texts) => {
+            for text in texts.iter().filter(|text| !is_blank(text)) {
+                content.next(writer).await?;
+                writer.write(b"{\"type\":\"text\",\"text\":").await?;
+                writer.write(text.get().as_bytes()).await?;
+                writer.write(b"}").await?;
+            }
+            return Ok(());
+        }
+        Parts::Lent(content) => *content,
     };
-    let lent: &[Content] = match parts {
-        Parts::Stored(_) => &[],
-        Parts::Lent(content) => content,
-    };
-    for text in texts {
-        write_text(writer, content, text).await?;
-    }
     for part in lent {
         match part {
-            Content::Text(text) => write_text(writer, content, text).await?,
+            Content::Text(text) if text.trim().is_empty() => {}
+            Content::Text(text) => {
+                content.next(writer).await?;
+                writer.write(b"{\"type\":\"text\",\"text\":").await?;
+                writer.write_json(&**text).await?;
+                writer.write(b"}").await?;
+            }
             Content::Image { path, mime } => {
                 content.next(writer).await?;
                 writer
@@ -536,20 +566,6 @@ async fn write_parts(
         }
     }
     Ok(())
-}
-
-async fn write_text(
-    writer: &mut BodyWriter,
-    content: &mut Separated,
-    text: &str,
-) -> Result<(), Stop> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    content.next(writer).await?;
-    writer.write(b"{\"type\":\"text\",\"text\":").await?;
-    writer.write_json(text).await?;
-    writer.write(b"}").await
 }
 
 /// The `system` message with the tools and the last thinking level in `between`, if any. Right
@@ -585,7 +601,7 @@ async fn write_system(
     }
     let mut found = Vec::new();
     for item in between {
-        if let Kind::Tools = item.kind {
+        if let Kind::Tools = *item.kind {
             found.extend(log.json(item.from).await?.map(<[u8]>::to_vec));
         }
     }
@@ -608,7 +624,7 @@ async fn write_system(
             },
         })
     });
-    let level = between.iter().rev().find_map(|item| match &item.kind {
+    let level = between.iter().rev().find_map(|item| match &*item.kind {
         Kind::Effort(effort) => Some(Effort { effort }),
         _ => None,
     });
@@ -1095,6 +1111,24 @@ mod tests {
                 ])
             );
         });
+    }
+
+    #[test]
+    fn a_stored_text_is_blank_when_its_words_are() {
+        for text in [
+            "",
+            " ",
+            "\n\t\u{b} \u{a0}",
+            "\"",
+            "\\",
+            "\n\"",
+            " a",
+            "\n a",
+            "\u{1}",
+            "\\n",
+        ] {
+            assert_eq!(is_blank(&raw(text)), text.trim().is_empty(), "{text:?}");
+        }
     }
 
     #[test]

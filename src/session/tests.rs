@@ -137,7 +137,10 @@ fn fork(
 fn load(home: &Path, id: &str) -> Result<History, Error> {
     fn records<B: Body + Clone>(history: &History<B>) -> Vec<String> {
         let entries = history.entries().iter();
-        let read = |entry| history.read_record(entry).unwrap();
+        let read = |entry: &Entry<B>| {
+            let record = entry.record.clone();
+            record.try_map(&mut |_, item| history.read(&item)).unwrap()
+        };
         entries
             .map(|entry| format!("{} {:?}", entry.seq, read(entry)))
             .collect()
@@ -278,6 +281,74 @@ fn another_process_appending_since_load_is_read_again_under_the_lock() {
 
         drop(stale.lock().unwrap());
         assert_eq!(summary(&stale), ["one", "two"]);
+    });
+}
+
+#[test]
+fn a_log_replaced_since_load_is_read_and_written_through_the_new_file() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        // The copy has the time of the log, another time, and another text of the same length.
+        for (id, same_time, second) in [
+            ("s1", true, "two"),
+            ("s2", false, "two"),
+            ("s3", false, "six"),
+        ] {
+            drop(session(&home, id, vec![user("one"), user("two")]));
+            let mut history = History::<LogItem>::load(&home, id, interrupted).unwrap();
+            let log = Paths::new(&home, id).unwrap().log();
+            let copy = log.with_extension("copy");
+            let bytes = fs::read_to_string(&log).unwrap().replace("two", second);
+            fs::write(&copy, bytes).unwrap();
+            let time = match same_time {
+                true => fs::metadata(&log).unwrap().modified().unwrap(),
+                false => SystemTime::now() + Duration::from_secs(1),
+            };
+            let file = OpenOptions::new().write(true).open(&copy).unwrap();
+            file.set_modified(time).unwrap();
+            drop(file);
+            fs::rename(&copy, &log).unwrap();
+
+            let mut writer = history.lock().unwrap();
+            writer.append(&mut history, user("three")).unwrap();
+            let read = |entry: &Entry<LogItem>| {
+                let item = history.read(entry.record.item().unwrap()).unwrap();
+                let value: serde_json::Value = serde_json::from_str(item.get()).unwrap();
+                value["content"].as_str().unwrap().to_owned()
+            };
+            let texts: Vec<String> = history.entries().iter().map(read).collect();
+            assert_eq!(texts, ["one", second, "three"], "{id}");
+            drop(writer);
+            assert_eq!(summary(&load(&home, id).unwrap()), texts, "{id}");
+        }
+    });
+}
+
+#[test]
+fn an_item_changed_in_the_log_is_never_read() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(
+            &home,
+            "s1",
+            vec![user("one"), user("two"), user("three")],
+        ));
+        let mut history = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let _writer = history.lock().unwrap();
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let bytes = fs::read_to_string(&log).unwrap().replace("two", "six");
+        fs::write(&log, bytes).unwrap();
+
+        let entries = history.entries();
+        let mut ahead = history.ahead(entries);
+        for (entry, whole) in entries.iter().zip([true, false, true]) {
+            let item = entry.record.item().unwrap();
+            let slice = history.slice(item);
+            assert_eq!(history.read(item).is_ok(), whole);
+            assert_eq!(slice.read().is_ok(), whole);
+            assert!(whole || slice.cached().is_none());
+            assert_eq!(ahead.item(item).is_ok(), whole);
+        }
     });
 }
 

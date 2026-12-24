@@ -82,23 +82,39 @@ fn a_key_sends_the_plans_requests_and_leaves_its_summary_out_of_the_cache() {
 
 #[test]
 fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
-    for (cut, why) in [
-        (true, "failed to fill whole buffer"),
-        (false, "it was changed"),
-    ] {
+    fn cut(bytes: &[u8]) -> Vec<u8> {
+        bytes[..bytes.len() / 2].to_vec()
+    }
+    fn moved(bytes: &[u8]) -> Vec<u8> {
+        [b"    ", bytes].concat()
+    }
+    // In the middle of an item, of the same length, and no UTF-8.
+    fn overwritten(bytes: &[u8]) -> Vec<u8> {
+        let at = bytes.windows(3).position(|text| text == b"Hi.").unwrap();
+        [&bytes[..at], b"ab\xff", &bytes[at + 3..]].concat()
+    }
+    const SHORT: &str = "failed to fill whole buffer";
+    const CHANGED: &str = "it was changed";
+    let damages = [
+        (cut as fn(&[u8]) -> Vec<u8>, SHORT),
+        (moved, CHANGED),
+        (overwritten, CHANGED),
+    ];
+    let cases = [Api::ChatGpt, Api::Anthropic].map(|api| damages.map(|damage| (api, damage)));
+    for (api, (damage, why)) in cases.into_iter().flatten() {
         let scratch = Scratch::new();
         run(LIMIT, async {
-            let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
-            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
-            let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            let (first, settings) = match api {
+                Api::Anthropic => (Reply::blocks(&[text("Hi.")], "end_turn"), claude("medium")),
+                _ => (answer(&[message("Hi.")]), settings(None)),
+            };
+            let server = FakeServer::start(vec![first]).await;
+            let engine = engine_on(&scratch, server.url(), api);
+            let thread = new_thread_with(&engine, &scratch, None, settings).await;
             assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
             let log = log_path(&scratch, thread.id());
             let bytes = std::fs::read(&log).unwrap();
-            let damaged = match cut {
-                true => bytes[..bytes.len() / 2].to_vec(),
-                false => [b"    ", &bytes[..]].concat(),
-            };
-            std::fs::write(&log, damaged).unwrap();
+            std::fs::write(&log, damage(&bytes)).unwrap();
 
             let failure = turn(&thread, "go on").await.0.unwrap_err();
             assert_eq!(failure.class, ErrorClass::Internal);

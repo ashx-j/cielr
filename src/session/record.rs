@@ -21,6 +21,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use super::sum::Sum;
+
 /// Version of the log format, in every header. A log with another version fails to load.
 pub const LOG_VERSION: u32 = 1;
 
@@ -501,10 +503,10 @@ pub trait Body: Sized {
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<Self>;
     /// `record`, whose items are the next ones in `lines`.
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<Self>;
-    /// The item's JSON. `read` reads a part of the log.
+    /// The item's JSON. `read` reads it from the log.
     fn json(
         &self,
-        read: impl FnOnce(u64, usize) -> io::Result<Box<RawValue>>,
+        read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>,
     ) -> io::Result<Box<RawValue>>;
     fn bytes(&self) -> usize;
     /// How many images a message or a tool result holds.
@@ -524,7 +526,7 @@ impl Body for Box<RawValue> {
 
     fn json(
         &self,
-        _: impl FnOnce(u64, usize) -> io::Result<Box<RawValue>>,
+        _: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>,
     ) -> io::Result<Box<RawValue>> {
         Ok(self.clone())
     }
@@ -544,8 +546,12 @@ impl Body for Box<RawValue> {
 pub struct LogItem {
     pub(super) at: u64,
     pub(super) len: u32,
+    /// `Sum::of` its JSON.
+    pub(super) sum: u64,
     /// The message is an environment item (`prompt::environment`).
     pub environment: bool,
+    /// Part of the model's answer that has to do with a tool search of the Anthropic API.
+    pub search: bool,
     /// The image files a message or a tool result names, in order.
     pub images: Box<[String]>,
 }
@@ -555,10 +561,12 @@ impl LogItem {
         LogItem {
             at,
             len: item.len().try_into().expect("an item is under 4 GiB"),
+            sum: Sum::of(item.as_bytes()),
             environment: of == Of::Message && is_environment(item),
+            search: of == Of::Answer && is_search(item),
             images: match of {
                 Of::Message | Of::Result => image_names(item).into(),
-                Of::Other => Box::default(),
+                Of::Answer | Of::Other => Box::default(),
             },
         }
     }
@@ -580,9 +588,9 @@ impl Body for LogItem {
 
     fn json(
         &self,
-        read: impl FnOnce(u64, usize) -> io::Result<Box<RawValue>>,
+        read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>,
     ) -> io::Result<Box<RawValue>> {
-        read(self.at, self.len as usize)
+        read(self)
     }
 
     fn bytes(&self) -> usize {
@@ -621,6 +629,8 @@ impl<'l> NewLines<'l> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Of {
     Message,
+    /// Text of the model, or a part of its answer that cielR does not act on.
+    Answer,
     Result,
     Other,
 }
@@ -666,6 +676,14 @@ fn is_environment(message: &str) -> bool {
         })
 }
 
+/// Whether an answer's item is a search for tools that the Anthropic API ran, or what it found. In
+/// JSON these quotes unescaped cannot be inside a text.
+fn is_search(answer: &str) -> bool {
+    ["\"server_tool_use\"", "\"tool_search_tool_result\""]
+        .into_iter()
+        .any(|kind| answer.contains(kind))
+}
+
 impl<B> Record<B> {
     /// The request item of a record that is one. A `config` record holds its own.
     pub fn item(&self) -> Option<&B> {
@@ -703,7 +721,7 @@ impl<B> Record<B> {
     ) -> Result<Record<C>, E> {
         Ok(match self {
             Record::User(item) => Record::User(change(Of::Message, item)?),
-            Record::Assistant(item) => Record::Assistant(change(Of::Other, item)?),
+            Record::Assistant(item) => Record::Assistant(change(Of::Answer, item)?),
             Record::Thinking(item) => Record::Thinking(change(Of::Other, item)?),
             Record::ToolCall(call) => Record::ToolCall(ToolCall {
                 call_id: call.call_id,
