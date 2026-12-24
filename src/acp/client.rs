@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -26,7 +27,7 @@ use serde_json::value::RawValue;
 use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
 
-/// A shorter line has no image worth a second look at it (`take_images`).
+/// A shorter line has no image worth cutting out (`take_images`).
 const TAKE_IMAGES_FROM_BYTES: usize = 64 * 1024;
 
 /// A request from the client, read by its method with `parse`.
@@ -309,10 +310,75 @@ pub enum Sender {
     Other,
 }
 
-/// Cuts the data of a prompt's images out of its line, for `PromptRequest::put_images`. The first
-/// image keeps the memory of the line, so a prompt with one image never holds it twice. Any other
-/// line stays as it is, and so does one cielR cannot read, whose fault the types then name.
-pub fn take_images(line: &mut Vec<u8>) -> Vec<String> {
+/// The data of a prompt's image, cut out of the prompt's line.
+pub struct CutImage {
+    /// Where it was in the line, counted without the images.
+    at: usize,
+    data: String,
+}
+
+/// Cuts the data of a prompt's images out of its line, so that no step after it copies them.
+/// `PromptRequest::put_images` gives them to the prompt, and `uncut` makes the line whole again.
+pub fn take_images(line: &mut Vec<u8>) -> Vec<CutImage> {
+    let places = image_places(line);
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let size: usize = places.iter().map(Range::len).sum();
+    let ends = (places.iter().skip(1).map(|next| next.start)).chain([line.len()]);
+    let texts = places.iter().zip(ends).map(|(place, end)| place.end..end);
+    let datas: Vec<Vec<u8>> = if size < line.len() - size {
+        let datas = places.iter().map(|place| line[place.clone()].to_vec());
+        let datas = datas.collect();
+        let mut kept = places[0].start;
+        for text in texts {
+            let len = text.len();
+            line.copy_within(text, kept);
+            kept += len;
+        }
+        line.truncate(kept);
+        line.shrink_to_fit();
+        datas
+    } else {
+        // The images are most of the line, so the first one keeps its memory.
+        let mut rest = Vec::with_capacity(line.len() - size);
+        rest.extend_from_slice(&line[..places[0].start]);
+        texts.for_each(|text| rest.extend_from_slice(&line[text]));
+        let mut line = std::mem::replace(line, rest);
+        let mut cut = |place: &Range<usize>| {
+            line.truncate(place.end);
+            let data = line.split_off(place.start);
+            line.shrink_to_fit();
+            data
+        };
+        let mut datas: Vec<_> = places[1..].iter().rev().map(&mut cut).collect();
+        line.truncate(places[0].end);
+        line.drain(..places[0].start);
+        line.shrink_to_fit();
+        datas.push(line);
+        datas.reverse();
+        datas
+    };
+    let mut before = 0;
+    let images = places.into_iter().zip(datas).map(|(place, data)| {
+        let at = place.start - before;
+        before += place.len();
+        let data = String::from_utf8(data).expect("it was a string in the line");
+        CutImage { at, data }
+    });
+    images.collect()
+}
+
+/// Puts the images back into the line they were cut out of.
+pub fn uncut(line: &mut Vec<u8>, images: Vec<CutImage>) {
+    for CutImage { at, data } in images.into_iter().rev() {
+        line.splice(at..at, data.into_bytes());
+    }
+}
+
+/// Where the data of each image is in the line of a prompt. None for any other line, nor for one
+/// with an image that is empty or written with escapes.
+fn image_places(line: &[u8]) -> Vec<Range<usize>> {
     #[derive(Deserialize)]
     struct Prompt<'a> {
         #[serde(borrow)]
@@ -333,55 +399,34 @@ pub fn take_images(line: &mut Vec<u8>) -> Vec<String> {
     if line.len() < TAKE_IMAGES_FROM_BYTES {
         return Vec::new();
     }
-    let Ok(prompt) = serde_json::from_slice::<Prompt>(line) else {
+    // A text in a prompt has its quotes escaped, so only an image has this.
+    let text = str::from_utf8(line).unwrap_or_default();
+    if !text.contains("\"image\"") {
+        return Vec::new();
+    }
+    let Ok(prompt) = serde_json::from_str::<Prompt>(text) else {
         return Vec::new();
     };
-    let mut places = Vec::new();
-    for block in prompt.params.prompt {
-        match block.data {
-            _ if block.kind != "image" => {}
-            Cow::Borrowed(data) if !data.is_empty() => {
-                let start = data.as_ptr() as usize - line.as_ptr() as usize;
-                places.push(start..start + data.len());
-            }
-            // Written with escapes, so it is not in the line as it is, or empty.
-            _ => return Vec::new(),
+    let images = (prompt.params.prompt.into_iter()).filter(|block| block.kind == "image");
+    let places = images.map(|image| match image.data {
+        Cow::Borrowed(data) if !data.is_empty() => {
+            let start = data.as_ptr() as usize - line.as_ptr() as usize;
+            Some(start..start + data.len())
         }
-    }
-    if places.is_empty() {
-        return Vec::new();
-    }
-    // From the last image on, so every cut copies only what follows it.
-    let mut rest = std::mem::take(line);
-    let (mut texts, mut images) = (Vec::new(), Vec::new());
-    for (index, place) in places.into_iter().enumerate().rev() {
-        texts.push(rest.split_off(place.end));
-        let data = if index == 0 {
-            texts.push(rest[..place.start].to_vec());
-            rest.drain(..place.start);
-            std::mem::take(&mut rest)
-        } else {
-            let data = rest.split_off(place.start);
-            rest.shrink_to_fit();
-            data
-        };
-        images.push(String::from_utf8(data).expect("it was a string in the line"));
-    }
-    texts.reverse();
-    images.reverse();
-    *line = texts.concat();
-    images
+        _ => None,
+    });
+    places.collect::<Option<_>>().unwrap_or_default()
 }
 
 impl PromptRequest {
     /// Puts back what `take_images` cut out of this prompt's line.
-    pub fn put_images(&mut self, images: Vec<String>) {
+    pub fn put_images(&mut self, images: Vec<CutImage>) {
         let empty = self.prompt.iter_mut().filter_map(|block| match block {
             ContentBlock::Image { data, .. } => Some(data),
             _ => None,
         });
         for (data, image) in empty.zip(images) {
-            *data = Cow::Owned(image);
+            *data = Cow::Owned(image.data);
         }
     }
 
@@ -489,12 +534,16 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{McpServer, PromptRequest, TAKE_IMAGES_FROM_BYTES, take_images};
+    use super::{McpServer, PromptRequest, TAKE_IMAGES_FROM_BYTES, take_images, uncut};
     use crate::acp::jsonrpc::Envelope;
 
     /// The params of a prompt line, read as the server reads them, and how many images were cut.
     fn read(line: &str) -> (serde_json::Value, usize) {
-        let mut line = line.as_bytes().to_vec();
+        let whole = line.as_bytes();
+        let mut line = whole.to_vec();
+        let images = take_images(&mut line);
+        uncut(&mut line, images);
+        assert!(line == whole, "the line is whole again");
         let images = take_images(&mut line);
         let count = images.len();
         let envelope: Envelope = serde_json::from_slice(&line).unwrap();
@@ -515,6 +564,18 @@ mod tests {
             (vec![text.into(), image(&long), text.into()], 1),
             (
                 vec![image("QQ=="), text.into(), image(&long), image("Qg==")],
+                3,
+            ),
+            // The images are the smaller part of the line.
+            (vec![text.replace("ü", &long), image("QQ==")], 1),
+            (
+                vec![
+                    image("QQ=="),
+                    text.replace("ü", &long),
+                    image("Qg=="),
+                    image("QUI="),
+                    text.into(),
+                ],
                 3,
             ),
             // An empty image and one with an escape go the slow way.
