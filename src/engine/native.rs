@@ -63,6 +63,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::mem;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -70,7 +71,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use self::bodies::{
     ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
@@ -655,18 +656,29 @@ impl<C: Credentials> NativeThread<C> {
         Ok(())
     }
 
-    /// Reads the system prompt, whose files a thread offered no tools does without, and the
-    /// environment item's text.
-    async fn read_front(&self, tools: ToolSet) -> Result<(SystemPrompt, String), Failure> {
+    /// Starts to read the system prompt, whose files a thread offered no tools does without, and
+    /// then the environment item's text. The prompt comes before the text does.
+    fn read_front(
+        &self,
+        tools: ToolSet,
+    ) -> (
+        oneshot::Receiver<SystemPrompt>,
+        impl Future<Output = String>,
+    ) {
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
-        let read = move || {
-            let prompt = match tools {
+        let (sender, prompt) = oneshot::channel();
+        let text = tokio::task::spawn_blocking(move || {
+            let _ = sender.send(match tools {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
-            };
-            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
+            });
+            environment(&cwd, tools::shell(), SystemTime::now())
+        });
+        let text = async {
+            text.await
+                .unwrap_or_else(|error| resume_unwind(error.into_panic()))
         };
-        blocking(read).await
+        (prompt, text)
     }
 
     /// The MCP tool a call names, if the thread is offered it.
@@ -794,6 +806,11 @@ impl<C: Credentials> NativeThread<C> {
     pub fn fail_next_sync(&self) {
         let mut log = lock(&self.log);
         log.writer.as_mut().expect("a turn ran").fail_next_sync();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn has_session_lock(&self) -> bool {
+        lock(&self.log).writer.is_some()
     }
 
     /// Makes every later log write fail, the way a full disk does.
@@ -1178,9 +1195,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
-        let Some((mut front, read_with_front)) = self.front(new).await? else {
-            return Ok(Stop::Cancelled);
-        };
+        let (mut front, read_with_front) = self.front(new).await?;
         let first = !lock(&thread.log).history.entries().iter().any(
             |entry| matches!(&entry.record, Record::User(body) if compaction::is_environment(body)),
         );
@@ -1194,11 +1209,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     let cwd = thread.context.cwd.clone();
                     let read =
                         blocking(move || Ok(environment(&cwd, tools::shell(), SystemTime::now())));
-                    let Some(text) = self.uninterrupted(read).await else {
-                        return Ok(Stop::Cancelled);
-                    };
-                    text?
+                    self.uninterrupted(read).await.transpose()?
                 }
+            };
+            let Some(text) = text else {
+                return Ok(Stop::Cancelled);
             };
             self.pending.borrow_mut().push(Pending {
                 record: Record::User(message_body("developer", &[PartBody::text(&text)])),
@@ -1378,58 +1393,59 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
     /// instruction files, unless the thread is offered no tools, and writes the prefix with the
-    /// MCP tools in `new`, and also gives the environment item's text. Later it offers those
-    /// tools after the history. Logs the mode the thread has now and the other settings it had
-    /// when the turn started, if they changed since the log's last ones. `None` when the user
-    /// interrupted the reading.
-    async fn front(&self, new: Offers) -> Result<Option<(Front, Option<String>)>, Failure> {
+    /// MCP tools in `new`. Later it offers those after the history. Logs the mode the thread has
+    /// now and the other settings it had when the turn started, if they changed since the log's
+    /// last ones.
+    ///
+    /// The second value is the environment item's text if it was read with the prefix, and in it
+    /// `None` when the user interrupted that.
+    async fn front(&self, new: Offers) -> Result<(Front, Option<Option<String>>), Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
-        let mut want = {
+        let (mut want, mut logged) = {
             let state = thread.state.borrow();
             let turn = state.turn.as_ref().expect("a running turn has its slot");
-            turn.settings.clone()
+            (turn.settings.clone(), state.logged.clone())
         };
         let mut records = Vec::new();
         let (mut in_prefix, mut environment) = (Offers::default(), None);
         if has_prefix {
             self.offer(new).await?;
         } else {
-            let read = self.uninterrupted(thread.read_front(want.tools));
-            let Some(read) = read.await else {
-                return Ok(None);
-            };
-            let (prompt, text) = read?;
+            let (prompt, text) = thread.read_front(want.tools);
+            // An interrupt ends only the wait for the text. The log still gets the settings.
+            environment = Some(self.uninterrupted(text).await);
+            let prompt = prompt.await.expect("the prompt's reader sends it");
             let mcp = stored_offers(&new, |_, _| true);
             let prefix = prefix_body(&want, &prompt, thread.paths.id(), mcp);
             records.push(Record::Prefix(prefix));
-            (in_prefix, environment) = (new, Some(text));
-            let logged = &mut thread.state.borrow_mut().logged;
+            in_prefix = new;
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
             logged.not_loaded = prompt.not_loaded().to_vec();
         }
-        let notice = {
-            let state = &mut *thread.state.borrow_mut();
-            // `log_settings` wrote nothing while the log had no prefix.
-            want.mode = state.want.mode;
-            records.extend(state.logged.changes(&want));
-            state.logged.not_loaded_notice()
-        };
-        if let Some((title, description, told)) = notice {
+        // `log_settings` wrote nothing while the log had no prefix.
+        want.mode = thread.state.borrow().want.mode;
+        records.extend(logged.changes(&want));
+        let notice = logged.not_loaded_notice();
+        let notice = notice.map(|(title, description, told)| {
+            records.push(told);
+            (title, description)
+        });
+        self.append(records, false).await?;
+        thread.mcp.offer(in_prefix);
+        thread.state.borrow_mut().logged = logged;
+        if let Some((title, description)) = notice {
             self.sink.event(Event::Notice {
                 title,
                 description: &description,
             });
-            records.push(told);
         }
-        self.append(records, false).await?;
-        thread.mcp.offer(in_prefix);
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
         let api = self.thread.shared.config.api;
         let front = encode_front(prefix, &want, self.sink.efforts(), api)?;
-        Ok(Some((front, environment)))
+        Ok((front, environment))
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's

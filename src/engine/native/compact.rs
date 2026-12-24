@@ -119,9 +119,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         self.show_exits().await?;
         self.repair_history().await?;
-        if self.front(Offers::default()).await?.is_none() {
-            return Ok(Stop::Cancelled);
-        }
+        self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
             Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
@@ -304,10 +302,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(summary) = summary else {
             return Ok(None);
         };
-        let Some(read) = self.uninterrupted(thread.read_front(tools)).await else {
+        let (system_prompt, environment) = thread.read_front(tools);
+        let Some(environment) = self.uninterrupted(environment).await else {
             return Ok(None);
         };
-        let (system_prompt, environment) = read.map_err(Unreplaced::NoSummary)?;
+        let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
             let old = prefix_offers(&lock(&thread.log).history);
