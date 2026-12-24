@@ -235,8 +235,8 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"image","mimeType":"image/bmp","data":""}]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741830,"error":"<any>"}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"completed","content":"<any>"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
-{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"usage_update","used":225,"size":272000},"_meta":{"cielr":{"turnId":"<turn:1>","turnEnd":true}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741829,"result":{"stopReason":"end_turn","usage":{"totalTokens":225,"inputTokens":200,"cachedReadTokens":100,"outputTokens":25,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}"#,
     ]);
@@ -251,6 +251,130 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
         "requests": [{"index": 1, "has": ["Only main.rs.", "And be brief."]}],
     });
     replay_inline(&lines, sidecar);
+}
+
+/// An answer that starts with "One" after `wait`, and then goes on with `rest`.
+fn begun_reply(wait: Duration, rest: impl IntoIterator<Item = Part>) -> Reply {
+    let begun =
+        r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"One"}"#;
+    let start = [Part::Delay(wait), Part::Bytes(sse_body(&[begun]))];
+    Reply::Sse(start.into_iter().chain(rest).collect())
+}
+
+fn is_text(line: &Value) -> bool {
+    kind(line) == "agent_message_chunk"
+}
+
+#[test]
+fn a_steered_prompt_is_answered_when_the_answer_to_it_begins() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let Reply::Sse(rest) = after(Duration::from_secs(1), text_reply(" two.")) else {
+            unreachable!()
+        };
+        let server = FakeServer::start(vec![
+            begun_reply(Duration::from_secs(1), rest),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[prompt_request(2, &session, "First.")]).await;
+        wait_for_requests(&server, 1).await;
+        acp.send(&[prompt_request(3, &session, "Second.")]).await;
+        let first = acp.next().await;
+        assert_eq!(first["id"], 2, "{first}");
+        assert_eq!(first["result"]["stopReason"], "end_turn");
+        assert_eq!(first["result"]["usage"]["totalTokens"], 0);
+        let mark = first["result"]["_meta"]["cielr"].clone();
+        assert_eq!(mark["kept"], true);
+        let text = acp.next().await;
+        assert!(is_text(&text), "{text}");
+        assert_eq!(text["params"]["_meta"]["cielr"]["turnId"], mark["turnId"]);
+
+        let lines = acp.lines_until(|line| line["id"] == 3).await;
+        let last = lines.last().unwrap();
+        assert_eq!(last["result"]["_meta"]["cielr"], mark);
+        assert_eq!(last["result"]["usage"]["totalTokens"], 22);
+        assert_eq!(lines.iter().filter(|line| line["id"] == 2).count(), 0);
+        acp.end().await;
+        let second = &model_bodies(&server)[1];
+        assert!(second.contains("First.") && second.contains("Second."));
+    });
+}
+
+#[test]
+fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt() {
+    for cancelled in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let rest = match cancelled {
+                true => vec![Part::Hang],
+                false => vec![Part::Delay(Duration::from_secs(1)), Part::Cut],
+            };
+            let server =
+                FakeServer::start(vec![begun_reply(Duration::ZERO, rest), text_reply("Done.")])
+                    .await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "First.")]).await;
+            acp.next_where(is_text).await;
+            // The first prompt is kept already, so the steer has it answered at once.
+            acp.send(&[prompt_request(3, &session, "Second.")]).await;
+            let first = acp.next().await;
+            assert_eq!(first["id"], 2, "{first}");
+            let mark = &first["result"]["_meta"]["cielr"];
+            assert_eq!(mark["kept"], true);
+            if cancelled {
+                acp.send(&[cancel(&session)]).await;
+            }
+            let lines = acp.lines_until(|line| line["id"] == 3).await;
+            let [marker, last] = &lines[..] else {
+                panic!("{lines:?}");
+            };
+            assert_eq!(marker["params"]["_meta"]["cielr"]["turnEnd"], true);
+            let last = match cancelled {
+                true => &last["result"]["_meta"]["cielr"],
+                false => &last["error"]["data"],
+            };
+            assert_eq!(
+                (&last["kept"], &last["turnId"]),
+                (&json!(false), &mark["turnId"])
+            );
+            acp.prompt(4, &session, "Third.").await;
+            acp.end().await;
+            let next = &model_bodies(&server)[1];
+            assert!(
+                next.contains("First.") && !next.contains("Second."),
+                "{next}"
+            );
+        });
+    }
+}
+
+#[test]
+fn a_steered_prompt_the_model_did_not_begin_to_answer_waits_for_the_turns_end() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The first try fails before any output, and the retry hangs.
+        let server = FakeServer::start(vec![Reply::status(500, &[], "{}"), Reply::Hang]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        acp.send(&[
+            prompt_request(2, &session, "First."),
+            prompt_request(3, &session, "Second."),
+        ])
+        .await;
+        wait_for_requests(&server, 2).await;
+        acp.send(&[cancel(&session)]).await;
+        for id in [2, 3] {
+            let answer = acp.next().await;
+            assert_eq!(answer["id"], id, "{answer}");
+            assert_eq!(answer["result"]["stopReason"], "cancelled");
+            assert_eq!(answer["result"]["_meta"]["cielr"], json!({"kept": false}));
+        }
+        acp.end().await;
+    });
 }
 
 #[test]

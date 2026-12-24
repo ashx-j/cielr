@@ -16,7 +16,8 @@
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept.
+//!   is not kept. `Event::Kept` comes as output begins, except on route `anthropic`, where a
+//!   refusal at the end of the answer still drops the input, so it comes with the log write.
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -729,6 +730,7 @@ impl<C: Credentials> NativeThread<C> {
             sink,
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
+            reported: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
@@ -1011,6 +1013,8 @@ struct Turn<'t, C, S> {
     /// The model began answering `pending`, but the turn failed or was interrupted before the
     /// answer was logged. `turn` writes `pending` once steering is closed.
     answered: Cell<bool>,
+    /// The prompts in `pending` were reported kept as the model began to answer them.
+    reported: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
@@ -1632,8 +1636,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &lent.items,
             };
+            let can_be_refused = self.thread.shared.config.api == Api::Anthropic;
             let send = self.thread.client.send(&request, |event| {
-                output_began.set(true);
+                if !output_began.replace(true) && !can_be_refused {
+                    self.reported.set(true);
+                    self.report_kept(&self.staged_prompts());
+                }
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
                         self.emit(Event::Text(text));
@@ -1659,11 +1667,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
-    /// the kept prompts join the thread's latest ones.
+    fn staged_prompts(&self) -> Vec<u64> {
+        let pending = self.pending.borrow();
+        pending.iter().filter_map(|p| p.prompt).collect()
+    }
+
+    fn report_kept(&self, prompts: &[u64]) {
+        for &prompt in prompts {
+            self.emit(Event::Kept { prompt });
+        }
+    }
+
+    /// Writes the new input, then `answer`, and reports each prompt kept that `request` did not.
+    /// The held blocks of the kept prompts join the thread's latest ones.
     async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
-        let pending = mem::take(&mut *self.pending.borrow_mut());
-        let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
+        let prompts = self.staged_prompts();
+        let reported = self.reported.take();
+        let pending = self.pending.take();
         let held: Vec<(String, String)> = pending
             .iter()
             .filter_map(|p| match &p.record {
@@ -1678,13 +1698,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
-        self.append(records, sync).await?;
+        if let Err(failure) = self.append(records, sync).await {
+            for prompt in prompts.into_iter().filter(|_| reported) {
+                self.emit(Event::NotKept { prompt });
+            }
+            return Err(failure);
+        }
         self.thread.state.borrow_mut().latest.extend(held);
         for command in told {
             self.thread.context.commands.told(&command);
         }
-        for prompt in prompts {
-            self.emit(Event::Kept { prompt });
+        if !reported {
+            self.report_kept(&prompts);
         }
         Ok(())
     }
