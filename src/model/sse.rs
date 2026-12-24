@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use memchr::memchr2;
+
 use crate::limits::SSE_EVENT_MAX_BYTES;
 
 /// Decodes a `text/event-stream` body into the `data` of each event. A client feeds it each
@@ -84,7 +86,7 @@ impl SseDecoder {
                 }
             }
             self.scanned = self.scanned.max(self.start);
-            let found = line_end(&self.buf[self.scanned..]);
+            let found = memchr2(b'\n', b'\r', &self.buf[self.scanned..]);
             let Some(offset) = found else {
                 self.scanned = self.buf.len();
                 return None;
@@ -131,19 +133,6 @@ impl SseDecoder {
             };
         }
     }
-}
-
-/// The first LF or CR of `bytes`. Counts the ones of a whole block first, which the compiler turns
-/// into vector instructions.
-fn line_end(bytes: &[u8]) -> Option<usize> {
-    let ends = |byte: &u8| (*byte == b'\n') | (*byte == b'\r');
-    let (blocks, _) = bytes.as_chunks::<32>();
-    let clear = (blocks.iter())
-        .take_while(|block| block.iter().map(|byte| u8::from(ends(byte))).sum::<u8>() == 0)
-        .count();
-    let from = clear * 32;
-    let offset = bytes[from..].iter().position(ends)?;
-    Some(from + offset)
 }
 
 /// `String::from_utf8_lossy`, which reads valid text a byte at a time, after a faster check.
