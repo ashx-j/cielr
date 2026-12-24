@@ -749,7 +749,7 @@ impl LogReader {
     }
 
     /// The line `next` returned, read whole.
-    pub(super) fn entry(&self) -> Result<Entry, Error> {
+    pub(super) fn entry(&self) -> Result<Entry<&RawValue>, Error> {
         serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
     }
 
