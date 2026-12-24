@@ -55,6 +55,9 @@ mod wire_tests;
 
 const USAGE: &str = "usage: cielr acp --route <id>";
 
+/// Ready sockets and pipes taken from the system at once. The rest come with the next look.
+const IO_EVENTS: usize = 32;
+
 /// `cielr acp` with the arguments after `acp`. Returns when stdin closed and every session
 /// ended.
 pub fn main(args: &[&str]) -> ExitCode {
@@ -89,10 +92,12 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
-        .build()
+        .max_io_events_per_tick(IO_EVENTS)
+        // 1 queue for all tasks. With a `LocalSet`, each wake between one of its tasks and a
+        // spawned one costs a look at `epoll` that finds nothing.
+        .build_local(Default::default())
         .map_err(|error| error.to_string())?;
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async { route(home, homes).await })?;
+    runtime.block_on(async { route(home, homes).await })?;
     // A blocking task can outlive the sessions, such as a token refresh that waits for another
     // process's lock, and dropping the runtime would wait for it.
     runtime.shutdown_timeout(limits::ACP_EXIT_WAIT);
