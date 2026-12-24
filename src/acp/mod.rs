@@ -34,6 +34,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 
+use tokio::runtime::LocalOptions;
+
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
 use crate::auth::route::SignIn;
@@ -92,10 +94,10 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
         .max_io_events_per_tick(limits::IO_EVENTS)
-        .build()
+        // A `LocalSet` would poll the main loop again at every wake of a session's task.
+        .build_local(LocalOptions::default())
         .map_err(|error| error.to_string())?;
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async { route(home, homes).await })?;
+    runtime.block_on(route(home, homes))?;
     // A blocking task can outlive the sessions, such as a token refresh that waits for another
     // process's lock, and dropping the runtime would wait for it.
     runtime.shutdown_timeout(limits::ACP_EXIT_WAIT);
