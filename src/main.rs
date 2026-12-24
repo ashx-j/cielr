@@ -7,6 +7,7 @@ mod auth;
 mod endpoints;
 mod engine;
 mod identity;
+mod image;
 mod limits;
 mod mcp;
 mod model;
