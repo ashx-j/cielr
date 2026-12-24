@@ -19,7 +19,9 @@
 //!   is not kept.
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
-//! them, are appended before any tool runs, and synced when a call is not read-only. Results
+//! them, are appended before any tool runs, and synced when a call is not read-only. Only calls
+//! that read files start before that, while the response still streams (`Turn::hear`), and nobody
+//! hears of them until it is logged. Results
 //! are appended in the model's order: a call that is not read-only appends its own and every
 //! earlier one as soon as it ends, so a kill right after it ran loses no finished change. The
 //! rest are appended when the round's tools have all ended, before the next request. The log
@@ -98,7 +100,7 @@ use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
-use crate::model::{Api, Credentials};
+use crate::model::{Api, Credentials, ModelError};
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
@@ -112,7 +114,8 @@ use crate::session::{self, Paths};
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
-    self, Background, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
+    self, Background, CancelSignal, Input, Lane, Scheduler, Started, Tool, ToolContext, ToolId,
+    ToolOutput,
 };
 
 /// The namespace of cielR's own tools. MCP tools have the toolbox's.
@@ -1048,6 +1051,47 @@ struct Call {
     input: Input,
 }
 
+/// A finished item of an answer, as far as the turn acts on it.
+enum Item {
+    Call(Call),
+    Reasoning,
+    Other,
+}
+
+impl Item {
+    fn read(item: &RawValue) -> Result<Item, ModelError> {
+        Ok(match responses::view(item)? {
+            ItemView::FunctionCall {
+                call_id,
+                namespace,
+                name,
+                arguments,
+            } => {
+                let tool = named(namespace.as_deref(), &name);
+                Item::Call(Call {
+                    call_id: call_id.into_owned(),
+                    namespace: namespace.map(Cow::into_owned),
+                    name: name.into_owned(),
+                    input: Input::parse(tool, &arguments),
+                })
+            }
+            ItemView::Reasoning { .. } => Item::Reasoning,
+            ItemView::Message { .. } | ItemView::Other => Item::Other,
+        })
+    }
+}
+
+/// What the turn read of an answer while it streamed.
+#[derive(Default)]
+struct Heard {
+    /// One for each of `Finished::items`.
+    items: Vec<Result<Item, ModelError>>,
+    /// One for each call, `None` for one that starts once the answer is logged.
+    started: Vec<Option<Started>>,
+    /// A call so far may do more than read files.
+    changes: bool,
+}
+
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
@@ -1196,7 +1240,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match self.request(&front.bytes).await {
+            let answer = match self.request(&front).await {
                 Err(failure)
                     if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
                 {
@@ -1205,7 +1249,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 }
                 result => result.map_err(|failure| self.name_way_out(failure))?,
             };
-            let Some(finished) = finished else {
+            let Some((finished, heard)) = answer else {
                 return Ok(Stop::Cancelled);
             };
             fit = Fit::Unchecked;
@@ -1222,7 +1266,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
-                _ => self.log_answer(items).await?,
+                _ => self.log_answer(items, heard.items).await?,
             };
             // How often in a row the turn asks for the rest of such an answer, or for a new one.
             let again = match status {
@@ -1268,7 +1312,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                self.run_tools(calls, callees).await?;
+                self.run_tools(calls, callees, heard.started).await?;
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -1617,11 +1661,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
-    async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
+    async fn request(&self, front: &Front) -> Result<Option<(Finished, Heard)>, Failure> {
         if !self.warmed().await {
             return Ok(None);
         }
         let output_began = Cell::new(false);
+        let mut heard = Heard::default();
         let result = {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
@@ -1629,7 +1674,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let (log, paths) = (&self.thread.log, &self.thread.paths);
             let lent = Lent::new(log, paths, &self.pending.borrow(), takes)?;
             let request = Request {
-                prefix: front,
+                prefix: &front.bytes,
                 items: &lent.items,
             };
             let send = self.thread.client.send(&request, |event| {
@@ -1639,7 +1684,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
-                    StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
+                    StreamEvent::ItemDone(item) => self.hear(&mut heard, item, &front.offered),
+                    StreamEvent::ItemAdded(_) => {}
                 }
             });
             tokio::select! {
@@ -1655,7 +1701,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         match result {
             None => Ok(None),
-            Some(result) => result.map(Some).map_err(Failure::from),
+            Some(result) => (result.map(|finished| Some((finished, heard)))).map_err(Failure::from),
         }
     }
 
@@ -1689,41 +1735,42 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
+    /// Reads an item of an answer that still streams. A call that only reads files starts now,
+    /// when every call before it does the same: nothing in the answer can change what it reads.
+    fn hear(&self, heard: &mut Heard, item: &RawValue, offered: &[&'static Tool]) {
+        let item = Item::read(item);
+        if let Ok(Item::Call(call)) = &item {
+            let reads = !heard.changes && resolve(call, offered).is_some();
+            let thread = self.thread;
+            let started = reads.then(|| {
+                let scheduler = &thread.shared.scheduler;
+                scheduler.start_early(&call.input, &thread.context)
+            });
+            heard.changes |= !(reads && call.input.only_reads());
+            heard.started.push(started.flatten());
+        }
+        heard.items.push(item);
+    }
+
     /// Writes a finished answer after its input, and returns its function calls. Syncs when a
     /// call is not read-only, so its line is on disk before it runs.
-    async fn log_answer(&self, items: Vec<Box<RawValue>>) -> Result<Vec<Call>, Failure> {
-        enum Kind {
-            Call(Call),
-            Reasoning,
-            Other,
-        }
+    async fn log_answer(
+        &self,
+        items: Vec<Box<RawValue>>,
+        heard: Vec<Result<Item, ModelError>>,
+    ) -> Result<Vec<Call>, Failure> {
         let mut records = Vec::with_capacity(items.len());
         let mut calls = Vec::new();
-        for item in items {
-            let kind = match responses::view(&item) {
-                Ok(ItemView::FunctionCall {
-                    call_id,
-                    namespace,
-                    name,
-                    arguments,
-                }) => {
-                    let tool = named(namespace.as_deref(), &name);
-                    Kind::Call(Call {
-                        call_id: call_id.into_owned(),
-                        namespace: namespace.map(Cow::into_owned),
-                        name: name.into_owned(),
-                        input: Input::parse(tool, &arguments),
-                    })
-                }
-                Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
-                Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
+        for (item, heard) in items.into_iter().zip(heard) {
+            let kind = match heard {
+                Ok(kind) => kind,
                 Err(error) => {
                     self.answered.set(true);
                     return Err(error.into());
                 }
             };
             records.push(match kind {
-                Kind::Call(call) => {
+                Item::Call(call) => {
                     let record = Record::ToolCall(record::ToolCall {
                         call_id: call.call_id.clone(),
                         name: call.name.clone(),
@@ -1732,8 +1779,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     calls.push(call);
                     record
                 }
-                Kind::Reasoning => Record::Thinking(item),
-                Kind::Other => Record::Assistant(item),
+                Item::Reasoning => Record::Thinking(item),
+                Item::Other => Record::Assistant(item),
             });
         }
         // An answer that broke off after its reasoning. The next request must not hold it.
@@ -1790,7 +1837,12 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
     /// the rest once all have ended. When that first append fails, the turn interrupts itself,
     /// so no later call runs, and fails.
-    async fn run_tools(&self, calls: Vec<Call>, callees: Vec<Callee>) -> Result<(), Failure> {
+    async fn run_tools(
+        &self,
+        calls: Vec<Call>,
+        callees: Vec<Callee>,
+        started: Vec<Option<Started>>,
+    ) -> Result<(), Failure> {
         let round = Round {
             calls,
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
@@ -1801,12 +1853,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .calls
             .iter()
             .zip(&callees)
+            .zip(started)
             .enumerate()
-            .map(|(index, (call, callee))| {
+            .map(|(index, ((call, callee), started))| {
                 let lane = callee.lane();
                 let (round, failed) = (&round, &failed);
                 let run = async move {
-                    let output = self.run_call(call, callee).await;
+                    let output = self.run_call(call, callee, started).await;
                     round.outputs.borrow_mut()[index] = Some(output);
                     // The scheduler ran this call alone, after every earlier one ended.
                     if lane == Lane::Alone
@@ -1871,7 +1924,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         Ok(())
     }
 
-    async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+    async fn run_call(&self, call: &Call, callee: &Callee, started: Option<Started>) -> ToolOutput {
         let output = match callee {
             Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never
@@ -1888,7 +1941,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         });
                     }
                     match callee {
-                        Callee::Own { tool, .. } => self.run_own(call, tool, granted).await,
+                        Callee::Own { tool, .. } => {
+                            self.run_own(call, tool, granted, started).await
+                        }
                         _ => self.run_mcp(call, granted.grant.as_deref()).await,
                     }
                 }
@@ -1913,9 +1968,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         output
     }
 
-    /// Runs a call of one of cielR's own tools.
-    async fn run_own(&self, call: &Call, tool: &'static Tool, granted: Granted) -> ToolOutput {
+    /// Runs a call of one of cielR's own tools, or waits for one that `started` early.
+    async fn run_own(
+        &self,
+        call: &Call,
+        tool: &'static Tool,
+        granted: Granted,
+        started: Option<Started>,
+    ) -> ToolOutput {
         let (id, input) = (&call.call_id, &call.input);
+        if let Some(started) = started {
+            return started.output(&self.cancel).await;
+        }
         if !tool.talks_to_user() {
             let Granted {
                 loads_once, unfit, ..

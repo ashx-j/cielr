@@ -3,10 +3,12 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 use tokio::sync::Semaphore;
 
+use super::{Input, Started, ToolContext};
 use crate::limits;
 
 /// Which tool a [`Tool`] is. The engine matches on it where a tool needs special handling.
@@ -190,17 +192,25 @@ pub enum Lane {
 /// `limits::READ_ONLY_TOOLS_AT_ONCE` calls in `Lane::Read` run at once across its threads.
 pub struct Scheduler {
     read_only_slots: Semaphore,
+    early_slots: Arc<Semaphore>,
 }
 
 impl Default for Scheduler {
     fn default() -> Self {
         Scheduler {
             read_only_slots: Semaphore::new(limits::READ_ONLY_TOOLS_AT_ONCE),
+            early_slots: Arc::new(Semaphore::new(limits::EARLY_READS_AT_ONCE)),
         }
     }
 }
 
 impl Scheduler {
+    /// Starts a call of an answer that is not whole yet, if it only reads files and there is room.
+    /// Every call before it in the answer has to be such a call too.
+    pub fn start_early(&self, input: &Input, ctx: &ToolContext) -> Option<Started> {
+        Started::new(input, ctx, &self.early_slots)
+    }
+
     /// Runs `calls` in the model's order and returns their outputs in that order. Each call is
     /// `(lane, future)`; a future does nothing until it is polled, so the caller builds
     /// them all up front. A run of consecutive read-only calls runs at once; any other call runs

@@ -9,6 +9,7 @@
 //! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
 //!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
 //!    [`CancelSignal::cancel`], which kills a running command's process group.
+//!    [`Scheduler::start_early`] starts one that only reads files before the answer is whole.
 //! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
 //!    plus the ACP `diff` and `rawOutput` for the tool card.
 //!
@@ -20,6 +21,7 @@
 
 pub mod background;
 mod bash;
+mod early;
 mod edit;
 mod find;
 mod grep;
@@ -50,6 +52,7 @@ pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 pub use shell::remove_command_files;
 pub use shell::shell;
 
+pub use early::Started;
 pub use input::Input;
 
 pub use saved::cut_result;

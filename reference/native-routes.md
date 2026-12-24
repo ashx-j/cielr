@@ -194,6 +194,7 @@ The behavior of `packages/agent/src/agent-loop.ts:166-279` and `419-562`, with o
 1. Move queued steering messages into the history.
 2. Send one model request and stream the answer.
 3. If the answer has tool calls, run them. Calls of read-only tools run at the same time. Every other call runs alone, in the order the model gave. Results are appended in the model's order. This matches what Claude Code does on the other route, and it stops a write and a shell command from racing. lunR's review recorded such a race (`HARNESS-REVIEW.md:166`).
+   A `read`, `grep`, `find` or `ls` call starts as soon as its item is finished in the stream, when every call before it in the answer is one of these too, at most 2 at once in the process. The client and the log hear of it only once the answer is whole, as if it had started then. When the answer is cut off or interrupted, the call stops and its result is dropped.
 4. If the answer stopped for length, fail its tool calls without running them.
 5. Repeat until an answer has no tool calls and no steering message is queued.
 

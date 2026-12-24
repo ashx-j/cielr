@@ -63,6 +63,10 @@ pub const BACKGROUND_NOTICE_COMMAND_MAX_CHARS: usize = 200;
 /// ones, besides those the model has not been told of.
 pub const BACKGROUND_ENDED_KEPT: usize = 8;
 
+/// Calls that only read files running before their answer is whole. Fewer than `BLOCKING_THREADS`,
+/// so long searches never hold up the log line of that answer.
+pub const EARLY_READS_AT_ONCE: usize = 2;
+
 /// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
