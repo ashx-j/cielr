@@ -160,6 +160,8 @@ struct Found {
     bytes: usize,
     matches: usize,
     long_lines: bool,
+    /// Goes from file to file: a new 64 KiB buffer has to come from Linux each time.
+    reader: Option<BufReader<File>>,
 }
 
 impl Found {
@@ -191,7 +193,14 @@ impl Search {
         let Ok(file) = File::open(path) else {
             return Ok(());
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = match found.reader.take() {
+            Some(mut reader) => {
+                reader.consume(reader.buffer().len());
+                *reader.get_mut() = file;
+                reader
+            }
+            None => BufReader::with_capacity(64 * 1024, file),
+        };
         match reader.fill_buf() {
             Ok(first) if !first.contains(&0) => {}
             _ => return Ok(()),
@@ -260,6 +269,7 @@ impl Search {
         }
         found.matches += matches;
         found.long_lines |= long_lines;
+        found.reader = Some(reader);
         Ok(())
     }
 }

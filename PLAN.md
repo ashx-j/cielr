@@ -79,7 +79,7 @@ Memory of the cielR process, read from `/proc/<pid>/smaps_rollup`, in MiB of pri
 | cielR on the Claude route, next to Claude Code | 4 |
 
 - The request body is written to the connection as it is built, with each image read from its file in pieces, so the peak does not grow with the images.
-- If freed memory stays resident after a peak, call `malloc_trim(0)` at the end of a turn.
+- The Linux release build is linked with the musl that Rust ships, because its allocator gives freed memory back to Linux on its own. zig puts another allocator into its own musl, which keeps every freed block below 32 KiB. Neither has a `malloc_trim`.
 
 Claude Code processes, on the Claude route:
 

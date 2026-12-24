@@ -16,7 +16,7 @@ This server has no C compiler. `.cargo/config.toml` sends every link and C compi
 - `scripts/judge.sh <checkout or ref>`, run from main's checkout, says whether a committed change makes cielR use less memory or CPU, and with `--check` whether a feature stays within the limits. It calls `agent-build` itself. Read `reference/climb.md` first.
 - `scripts/judge.sh --budgets` prints the "Budgets" numbers of this checkout's commit, and `python3 scripts/judge/tree.py <pid>` the memory of a running cielR.
 
-When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`.
+When a link fails on an argument zig rejects, filter it in `scripts/zig-cc`. Cargo does not link again after an edit of that file: run `touch src/main.rs` first.
 
 ### Build on Windows
 

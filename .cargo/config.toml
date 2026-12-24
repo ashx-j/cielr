@@ -8,10 +8,12 @@ rustc-wrapper = "scripts/rustc-wrapper"
 [target.x86_64-unknown-linux-gnu]
 linker = "scripts/zig-cc"
 
-# Static by default. zig links its own musl crt and libc, so rustc leaves out its copies.
+# Static by default, with the start files and the libc rustc ships, not zig's: zig replaces musl's
+# malloc with one that never gives memory below 32 KiB back to Linux. relocation-model=static picks
+# the start file that fits, because zig ignores -static-pie.
 [target.x86_64-unknown-linux-musl]
 linker = "scripts/zig-cc"
-rustflags = ["-C", "link-arg=--target=x86_64-unknown-linux-musl", "-C", "link-self-contained=no"]
+rustflags = ["-C", "link-arg=--target=x86_64-unknown-linux-musl", "-C", "link-self-contained=yes", "-C", "relocation-model=static"]
 
 [target.x86_64-pc-windows-gnu]
 linker = "scripts/zig-cc"
