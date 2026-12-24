@@ -32,12 +32,30 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 pub struct SessionFile {
     path: PathBuf,
     file: File,
+    /// Whether `read_cached` may read it.
+    #[cfg(target_os = "linux")]
+    never_waits: bool,
 }
 
 impl SessionFile {
     pub fn open(path: PathBuf) -> io::Result<SessionFile> {
         let file = File::open(&path)?;
-        Ok(SessionFile { path, file })
+        Ok(SessionFile::new(path, file))
+    }
+
+    /// A read that writes the file's access time waits for the disk, up to 585 ms on a busy ext4,
+    /// also with `RWF_NOWAIT`. Linux leaves that write out only for the owner of the file.
+    fn new(path: PathBuf, file: File) -> SessionFile {
+        SessionFile {
+            path,
+            #[cfg(target_os = "linux")]
+            never_waits: {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the call takes no pointer.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 }
+            },
+            file,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -54,6 +72,9 @@ impl SessionFile {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            if !self.never_waits {
+                return 0;
+            }
             let part = libc::iovec {
                 iov_base: buffer.as_mut_ptr().cast(),
                 iov_len: buffer.len(),
@@ -298,10 +319,7 @@ impl<B: Body> History<B> {
             next_seq: reader.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.position().offset,
-            log: Arc::new(SessionFile {
-                path: paths.log(),
-                file: reader.reader.into_inner(),
-            }),
+            log: Arc::new(SessionFile::new(paths.log(), reader.reader.into_inner())),
             paths,
             interrupted,
         };
@@ -433,7 +451,7 @@ impl<B: Body> History<B> {
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
         } else {
-            self.log = Arc::new(SessionFile { path, file });
+            self.log = Arc::new(SessionFile::new(path, file));
         }
         let log = self.log.clone();
         let mut changed = false;

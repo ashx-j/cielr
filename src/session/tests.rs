@@ -12,6 +12,8 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
+#[cfg(target_os = "linux")]
+use super::history::SessionFile;
 use super::history::{History, InterruptedResult, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -350,6 +352,28 @@ fn an_item_changed_in_the_log_is_never_read() {
             assert_eq!(ahead.item(item).is_ok(), whole);
         }
     });
+}
+
+/// The write of an access time waits for the disk, on the thread every session runs on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_of_the_log_leaves_its_access_time() {
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, "a line").unwrap();
+    let day = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+    let accessed = fs::FileTimes::new().set_accessed(day);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(accessed)
+        .unwrap();
+    let file = SessionFile::open(path.clone()).unwrap();
+    file.read_exact_at(&mut [0; 6], 0).unwrap();
+    file.read_cached(&mut [0; 6], 0);
+    assert_eq!(fs::metadata(&path).unwrap().accessed().unwrap(), day);
 }
 
 #[test]
