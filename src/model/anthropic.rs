@@ -778,7 +778,7 @@ impl Message {
         &mut self,
         data: &str,
         items: &mut Vec<Box<RawValue>>,
-        on_event: &mut impl FnMut(StreamEvent<'_>),
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> serde_json::Result<Heard> {
         let event: WireEvent<'_> = serde_json::from_str(data)?;
         match &*event.kind {

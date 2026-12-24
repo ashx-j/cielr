@@ -761,7 +761,7 @@ impl Stream {
     fn handle(
         &mut self,
         data: &str,
-        on_event: &mut impl FnMut(StreamEvent<'_>),
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
         remedy: &str,
     ) -> Result<Option<Finished>, Failure> {
         if let Some(message) = &mut self.message {
@@ -844,7 +844,7 @@ impl Stream {
         Ok(None)
     }
 
-    fn emit(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>), event: StreamEvent<'_>) {
+    fn emit(&mut self, on_event: &mut dyn FnMut(StreamEvent<'_>), event: StreamEvent<'_>) {
         self.output = true;
         on_event(event);
     }
@@ -1284,9 +1284,9 @@ impl<C: Credentials> Client<C> {
     pub async fn send(
         &self,
         request: &Request<'_>,
-        on_event: impl FnMut(StreamEvent<'_>),
+        mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), request, on_event).await
+        self.send_on(self.way(), request, &mut on_event).await
     }
 
     /// Like `send`. Sets `limited` when the provider's rate limit was hit or it asked for a wait,
@@ -1295,13 +1295,13 @@ impl<C: Credentials> Client<C> {
         &self,
         request: &Request<'_>,
         limited: &Cell<bool>,
-        on_event: impl FnMut(StreamEvent<'_>),
+        mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
         let way = Way {
             limited: Some(limited),
             ..self.way()
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, request, &mut on_event).await
     }
 
     fn way(&self) -> Way<'_> {
@@ -1319,7 +1319,7 @@ impl<C: Credentials> Client<C> {
     pub async fn send_apart(
         &self,
         request: &Request<'_>,
-        on_event: impl FnMut(StreamEvent<'_>),
+        mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
         let http = http_client().map_err(|error| internal(error.to_string()))?;
         let way = Way {
@@ -1328,14 +1328,14 @@ impl<C: Credentials> Client<C> {
             kept: false,
             limited: None,
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, request, &mut on_event).await
     }
 
     async fn send_on(
         &self,
         way: Way<'_>,
         request: &Request<'_>,
-        mut on_event: impl FnMut(StreamEvent<'_>),
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
         let mut token = self
             .credentials
@@ -1345,7 +1345,7 @@ impl<C: Credentials> Client<C> {
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
         loop {
-            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
+            let mut failure = match self.attempt(way, request, &token, on_event).await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
@@ -1395,7 +1395,7 @@ impl<C: Credentials> Client<C> {
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
-        on_event: &mut impl FnMut(StreamEvent<'_>),
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
         let (mut response, mut stream) = self
