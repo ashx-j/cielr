@@ -14,6 +14,8 @@ mod mcp;
 mod model;
 mod proc;
 mod prompt;
+#[cfg(target_os = "linux")]
+mod roots;
 mod run;
 mod session;
 mod status;

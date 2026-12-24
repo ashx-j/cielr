@@ -1142,9 +1142,13 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     // No route answers with a redirect. A followed one would take another host's words as the
     // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
-    http_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let builder = http_builder().redirect(reqwest::redirect::Policy::none());
+    #[cfg(target_os = "linux")]
+    let builder = match crate::roots::client_config() {
+        Some(tls) => builder.tls_backend_preconfigured(tls),
+        None => builder,
+    };
+    builder.build()
 }
 
 /// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.

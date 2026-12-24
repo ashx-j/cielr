@@ -99,6 +99,7 @@ dependencies = [
  "http-body",
  "ignore",
  "libc",
+ "openssl-probe",
  "percent-encoding",
  "regex",
  "reqwest",
