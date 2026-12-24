@@ -112,7 +112,7 @@ impl History {
             .collect();
         let mut unwritten = Vec::new();
         for mut record in made {
-            unwritten.extend_from_slice(&Line::encode(next_seq, &mut record).0);
+            Line::encode_to(&mut unwritten, next_seq, &mut record);
             entries.push(Entry {
                 seq: next_seq,
                 record,
@@ -396,7 +396,7 @@ impl LogWriter {
         }
         let mut lines = Vec::new();
         for (seq, record) in (history.next_seq..).zip(&mut records) {
-            lines.append(&mut Line::encode(seq, record).0);
+            Line::encode_to(&mut lines, seq, record);
         }
         let start = Instant::now();
         let written = write(&mut self.file, &lines);
