@@ -372,13 +372,20 @@ impl BodyWriter {
         Ok(())
     }
 
+    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
+    /// piece is made only once the connection has this one. So a provider that refuses the request
+    /// and closes the connection has its answer read, before a piece fails on the closed connection.
     async fn flush(&mut self) -> Result<(), Stop> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        let piece = Piece::Data(piece.into());
-        self.tx.send(piece).await.map_err(|_| Stop::Closed)
+        tokio::task::yield_now().await;
+        let sent = self.tx.send(Piece::Data(piece.into())).await;
+        sent.map_err(|_| Stop::Closed)?;
+        // The channel holds 1 piece, so it has room again when the connection took this one.
+        let taken = self.tx.reserve().await;
+        taken.map(drop).map_err(|_| Stop::Closed)
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -414,9 +421,6 @@ impl BodyWriter {
         loop {
             // Base64 comes in groups of 4 characters.
             if BODY_PIECE - self.buf.len() < 4 {
-                // The runtime looks at the socket first. A provider that refuses the request and
-                // closes the connection has its answer read before the next piece fails on it.
-                tokio::task::yield_now().await;
                 self.flush().await?;
             }
             let room = BODY_PIECE - self.buf.len();
@@ -1438,7 +1442,7 @@ impl<C: Credentials> Client<C> {
         let mut produced = false;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -1675,7 +1679,7 @@ mod tests {
 
     /// The body `write_body` writes for `request`, collected from its channel.
     async fn collect_body(request: &Request<'_>) -> Vec<u8> {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(1);
         let collect = async {
             let mut body = Vec::new();
             while let Some(Piece::Data(piece)) = rx.recv().await {
@@ -1727,6 +1731,52 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    /// Whatever arrived until a piece was made is read before the connection writes the piece.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut signal = std::net::TcpStream::connect(address).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = seen.clone();
+            tokio::spawn(async move {
+                while let Ok(1..) = socket.read(&mut [0]).await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut writer = BodyWriter {
+                tx,
+                buf: Vec::new(),
+            };
+            let write = async {
+                for _ in 0..20 {
+                    signal.write_all(b"1").unwrap();
+                    writer.buf.extend_from_slice(b"a piece");
+                    assert!(writer.flush().await.is_ok());
+                }
+            };
+            // The connection is a task of its own, which the piece wakes.
+            let take = tokio::spawn(async move {
+                let mut pieces = 0;
+                while rx.recv().await.is_some() {
+                    pieces += 1;
+                    assert_eq!(seen.load(Ordering::Relaxed), pieces);
+                }
+                pieces
+            });
+            write.await;
+            drop(writer);
+            assert_eq!(take.await.unwrap(), 20);
+        });
     }
 
     #[test]
@@ -2168,7 +2218,7 @@ mod tests {
     #[test]
     fn a_body_cut_short_is_never_sent_whole() {
         run(LIMIT, async {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let mut body = pin!(ChannelBody {
                 rx,
                 polled: Arc::default(),
