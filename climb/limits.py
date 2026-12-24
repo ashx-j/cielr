@@ -449,14 +449,13 @@ def play(binaries, rounds, only, out, idle, seed):
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER, for `outlived`.
     threading.excepthook = lambda e: None if issubclass(e.exc_type, (OSError, ValueError)) else threading.__excepthook__(e)
     sys.setswitchinterval(0.0002)
-    labs, idlers = [], []
+    labs, idlers, ready = [], [], []
     def note(name, round, part, run):
         try: result = run()
         except (Exception, SystemExit) as e: result = f"{type(e).__name__}: {e}"[:600]; print("FAILED", name, round, part, result, file=sys.stderr, flush=True)
         with open(out, "a") as f: f.write(json.dumps({"binary": name, "round": round, "part": part, "result": result}) + "\n")
     try:
         for r in range(rounds):
-            ready = []
             for name, path in list(binaries.items())[::-1 if r % 2 else 1]:
                 l = Lab(path, seed + r); labs.append(l)
                 b = l.open(); lab.build_long(l, b, 30); b.end()
@@ -464,11 +463,11 @@ def play(binaries, rounds, only, out, idle, seed):
                     if not only or part in only: note(name, r, part, lambda: run(l, b.sid))
                     # Whatever a part used up, the next one starts from the same state with every binary.
                     l.rng = random.Random(f"{seed + r} {part}")
-                ready.append((name, l, b.sid))
+                ready.append((name, r, l, b.sid))
                 print(f"round {r + 1} of {rounds}: {name} played", file=sys.stderr, flush=True)
-            if only and "idle" not in only: continue
-            for case in "empty", "turn", "long":
-                for name, l, long in ready: idlers.append((name, r, case, Idler(l, long, case)))
+        # Only now, because `outlived` would take them for leftovers.
+        for name, r, l, long in ready if not only or "idle" in only else []:
+            for case in "empty", "turn", "long": idlers.append((name, r, case, Idler(l, long, case)))
         for name, r, case, i in idlers: note(name, r, f"idle {case}", lambda: i.go_on(idle))
     finally:
         for l in labs: l.close()
