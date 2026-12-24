@@ -7,7 +7,7 @@
 //! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
 //!   and the heap never reads or writes free memory.
 //! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
-//!   its last block, and once too many free pages hold memory, Linux gets it back at once.
+//!   its last block. Linux gets back what no allocation needed for a while, and never on a timer.
 //! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
 //!   while the lock is held, so the heap aborts instead.
 
@@ -23,12 +23,13 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// How many free pages may hold memory at first. The limit doubles each time it is passed.
-const FIRST_LIMIT: usize = 8;
-/// Where the limit stops. Each piece of a request takes and drops about 52 pages: 2 buffers of 16
-/// for the body, and 4 of 5 for TLS. With less, every piece would give pages back and fault them in
-/// again.
-const LAST_LIMIT: usize = 64;
+/// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
+/// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
+/// back and fault them in again.
+const MOST_KEPT: usize = 96;
+/// After so many frees, the kept pages that none of the allocations between them needed go back.
+/// A piece of a request frees about 17 blocks, so the pages of an upload stay until it ends.
+const CHECK_EVERY: usize = 64;
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
@@ -168,8 +169,10 @@ struct State {
     chunks: *mut Chunk,
     /// Free pages that still hold memory, in all chunks.
     kept: usize,
-    /// The most `kept` may be.
-    limit: usize,
+    /// The least that `kept` was since the last check.
+    unneeded: usize,
+    /// Since the last check.
+    frees: usize,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
@@ -209,7 +212,8 @@ impl Heap {
         Heap(Mutex::new(State {
             chunks: null_mut(),
             kept: 0,
-            limit: FIRST_LIMIT,
+            unneeded: 0,
+            frees: 0,
             slabs: [null_mut(); CLASSES.len()],
         }))
     }
@@ -361,6 +365,7 @@ impl State {
             (*chunk).kept.clear(first, count);
             (*chunk).free_pages -= count;
             self.kept -= kept;
+            self.unneeded = self.unneeded.min(self.kept);
             kept
         }
     }
@@ -372,35 +377,56 @@ impl State {
             (*chunk).kept.set(first, count);
             (*chunk).free_pages += count;
             self.kept += count;
-            if self.kept > self.limit {
-                self.give_back();
+            if self.kept > MOST_KEPT {
+                self.give_back(self.kept);
             }
         }
     }
 
-    /// Gives the memory of all kept pages back to Linux, and every empty chunk but 1.
-    unsafe fn give_back(&mut self) {
+    /// Notes that a block was freed.
+    unsafe fn count_free(&mut self) {
+        self.frees += 1;
+        if self.frees == CHECK_EVERY {
+            if self.unneeded > 0 {
+                unsafe { self.give_back(self.unneeded) };
+            }
+            self.unneeded = self.kept;
+            self.frees = 0;
+        }
+    }
+
+    /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and
+    /// every empty chunk but 1.
+    unsafe fn give_back(&mut self, count: usize) {
         unsafe {
+            let mut stay = self.kept - count;
             let mut link = &raw mut self.chunks;
             let mut spare = false;
             while !(*link).is_null() {
                 let chunk = *link;
                 if (*chunk).free_pages == PAGES - HEAD {
                     if spare {
+                        self.kept -= (*chunk).kept.count(0, PAGES);
                         *link = (*chunk).next;
                         system::unmap(chunk.cast(), CHUNK, CHUNK);
                         continue;
                     }
                     spare = true;
                 }
-                while let Some((first, count)) = (*chunk).kept.run(0) {
-                    system::empty(chunk.cast::<u8>().add(first * PAGE), count * PAGE);
-                    (*chunk).kept.clear(first, count);
+                let mut from = 0;
+                while let Some((start, len)) = (*chunk).kept.run(from) {
+                    from = start + len;
+                    let first = start + stay.min(len);
+                    stay -= first - start;
+                    if first < from {
+                        system::empty(chunk.cast::<u8>().add(first * PAGE), (from - first) * PAGE);
+                        (*chunk).kept.clear(first, from - first);
+                        self.kept -= from - first;
+                    }
                 }
                 link = &raw mut (*chunk).next;
             }
-            self.kept = 0;
-            self.limit = (self.limit * 2).min(LAST_LIMIT);
+            self.unneeded = self.unneeded.min(self.kept);
         }
     }
 }
@@ -442,16 +468,18 @@ impl Heap {
 
     unsafe fn give(&self, block: *mut u8, size: usize, align: usize) {
         unsafe {
-            if let Some(class) = class_of(size, align) {
-                return self.lock().free_block(block, class);
+            let (class, run) = (class_of(size, align), run_of(size, align));
+            if class.is_none() && run.is_none() {
+                return system::unmap(block, size, align);
             }
-            match run_of(size, align) {
-                Some(pages) => {
-                    let (chunk, offset) = chunk_of(block);
-                    self.lock().free_pages(chunk, offset / PAGE, pages);
-                }
-                None => system::unmap(block, size, align),
+            let mut state = self.lock();
+            if let Some(class) = class {
+                state.free_block(block, class);
+            } else if let Some(pages) = run {
+                let (chunk, offset) = chunk_of(block);
+                state.free_pages(chunk, offset / PAGE, pages);
             }
+            state.count_free();
         }
     }
 }

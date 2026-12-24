@@ -2,7 +2,8 @@ use std::alloc::{GlobalAlloc, Layout};
 use std::thread;
 
 use super::{
-    Bits, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, LAST_LIMIT, PAGE, PAGES, State, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, MOST_KEPT, PAGE, PAGES, State,
+    chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -138,7 +139,7 @@ fn chunks(state: &State) -> usize {
         chunk = head.next;
     }
     assert_eq!(kept, state.kept);
-    assert!(kept <= state.limit && state.limit <= LAST_LIMIT);
+    assert!(state.unneeded <= kept && kept <= MOST_KEPT);
     chunks
 }
 
@@ -153,7 +154,10 @@ fn threads_share_a_heap_and_leave_it_empty() {
     });
     let mut state = heap.lock();
     assert!(state.slabs.iter().all(|slab| slab.is_null()));
-    unsafe { state.give_back() };
+    unsafe {
+        let kept = state.kept;
+        state.give_back(kept);
+    }
     assert_eq!(chunks(&state), 1);
     assert_eq!(unsafe { (*state.chunks).free_pages }, PAGES - HEAD);
 }
@@ -206,27 +210,44 @@ fn a_run_grows_and_shrinks_in_place() {
     chunks(&heap.lock());
 }
 
-#[test]
-fn the_pieces_of_a_request_take_the_same_pages_again() {
-    let heap = Heap::new();
-    let piece = || {
-        let mut state = heap.lock();
-        let mut fresh = 0;
-        let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
-            let (start, zero) = state.pages(count);
-            start.write(1);
-            fresh += usize::from(zero);
-            (start.addr() % CHUNK / PAGE, count)
-        });
-        let chunk = state.chunks;
-        for (first, count) in runs {
-            unsafe { state.free_pages(chunk, first, count) };
+/// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
+fn piece(state: &mut State) -> usize {
+    let mut fresh = 0;
+    let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
+        let (start, zero) = state.pages(count);
+        start.write(1);
+        fresh += usize::from(zero);
+        (start, count)
+    });
+    for (start, count) in runs {
+        let (chunk, offset) = chunk_of(start);
+        unsafe {
+            state.free_pages(chunk, offset / PAGE, count);
+            state.count_free();
         }
-        fresh
-    };
-    let first: usize = (0..4).map(|_| piece()).sum();
-    assert!(first > 0);
-    assert_eq!((0..100).map(|_| piece()).sum::<usize>(), 0);
+    }
+    fresh
+}
+
+#[test]
+fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
+    let heap = Heap::new();
+    let small = Layout::from_size_align(40, 8).unwrap();
+    // Its slab stays, so the blocks below take no pages.
+    let first = Block::new(&heap, small, false, 1);
+    for _ in 0..3 {
+        assert_eq!(piece(&mut heap.lock()), 6);
+        for _ in 0..100 {
+            assert_eq!(piece(&mut heap.lock()), 0);
+        }
+        assert_eq!(heap.lock().kept, 52);
+        for _ in 0..2 * CHECK_EVERY {
+            Block::new(&heap, small, false, 2).free(&heap);
+        }
+        assert_eq!(heap.lock().kept, 0);
+        chunks(&heap.lock());
+    }
+    first.free(&heap);
 }
 
 /// Runs `call` while Linux has no memory. It may only use `heap`, since the tests run on one too.
