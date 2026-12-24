@@ -29,8 +29,8 @@ jobs:
       - run: |
           systemd-run --user --scope --quiet -p Delegate=yes cat /proc/self/cgroup
           git fetch -q origin "@BINARIES@"
-          scripts/judge.sh --reviewed "@BINARIES@" 2>&1 | tee judge.txt; code=${PIPESTATUS[0]}
-          mkdir out; cp judge.txt out; cp -r ~/.cache/cielr-judge/records ~/.cache/cielr-judge/logs out/ || true
+          scripts/judge.sh --reviewed "@BINARIES@" 2>&1 | tee "$RUNNER_TEMP/judge.txt"; code=${PIPESTATUS[0]}
+          mkdir out; cp "$RUNNER_TEMP/judge.txt" out; cp -r ~/.cache/cielr-judge/records ~/.cache/cielr-judge/logs out/ || true
           echo "exit $code"
         shell: bash
       - if: always()

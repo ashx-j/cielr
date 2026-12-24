@@ -15,10 +15,11 @@
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
 repo=ashx-j/cielr branch=climb-run/$name-$(date +%s)
-git fetch -q origin climb/lab
+lab=refs/climb/lab-$$  # Not FETCH_HEAD, which 2 runs at once would share.
+git fetch -q origin "+climb/lab:$lab"
 lab=$(git rev-parse "${LAB:-FETCH_HEAD}^{commit}")
 export GIT_INDEX_FILE; GIT_INDEX_FILE=$(mktemp -u)
-trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+trap 'rm -f "$GIT_INDEX_FILE"; git update-ref -d $lab' EXIT
 git read-tree "$lab"
 git rm -rq --cached .github/workflows
 job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
@@ -29,7 +30,7 @@ echo "started on $branch"
 # Asks GitHub's API, whose 5,000 calls per hour all agents share, and waits when they are used up.
 ask() { until "$@"; do sleep 300; done; }
 # The run deletes its branch at its end, and asking git for that costs no API call.
-while [ -n "$(git ls-remote origin "refs/heads/$branch")" ]; do sleep 30; done
+while :; do left=$(git ls-remote origin "refs/heads/$branch") && [ -z "$left" ] && break; sleep 30; done
 id=$(ask gh run list -R $repo --branch "$branch" --limit 1 --json databaseId -q '.[].databaseId')
 echo "https://github.com/$repo/actions/runs/$id"
 sleep 20
