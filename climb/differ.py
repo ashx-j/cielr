@@ -237,13 +237,14 @@ class Server:
             try: c, _ = sock.accept()
             except OSError: return
             with self.lock:
-                stream = Plain(c); record = {"port": port, "log": [], "at": time.monotonic(), "stream": stream}; self.connections.append(record)
+                stream = Plain(c); record = {"port": port, "log": [], "at": time.monotonic(), "stream": stream, "served": 0, "idle": False}; self.connections.append(record)
             threading.Thread(target=self.guard, args=(port, stream, record), daemon=True).start()
     def guard(self, port, stream, record):
         try: self.connection(port, stream, record)
         except (EOFError, OSError, ssl.SSLError) as error:
             if isinstance(error, ssl.SSLError): record["log"].append(f"TLS broke: {error}")
         except Exception: self.world.note("the fake server broke: " + traceback.format_exc())
+        finally: record["idle"] = False
     def context(self):
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(f"/tmp/net/{self.cert}.pem", f"/tmp/net/{self.cert}.key")
         c.set_alpn_protocols(["h2", "http/1.1"] if self.world.offers_h2 else ["http/1.1"])
@@ -261,7 +262,7 @@ class Server:
             if b" 200" not in answer[:13]: return stream.close("eof")
             if self.world.silent_tls: return self.wait_for_end(stream)
             stream = self.secure(stream, record); reader = Reader(stream)
-        while self.answer(port, stream, reader, reader.until(b"\r\n\r\n"), record): pass
+        while self.answer(port, stream, reader, reader.until(b"\r\n\r\n"), record): record["idle"] = True
     def secure(self, stream, record):
         if self.world.offers_h2 is None: raise EOFError
         try: tls = Tls(stream, self.context())
@@ -290,7 +291,12 @@ class Server:
         fields = {k.lower(): v.strip() for k, _, v in (h.partition(":") for h in headers)}
         request = {"port": port, "line": line, "headers": headers, "reused": None, "session": fields.get("session-id", ""), "body": None, "log": [], "at": time.monotonic()}
         early, own = None, port in (MCP, MCP_TLS)
-        if self.world.fresh and not own: request["reused"] = connection["at"] < self.world.fresh; self.world.fresh = None
+        if self.world.fresh and not own:
+            # A client can open a spare connection when an earlier one becomes free at the same moment. Used first now, it counts
+            # as what the client had without it.
+            free = connection["served"] or any(c["idle"] and c["served"] and c["port"] == port for c in self.connections)
+            request["reused"] = bool(connection["at"] < self.world.fresh and free); self.world.fresh = None
+        connection["served"] += 1; connection["idle"] = False
         if line.startswith("POST") and not own:
             self.pause(request)
             with self.lock:
@@ -299,7 +305,6 @@ class Server:
         if early:
             with self.lock: self.requests.append(request)
             request["kind"] = "model"; request["log"].append(f"answered after {early.read} bytes of the body")
-            if early.code >= 400: self.fail(request, early)
             if early.read == "stalled":
                 for mark in early.before: self.mark(mark, stream, request)
                 stream.close("reset"); return False
@@ -329,9 +334,12 @@ class Server:
             elif not self.mark(part, stream, request): return False
         if reply.framing == "close" or reply.end != "keep":
             if reply.end == "later": time.sleep(0.05); self.world.idle_closed.set(); stream.close("notify")
-            else: stream.close("eof" if reply.end == "keep" else reply.end)
+            else: self.heard(reply.end); stream.close("eof" if reply.end == "keep" else reply.end)
             return False
         return True
+    def heard(self, how):
+        """Before a reset, which also takes from the client what it has not read yet, waits until it has read all."""
+        if how == "reset" and self.world.agents: time.sleep(0.02); self.world.agents[-1].quiet()
     def mark(self, mark, stream, request):
         """Does what the mark says. False when the connection is done."""
         kind = mark[0]
@@ -341,7 +349,7 @@ class Server:
         elif kind == "gate":
             if not mark[1].wait(WAIT): self.world.note("nobody opened the gate")
         elif kind == "hang": self.wait_for_end(stream); return False
-        elif kind == "cut": self.fail(request); stream.close(mark[1]); return False
+        elif kind == "cut": self.fail(request); self.heard(mark[1]); stream.close(mark[1]); return False
         return True
     def body(self, reader, fields, pause):
         def take(n):
@@ -460,16 +468,23 @@ class Agent:
 
 class Lost(Exception): """The play cannot go on, and its trace says why."""
 
+def processes(busy=None):
+    """The processes and their commands. Those that do something right now also go into `busy`."""
+    now = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or entry == "1": continue
+        try: state = Path("/proc", entry, "stat").read_text().rpartition(")")[2].split(); command = Path("/proc", entry, "cmdline").read_bytes()
+        except OSError: continue
+        if state[0] in "RD" and busy is not None: busy.append(entry)
+        if state[0] != "Z": now.append((int(entry), text_of(command.replace(b"\0", b" ")).strip()))
+    return now
+
 def running():
-    """The processes that are left once the ones that were just killed are gone."""
-    seen, since = None, time.monotonic()
+    """The processes that are left once the ones that were just killed are gone, and those that just started are what they will be."""
+    seen, since = None, time.monotonic(); limit = since + 3
     while True:
-        now = []
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit() or entry == "1": continue
-            try: state = Path("/proc", entry, "stat").read_text().rpartition(")")[2].split(); command = Path("/proc", entry, "cmdline").read_bytes()
-            except OSError: continue
-            if state[0] != "Z": now.append((int(entry), text_of(command.replace(b"\0", b" ")).strip()))
+        busy = []; now = processes(busy)
+        if busy and time.monotonic() < limit: seen = None
         if now != seen: seen, since = now, time.monotonic()
         elif not now or time.monotonic() - since > 0.15: return seen
         time.sleep(0.02)
@@ -575,11 +590,17 @@ class World:
         with self.server.lock:
             queue = self.server.queue(kind, request["session"]); reply = queue.popleft() if queue else None
         if callable(reply) and not isinstance(reply, Reply): reply = reply(request)
+        if kind == "token": reply = reply or json_reply(200, {"access_token": "token-2", "refresh_token": "refresh-2", "expires_in": 3655, "scope": "chatgpt.tokens.use.direct"}); self.refreshed(reply)
         if reply: return kind, reply
-        if kind == "token": return kind, json_reply(200, {"access_token": "token-2", "refresh_token": "refresh-2", "expires_in": 3655, "scope": "chatgpt.tokens.use.direct"})
         if kind == "models": return kind, json_reply(404, {"error": {"message": "no list"}})
         words = {"review": '{"decision":"allow"}', "summary": "## Goal\nThe summary of it all.", "model": "Done."}[kind]
         return kind, self.says([("text", words)], plain=True)
+
+    def refreshed(self, reply):
+        """Remembers when the token of an answer expires, which cielR counts from the moment it reads it."""
+        try: lasts = json.loads(b"".join(reply.parts))["expires_in"]
+        except (ValueError, KeyError, TypeError): return
+        for late in range(10): self.moments.setdefault(int(time.time()) + lasts + late, f"<{lasts} s after a refresh>")
 
     # What the client answers.
     def leave_open(self):
@@ -850,7 +871,7 @@ def edit_call(w):
 COMMANDS = ["echo hi", "printf 'no end'", "true", "exit 3", "echo out; exit 1", "seq 1 5000", "head -c 200000 /dev/zero | tr '\\0' x", "yes ünï | head -n 9000", "printf 'caf\\351 \\377\\n'", "printf 'a\\r\\nb\\rc\\n'",
     "echo err >&2", "echo out; sleep 0.1; echo err >&2", "cat", "read x; echo \"got $?\"", "pwd; ls -a | head -5", "env | sort", "echo $CIEL_THREAD_ID $OPENAI_API_KEY-", "no-such-command", "kill -9 $$", "kill -TERM $$", "if", "echo 'un",
     "cat many.txt | wc -l", "printf '%s' 'é' | od -c", "printf '\\0\\1\\2'", "for i in 1 2 3; do echo $i; sleep 0.03; done", "echo a > made.txt; cat made.txt", "rm -rf src/deep", "mkdir -p x/y && echo z > x/y/z", "umask; id -u", "tail -c 300 wide.min.js",
-    "sleep 0.2 & echo started", "(sleep 0.1; echo late) & echo first", "nohup sleep 0.4 >/dev/null 2>&1 & echo gone", "printf '\\033[31mred\\033[0m\\n'", "echo $0 $# \"$BASH_VERSION\" | cut -c1-40", "ulimit -n", "cd src && pwd", "seq 1 1999; echo", "seq 1 2001", "head -c 51200 /dev/zero | tr '\\0' y", "head -c 51201 /dev/zero | tr '\\0' y",
+    "sleep 300 & echo started", "(sleep 0.1; echo late) & echo first", "nohup sleep 300 >/dev/null 2>&1 & echo gone", "printf '\\033[31mred\\033[0m\\n'", "echo $0 $# \"$BASH_VERSION\" | cut -c1-40", "ulimit -n", "cd src && pwd", "seq 1 1999; echo", "seq 1 2001", "head -c 51200 /dev/zero | tr '\\0' y", "head -c 51201 /dev/zero | tr '\\0' y",
     "printf 'one\\ntwo' ; exec 1>&-", "trap 'echo bye' EXIT; echo work", "cat run.sh; ./run.sh now", "echo {a,b}{1,2}; [[ a == a ]] && echo bash", "sleep 5"]
 
 def bash_call(w, commands=None):
@@ -862,6 +883,7 @@ def bash_call(w, commands=None):
 
 def tool_call(w, writes=True):
     rng = w.rng; pick = rng.random(); path = some_path(w)
+    if path == "/" and 0.25 < pick < 0.57: path = "/etc/ssl"  # grep and find take minutes for all of a machine
     if pick < 0.25:
         args = {"path": path}
         if rng.random() < 0.4: args["offset"] = number(rng, rng.choice([1, 2, 100, 4990, 5000, 5001]))
@@ -1223,10 +1245,10 @@ def case_background(w):
     for _ in range(rng.randrange(4, 8)):
         pick = rng.random(); known = tasks(); alive = [c for c in open_ if c in known]
         if not alive or pick < 0.25:
-            w.turn(a, sid, [w.says([start(**({"timeout": 0.3} if rng.random() < 0.15 else {}))], hold=False)]); call = f"call_{w.answers - 1}_0"
-            fresh = [c for c in tasks() if c not in known]
-            if fresh and '"timeout"' not in json.dumps([m for _, m in a.lines[-12:]]): open_[fresh[0]] = number
-            elif fresh: a.updated("tool_call_update", "the end of a command", toolCallId=fresh[0], status="failed"); a.wait(lambda m: (((m.get("params") or {}).get("_meta") or {}).get("cielr") or {}).get("turnEnd"), "the end of the wake turn", len(a.lines) - 1) if False else a.quiet(1.5)
+            short = {"timeout": 0.3} if rng.random() < 0.15 else {}
+            w.turn(a, sid, [w.says([start(**short)], hold=False)]); fresh = [c for c in tasks() if c not in known]
+            if fresh and short: a.updated("tool_call_update", "the end of a command", toolCallId=fresh[0], status="failed"); a.quiet(1.5)
+            elif fresh: open_[fresh[0]] = number; w.until(lambda: f"cat gate{number}" in [c for _, c in processes()], "the command's wait at its gate"); a.quiet()
         elif pick < 0.45:  # ends while nothing runs: a wake turn follows
             call = rng.choice(alive); w.script([w.says([("text", "Woken.")], hold=False)]); since = finish(call)
             a.wait(lambda m: (((m.get("params") or {}).get("_meta") or {}).get("cielr") or {}).get("turnEnd"), "the end of the wake turn", since)
@@ -1293,10 +1315,11 @@ class Mcp:
         self.version, self.gives_id = self.rng.choice(["2025-06-18", "2025-03-26"]), self.rng.random() < 0.8
         w.mcp[path] = self; w.server.handlers["mcp"] = lambda request, fields: w.mcp[request["line"].split()[1]](request, fields)
     def __call__(self, request, fields):
-        rng, verb = self.rng, request["line"].split()[0]; message = json.loads(request["body"] or b"null") or {}; method = message.get("method"); self.n += 1
+        rng, verb = self.rng, request["line"].split()[0]; message = json.loads(request["body"] or b"null") or {}; method = message.get("method")
         if verb != "POST": request["kind"] += " " + verb; return Reply([], rng.choice([200, 202, 405, 404]), framing="length")
         if method in (None, "notifications/cancelled"): request["kind"] += " " + (method or "answers to the server"); return Reply([], 202, framing="length")
         if method.startswith("notifications/"): return Reply([], rng.choice([202, 200]), framing="length")
+        self.n += 1
         if rng.random() < self.wild:
             wrong = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": rng.choice([-32602, -32601, -32000, 5]), "message": rng.choice(["No.", "é " * 3000, "", f"bad {fields.get('authorization')}"])}}
             return rng.choice([lambda: json_reply(404, {"error": "session not found"}), lambda: json_reply(500, b"<html>broken</html>"), lambda: json_reply(401, {"error": "who?"}), lambda: json_reply(429, b"", [("retry-after", "1")]), lambda: None, lambda: json_reply(200, wrong), lambda: json_reply(200, wrong), lambda: json_reply(200, b"{\"jsonrpc\":"),
@@ -1317,7 +1340,7 @@ class Mcp:
         events = [answer]
         if rng.random() < 0.4: events.insert(0, {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}})
         if rng.random() < 0.4: events.insert(0, {"jsonrpc": "2.0", "id": f"s{self.n}", "method": rng.choice(["ping", "roots/list", "sampling/createMessage"]), "params": {}})
-        return Reply([b": hi\n\n", *(b"event: message\ndata: " + json.dumps(e).encode() + b"\n\n" for e in events)], 200, headers, cuts=rng.choice([None, [7, 100, 3]]))
+        return Reply([b": hi\n\n", *(b"event: message\ndata: " + json.dumps(e).encode() + b"\n\n" for e in events)], 200, headers, tail=1, cuts=rng.choice([None, [7, 100, 3]]))
 
 def tool_result(rng, name):
     text = lambda t: {"type": "text", "text": t}
@@ -1690,10 +1713,9 @@ def normal(trace, w):
     def moment(m):  # Times of this run. Any other time, such as a reset time a server gave, stays.
         text = m[0]
         if text[0:2] == "20" and "T" in text: at = calendar_time(text)
-        elif int(text) in w.moments: return w.moments[int(text)]
+        elif int(text[:10]) in w.moments: return w.moments[int(text[:10])]
         else: at = float(text) / (1000 if len(text) == 13 else 1)
         if at is not None and w.started - 5 <= at <= now + 5: return "<now>"
-        if at is not None and w.started + 3600 <= at <= now + 3660: return "<now + 1 h>"
         return text
     out = {}
     last = 0
