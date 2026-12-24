@@ -475,7 +475,7 @@ fn a_chunked_body_arrives_as_written() {
 }
 
 #[test]
-fn an_early_answer_ends_the_upload() {
+fn an_early_answer_is_read_though_nobody_takes_the_rest() {
     let (port, server) = serve(|listener| {
         let mut stream = accept(&listener);
         read_head(&mut stream);
@@ -550,6 +550,39 @@ fn a_server_may_answer_before_it_reads_the_whole_body() {
     });
     run(LIMIT, async {
         let mut answer = plain().send(get(port), &body).await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+/// Such as a proxy that starts its answer at once and passes the request on when it is whole.
+#[test]
+fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
+    struct Slow;
+    impl Body for Slow {
+        type Error = Halted;
+        async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
+            for part in numbers(4_000_000).chunks(1_000_000) {
+                upload.write(part).await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
+    }
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+            .unwrap();
+        assert!(read_chunks(&mut stream).1 == numbers(4_000_000));
+        stream.write_all(b"hello").unwrap();
+    });
+    run(LIMIT, async {
+        let connected = plain().connect(get(port)).await.unwrap();
+        let Ok(mut answer) = connected.stream(&Slow).await else {
+            panic!("no answer");
+        };
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
     });
     server.join().unwrap();

@@ -22,8 +22,8 @@ pub trait Body {
     async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Self::Error>;
 }
 
-/// Nobody takes the rest of the body: the server answered already, or the connection broke. The
-/// sender of the request knows which, so a `Body` only stops.
+/// Nobody takes the rest of the body, since the connection broke. The sender of the request knows
+/// why, so a `Body` only stops.
 #[derive(Debug)]
 pub struct Halted;
 
@@ -37,8 +37,8 @@ pub struct Upload<'a> {
     piece: Vec<u8>,
     /// Chunks queued since the last write.
     queued: usize,
-    /// The answer that came before the body was whole, or why the connection broke.
-    halted: Option<io::Result<Head>>,
+    /// The head of an answer that came before the body was whole, or why the connection broke.
+    came: Option<io::Result<Head>>,
 }
 
 impl<'a> Upload<'a> {
@@ -49,7 +49,7 @@ impl<'a> Upload<'a> {
             front: head,
             piece: Vec::with_capacity(PIECE),
             queued: 0,
-            halted: None,
+            came: None,
         }
     }
 
@@ -84,7 +84,8 @@ impl<'a> Upload<'a> {
     }
 
     /// Queues `start` and `rest` as 1 chunk. With enough of them it waits until the socket took
-    /// all.
+    /// all, unless the answer came. A server may want the whole request before it goes on with its
+    /// answer, or never read the rest, so that goes out while the answer is read.
     async fn send(&mut self, start: &[u8], rest: &[u8]) -> Result<(), Halted> {
         let size = format!("{:X}\r\n", start.len() + rest.len());
         self.front.extend_from_slice(size.as_bytes());
@@ -92,34 +93,36 @@ impl<'a> Upload<'a> {
         self.front.clear();
         self.front.extend_from_slice(b"\r\n");
         if let Err(error) = queued {
-            self.halted = Some(Err(error));
+            self.came = Some(Err(error));
             return Err(Halted);
         }
         self.queued += 1;
-        if self.queued < PIECES_AT_ONCE {
+        if self.queued < PIECES_AT_ONCE || self.came.is_some() {
             return Ok(());
         }
         self.queued = 0;
         let connection = &mut *self.connection;
-        self.halted = poll_fn(|cx| connection.poll_send(cx)).await;
-        match self.halted {
-            Some(_) => Err(Halted),
-            None => Ok(()),
+        self.came = poll_fn(|cx| connection.poll_send(cx)).await;
+        match self.came {
+            Some(Err(_)) => Err(Halted),
+            _ => Ok(()),
         }
     }
 
-    pub(super) fn halted(self) -> Option<io::Result<Head>> {
-        self.halted
+    pub(super) fn came(self) -> Option<io::Result<Head>> {
+        self.came
     }
 
-    /// Queues the end of the body, which the wait for the answer then sends.
-    pub(super) fn end(mut self) -> io::Result<()> {
+    /// Queues the end of the body, which goes out while the answer is awaited and read. Gives the
+    /// head of the answer if it came already.
+    pub(super) fn end(mut self) -> io::Result<Option<Head>> {
         if !self.piece.is_empty() {
             let size = format!("{:X}\r\n", self.piece.len());
             self.front.extend_from_slice(size.as_bytes());
             self.piece.extend_from_slice(b"\r\n");
         }
         let parts = [&self.front, &self.piece, b"0\r\n\r\n".as_slice()];
-        self.connection.link.queue(&parts.map(IoSlice::new))
+        self.connection.link.queue(&parts.map(IoSlice::new))?;
+        self.came.transpose()
     }
 }

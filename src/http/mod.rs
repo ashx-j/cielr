@@ -44,6 +44,7 @@ pub use upload::{Body, Halted, Upload};
 pub use url::{BadUrl, Url, file_url};
 
 use connection::Connection;
+use head::Head;
 use proxy::{Proxies, Proxy};
 
 use crate::{identity, tls};
@@ -356,30 +357,26 @@ impl Connected {
         }
     }
 
-    /// Sends the request with the chunks `body` writes, and waits for the answer's head. An answer
-    /// that comes earlier ends the body.
+    /// Sends the request with the chunks `body` writes, and waits for the answer's head. When that
+    /// comes earlier, the rest of the body goes out while the answer is read.
     pub async fn stream<B: Body>(mut self, body: &B) -> Result<Answer, Unanswered<B::Error>> {
         let head = self.head(Length::Chunked);
         let mut upload = Upload::new(&mut self.connection, head);
         let written = body.write_to(&mut upload).await;
-        let ended = match written {
+        let came = match written {
             Ok(()) => upload.end(),
-            Err(error) => match upload.halted() {
-                Some(Ok(head)) => {
-                    self.connection.stop_sending();
-                    let answer = Answer::new(head, false, self.connection, None);
-                    let url = self.request.url;
-                    return answer
-                        .map_err(|cause| Unanswered::Http(Error::Send(url.to_string(), cause)));
-                }
+            Err(error) => match upload.came() {
+                Some(Ok(head)) => return self.answered(head, false).map_err(Unanswered::Http),
                 Some(Err(cause)) => Err(cause),
                 None => return Err(Unanswered::Body(error)),
             },
         };
-        match ended {
-            Ok(()) => self.answer().await.map_err(Unanswered::Http),
-            Err(cause) => Err(Unanswered::Http(self.failed(cause))),
+        match came {
+            Ok(Some(head)) => self.answered(head, true),
+            Ok(None) => self.answer().await,
+            Err(cause) => Err(self.failed(cause)),
         }
+        .map_err(Unanswered::Http)
     }
 
     fn head(&self, length: Length) -> Vec<u8> {
@@ -392,8 +389,13 @@ impl Connected {
     async fn answer(mut self) -> Result<Answer, Error> {
         let head = std::future::poll_fn(|cx| self.connection.poll_head(cx)).await;
         let head = head.map_err(|cause| self.failed(cause))?;
+        self.answered(head, true)
+    }
+
+    /// `whole` says whether the request has an end, without which none can follow it.
+    fn answered(self, head: Head, whole: bool) -> Result<Answer, Error> {
         let asked_for_head = self.request.method == "HEAD";
-        let home = (!self.request.headers.close_the_connection()).then_some(self.home);
+        let home = (whole && !self.request.headers.close_the_connection()).then_some(self.home);
         Answer::new(head, asked_for_head, self.connection, home)
             .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
     }

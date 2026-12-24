@@ -1486,6 +1486,8 @@ impl<C: Credentials> Client<C> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
     use crate::identity;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
@@ -1642,6 +1644,67 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    /// A provider may refuse a large request, or start its answer, before it has read the end, and
+    /// the words after the answer's head may come later.
+    #[test]
+    fn an_answer_before_the_end_of_the_request_is_read_whole() {
+        let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
+        let stream =
+            String::from_utf8(sse_body(&[CREATED, MESSAGE_ADDED, MESSAGE_DONE, COMPLETED]));
+        let answers = [("429 No", refusal.to_owned()), ("200 OK", stream.unwrap())];
+        run(LIMIT, async {
+            for (status, body) in &answers {
+                for (size, gap, reads_on) in [
+                    (300_000, 1, false),
+                    (300_000, 40, true),
+                    (4_000_000, 1, true),
+                    (4_000_000, 40, false),
+                ] {
+                    let case = format!("{status}, {size} bytes, {gap} ms, reads on: {reads_on}");
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}/", listener.local_addr().unwrap());
+                    let requests = Cell::new(0);
+                    let serve = async {
+                        loop {
+                            let (mut socket, _) = listener.accept().await.unwrap();
+                            requests.set(requests.get() + 1);
+                            let _ = socket.read(&mut [0; 5000]).await;
+                            let head = format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            sleep(Duration::from_millis(gap)).await;
+                            let _ = socket.write_all(body.as_bytes()).await;
+                            if cfg!(windows) && !reads_on {
+                                // Windows drops what nobody read yet when the server closes.
+                                sleep(Duration::from_millis(50)).await;
+                            }
+                            let mut rest = [0; 5000];
+                            while reads_on && let Ok(1..) = socket.read(&mut rest).await {}
+                        }
+                    };
+                    let client = client(url, fast());
+                    let items: Vec<InputItem> = (0..size / 10_000)
+                        .map(|_| user(&"a".repeat(10_000)))
+                        .collect();
+                    let sent = tokio::select! {
+                        (sent, _) = send_text(&client, &items) => sent,
+                        () = serve => unreachable!("the server goes on"),
+                    };
+                    match sent {
+                        Ok(_) => assert_eq!(*status, "200 OK", "{case}"),
+                        Err(error) => {
+                            assert_eq!(*status, "429 No", "{case}: {}", error.message);
+                            assert_eq!(error.class, ErrorClass::UsageLimit, "{case}");
+                        }
+                    }
+                    assert_eq!(requests.get(), 1, "{case}");
+                }
+            }
+        });
     }
 
     #[test]

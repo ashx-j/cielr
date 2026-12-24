@@ -21,8 +21,6 @@ pub struct Connection {
     buffer: Vec<u8>,
     /// The bytes of `buffer` that arrived and nobody took yet.
     unread: Range<usize>,
-    /// The rest of the request does not go out any more.
-    stopped: bool,
     failed: Option<FailedSend>,
 }
 
@@ -39,7 +37,6 @@ impl Connection {
             link,
             buffer: vec![0; READ_BYTES],
             unread: 0..0,
-            stopped: false,
             failed: None,
         }
     }
@@ -80,9 +77,6 @@ impl Connection {
             self.unread.end += read;
             return Poll::Ready(Ok(read));
         }
-        if self.stopped {
-            return Poll::Pending;
-        }
         if self.failed.is_none() {
             match self.link.poll_flush(cx) {
                 Poll::Ready(Err(error)) => {
@@ -109,11 +103,6 @@ impl Connection {
             Poll::Pending if self.link.is_flushed() && self.failed.is_none() => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
-    }
-
-    /// Leaves the rest of the request unsent, since its answer is here.
-    pub fn stop_sending(&mut self) {
-        self.stopped = true;
     }
 
     /// The head of the answer, after any interim ones.
