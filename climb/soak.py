@@ -7,10 +7,12 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
           repeated requests, compactions, forks and thread changes, with an idle gap after every 10 turns.
   peak    small turns, 1 huge turn, idle time, small turns. `--kind` is images, text, edits or resume, `--leave` closes the thread
           after the peak. With `--strace` it counts memory calls of each turn, and its CPU numbers mean nothing.
+  burst   the huge turns of `peak` again and again, each in a thread of its own, to time them.
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
   claude  the Claude route with the real Claude Code of CLAUDE, which reaches nothing but a fake Anthropic through a proxy.
-  win     start, turns and a large turn on Windows.
+  win     start, turns and a large turn on Windows, where the user's root store has to hold the lab's CA.
+  certs   makes the certificates and prints the CA's path.
 
 The binaries take turns, so each turn has the machine for itself, and nothing is pinned to a CPU. Every line of the output is
 a JSON object. Memory is in MiB, CPU in ms.
@@ -157,7 +159,7 @@ class Agent:
     def __init__(self, world, cmd, env, before=None):
         self.w, self.id, self.answers, self.updates, self.started, self.news = world, 0, {}, 0, 0, threading.Condition()
         self.trace = str(world.dir / "strace") if world.a.strace else None
-        if self.trace: cmd = ["strace", "-f", "--seccomp-bpf", "-ttt", "-e", "trace=madvise,mmap,munmap,mremap,brk", "-e", "signal=none", "-o", self.trace, *cmd]
+        if self.trace: cmd = ["strace", "-f", "--seccomp-bpf", "-ttt", "-e", "trace=madvise,mmap,munmap,mremap,brk,futex", "-e", "signal=none", "-o", self.trace, *cmd]
         self.err = world.dir / "err"; t = time.monotonic()
         self.p = subprocess.Popen(cmd, env=env, cwd=world.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err, "a"), preexec_fn=before)
         self.pid = self.p.pid; self.closed = False; threading.Thread(target=self.read, daemon=True).start()
@@ -308,26 +310,24 @@ class Life:
 def both(a, make): return [make(label, binary) for label, binary in a.binaries]
 
 def life(a):
-    ls = both(a, lambda label, b: Life(World(label, b, a))); end = time.monotonic() + a.minutes * 60; idle(None, 1)
-    for l in ls: l.now = [l.a.cpu(), l.a.faults(), 0, 0]; l.kinds = collections.Counter(); l.dead = False
+    ls = both(a, lambda label, b: Life(World(label, b, a))); end = time.monotonic() + a.minutes * 60; time.sleep(1)
+    for l in ls: l.now = [l.a.cpu(), l.a.faults(), 0, 0]; l.kinds = collections.Counter()
     for i in range(1, a.turns + 1):
         for l in (ls if i % 2 else ls[::-1]):
             c, t = l.a.cpu(), time.monotonic(); kind, got = l.step(i); l.kinds[f"{kind} {got}"] += 1
             if a.each: say(at="turn", label=l.l.label, turn=i, kind=kind, got=got, cpu=l.a.cpu() - c, s=time.monotonic() - t)
         if i % 10 == 0:
-            long = i % 200 == 0; idle(None, 10 if long else 1)
+            long = i % 200 == 0; time.sleep(10 if long else 1)
             for l in ls:
                 x = l.a; now = [x.cpu(), x.faults(), l.l.model.sent, l.l.model.over]; was, l.now = l.now, now
                 say(at="idle", label=l.l.label, turn=i, long=long, open=len(l.open), cpu=(now[0] - was[0]) / 10, faults=(now[1] - was[1]) / 10, sent=(now[2] - was[2]) / 1e6, compactions=now[3], **x.mem())
         if time.monotonic() > end: break
     for l in ls:  # the same threads in a new process, which has only what it needs
-        say(at="kinds", label=l.l.label, **l.kinds); idle(None, 10); say(at="aged", label=l.l.label, turn=i, updates=l.a.updates, cpu=l.a.cpu(), **l.a.mem())
+        say(at="kinds", label=l.l.label, **l.kinds); time.sleep(10); say(at="aged", label=l.l.label, turn=i, updates=l.a.updates, cpu=l.a.cpu(), **l.a.mem())
         for sid in l.open[:-1]: l.a.close(sid)
-        l.a.sid = l.open[-1]; idle(None, 10); say(at="aged, 1 thread", label=l.l.label, turn=i, **l.a.mem())
-        l.a.turn(small(l.l)); idle(None, 2); say(at="aged, 1 thread, 1 turn", label=l.l.label, turn=i, **l.a.mem()); say(at="exit", label=l.l.label, code=l.a.end())
-        x = l.l.start(); x.resume(l.open[-1]); x.turn(small(l.l)); idle(None, 2); say(at="fresh, 1 thread, 1 turn", label=l.l.label, turn=i, **x.mem()); x.end(); l.l.end()
-
-def idle(_, s): time.sleep(s)
+        l.a.sid = l.open[-1]; time.sleep(10); say(at="aged, 1 thread", label=l.l.label, turn=i, **l.a.mem())
+        l.a.turn(small(l.l)); time.sleep(2); say(at="aged, 1 thread, 1 turn", label=l.l.label, turn=i, **l.a.mem()); say(at="exit", label=l.l.label, code=l.a.end())
+        x = l.l.start(); x.resume(l.open[-1]); x.turn(small(l.l)); time.sleep(2); say(at="fresh, 1 thread, 1 turn", label=l.l.label, turn=i, **x.mem()); x.end(); l.l.end()
 
 PEAKS = {
     "images": lambda a, l: a.turn(small(l), more=[l.image(4_900_000) for _ in range(4)]),
@@ -361,22 +361,33 @@ def peak(a):
         if x.trace: count_calls(x, calls[x])
         x.w.end()
 
+def burst(a):
+    ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]
+    for x in xs: x.new()
+    for kind in PEAKS:
+        rows = {x: [] for x in xs}
+        for i in range(a.turns):
+            for x in xs[::1 if i % 2 else -1]:
+                old = x.sid; x.new(); x.close(old); x.mem(False); c, f, s = x.cpu(), x.faults(), time.monotonic(); PEAKS[kind](x, x.w); s = time.monotonic() - s; rows[x].append((x.cpu() - c, s * 1e3, x.faults() - f, x.mem(False)["peak"]))
+        for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); say(at="burst", kind=kind, label=x.w.label, cpu=col(0), cpu_min=min(r[0] for r in rows[x]), cpu_max=max(r[0] for r in rows[x]), ms=col(1), ms_max=max(r[1] for r in rows[x]), faults=col(2), peak=col(3))
+    for x in xs: x.end(); x.w.end()
+
 def count_calls(x, spans):
-    seen = [(float(m[1]), m[2]) for m in re.finditer(r"^\d+ +([\d.]+) (?:<\.\.\. )?(madvise|mmap|munmap|mremap|brk)\(", Path(x.trace).read_text(), re.M)]; rows = collections.defaultdict(list)
+    seen = [(float(m[1]), m[2]) for m in re.finditer(r"^\d+ +([\d.]+) (?:<\.\.\. )?(madvise|mmap|munmap|mremap|brk|futex)\(", Path(x.trace).read_text(), re.M)]; rows = collections.defaultdict(list)
     for name, a, b in spans: got = collections.Counter(n for t, n in seen if a <= t <= b); rows[name].append(got)
-    for name, got in rows.items(): say(at="calls: " + name, label=x.w.label, kind=x.w.a.kind, turns=len(got), **{n: statistics.mean(g[n] for g in got) for n in ("madvise", "mmap", "munmap", "mremap", "brk")})
+    for name, got in rows.items(): say(at="calls: " + name, label=x.w.label, kind=x.w.a.kind, turns=len(got), **{n: statistics.mean(g[n] for g in got) for n in ("madvise", "mmap", "munmap", "mremap", "brk", "futex")})
 
 def wide(a):
-    ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]; rows = {x: [] for x in xs}
+    ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]; rows = {x: [] for x in xs}; spans = {x: [] for x in xs}
     for w in ws:
         for n in range(1500): p = w.dir / f"work/wide/{n % 40}/{n}.txt"; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(w.code(8000))
     for x in xs: x.new()
     for i in range(a.turns):
         for x in xs[::1 if i % 2 else -1]:
             w = x.w; many = lambda: [{"call": "grep", "args": {"pattern": w.rng.choice(W) + r"_\d+7 ", "limit": 3000, "context": 2}} if n % 2 else {"call": "find", "args": {"pattern": "**/*.txt", "limit": 5000}} for n in range(6)] + [w.read(), {"call": "read", "args": {"path": "src/big.rs"}}]
-            script = [many(), many(), [{"text": w.text(300)}]]; c, f, v, s = x.cpu(), x.faults(), x.switches(), time.monotonic(); got = x.turn(script); s = time.monotonic() - s; rows[x].append((x.cpu() - c, s * 1e3, x.faults() - f, x.switches() - v)); assert got == "end_turn", got
+            script = [many(), many(), [{"text": w.text(300)}]]; c, f, v, s = x.cpu(), x.faults(), x.switches(), time.monotonic(); t = time.time(); got = x.turn(script); s = time.monotonic() - s; spans[x].append(("wide", t, time.time())); rows[x].append((x.cpu() - c, s * 1e3, x.faults() - f, x.switches() - v)); assert got == "end_turn", got
             if i % 10 == 9: x.close(x.sid); x.new()
-    for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.w.end()
+    for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.trace and count_calls(x, spans[x]); x.w.end()
 
 def crowd(a):
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
@@ -384,21 +395,21 @@ def crowd(a):
     for limit in a.limits:
         for label, binary in (a.binaries if (limit // 5) % 2 else a.binaries[::-1]): crowd_of(a, group, label, binary, limit)
 def crowd_of(a, group, label, binary, limit):
-    group.mkdir(); (group / "memory.max").write_text(str(int(limit * MIB))); dead = []; lock = threading.Lock(); t0 = time.monotonic(); left = [a.turns]
+    group.mkdir(); (group / "memory.max").write_text(str(int(limit * MIB))); dead = []; lock = threading.Lock(); left = [a.turns]
     if (group / "memory.swap.max").exists(): (group / "memory.swap.max").write_text("0")
     def enter(): (group / "cgroup.procs").write_text(str(os.getpid()))
     def number(name, key=None):
         t = (group / name).read_text(); return int(t) if key is None else int(re.search(rf"^{key} (\d+)", t, re.M)[1])
-    xs, free = [], []
+    xs = []
     for n in range(20):
         try: w = World(label, binary, argparse.Namespace(**{**vars(a), "seed": f"{a.seed}-{n}"}), a.root); x = w.start(before=enter); x.new(); xs.append(x)
         except (Ended, subprocess.SubprocessError, OSError) as e: dead.append(f"start: {e}")
-    free = list(xs); cpu = {x: 0 for x in xs}
+    free = list(xs); cpu = {x: 0 for x in xs}; built = time.monotonic()
     def work(no):
         rng = random.Random(f"{a.seed} {no}")
         while True:
             with lock:
-                if left[0] <= 0 or not free: return
+                if left[0] <= 0 or not free or time.monotonic() - built > 150: return
                 left[0] -= 1; x = free.pop(rng.randrange(len(free))); kind = rng.choice(["small", "small", "coding", "loud", "image", "search"])
             l = x.w
             try:
@@ -407,7 +418,7 @@ def crowd_of(a, group, label, binary, limit):
                 if got != "end_turn": dead.append(f"a {kind} turn ended with {got}")
                 with lock: free.append(x)
             except (Ended, OSError, SystemExit) as e: dead.append(f"{kind}: {e}")
-    built = time.monotonic(); ts = [threading.Thread(target=work, args=(n,)) for n in range(6)]; [t.start() for t in ts]; [t.join() for t in ts]; took = time.monotonic() - built; time.sleep(2)
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(6)]; [t.start() for t in ts]; [t.join() for t in ts]; took = time.monotonic() - built; time.sleep(2)
     alive = [x for x in xs if x.p.poll() is None]; held = [x.mem(False) for x in alive]
     say(at="crowd", label=label, limit=limit, dead=20 - len(alive), oom=number("memory.events", "oom_kill"), hit=number("memory.events", "max"), s=took, turns=a.turns - left[0], cpu=sum(cpu.values()), current=number("memory.current") / MIB, anon=number("memory.stat", "anon") / MIB, file=number("memory.stat", "file") / MIB, refault=number("memory.stat", "workingset_refault_file"), majfault=number("memory.stat", "pgmajfault"), own=sum(m["anon"] for m in held), why=dead[:4])
     for x in xs:
@@ -452,7 +463,7 @@ def table(files):
     rows = collections.defaultdict(lambda: collections.defaultdict(list)); names = []
     for f in files:
         for l in open(f):
-            j = json.loads(l); at = f"{j.get('kind', '') if 'got' not in j or j['at'] == 'peak' else ''} {j['at']}" + (f" {j['turn']}" if "turn" in j and j["at"] == "idle" else f" {j['limit']} MiB" if "limit" in j else "")
+            j = json.loads(l); at = f"{j.get('kind', '')} {j['at']}" + (f" {j['turn']}" if "turn" in j and j["at"] == "idle" else f" {j['limit']} MiB" if "limit" in j else "")
             if j["at"] in ("turn", "kinds", "odd"): continue
             if "long" in j and not j["long"]: continue
             for k, v in j.items():
@@ -465,8 +476,9 @@ def table(files):
 def main():
     global out
     if sys.argv[1] == "table": return table(sys.argv[2:])
+    if sys.argv[1] == "certs": certs(); return print(lab.CERTS / "ca.pem")
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "wide": wide, "crowd": crowd, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
