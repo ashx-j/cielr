@@ -12,7 +12,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,7 +25,7 @@ use crate::acp::ErrorClass;
 use crate::http::{self, Request, Url};
 use crate::identity;
 use crate::limits;
-use crate::model::{Credentials, ModelError};
+use crate::model::{Credentials, ModelError, ReadStored, Stored};
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -853,6 +853,20 @@ impl Credentials for HeaderCredentials {
         }
     }
 
+    fn stored(&self) -> Option<ReadStored> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.stored(),
+            HeaderCredentials::Unreadable(_) => None,
+        }
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.token_of(stored).await,
+            HeaderCredentials::Unreadable(_) => Err(HeaderCredentials::unreadable()),
+        }
+    }
+
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
@@ -879,20 +893,21 @@ pub struct ThreadCredentials {
 impl Credentials for ThreadCredentials {
     async fn token(&self) -> Result<String, ModelError> {
         let file = self.chatgpt.read().await?;
-        let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
-        let registration = route
-            .registration(self.registration)
-            .ok_or_else(not_signed_in)?;
-        let tokens = signed_in(registration, route.current)?;
-        if !has_plan_use(registration) {
-            return Err(plan_use_off(registration));
-        }
+        self.token_of(stored_in(&file, self.registration)?).await
+    }
+
+    fn stored(&self) -> Option<ReadStored> {
+        let (store, id) = (self.chatgpt.store.clone(), self.registration);
+        Some(Box::new(move || stored_in(&store.read().ok()?, id).ok()))
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
         let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
-        if tokens.expires_at > now() + margin {
-            return Ok(tokens.access_token.expose().to_owned());
+        if stored.expires_at > now() + margin {
+            return Ok(stored.token);
         }
-        let seen = tokens.access_token.expose().to_owned();
-        self.chatgpt.refresh(self.registration, &seen, false).await
+        let seen = &stored.token;
+        self.chatgpt.refresh(self.registration, seen, false).await
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
@@ -902,6 +917,21 @@ impl Credentials for ThreadCredentials {
     fn remedy(&self) -> &str {
         &self.remedy
     }
+}
+
+/// The token `file` holds for registration `id`, if that account may send prompts.
+fn stored_in(file: &AuthFile, id: u32) -> Result<Stored, ModelError> {
+    let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
+    let registration = route.registration(id).ok_or_else(not_signed_in)?;
+    let tokens = signed_in(registration, route.current)?;
+    if !has_plan_use(registration) {
+        return Err(plan_use_off(registration));
+    }
+    Ok(Stored {
+        token: tokens.access_token.expose().to_owned(),
+        expires_at: tokens.expires_at,
+        read_at: Instant::now(),
+    })
 }
 
 /// The fields cielR keeps from a token answer.
