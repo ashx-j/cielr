@@ -290,7 +290,7 @@ class Server:
     def answer(self, port, stream, reader, head, connection):
         line, *headers = text_of(head).split("\r\n")
         fields = {k.lower(): v.strip() for k, _, v in (h.partition(":") for h in headers)}
-        request = {"port": port, "line": line, "headers": headers, "reused": None, "session": fields.get("session-id", ""), "body": None, "log": [], "at": time.monotonic()}
+        request = {"port": port, "line": line, "headers": headers, "reused": None, "session": fields.get("session-id", ""), "sock": connection["stream"].sock, "body": None, "log": [], "at": time.monotonic()}
         early, own = None, port in (MCP, MCP_TLS)
         if self.world.fresh and not own:
             # A client can open a spare connection when an earlier one becomes free at the same moment. Used first now, it counts
@@ -349,6 +349,7 @@ class Server:
         elif kind == "reached": mark[1].set()
         elif kind == "gate":
             if not mark[1].wait(WAIT): self.world.note("nobody opened the gate")
+            if select.select([request["sock"]], [], [], 0)[0]: request["log"].append("the client went away"); return False  # a write may still seem to work
         elif kind == "hang": self.wait_for_end(stream); return False
         elif kind == "cut": self.fail(request); self.heard(mark[1]); stream.close(mark[1]); return False
         return True
@@ -536,7 +537,7 @@ class World:
         if during: threading.Thread(target=during, args=(p,), daemon=True).start()
         try: out, err = p.communicate(stdin, limit)
         except subprocess.TimeoutExpired: self.note(f"{args} did not end"); p.kill(); out, err = p.communicate()
-        self.commands.append([f"$ cielr {' '.join(args)}", f"exit {p.returncode}", *("out " + l for l in text_of(out).split("\n")), *("err " + l for l in text_of(err).split("\n")), f"left {running()}"])
+        self.commands.append([f"$ cielr {' '.join(args)}", f"exit {p.returncode}", *("out " + l for l in text_of(out).split("\n")), *("err " + l for l in text_of(err).split("\n")), *(f"left running: {c}" for _, c in running())])
         return p.returncode, out, err
     commands = ()
 
@@ -1150,7 +1151,7 @@ def case_steer(w):
             late = rng.random() < 0.5; more = more[:1]  # whether a second one joins the new turn is left to chance
             if stage == 6 and rng.random() < 0.5: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": rng.choice(["cancelled", "nonsense"])}}}, cancel(sid), *(more if late else []))
             else: a.send(cancel(sid), *(more if late else []))
-            a.answer(message); go.set()
+            a.answer(message); a.quiet(); go.set()
             if late: [a.answer(m) for m in more]
             if stage == 6: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
         if stage == 6: w.option(a, sid, "mode", "full")
