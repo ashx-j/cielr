@@ -414,6 +414,9 @@ impl BodyWriter {
         loop {
             // Base64 comes in groups of 4 characters.
             if BODY_PIECE - self.buf.len() < 4 {
+                // The runtime looks at the socket first. A provider that refuses the request and
+                // closes the connection has its answer read before the next piece fails on it.
+                tokio::task::yield_now().await;
                 self.flush().await?;
             }
             let room = BODY_PIECE - self.buf.len();
