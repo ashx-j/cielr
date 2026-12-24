@@ -21,7 +21,7 @@ back   The first prompt after that idle time, until its first request arrived. `
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
        `KB told early` is what the client got while a file that cielR syncs held bytes that were not synced yet.
-       `KB told before syncs` is how much the client had when each sync ended, added up, so it grows when one comes later.
+       `KB told before a byte is safe` is what the client had when a byte of such a file was synced, on average over the bytes.
 """
 import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
 from pathlib import Path
@@ -48,6 +48,7 @@ STEPS = {
     "back.*MiB": (0.032, 0.05),
     "back.*faults": (3, 0.03),
     "back.*cpu ms": (0.1, 0.04),
+    "exit.slowest*": (1, 0.3),
     "exit.* ms": (0.3, 0.1),
     "net.sent bytes/request": (16, 0.0005),
     "net.sends/request": (0.05, 0),
@@ -340,15 +341,18 @@ class Idler:
 
 
 def outlived():
-    """The processes that lost their parent and came to this one, which kills them."""
-    time.sleep(0.02); found = []
+    """Counts the processes that lost their parent, came to this one and still run, and kills them."""
+    time.sleep(0.02); running = 0
     for pid in map(int, children(os.getpid())):
-        with contextlib.suppress(OSError): os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0); found.append(pid)
-    return len(found)
+        with contextlib.suppress(OSError):
+            # One that cielR killed can be waiting for its parent to notice.
+            running += Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] not in "ZX"
+            os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
+    return running
 
 
 def leave(l, _):
-    out, left = {}, 0
+    out, left, slowest = {}, 0, 0
     for case in "idle", "background", "stream", "command":
         for way in "eof", "term":
             times = []
@@ -372,8 +376,8 @@ def leave(l, _):
                 os.close(gone); x.p.wait(); l.model.piece = 0
                 if way == "term": x.p.stdin.close()
                 left += outlived()
-            out[f"exit.{case} {way} ms"] = statistics.median(times)
-    return out | {"exit.left processes": left}
+            out[f"exit.{case} {way} ms"] = statistics.median(times); slowest = max(slowest, *times)
+    return out | {"exit.slowest of 24 ms": slowest, "exit.left processes": left}
 
 
 # What strace sees: the network and the disk.
@@ -390,22 +394,23 @@ def trace(l, _):
     old, conns, opened, reqs = {p for h in homes for p in files(h)}, len(m.conns), m.opened, len(m.reqs)
     l.a.strace, m.piece = str(log), 0.004
     try:
-        x = l.open(); x.turn(every_tool(l, 600)); m.drop(); time.sleep(0.2); x.turn(small(l)); time.sleep(0.3); x.end()
+        x = l.open(); client = f"pipe:[{os.fstat(x.p.stdout.fileno()).st_ino}]"
+        x.turn(every_tool(l, 600)); m.drop(); time.sleep(0.2); x.turn(small(l)); time.sleep(0.3); x.end()
     finally: l.a.strace, m.piece = None, 0
     new, reqs = m.conns[conns:], len(m.reqs) - reqs
     out = {"net.sent bytes/request": sum(map(bytes_in, new)) / reqs, "net.connections": m.opened - opened,
            "net.tls full": sum(not c.session_reused for c in new), "net.tls resumed": sum(bool(c.session_reused) for c in new)}
-    seen = calls(log, str(l.dir / "home"))
+    seen = calls(log, str(l.dir / "home"), client)
     kept = {p: n for h in homes for p, n in files(h).items() if p not in old}
     elsewhere = [p for p in seen.pop("made") if not p.startswith((str(l.dir), "/dev/", "/proc/")) and os.path.exists(p)]
     out |= {f"net.{k}/request": seen.pop(k) / reqs for k in ("sends", "receives")}
     return out | {f"disk.{k}": v for k, v in seen.items()} | {"disk.kept files": len(kept) + len(elsewhere), "disk.kept bytes": sum(kept.values())}
 
 
-def calls(log, home):
+def calls(log, home, pipe):
     """Reads cielR's own calls out of the strace log, without those of its commands."""
     counts, own, begun, commands = collections.Counter(), None, {}, set()
-    client, at_sync, dirty, told, synced, made = 0, [], set(), [], set(), set()
+    shown, dirty, told, safe, made = 0, collections.Counter(), [], collections.defaultdict(list), set()
     call = re.compile(r"(\w+)\((?:(\d+)<((?:TCP(?:v6)?:)?[^>]*(?:->[^>]*)?)>)?.*= (-?\d+)(?:<([^>]*)>)?")
     for line in open(log, errors="replace"):
         pid, _, text = line.split(maxsplit=2)
@@ -414,23 +419,27 @@ def calls(log, home):
         if text.startswith("execve(") and pid != own: commands.add(pid)
         if pid in commands: continue
         # A write counts from its begin and a sync from its end, so what overlaps counts as told early.
-        if text.startswith(("write(1<", "writev(1<")): begun[pid, "dirty"] = set(dirty)
+        if text.startswith("write") and f"<{pipe}>" in text[:60]: begun[pid, "dirty"] = set(dirty)
         if text.endswith("<unfinished ...>\n"): begun[pid] = text[:-len("<unfinished ...>\n")]; continue
         if text.startswith("<... "): text = begun.pop(pid, "") + text.partition("resumed>")[2]
-        if not (found := call.match(text)) or int(found[4]) < 0: continue
-        name, fd, path, result, opened = found[1], found[2], found[3] or "", int(found[4]), found[5]
+        if not (found := call.match(text)): continue
+        name, path, result, opened = found[1], found[3] or "", int(found[4]), found[5]
         if path.startswith("TCP"):
             counts["sends"] += name in ("write", "writev", "sendto", "sendmsg", "sendmmsg", "sendfile")
             counts["receives"] += name in ("read", "readv", "recvfrom", "recvmsg", "recvmmsg")
+        elif result < 0: continue
         elif name in ("write", "writev", "pwrite64", "pwritev", "pwritev2", "sendfile", "copy_file_range"):
-            if fd == "1": client += result; told.append((result, begun.pop((pid, "dirty"), set())))
-            elif path.startswith(home): counts["bytes"] += result; dirty.add(path)
+            if path == pipe: shown += result; told.append((result, begun.pop((pid, "dirty"), set())))
+            elif path.startswith(home): counts["bytes"] += result; dirty[path] += result
         elif name in ("fsync", "fdatasync", "syncfs", "sync", "sync_file_range", "msync"):
-            at_sync.append(client / 1000); dirty.discard(path); synced.add(path)
+            counts["syncs"] += 1; safe[path].append((dirty.pop(path, 0), shown))
         elif name in ("open", "openat", "creat") and "O_CREAT" in text and opened: made.add(opened)
     # A file that cielR never syncs, such as a command's output, promises nothing.
-    early = sum(n for n, files in told if files & synced) / 1000
-    return {**{k: counts[k] for k in ("sends", "receives", "bytes")}, "syncs": len(at_sync), "KB told early": early, "KB told before syncs": sum(at_sync), "made": made}
+    early = sum(n for n, files in told if files & safe.keys()) / 1000
+    for path in safe: safe[path].append((dirty[path], shown))
+    parts = [part for path in safe for part in safe[path]]
+    late = sum(n * at for n, at in parts) / sum(n for n, _ in parts) / 1000
+    return {**{k: counts[k] for k in ("sends", "receives", "bytes", "syncs")}, "KB told early": early, "KB told before a byte is safe": late, "made": made}
 
 
 PARTS = {"peak": peak, "delay": delay, "exit": leave, "trace": trace}
