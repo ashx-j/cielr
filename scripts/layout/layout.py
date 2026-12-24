@@ -11,6 +11,8 @@ compiler's order an empty thread held 4.7 of the 7 MiB of code, of which it ran 
 the other routes, MCP servers, Auto mode, compaction, errors and the commands. A name leaves out
 what changes without the function: the crate hashes, which `*` stands for, and LLVM's numbers. So a
 list that is too old still builds, and costs memory only for the functions it does not know.
+The functions of the sessions are in the order of their first call, because the ones that run
+together are then close to each other. The others are in the order of their names.
 """
 
 import json
@@ -80,6 +82,19 @@ def session(program, what):
     return ran
 
 
+def steady(program, ran, before):
+    """The names in the order of their first call. Threads take turns in another order each time, so a
+    name of the list before keeps its place, and a new one goes behind the one that ran before it."""
+    ran = dict.fromkeys(name for address in ran for name in sorted(names(program, [address])))
+    order, last = [name for name in before if name in ran], None
+    listed = {*order}
+    for name in ran:
+        if name not in listed:
+            order.insert(order.index(last) + 1 if last else 0, name)
+        last = name
+    return order
+
+
 def tests(program):
     """The names of the tests by module. Those of the Claude route are a module of their own."""
     listed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
@@ -92,28 +107,29 @@ def tests(program):
 
 
 def record():
+    before = [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
     program = shipped()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2"))
     known = names(program, program.functions)
     groups = {
-        "Every thread, from its start on.": names(program, session(program, "open")),
-        "Turns with tools and long threads.": names(program, session(program, "turns")),
+        "Every thread, from its start on.": steady(program, session(program, "open"), before),
+        "Turns with tools and long threads.": steady(program, session(program, "turns"), before),
     }
-    groups["What another processor runs in their place."] = {name for name in known if PROCESSORS.search(name)}
+    groups["What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
     features = {}
     for module, chosen in sorted(tests(suite).items()):
         ran, code = trace(suite, [suite.path, "--exact", *chosen], cwd=ROOT, log=FOLDER / f"{module}.log")
         print(f"tests of {module}: {len(ran)} functions" + (f", and some failed: {FOLDER / module}.log" if code else ""), flush=True)
         features[module] = names(suite, ran)
     often = Counter(name for ran in features.values() for name in ran)
-    groups["Tests of many modules."] = {name for name, count in often.items() if count >= MANY}
-    groups |= {f"Tests of {module}." : ran for module, ran in features.items()}
+    groups["Tests of many modules."] = sorted(name for name, count in often.items() if count >= MANY)
+    groups |= {f"Tests of {module}." : sorted(ran) for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
-        lines += [f"# {title}", *sorted((ran & known) - placed)]
-        placed |= ran
+        lines += [f"# {title}", *(name for name in ran if name in known and name not in placed)]
+        placed.update(ran)
     ORDER.write_text("\n".join(lines) + "\n")
     report(program)
 
