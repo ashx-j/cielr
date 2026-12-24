@@ -50,6 +50,19 @@ release's, also not by a little.
   runners: tests, clippy, `--all-targets`, release and LTO builds, measuring, fuzzing, Miri, callgrind and stress runs.
 - Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
   agent. Delete the ones you no longer need in your own worktree and scratchpad.
+- **A Boat sandbox builds fast and counts exactly.** `bx_skbenmcz` is a cloud machine with 4 cores that all agents share, reached
+  with the `boat` command from both laptops (skill `boat`). A release build from nothing takes 2 minutes there. Use it for
+  builds, tests and clippy while you work, and for hardware counters, which nothing else we have allows:
+  ```
+  B=bx_skbenmcz; boat extend $B --hours 2                     # with every use, or it stops
+  boat push $B . --to /home/user/w/<attempt>                  # your worktree, also what is not committed
+  boat exec $B --timeout 0 --cwd w/<attempt> -- bash -lc 'export PATH=$HOME/.local/bin:/usr/local/cargo/bin:$PATH; agent-build cargo build --release --target x86_64-unknown-linux-musl'
+  boat exec $B --timeout 0 -- bash -lc 'cd ~/lab && git pull -q; agent-build python3 climb/boat/count.py 8 "turn+turns=5 long stream" main=/tmp/main new=$HOME/w/<attempt>/target/x86_64-unknown-linux-musl/release/cielr'
+  ```
+  `count.py` compares instructions, cycles, TLB and cache misses and page faults. Instructions repeat within 0.3%, so it shows
+  gains that the runners' times cannot. Everything heavy there goes through its own `agent-build`, 1 command at a time. Stay in
+  `~/w/<attempt>` and delete its `target` when you are done. The account is a trial with 25 hours in total: start no sandbox of
+  your own, pass no secret or token into it, use no model from it, and never buy anything.
 - Open a **draft** pull request early (repo `ashx-j/cielr`, base `main`) and push. CI runs clippy and all tests and builds the
   release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
   run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
