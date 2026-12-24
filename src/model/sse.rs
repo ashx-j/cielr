@@ -84,9 +84,7 @@ impl SseDecoder {
                 }
             }
             self.scanned = self.scanned.max(self.start);
-            let found = self.buf[self.scanned..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r');
+            let found = line_end(&self.buf[self.scanned..]);
             let Some(offset) = found else {
                 self.scanned = self.buf.len();
                 return None;
@@ -111,18 +109,12 @@ impl SseDecoder {
                     Data::None => unreachable!("checked above"),
                 });
             }
-            let line = &self.buf[line_start..line_end];
-            let (field, value_start) = match line.iter().position(|&b| b == b':') {
-                Some(0) => continue,
-                Some(colon) => {
-                    let skip = usize::from(line.get(colon + 1) == Some(&b' '));
-                    (&line[..colon], line_start + colon + 1 + skip)
-                }
-                None => (line, line_end),
+            let value_start = match self.buf[line_start..line_end].strip_prefix(b"data") {
+                Some([]) => line_end,
+                Some([b':', b' ', ..]) => line_start + 6,
+                Some([b':', ..]) => line_start + 5,
+                _ => continue,
             };
-            if field != b"data" {
-                continue;
-            }
             self.data = match std::mem::take(&mut self.data) {
                 Data::None => Data::Line(value_start, line_end),
                 Data::Line(from, to) => {
@@ -139,6 +131,19 @@ impl SseDecoder {
             };
         }
     }
+}
+
+/// The first LF or CR of `bytes`. Looks at whole blocks first, which the compiler turns into
+/// vector instructions: a line of a model's stream has a few hundred bytes.
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    let ends = |byte: &u8| matches!(byte, b'\n' | b'\r');
+    let (blocks, _) = bytes.as_chunks::<32>();
+    let clear = (blocks.iter())
+        .take_while(|block| !block.iter().fold(false, |found, byte| found | ends(byte)))
+        .count();
+    let from = clear * 32;
+    let offset = bytes[from..].iter().position(ends)?;
+    Some(from + offset)
 }
 
 #[cfg(test)]
@@ -173,6 +178,29 @@ mod tests {
             events,
             ["{\"delta\":\"caf\u{e9}\"}", "first\nsecond", "last"]
         );
+    }
+
+    #[test]
+    fn events_decode_the_same_however_the_body_is_split() {
+        let long = "x".repeat(70);
+        let body = format!(
+            "event: a\r\ndata: {{\"delta\":\"{long}\"}}\r\n\r\ndata\ndata:b\ndatum: c\n\n\
+             : {long}\ndata: \u{e9}{long}\rid: 7\r\r"
+        );
+        let (bytes, mut whole) = (body.as_bytes(), Vec::new());
+        let mut decoder = SseDecoder::default();
+        decoder.push(bytes).expect("the body fits");
+        drain(&mut decoder, &mut whole);
+        let first = format!("{{\"delta\":\"{long}\"}}");
+        assert_eq!(whole, [first, "\nb".to_owned(), format!("\u{e9}{long}")]);
+        for size in 1..bytes.len() {
+            let (mut decoder, mut events) = (SseDecoder::default(), Vec::new());
+            for chunk in bytes.chunks(size) {
+                decoder.push(chunk).expect("the body fits");
+                drain(&mut decoder, &mut events);
+            }
+            assert_eq!(events, whole, "in chunks of {size} bytes");
+        }
     }
 
     #[test]
