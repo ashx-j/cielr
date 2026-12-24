@@ -36,6 +36,18 @@ impl SignIn {
         }
     }
 
+    /// `registration`, or `None` when that fails. A key route has none, so it reads no file there.
+    /// Else it reads 1 and blocks.
+    pub fn current(&self) -> Option<String> {
+        match self {
+            SignIn::ChatGpt(chatgpt) => {
+                let file = chatgpt.store().read().ok()?;
+                file.chatgpt?.current.map(|id| id.to_string())
+            }
+            SignIn::Key(_) => None,
+        }
+    }
+
     /// The credentials of a thread made under `registration`.
     pub fn credentials(&self, registration: Option<&str>) -> RouteCredentials {
         match self {
