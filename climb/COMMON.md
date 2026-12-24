@@ -60,6 +60,9 @@ release's, also not by a little.
 - Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
   climb/differ.py on 3 runners with 25 random seeds each. It prints every difference with its seed and case. To see one again, give
   the seeds and the case after it: `... 25 'steer,mcp*'`, or run `python3 climb/differ.py <main> <new> --only steer --seed 20` once.
+- Check the limits before you call a head finished: `bash /tmp/run-<attempt>.sh limits <attempt> "main=51241728392 new=<your CI run>"`
+  plays climb/limits.py on 3 runners and names every number that got worse than main's: peaks, delays of text, idle, exit, the
+  network, the disk and what is left behind. The exam fails a head for these, so explain or repair each "worse" first.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]` also runs on a laptop, once.
