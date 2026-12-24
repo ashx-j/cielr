@@ -655,6 +655,20 @@ impl<C: Credentials> NativeThread<C> {
         Ok(())
     }
 
+    /// Reads the system prompt, whose files a thread offered no tools does without, and the
+    /// environment item's text.
+    async fn read_front(&self, tools: ToolSet) -> Result<(SystemPrompt, String), Failure> {
+        let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
+        let read = move || {
+            let prompt = match tools {
+                ToolSet::None => SystemPrompt::plain(),
+                ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
+            };
+            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
+        };
+        blocking(read).await
+    }
+
     /// The MCP tool a call names, if the thread is offered it.
     fn found(&self, call: &Call) -> Option<Found> {
         self.mcp.find(call.namespace.as_deref()?, &call.name)
@@ -855,6 +869,13 @@ impl<C: Credentials> Thread for NativeThread<C> {
     }
 
     async fn log_settings(&self) -> Result<(), Failure> {
+        // Without a prefix there is nothing to log. While no log operation runs, a look at the
+        // history does not wait.
+        if let Ok(_alone) = self.log_order.try_lock()
+            && lock(&self.log).history.prefix().is_none()
+        {
+            return Ok(());
+        }
         let (want, in_turn) = {
             let state = self.state.borrow();
             (state.want.clone(), state.turn.is_some())
@@ -1157,7 +1178,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
-        let mut front = self.front(new).await?;
+        let Some((mut front, read_with_front)) = self.front(new).await? else {
+            return Ok(Stop::Cancelled);
+        };
         let first = !lock(&thread.log).history.entries().iter().any(
             |entry| matches!(&entry.record, Record::User(body) if compaction::is_environment(body)),
         );
@@ -1165,12 +1188,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.stage(prompt).await?;
         }
         if first {
-            let cwd = thread.context.cwd.clone();
-            let read = blocking(move || Ok(environment(&cwd, tools::shell(), SystemTime::now())));
-            let Some(text) = self.uninterrupted(read).await else {
-                return Ok(Stop::Cancelled);
+            let text = match read_with_front {
+                Some(text) => text,
+                None => {
+                    let cwd = thread.context.cwd.clone();
+                    let read =
+                        blocking(move || Ok(environment(&cwd, tools::shell(), SystemTime::now())));
+                    let Some(text) = self.uninterrupted(read).await else {
+                        return Ok(Stop::Cancelled);
+                    };
+                    text?
+                }
             };
-            let text = text?;
             self.pending.borrow_mut().push(Pending {
                 record: Record::User(message_body("developer", &[PartBody::text(&text)])),
                 prompt: None,
@@ -1349,10 +1378,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// The front of this turn's requests. At the thread's first prompt it reads the
     /// instruction files, unless the thread is offered no tools, and writes the prefix with the
-    /// MCP tools in `new`. Later it offers those after the history. Logs the mode the thread has
-    /// now and the other settings it had when the turn started, if they changed since the log's
-    /// last ones.
-    async fn front(&self, new: Offers) -> Result<Front, Failure> {
+    /// MCP tools in `new`, and also gives the environment item's text. Later it offers those
+    /// tools after the history. Logs the mode the thread has now and the other settings it had
+    /// when the turn started, if they changed since the log's last ones. `None` when the user
+    /// interrupted the reading.
+    async fn front(&self, new: Offers) -> Result<Option<(Front, Option<String>)>, Failure> {
         let thread = self.thread;
         let has_prefix = lock(&thread.log).history.prefix().is_some();
         let mut want = {
@@ -1360,48 +1390,46 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let turn = state.turn.as_ref().expect("a running turn has its slot");
             turn.settings.clone()
         };
+        let mut records = Vec::new();
+        let (mut in_prefix, mut environment) = (Offers::default(), None);
         if has_prefix {
             self.offer(new).await?;
         } else {
-            let (cwd, homes) = (
-                thread.context.cwd.clone(),
-                thread.shared.config.homes.clone(),
-            );
-            let prompt = match want.tools {
-                ToolSet::None => SystemPrompt::plain(),
-                ToolSet::All | ToolSet::ReadOnly => {
-                    blocking(move || Ok(SystemPrompt::read(&cwd, &homes))).await?
-                }
+            let read = self.uninterrupted(thread.read_front(want.tools));
+            let Some(read) = read.await else {
+                return Ok(None);
             };
-            let cache_key = thread.paths.id();
+            let (prompt, text) = read?;
             let mcp = stored_offers(&new, |_, _| true);
-            let prefix = prefix_body(&want, &prompt, cache_key, mcp);
-            self.append(vec![Record::Prefix(prefix)], false).await?;
-            thread.mcp.offer(new);
+            let prefix = prefix_body(&want, &prompt, thread.paths.id(), mcp);
+            records.push(Record::Prefix(prefix));
+            (in_prefix, environment) = (new, Some(text));
             let logged = &mut thread.state.borrow_mut().logged;
             logged.model = Some(want.model.clone());
             logged.effort = want.effort.clone();
             logged.not_loaded = prompt.not_loaded().to_vec();
         }
-        let (mut changes, notice) = {
+        let notice = {
             let state = &mut *thread.state.borrow_mut();
             // `log_settings` wrote nothing while the log had no prefix.
             want.mode = state.want.mode;
-            let logged = &mut state.logged;
-            (logged.changes(&want), logged.not_loaded_notice())
+            records.extend(state.logged.changes(&want));
+            state.logged.not_loaded_notice()
         };
         if let Some((title, description, told)) = notice {
             self.sink.event(Event::Notice {
                 title,
                 description: &description,
             });
-            changes.push(told);
+            records.push(told);
         }
-        self.append(changes, false).await?;
+        self.append(records, false).await?;
+        thread.mcp.offer(in_prefix);
         let log = lock(&thread.log);
         let prefix = log.history.prefix().expect("the prefix was written");
         let api = self.thread.shared.config.api;
-        encode_front(prefix, &want, self.sink.efforts(), api)
+        let front = encode_front(prefix, &want, self.sink.efforts(), api)?;
+        Ok(Some((front, environment)))
     }
 
     /// Appends a `configuration_update` item when the thinking level changed since the log's
@@ -1443,27 +1471,34 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if let (true, Some(asked)) = (started, &mut asked) {
             asked.opening = None;
         }
-        let body = self
-            .thread
-            .with_log(move |log| {
-                let writer = log.writer()?;
-                let mut parts = Vec::with_capacity(prompt.parts.len());
-                let mut images = Vec::new();
-                for part in &prompt.parts {
-                    parts.push(match part {
-                        Part::Text(text) => PartBody::text(text),
-                        Part::Image { data, mime } => {
-                            let image = PartBody::image(writer, data, mime)
-                                .inspect_err(|_| writer.remove_blobs(&images))?;
-                            images.extend(image.blob().map(str::to_owned));
-                            image
-                        }
-                    });
-                }
-                Ok::<_, io::Error>(message_body("user", &parts))
-            })
-            .await
-            .map_err(log_failure)?;
+        let texts = prompt.parts.iter().map(|part| match part {
+            Part::Text(text) => Some(PartBody::text(text)),
+            Part::Image { .. } => None,
+        });
+        let text_only = texts.collect::<Option<Vec<_>>>();
+        let body = match text_only.map(|parts| message_body("user", &parts)) {
+            Some(body) => body,
+            None => (self.thread)
+                .with_log(move |log| {
+                    let writer = log.writer()?;
+                    let mut parts = Vec::with_capacity(prompt.parts.len());
+                    let mut images = Vec::new();
+                    for part in &prompt.parts {
+                        parts.push(match part {
+                            Part::Text(text) => PartBody::text(text),
+                            Part::Image { data, mime } => {
+                                let image = PartBody::image(writer, data, mime)
+                                    .inspect_err(|_| writer.remove_blobs(&images))?;
+                                images.extend(image.blob().map(str::to_owned));
+                                image
+                            }
+                        });
+                    }
+                    Ok::<_, io::Error>(message_body("user", &parts))
+                })
+                .await
+                .map_err(log_failure)?,
+        };
         let mut pending = self.pending.borrow_mut();
         pending.push(Pending {
             record: Record::User(body),
