@@ -47,7 +47,7 @@ use crate::limits::{
 };
 use crate::session::history::{LogSlice, SessionFile, changed};
 use crate::session::sum::Sum;
-use crate::{identity, tls};
+use crate::{identity, tasks, tls};
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -731,7 +731,7 @@ impl BodyWriter {
 async fn pooled<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
+    let done = tasks::spawn_blocking(work).await;
     done.unwrap_or_else(|join| Err(io::Error::other(join)))
 }
 

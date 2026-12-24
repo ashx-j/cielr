@@ -9,9 +9,9 @@ use std::sync::{Arc, LazyLock};
 use base64::Engine as _;
 use base64::engine::Simd;
 use base64::engine::general_purpose::PAD;
-use tokio::task::spawn_blocking;
 
 use crate::session::history::SessionFile;
+use crate::tasks::spawn_blocking;
 
 /// Standard base64 with padding, in vector code where the processor has AVX2 (or NEON).
 pub static BASE64: LazyLock<Simd> = LazyLock::new(|| Simd::standard(PAD));

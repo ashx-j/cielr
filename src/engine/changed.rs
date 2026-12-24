@@ -15,6 +15,7 @@ use super::log::{Log, blocking, lock};
 use crate::approvals::Target;
 use crate::approvals::files::{self, Content, NamedChange};
 use crate::session::record::{Body, ChangeState, Changed, Lines, Record};
+use crate::tasks;
 use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
@@ -180,10 +181,7 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
             let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
             read(&changed, &command, &workspace, &Private::of(&context))
         };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => Some(result),
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        Some(tasks::blocking(work).await)
     }
 
     /// Whether `location` still lands in `target`, as `lands_in` found before the call was allowed. A

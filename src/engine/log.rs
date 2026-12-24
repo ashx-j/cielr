@@ -11,6 +11,7 @@ use crate::prompt::repeats::Latest;
 use crate::session;
 use crate::session::history::{History, LogSlice, LogWriter};
 use crate::session::record::{Body, Entry, Record};
+use crate::tasks;
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
 pub(super) struct Log<B = Box<RawValue>> {
@@ -79,10 +80,7 @@ pub(super) async fn ordered<B: Send + 'static, R: Send + 'static>(
         let _order = order;
         work(&mut lock(&log))
     };
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+    tasks::blocking(work).await
 }
 
 /// The latest block of each name the `Held` records of `history` name.
@@ -129,18 +127,12 @@ pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<Raw
         return Ok(cached);
     }
     let read = move || slices.iter().map(LogSlice::read).collect();
-    match tokio::task::spawn_blocking(read).await {
-        Ok(result) => result,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+    tasks::blocking(read).await
 }
 
 /// Runs file work on the blocking pool.
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
 ) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+    tasks::blocking(work).await.map_err(Failure::from)
 }

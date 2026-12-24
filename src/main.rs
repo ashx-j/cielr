@@ -18,6 +18,7 @@ mod prompt;
 mod run;
 mod session;
 mod status;
+mod tasks;
 mod tls;
 mod tools;
 
