@@ -21,6 +21,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+#[cfg(target_arch = "x86_64")]
+use super::scan;
 use super::sum::Sum;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -501,6 +503,10 @@ pub trait Body: Sized {
     const IN_LOG: bool;
     /// `record`, whose items are slices of `line`, a line that starts at `at` in the log.
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<Self>;
+    /// The entry of `line`, if there is a faster way than `serde_json` to read it.
+    fn scanned(_line: &[u8], _at: u64) -> Option<Entry<Self>> {
+        None
+    }
     /// `record`, whose items are the next ones in `lines`.
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<Self>;
     /// The item's JSON. `read` reads it from the log.
@@ -570,16 +576,26 @@ impl LogItem {
             },
         }
     }
+
+    /// `item` is a slice of `line`, which starts at `at` in the log.
+    fn of_line(of: Of, item: &str, line: &[u8], at: u64) -> LogItem {
+        let offset = item.as_ptr().addr() - line.as_ptr().addr();
+        LogItem::new(of, item, at + offset as u64)
+    }
 }
 
 impl Body for LogItem {
     const IN_LOG: bool = true;
 
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<LogItem> {
-        record.map(|of, item| {
-            let offset = item.get().as_ptr().addr() - line.as_ptr().addr();
-            LogItem::new(of, item.get(), at + offset as u64)
-        })
+        record.map(|of, item| LogItem::of_line(of, item.get(), line, at))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn scanned(line: &[u8], at: u64) -> Option<Entry<LogItem>> {
+        let Entry { seq, record } = scan::entry(line)?;
+        let record = record.map(|of, item| LogItem::of_line(of, item, line, at));
+        Some(Entry { seq, record })
     }
 
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<LogItem> {
@@ -710,7 +726,7 @@ impl<B> Record<B> {
     }
 
     /// The record with each of its request items changed, in the order the log has them.
-    fn map<C>(self, mut change: impl FnMut(Of, B) -> C) -> Record<C> {
+    pub(super) fn map<C>(self, mut change: impl FnMut(Of, B) -> C) -> Record<C> {
         let Ok(record) = self.try_map(&mut |of, item| Ok::<_, Infallible>(change(of, item)));
         record
     }

@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -248,7 +249,15 @@ impl<B: Body> History<B> {
         // A line before the last compaction may hold a record this version cannot read.
         let mut unreadable_record = None;
         while reader.read_line()? {
-            let (line, at) = (&reader.line, reader.start.offset);
+            let line = &reader.buffer[reader.line.clone()];
+            let at = reader.start.offset;
+            if let Some(entry) = B::scanned(line, at) {
+                if entry.seq > reader.last_seq {
+                    reader.last_seq = entry.seq;
+                    entries.push(entry);
+                }
+                continue;
+            }
             let entry = serde_json::from_slice::<Entry<&RawValue>>(line).ok();
             let (seq, compacts) = match &entry {
                 Some(entry) => (entry.seq, matches!(entry.record, Record::Compaction(_))),
@@ -288,7 +297,7 @@ impl<B: Body> History<B> {
             whole_len: reader.position().offset,
             log: Arc::new(LogFile {
                 path: paths.log(),
-                file: reader.reader.into_inner(),
+                file: reader.file,
             }),
             paths,
             interrupted,
@@ -763,14 +772,20 @@ pub(super) struct Position {
     lines: u64,
 }
 
+/// Bytes `LogReader` reads at a time, while no line is longer.
+const LOG_READ: usize = 64 * 1024;
+
 /// Reads a log one line at a time, for `load` and `fork`, which read it without the lock while
-/// another process may append. Holds only the current line. Every failure is `Missing` and
-/// names the file.
+/// another process may append. Holds 1 piece of it, with the current line. Every failure is
+/// `Missing` and names the file.
 pub(super) struct LogReader {
     path: PathBuf,
-    reader: BufReader<File>,
-    /// The current line, newline included.
-    line: Vec<u8>,
+    file: File,
+    /// What was read from the file last, up to `filled`.
+    buffer: Vec<u8>,
+    filled: usize,
+    /// Where the current line is in `buffer`, newline included. The next one follows it.
+    line: Range<usize>,
     /// Where the current line starts.
     start: Position,
     /// Where the next line starts.
@@ -798,8 +813,10 @@ impl LogReader {
     fn over(path: PathBuf, file: File) -> Result<(LogReader, Header), Error> {
         let mut reader = LogReader {
             path,
-            reader: BufReader::new(file),
-            line: Vec::new(),
+            file,
+            buffer: Vec::new(),
+            filled: 0,
+            line: 0..0,
             start: Position {
                 offset: 0,
                 lines: 0,
@@ -812,7 +829,7 @@ impl LogReader {
             last_seq: 0,
         };
         let header = match reader.read_line()? {
-            true => serde_json::from_slice::<Header>(&reader.line).ok(),
+            true => serde_json::from_slice::<Header>(reader.line()).ok(),
             false => None,
         };
         let Some(header) = header else {
@@ -845,7 +862,7 @@ impl LogReader {
     /// Where the last compaction line starts, or `first`, where the line after the header does.
     /// Reads the end of the log first, so the lines before the compaction are read only once, by
     /// `skip_compacted`. Checks neither the line nor its number.
-    fn last_compaction(&mut self, first: u64) -> Result<u64, Error> {
+    fn last_compaction(&self, first: u64) -> Result<u64, Error> {
         let mut end = self.file_len()?;
         let mut size = FIRST_PIECE;
         while end > first {
@@ -863,28 +880,29 @@ impl LogReader {
     }
 
     /// `last_compaction` among the lines that start from `start` to before `end`.
-    fn last_compaction_in(&mut self, start: u64, end: u64) -> io::Result<Option<u64>> {
+    fn last_compaction_in(&self, start: u64, end: u64) -> io::Result<Option<u64>> {
         let mut found = None;
         // The byte before tells whether a line starts at `start`.
         let mut at = start - 1;
-        self.reader.seek(SeekFrom::Start(at))?;
-        self.line.clear();
+        let mut reader = BufReader::new(&self.file);
+        reader.seek(SeekFrom::Start(at))?;
+        let mut line = Vec::new();
         while at < end {
-            if self.line.last() != Some(&b'\n') {
+            if line.last() != Some(&b'\n') {
                 // Never past `end`, so a line longer than a piece is not read once per piece.
-                let mut rest = self.reader.by_ref().take(end - at);
+                let mut rest = reader.by_ref().take(end - at);
                 at += rest.skip_until(b'\n')? as u64;
                 if at >= end {
                     break;
                 }
             }
-            self.line.clear();
-            let mut line = self.reader.by_ref().take(PEEK_MAX);
-            let read = line.read_until(b'\n', &mut self.line)?;
+            line.clear();
+            let mut rest = reader.by_ref().take(PEEK_MAX);
+            let read = rest.read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if Peek::of_start(&self.line).is_some_and(|line| line.kind == Kind::Compaction) {
+            if Peek::of_start(&line).is_some_and(|line| line.kind == Kind::Compaction) {
                 found = Some(at);
             }
             at += read as u64;
@@ -909,23 +927,21 @@ impl LogReader {
         if matches!(self.next()?, Some(line) if line.kind == Kind::Compaction) {
             last = self.start;
         }
-        // The buffer kept the size of the longest line so far.
-        self.line = Vec::new();
         self.rewind(last, u64::MAX)
     }
 
     fn peek(&self) -> Result<Peek, Error> {
-        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
+        serde_json::from_slice(self.line()).map_err(|_| self.bad_line())
     }
 
     /// The line `next` returned, newline included.
     pub(super) fn line(&self) -> &[u8] {
-        &self.line
+        &self.buffer[self.line.clone()]
     }
 
     /// The line `next` returned, read whole.
     pub(super) fn entry(&self) -> Result<Entry<&RawValue>, Error> {
-        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
+        serde_json::from_slice(self.line()).map_err(|_| self.bad_line())
     }
 
     /// Where the next line starts: after the whole lines read so far.
@@ -934,17 +950,19 @@ impl LogReader {
     }
 
     fn file_len(&self) -> Result<u64, Error> {
-        let file = self.reader.get_ref().metadata();
+        let file = self.file.metadata();
         file.map(|file| file.len())
             .map_err(|error| unreadable(&self.path, &error))
     }
 
-    /// Goes back to `to` and reads on up to `limit`, as if no line had been read since `to`.
+    /// Goes back to `to` and reads on up to `limit`, as if no line had been read since `to`. Frees
+    /// the buffer, which kept the size of the longest line read so far.
     fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
-        self.reader
+        self.file
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
+        (self.buffer, self.filled, self.line) = (Vec::new(), 0, 0..0);
         Ok(())
     }
 
@@ -954,22 +972,45 @@ impl LogReader {
         if self.next.offset >= self.limit {
             return Ok(false);
         }
-        self.line.clear();
-        let read = self
-            .reader
-            .read_until(b'\n', &mut self.line)
-            .map_err(|error| unreadable(&self.path, &error))?;
-        if self.line.last() != Some(&b'\n') {
-            // A partial line stays unread for good: `limit` stops a later call before it.
-            self.limit = self.next.offset;
-            return Ok(false);
+        self.line.start = self.line.end;
+        loop {
+            let mut unread = &self.buffer[self.line.end..self.filled];
+            self.line.end += unread.skip_until(b'\n').expect("memory reads");
+            if self.line().last() == Some(&b'\n') {
+                break;
+            }
+            let read = self.fill();
+            if read.map_err(|error| unreadable(&self.path, &error))? == 0 {
+                // A partial line stays unread for good: `limit` stops a later call before it.
+                self.limit = self.next.offset;
+                return Ok(false);
+            }
         }
         self.start = self.next;
         self.next = Position {
-            offset: self.next.offset + read as u64,
+            offset: self.next.offset + self.line.len() as u64,
             lines: self.next.lines + 1,
         };
         Ok(true)
+    }
+
+    /// Reads on in the file, behind the start of a line in `line`, which it moves to the front of
+    /// `buffer`. Returns how many bytes, 0 at the end of the file.
+    fn fill(&mut self) -> io::Result<usize> {
+        self.buffer.copy_within(self.line.clone(), 0);
+        self.filled = self.line.len();
+        self.line = 0..self.filled;
+        if self.filled == self.buffer.len() {
+            self.buffer.resize((2 * self.filled).max(LOG_READ), 0);
+        }
+        let read = loop {
+            match self.file.read(&mut self.buffer[self.filled..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
+        self.filled += read;
+        Ok(read)
     }
 
     fn bad_line(&self) -> Error {
