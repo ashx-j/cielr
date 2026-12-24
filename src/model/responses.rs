@@ -97,12 +97,13 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
-/// Bytes of request body handed to the connection at a time.
-const BODY_PIECE: usize = 64 * 1024;
+/// Bytes of request body handed to the connection at a time. rustls takes 64 KiB at once, and the
+/// frame of an HTTP chunk, which has to fit in too, is at most 9 bytes.
+const BODY_PIECE: usize = 64 * 1024 - 16;
 
 /// The same once the body needed a file read on the blocking pool, since each such read costs a
 /// trip to another thread.
-const POOLED_PIECE: usize = 256 * 1024;
+const POOLED_PIECE: usize = 256 * 1024 - 16;
 
 /// A log read into less free space than this waits for the next piece.
 const LOG_READ_MIN: usize = 4 * 1024;
@@ -611,6 +612,7 @@ impl BodyWriter {
             let mut buffer = std::mem::take(&mut self.buffer);
             let read = pooled(move || {
                 raw.clear();
+                raw.reserve_exact(len);
                 (&file).take(len as u64).read_to_end(&mut raw)?;
                 let encoded = raw.len().div_ceil(3) * 4;
                 base64::engine::general_purpose::STANDARD
