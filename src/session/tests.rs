@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::fork::{ForkCopy, fork, source_compacted};
-use super::history::{History, LogWriter};
+use super::fork::{self, ForkCopy, source_compacted};
+use super::history::{History, InterruptedResult, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
@@ -119,6 +119,17 @@ fn session(home: &Path, id: &str, records: Vec<Record>) -> (History, LogWriter) 
     }
     writer.sync().unwrap();
     (history, writer)
+}
+
+fn fork(
+    home: &Path,
+    source: &str,
+    header: Header,
+    turn: Option<&str>,
+    copy: ForkCopy<'_>,
+    interrupted: InterruptedResult,
+) -> Result<History, Error> {
+    fork::fork(home, source, header, turn, copy, interrupted)
 }
 
 /// Loads a session both ways, with its request items in memory and in the log, checks that they hold
@@ -456,7 +467,7 @@ fn a_log_of_another_format_version_fails_session_missing() {
         let home = TempHome::new();
         let mut newer = header("s1");
         newer.version = LOG_VERSION + 1;
-        drop(History::create(&home, newer, interrupted).unwrap());
+        drop(<History>::create(&home, newer, interrupted).unwrap());
 
         let Err(Error::Missing(message)) = load(&home, "s1") else {
             panic!("a log of another version loaded");

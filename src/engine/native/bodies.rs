@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
+use std::mem;
 use std::path::Path;
-use std::sync::Mutex;
 
 use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -12,8 +12,7 @@ use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
 use super::{
-    Call, History, Log, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, lock, raw, read_failure,
-    read_slices,
+    Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, raw, read_failure, read_slices,
 };
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
@@ -24,7 +23,7 @@ use crate::model::catalog::takes_level;
 use crate::model::responses::{self, Content, Function, InputItem, ItemView, Namespace};
 use crate::model::schema;
 use crate::prompt::SystemPrompt;
-use crate::session::history::LogWriter;
+use crate::session::history::{LogSlice, LogWriter};
 use crate::session::record::{self, IMAGE_KEY, Record, ToolResult, ToolsOffered};
 use crate::tools::{self, TOOLS, Tool, ToolId, ToolOutput};
 
@@ -42,51 +41,54 @@ pub(super) struct Front {
 // ---------------------------------------------------------------------------------------------
 
 /// The items of a request: the history's, then the new input.
-#[derive(Default)]
 pub(super) struct Items {
     pub(super) list: Vec<InputItem>,
+    /// The places in `list` of the items that name image files.
+    with_images: Vec<(usize, LogSlice)>,
     /// The image files left out of the request.
     left_out: HashSet<String>,
 }
 
 impl Items {
-    /// The history's items. The request reads each from the log as it goes out. Only those that name
-    /// image files are read here. `takes` says whether the turn's model takes a thinking level.
-    pub(super) async fn read(
-        log: &Mutex<Log>,
-        blobs: &Path,
-        takes: impl Fn(&str) -> bool,
-    ) -> Result<Items, Failure> {
-        let mut items = Items::default();
-        let (mut with_images, mut places) = (Vec::new(), Vec::new());
-        {
-            let history = &lock(log).history;
-            items.left_out = left_out(history.entries());
-            for entry in history.entries() {
-                if let Record::Config(body) = &entry.record {
-                    if is_taken_level(body, &takes) {
-                        items.list.push(InputItem::Raw(body.clone()));
-                    }
-                    continue;
+    /// The history's items, which the request reads from the log as it goes out. `read_images` has
+    /// to follow. `takes` says whether the turn's model takes a thinking level.
+    pub(super) fn of(history: &History, takes: impl Fn(&str) -> bool) -> Items {
+        let mut items = Items {
+            list: Vec::with_capacity(history.entries().len()),
+            with_images: Vec::new(),
+            left_out: left_out(history.entries()),
+        };
+        for entry in history.entries() {
+            if let Record::Config(body) = &entry.record {
+                if is_taken_level(body, &takes) {
+                    items.list.push(InputItem::Raw(body.clone()));
                 }
-                let Some(item) = entry.record.item() else {
-                    continue;
-                };
-                let slice = history.slice(item);
-                if !item.images.is_empty() {
-                    places.push(items.list.len());
-                    with_images.push(slice.clone());
-                }
-                items.list.push(InputItem::Logged(slice));
+                continue;
             }
-        }
-        if !with_images.is_empty() {
-            let bodies = read_slices(with_images).await.map_err(read_failure)?;
-            for (place, body) in places.into_iter().zip(bodies) {
-                items.list[place] = blob_item(&body, blobs, &items.left_out)?;
+            let Some(item) = entry.record.item() else {
+                continue;
+            };
+            let slice = history.slice(item);
+            if !item.images.is_empty() {
+                items.with_images.push((items.list.len(), slice.clone()));
             }
+            items.list.push(InputItem::Logged(slice));
         }
-        Ok(items)
+        items
+    }
+
+    /// Reads the items that name image files, so the request sends the images.
+    pub(super) async fn read_images(&mut self, blobs: &Path) -> Result<(), Failure> {
+        if self.with_images.is_empty() {
+            return Ok(());
+        }
+        let with_images = mem::take(&mut self.with_images);
+        let (places, slices): (Vec<_>, Vec<_>) = with_images.into_iter().unzip();
+        let bodies = read_slices(slices).await.map_err(read_failure)?;
+        for (place, body) in places.into_iter().zip(bodies) {
+            self.list[place] = blob_item(&body, blobs, &self.left_out)?;
+        }
+        Ok(())
     }
 
     pub(super) fn add_new(&mut self, pending: &[Pending], blobs: &Path) -> Result<(), Failure> {
@@ -756,7 +758,8 @@ mod tests {
             assert_eq!(estimate(&entry.record), estimate(record), "{case}");
         }
         let expected = sent(api, &from_memory(records, &history.paths().blobs())).await;
-        let items = Items::read(history, takes).unwrap();
+        let mut items = Items::of(history, takes);
+        items.read_images(&history.paths().blobs()).await.unwrap();
         // Not `assert_eq`, which would print both bodies.
         assert!(sent(api, &items.list).await == expected, "{case}");
         assert!(expected[0] == expected[1], "{case}");
@@ -848,10 +851,12 @@ mod tests {
                     if random.below(3) == 0 {
                         let kept = memory.split_off(memory.len() / 2);
                         let info = raw(&json!({"id": "c"}));
-                        let names = kept
-                            .iter()
-                            .filter(|record| has_images(record))
-                            .flat_map(|record| record.item().map(|item| record::image_names(item)));
+                        let names =
+                            kept.iter()
+                                .filter(|record| has_images(record))
+                                .flat_map(|record| {
+                                    record.item().map(|item| record::image_names(item.get()))
+                                });
                         let left_out = names.flatten().step_by(2).collect();
                         let kept = kept.into_iter();
                         let mut start: Vec<Record> = kept

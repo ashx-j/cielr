@@ -1624,11 +1624,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let efforts = self.sink.efforts();
             let takes = |level: &str| has_level && takes_level(efforts, level);
             let blobs = self.thread.paths.blobs();
-            let read = Items::read(&self.thread.log, &blobs, takes);
-            let Some(items) = self.uninterrupted(read).await else {
+            let mut items = Items::of(&lock(&self.thread.log).history, takes);
+            let Some(read) = self.uninterrupted(items.read_images(&blobs)).await else {
                 return Ok(None);
             };
-            let mut items = items?;
+            read?;
             items.add_new(&self.pending.borrow(), &blobs)?;
             let request = Request {
                 prefix: front,
