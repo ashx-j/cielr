@@ -1,8 +1,8 @@
 //! The lines of a session log. Line 1 is a `Header`. Every later line is one finished item,
-//! `{"seq":<n>,"<kind>":<body>}`, read into an `Entry` and written with `Line::encode`.
+//! `{"seq":<n>,"<kind>":<body>}`, read into an `Entry` and written with `Line::encode_to`.
 //!
 //! Provider items stay `Box<RawValue>`: the bytes on disk are the bytes the engine wrote, so a
-//! request can be written from them unchanged. The one change is that `Line::encode` turns line
+//! request can be written from them unchanged. The one change is that `Line::encode_to` turns line
 //! breaks between tokens into spaces, in the record it writes too. The `History` of a native thread
 //! keeps no item. It has a `LogItem` for each, its place in the log.
 
@@ -764,18 +764,24 @@ impl<B> Record<B> {
 pub struct Line(pub(super) Vec<u8>);
 
 impl Line {
-    /// Writes `{"seq":<seq>,"<kind>":<body>}` and a newline. First it turns the line breaks of
+    /// Adds `{"seq":<seq>,"<kind>":<body>}` and a newline to `lines`. First it turns the line breaks of
     /// the record's raw bodies into spaces, in `record` itself, so the log stays one record per
     /// line and memory holds the bytes the log does. Valid JSON holds a raw line break only as
     /// whitespace between tokens, and serde escapes the ones in strings.
-    pub(super) fn encode(seq: u64, record: &mut Record) -> Line {
+    pub(super) fn encode_to(lines: &mut Vec<u8>, seq: u64, record: &mut Record) {
         record.flatten_line_breaks();
-        let mut bytes = format!("{{\"seq\":{seq}").into_bytes();
-        let brace = bytes.len();
-        serde_json::to_writer(&mut bytes, &*record).expect("a record always serializes");
-        bytes[brace] = b',';
-        bytes.push(b'\n');
-        Line(bytes)
+        lines.extend_from_slice(format!("{{\"seq\":{seq}").as_bytes());
+        let brace = lines.len();
+        serde_json::to_writer(&mut *lines, &*record).expect("a record always serializes");
+        lines[brace] = b',';
+        lines.push(b'\n');
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode(seq: u64, record: &mut Record) -> Line {
+        let mut line = Vec::new();
+        Line::encode_to(&mut line, seq, record);
+        Line(line)
     }
 
     /// Writes a header line.

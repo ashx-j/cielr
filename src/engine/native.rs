@@ -1052,7 +1052,6 @@ impl Pending {
 }
 
 /// A function call of a finished response, copied out of its item.
-#[derive(Clone)]
 struct Call {
     call_id: String,
     namespace: Option<String>,
@@ -1063,7 +1062,7 @@ struct Call {
 /// One answer's calls while they run. `outputs` holds each ended call's output until it is
 /// appended; `appended` counts the calls whose results are in the log.
 struct Round {
-    calls: Vec<Call>,
+    calls: Vec<Arc<Call>>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
 }
@@ -1795,7 +1794,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// so no later call runs, and fails.
     async fn run_tools(&self, calls: Vec<Call>, callees: Vec<Callee>) -> Result<(), Failure> {
         let round = Round {
-            calls,
+            calls: calls.into_iter().map(Arc::new).collect(),
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
         };
@@ -1832,7 +1831,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// model's order, up to the first call still running.
     async fn append_results(&self, round: &Round) -> Result<(), Failure> {
         let start = round.appended.get();
-        let ended: Vec<(Call, ToolOutput)> = round.outputs.borrow_mut()[start..]
+        let ended: Vec<(Arc<Call>, ToolOutput)> = round.outputs.borrow_mut()[start..]
             .iter_mut()
             .map_while(Option::take)
             .zip(&round.calls[start..])
@@ -2062,11 +2061,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.uninterrupted(self.sink.delivered()).await;
         }
         let covered = matches!(permission, Permission::Covered);
+        let approved = allowed || reviewed.get();
+        let mut now = None;
         // A command still running in the background may have moved a symlink meanwhile.
-        if (allowed || covered || matches!(permission, Permission::Allow))
-            && lands_in(location, cwd).await != Ok(target.clone())
-        {
-            permission = Permission::Refuse(MOVED.to_owned());
+        if allowed || covered || matches!(permission, Permission::Allow) {
+            let (still, read) = self
+                .still_lands_in(location, target.as_ref(), approved)
+                .await;
+            now = read;
+            if !still {
+                permission = Permission::Refuse(MOVED.to_owned());
+            }
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
         if self.cancel.is_cancelled() {
@@ -2078,12 +2083,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             | Permission::AllowOnce
             | Permission::AllowAlways => Ok(Granted {
                 target,
-                approved: allowed || reviewed.get(),
+                approved,
                 covered,
                 grant: grant.filter(|_| covered),
                 loads_once: loads_once.get() && !allowed,
                 judged: judged.take(),
                 unfit: unfit.take(),
+                now,
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));

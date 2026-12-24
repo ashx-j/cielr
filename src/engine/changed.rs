@@ -34,6 +34,26 @@ pub(super) struct Granted {
     pub judged: Option<String>,
     /// The result of an `edit` that does not fit its file, which must not run.
     pub unfit: Option<String>,
+    /// What the file holds, when `still_lands_in` read it.
+    pub now: Option<Now>,
+}
+
+/// What a file holds right before a call changes it without an approval: its lines and its hash
+/// (`files::content`).
+type Now = (Option<Lines>, Option<String>);
+
+/// Reads the file at `path`, on the blocking pool. One with `unseen` changes keeps the lines the log
+/// holds from before them, so only its hash is read.
+fn read_now(path: &Path, unseen: bool, context: &ToolContext) -> Now {
+    let private = Private::of(context);
+    match unseen {
+        true => (None, files::content_hash(path, &private)),
+        false => files::content(path, &private),
+    }
+}
+
+fn is_unseen(state: &Option<ChangeState>) -> bool {
+    matches!(state, Some(ChangeState::Unseen { .. }))
 }
 
 /// The `write` and `edit` calls that ran without an approval of that very call since the thread was
@@ -95,6 +115,7 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
             approved,
             covered,
             judged,
+            now,
             ..
         } = granted;
         let Some(Target { path, .. }) = target else {
@@ -109,7 +130,7 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
             }
             return output;
         }
-        let earlier = match self.log_unseen(&path, covered).await {
+        let earlier = match self.log_unseen(&path, covered, now).await {
             Ok(earlier) => earlier,
             Err(broken) => return failure(broken.message),
         };
@@ -165,6 +186,31 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
         }
     }
 
+    /// Whether `location` still lands in `target`, as `lands_in` found before the call was allowed. A
+    /// call that is not `approved` changes the file next, so this reads what it holds in the same
+    /// trip to the blocking pool.
+    async fn still_lands_in(
+        &self,
+        location: Option<&Path>,
+        target: Option<&Target>,
+        approved: bool,
+    ) -> (bool, Option<Now>) {
+        let (Some(location), Some(target)) = (location, target) else {
+            return (location.is_none() && target.is_none(), None);
+        };
+        let unseen = !approved && is_unseen(&self.change_state(&target.path));
+        let (location, target) = (location.to_owned(), target.clone());
+        let context = self.context().clone();
+        let read = blocking(move || {
+            if Target::of(&location, &context.cwd).as_ref() != Some(&target) {
+                return Ok((false, None));
+            }
+            let now = || read_now(&target.path, unseen, &context);
+            Ok((true, (!approved).then(now)))
+        });
+        read.await.unwrap_or((false, None))
+    }
+
     /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user,
     /// except the ones a process changed while the request was open.
     async fn accept(&self, cited: Vec<Content>) {
@@ -180,15 +226,26 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
 
     /// Logs that the call about to change the file at `path` was not reviewed. A file with unseen
     /// changes keeps its `before` and becomes the latest one, which a review shows first. `covered`
-    /// when an `allow_always` of the user covers it. Returns what `log_failed` needs when the call
-    /// then fails.
-    async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (hash, before, state) = match self.change_state(path) {
-            Some(ChangeState::Unseen { before }) => (self.hash(path).await, before, None),
-            state => {
-                let (now, hash) = self.content(path).await?;
-                (hash, now, Some(state.unwrap_or(ChangeState::Unchanged)))
+    /// when an `allow_always` of the user covers it. `now` is what the file holds, if that was read
+    /// already. Returns what `log_failed` needs when the call then fails.
+    async fn log_unseen(
+        &self,
+        path: &Path,
+        covered: bool,
+        now: Option<Now>,
+    ) -> Result<Earlier, Failure> {
+        let state = self.change_state(path);
+        let (lines, hash) = match now {
+            Some(now) => now,
+            None => {
+                let (unseen, context) = (is_unseen(&state), self.context().clone());
+                let path = path.to_owned();
+                blocking(move || Ok(read_now(&path, unseen, &context))).await?
             }
+        };
+        let (before, state) = match state {
+            Some(ChangeState::Unseen { before }) => (before, None),
+            state => (lines, Some(state.unwrap_or(ChangeState::Unchanged))),
         };
         if state.is_some() || !self.changed_last(path) {
             self.log_change(path, ChangeState::Unseen { before })
@@ -214,11 +271,6 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
             Some(state) => self.log_change(path, state).await,
             None => Ok(()),
         }
-    }
-
-    async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<String>), Failure> {
-        let (path, context) = (path.to_owned(), self.context().clone());
-        blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
     }
 
     /// The hash of the file at `path`. `None` when it cannot be read.

@@ -547,7 +547,7 @@ fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
 fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
     let mut lines = Vec::new();
     for (seq, record) in (seq..).zip(records) {
-        lines.append(&mut Line::encode(seq, record).0);
+        Line::encode_to(&mut lines, seq, record);
     }
     lines
 }
