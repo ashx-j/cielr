@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,9 @@ const LINE: usize = 64;
 
 /// How much of a file is read at once, a few certificates.
 const TEXT: usize = 32 * 1024;
+
+/// How many files of a folder are open at once.
+const OPEN_FILES: usize = 64;
 
 /// The TLS settings reqwest makes when it is given none. `None` when the system has no
 /// certificates, which reqwest finds out again and reports.
@@ -57,22 +61,39 @@ fn read(file: Option<&Path>, dirs: &[PathBuf]) -> RootCertStore {
     let mut roots = Roots::default();
     // The device and the inode of each file. Most entries of a folder are a second link to one.
     let mut seen = HashSet::new();
-    if let Some(file) = file {
-        if let Ok(metadata) = fs::metadata(file) {
+    if let Some(path) = file {
+        if let Ok(metadata) = fs::metadata(path) {
             seen.insert((metadata.dev(), metadata.ino()));
         }
-        roots.add_file(file);
-    }
-    for entry in dirs.iter().flat_map(fs::read_dir).flatten().flatten() {
-        let path = entry.path();
-        if let Ok(metadata) = fs::metadata(&path)
-            && metadata.is_file()
-            && seen.insert((metadata.dev(), metadata.ino()))
-        {
-            roots.add_file(&path);
+        if let Ok(file) = File::open(path) {
+            roots.add_files(vec![file]);
         }
     }
-    roots.store
+    let entries = dirs.iter().flat_map(fs::read_dir).flatten().flatten();
+    let mut files = entries.filter_map(|entry| {
+        let path = entry.path();
+        let metadata = fs::metadata(&path).ok()?;
+        let is_new = metadata.is_file() && seen.insert((metadata.dev(), metadata.ino()));
+        is_new.then(|| File::open(&path).ok())?
+    });
+    loop {
+        let batch: Vec<File> = files.by_ref().take(OPEN_FILES).collect();
+        if batch.is_empty() {
+            return roots.store;
+        }
+        roots.add_files(batch);
+    }
+}
+
+/// Whether the start of a file is in memory, so that reading it does not wait for the disk.
+fn is_in_memory(file: &File) -> bool {
+    let mut byte = 0u8;
+    let part = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the file is open, and `part` is 1 byte of this function.
+    unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, 0, libc::RWF_NOWAIT) == 1 }
 }
 
 struct Roots {
@@ -93,10 +114,20 @@ impl Default for Roots {
 }
 
 impl Roots {
-    fn add_file(&mut self, path: &Path) {
-        let Ok(mut file) = File::open(path) else {
-            return;
-        };
+    fn add_files(&mut self, files: Vec<File>) {
+        // A disk reads all of them in little more time than one.
+        if files.last().is_some_and(|last| !is_in_memory(last)) {
+            for file in &files {
+                // SAFETY: the file is open.
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
+            }
+        }
+        for file in files {
+            self.add_file(file);
+        }
+    }
+
+    fn add_file(&mut self, mut file: File) {
         let mut text = std::mem::take(&mut self.text);
         let mut length = 0;
         while let Ok(read @ 1..) = file.read(&mut text[length..]) {
