@@ -84,9 +84,7 @@ impl SseDecoder {
                 }
             }
             self.scanned = self.scanned.max(self.start);
-            let found = self.buf[self.scanned..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r');
+            let found = line_end(&self.buf[self.scanned..]);
             let Some(offset) = found else {
                 self.scanned = self.buf.len();
                 return None;
@@ -106,39 +104,51 @@ impl SseDecoder {
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
-                    Data::Line(from, to) => String::from_utf8_lossy(&self.buf[*from..*to]),
+                    Data::Line(from, to) => lossy(&self.buf[*from..*to]),
                     Data::Joined(text) => Cow::Borrowed(text.as_str()),
                     Data::None => unreachable!("checked above"),
                 });
             }
-            let line = &self.buf[line_start..line_end];
-            let (field, value_start) = match line.iter().position(|&b| b == b':') {
-                Some(0) => continue,
-                Some(colon) => {
-                    let skip = usize::from(line.get(colon + 1) == Some(&b' '));
-                    (&line[..colon], line_start + colon + 1 + skip)
-                }
-                None => (line, line_end),
+            let value_start = match self.buf[line_start..line_end].strip_prefix(b"data") {
+                Some([]) => line_end,
+                Some([b':', b' ', ..]) => line_start + 6,
+                Some([b':', ..]) => line_start + 5,
+                _ => continue,
             };
-            if field != b"data" {
-                continue;
-            }
             self.data = match std::mem::take(&mut self.data) {
                 Data::None => Data::Line(value_start, line_end),
                 Data::Line(from, to) => {
-                    let mut text = String::from_utf8_lossy(&self.buf[from..to]).into_owned();
+                    let mut text = lossy(&self.buf[from..to]).into_owned();
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
                 Data::Joined(mut text) => {
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
             };
         }
     }
+}
+
+/// The first LF or CR of `bytes`. Counts the ones of a whole block first, which the compiler turns
+/// into vector instructions.
+fn line_end(bytes: &[u8]) -> Option<usize> {
+    let ends = |byte: &u8| (*byte == b'\n') | (*byte == b'\r');
+    let (blocks, _) = bytes.as_chunks::<32>();
+    let clear = (blocks.iter())
+        .take_while(|block| block.iter().map(|byte| u8::from(ends(byte))).sum::<u8>() == 0)
+        .count();
+    let from = clear * 32;
+    let offset = bytes[from..].iter().position(ends)?;
+    Some(from + offset)
+}
+
+/// `String::from_utf8_lossy`, which reads valid text a byte at a time, after a faster check.
+fn lossy(bytes: &[u8]) -> Cow<'_, str> {
+    str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 #[cfg(test)]
@@ -173,6 +183,29 @@ mod tests {
             events,
             ["{\"delta\":\"caf\u{e9}\"}", "first\nsecond", "last"]
         );
+    }
+
+    #[test]
+    fn events_decode_the_same_however_the_body_is_split() {
+        let long = "x".repeat(70);
+        let body = format!(
+            "event: a\r\ndata: {{\"delta\":\"{long}\"}}\r\n\r\ndata\ndata:b\ndatum: c\n\n\
+             : {long}\ndata: \u{e9}{long}\rid: 7\r\r"
+        );
+        let (bytes, mut whole) = (body.as_bytes(), Vec::new());
+        let mut decoder = SseDecoder::default();
+        decoder.push(bytes).expect("the body fits");
+        drain(&mut decoder, &mut whole);
+        let first = format!("{{\"delta\":\"{long}\"}}");
+        assert_eq!(whole, [first, "\nb".to_owned(), format!("\u{e9}{long}")]);
+        for size in 1..bytes.len() {
+            let (mut decoder, mut events) = (SseDecoder::default(), Vec::new());
+            for chunk in bytes.chunks(size) {
+                decoder.push(chunk).expect("the body fits");
+                drain(&mut decoder, &mut events);
+            }
+            assert_eq!(events, whole, "in chunks of {size} bytes");
+        }
     }
 
     #[test]
