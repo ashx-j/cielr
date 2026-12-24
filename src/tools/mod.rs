@@ -9,6 +9,7 @@
 //! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
 //!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
 //!    [`CancelSignal::cancel`], which kills a running command's process group.
+//!    [`Scheduler::start_early`] starts one that only reads files before the answer is whole.
 //! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
 //!    plus the ACP `diff` and `rawOutput` for the tool card.
 //!
@@ -20,6 +21,7 @@
 
 pub mod background;
 mod bash;
+mod early;
 mod edit;
 mod find;
 mod grep;
@@ -33,6 +35,7 @@ mod saved;
 mod shell;
 mod truncate;
 pub mod user;
+mod walk;
 mod write;
 
 use std::borrow::Cow;
@@ -49,6 +52,7 @@ pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 pub use shell::remove_command_files;
 pub use shell::shell;
 
+pub use early::Started;
 pub use input::Input;
 
 pub use saved::cut_result;
@@ -149,21 +153,24 @@ pub async fn run(
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
-    let read_only = matches!(
-        input,
-        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_) | Input::BashOutput(_)
-    );
+    let read_only = input.only_reads() || matches!(input, Input::BashOutput(_));
     let work = async {
         match input {
-            Input::Read(args) => read::run(args, ctx, cancel).await,
-            Input::Grep(args) => grep::run(args, ctx, cancel).await,
-            Input::Find(args) => find::run(args, ctx, cancel).await,
-            Input::Ls(args) => ls::run(args, ctx, cancel).await,
+            input @ (Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)) => {
+                let (ctx, cancel) = (ctx.clone(), cancel.clone());
+                blocking(move || read_files(&input, &ctx, &cancel)).await
+            }
             Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
-            Input::Write(args) => write::run(args, ctx).await,
-            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Write(args) => {
+                let ctx = ctx.clone();
+                blocking(move || write::run(args, &ctx)).await
+            }
+            Input::Edit(args) => {
+                let ctx = ctx.clone();
+                blocking(move || edit::run(args, &ctx)).await
+            }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
                 Err("This tool does not run here".into())
@@ -175,6 +182,21 @@ pub async fn run(
         () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
     };
     result.unwrap_or_else(failure)
+}
+
+/// Runs a call that `Input::only_reads`. Blocks.
+fn read_files(
+    input: &Input,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    match input {
+        Input::Read(args) => read::run(args, ctx, cancel),
+        Input::Grep(args) => grep::run(args, ctx, cancel),
+        Input::Find(args) => find::run(args, ctx, cancel),
+        Input::Ls(args) => ls::run(args, ctx, cancel),
+        _ => Err("This tool does not run here".into()),
+    }
 }
 
 /// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
@@ -246,21 +268,6 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
         b"tmp" => Some(std::env::temp_dir().join(rest)),
         _ => None,
     }
-}
-
-/// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
-/// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
-/// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
-/// It leaves out the `private` paths, and `.git` folders when `skip_git` is set.
-fn walk(root: &Path, private: Private, skip_git: bool) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |entry| {
-            !(skip_git && entry.file_name() == ".git") && !private.hides(entry.path())
-        });
-    builder
 }
 
 /// A path under `root` as the search tools print it: relative, with `/` between parts.

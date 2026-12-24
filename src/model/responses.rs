@@ -40,7 +40,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
@@ -1286,7 +1286,22 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), request, on_event).await
+        self.send_signed(None, request, on_event).await
+    }
+
+    /// Like `send`, with the sign-in that `Credentials::stored` read, unless that is too old.
+    pub async fn send_signed(
+        &self,
+        stored: Option<Stored>,
+        request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        self.send_on(self.way(), stored, request, on_event).await
+    }
+
+    /// `Credentials::stored`.
+    pub fn stored_sign_in(&self) -> Option<ReadStored> {
+        self.credentials.stored()
     }
 
     /// Like `send`. Sets `limited` when the provider's rate limit was hit or it asked for a wait,
@@ -1301,7 +1316,7 @@ impl<C: Credentials> Client<C> {
             limited: Some(limited),
             ..self.way()
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, None, request, on_event).await
     }
 
     fn way(&self) -> Way<'_> {
@@ -1328,20 +1343,21 @@ impl<C: Credentials> Client<C> {
             kept: false,
             limited: None,
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, None, request, on_event).await
     }
 
     async fn send_on(
         &self,
         way: Way<'_>,
+        stored: Option<Stored>,
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let mut token = self
-            .credentials
-            .token()
-            .await
-            .map_err(|error| before_stream(error, false))?;
+        let token = match stored.filter(Stored::is_fresh) {
+            Some(stored) => self.credentials.token_of(stored).await,
+            None => self.credentials.token().await,
+        };
+        let mut token = token.map_err(|error| before_stream(error, false))?;
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
         loop {
@@ -2459,6 +2475,28 @@ mod tests {
                 started.elapsed()
             );
             drop(listener);
+        });
+    }
+
+    #[test]
+    fn a_sign_in_read_ahead_is_used_until_it_is_too_old() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![hello(), hello()]).await;
+            let client = client(server.url(), fast());
+            let old = crate::limits::STORED_SIGN_IN_MAX_AGE;
+            for (age, token) in [(Duration::ZERO, "Bearer ahead"), (old, "Bearer old")] {
+                let stored = Stored {
+                    token: "ahead".into(),
+                    expires_at: u64::MAX,
+                    read_at: std::time::Instant::now() - age,
+                };
+                let prefix = &prefix();
+                let request = Request { prefix, items: &[] };
+                let sent = client.send_signed(Some(stored), &request, |_| {}).await;
+                sent.expect("the request finished");
+                let seen = server.seen();
+                assert_eq!(seen[seen.len() - 1].header("authorization"), Some(token));
+            }
         });
     }
 

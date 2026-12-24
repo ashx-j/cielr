@@ -63,6 +63,10 @@ pub const BACKGROUND_NOTICE_COMMAND_MAX_CHARS: usize = 200;
 /// ones, besides those the model has not been told of.
 pub const BACKGROUND_ENDED_KEPT: usize = 8;
 
+/// Calls that only read files running before their answer is whole. Fewer than `BLOCKING_THREADS`,
+/// so long searches never hold up the log line of that answer.
+pub const EARLY_READS_AT_ONCE: usize = 2;
+
 /// Read-only tools running at once, without MCP tools (`tools::Lane`). The rest wait.
 pub const READ_ONLY_TOOLS_AT_ONCE: usize = 8;
 
@@ -169,6 +173,10 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A ChatGPT token is refreshed when it expires within this long, but never before the
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// A request reads the sign-in file again when it was read longer ago than this, since another
+/// process may have changed it.
+pub const STORED_SIGN_IN_MAX_AGE: Duration = Duration::from_millis(10);
 
 /// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
 pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;

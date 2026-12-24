@@ -516,6 +516,51 @@ fn two_read_only_calls_overlap() {
 }
 
 #[test]
+fn a_read_runs_while_the_answer_streams_and_is_reported_after_it() {
+    let scratch = Scratch::new();
+    fs::write(scratch.file("a.txt"), "old").unwrap();
+    run(LIMIT, async {
+        let delta = r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"more"}"#;
+        let read = done(&call("call_1", "read", json!({"path": "a.txt"})));
+        let more = done(&message("more"));
+        let slow = Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, &read])),
+            Chunk::Delay(Duration::from_millis(300)),
+            Chunk::Bytes(sse_body(&[delta, &more, COMPLETED])),
+        ]);
+        let server = FakeServer::start(vec![slow, text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let ended = thread
+            .turn(
+                prompt(1, "read it"),
+                &Listen::new(|event| {
+                    if matches!(event, Event::Text("more")) {
+                        fs::write(scratch.file("a.txt"), "new").unwrap();
+                    }
+                    record(&seen, &event);
+                }),
+            )
+            .await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(output_of(&input(&server, 1), "call_1")["output"], "old");
+        assert_eq!(
+            seen.into_inner()[..7],
+            [
+                Seen::Started,
+                Seen::Text("more".into()),
+                Seen::Kept(1),
+                Seen::Call("call_1".into()),
+                Seen::Usage { turn_end: false },
+                Seen::Running("call_1".into()),
+                Seen::Done("call_1".into()),
+            ]
+        );
+    });
+}
+
+#[test]
 fn a_write_then_a_read_of_the_same_file_run_in_order() {
     let scratch = Scratch::new();
     fs::write(scratch.file("a.txt"), "old").unwrap();
