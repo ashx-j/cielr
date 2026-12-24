@@ -54,11 +54,7 @@ fn system_roots() -> RootCertStore {
 
 /// Skips what cannot be read or parsed.
 fn read(file: Option<&Path>, dirs: &[PathBuf]) -> RootCertStore {
-    let mut roots = Roots {
-        store: RootCertStore::empty(),
-        decoder: Simd::standard(PAD),
-        text: vec![0; TEXT],
-    };
+    let mut roots = Roots::default();
     // The device and the inode of each file. Most entries of a folder are a second link to one.
     let mut seen = HashSet::new();
     if let Some(file) = file {
@@ -84,6 +80,16 @@ struct Roots {
     decoder: Simd,
     /// What was read of a file and not decoded yet.
     text: Vec<u8>,
+}
+
+impl Default for Roots {
+    fn default() -> Roots {
+        Roots {
+            store: RootCertStore::empty(),
+            decoder: Simd::standard(PAD),
+            text: vec![0; TEXT],
+        }
+    }
 }
 
 impl Roots {
@@ -162,4 +168,128 @@ impl Roots {
 /// Looks at every byte, which the compiler turns into 4 steps.
 fn has_line_break(line: &[u8; LINE]) -> bool {
     line.iter().fold(false, |found, b| found | (*b == b'\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use rustls::RootCertStore;
+    use rustls::pki_types::CertificateDer;
+    use rustls_native_certs::{load_certs_from_paths, load_native_certs};
+
+    use super::{Roots, TEXT, read, system_roots};
+    use crate::tools::test_support::Scratch;
+
+    /// Root certificates that OpenSSL made, each after a line with its name. One has name
+    /// constraints, one is of version 1 and one has a long name.
+    const CERTIFICATES: &str = include_str!("roots/certificates.pem");
+
+    fn pem(name: &str) -> &'static str {
+        let (_, rest) = CERTIFICATES.split_once(&format!("# {name}\n")).expect(name);
+        rest.split("# ").next().unwrap()
+    }
+
+    /// Checks that `ours` holds each root of `certificates` once and no other.
+    fn assert_same(ours: &RootCertStore, certificates: Vec<CertificateDer<'_>>) {
+        let mut theirs = RootCertStore::empty();
+        theirs.add_parsable_certificates(certificates);
+        let set = |store: &RootCertStore| store.roots.iter().cloned().collect::<HashSet<_>>();
+        assert_eq!(set(ours), set(&theirs));
+        assert_eq!(ours.len(), set(ours).len());
+    }
+
+    fn assert_reads_as_the_library(file: Option<&Path>, dir: Option<&Path>) -> usize {
+        let dirs: Vec<PathBuf> = dir.map(Path::to_owned).into_iter().collect();
+        let ours = read(file, &dirs);
+        assert_same(&ours, load_certs_from_paths(file, dir).certs);
+        ours.len()
+    }
+
+    #[test]
+    fn the_roots_of_this_machine_are_those_of_rustls_native_certs() {
+        assert_same(&system_roots(), load_native_certs().certs);
+    }
+
+    #[test]
+    fn a_file_in_any_form_gives_what_rustls_reads_in_it() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("bundle.pem");
+        let (a, v1, long) = (pem("root-a"), pem("root-v1"), pem("root-long"));
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let cut = &long[..long.len() / 2];
+        for (text, roots) in [
+            (CERTIFICATES.to_owned(), 5),
+            (a.repeat(3), 1),
+            (a.trim_end().to_owned(), 1),
+            (CERTIFICATES.replace('\n', "\r\n"), 5),
+            (CERTIFICATES.replace('\n', " \n"), 5),
+            (a.replace("CERTIFICATE", "TRUSTED CERTIFICATE") + v1, 1),
+            (format!("{key}{a}{key}{v1}"), 2),
+            (format!("{a}{cut}"), 1),
+            // The second one goes on until the end of the third one.
+            (format!("{a}{cut}{v1}"), 1),
+            (format!("{a}{cut}\n{v1}"), 1),
+            (format!("{a}{cut}\n-----END CERTIFICATE-----\n{v1}"), 2),
+            (a.replacen("MII", "M!I", 1) + v1, 1),
+            (format!("not at the start of a line {a}{v1}"), 1),
+            // The end of a last line of 36 characters is 64 bytes before the end of this comment.
+            (
+                a.replace("CERTIFICATE-----\n", "CERTIFICATE-----\n#\n") + v1,
+                1,
+            ),
+            // More than the buffer, in lines, in 1 line and in a certificate.
+            (format!("{}{a}", "a comment\n".repeat(TEXT / 5)), 1),
+            (format!("{}\n{a}", "x".repeat(2 * TEXT)), 1),
+            (
+                format!(
+                    "-----BEGIN CERTIFICATE-----\n{}{a}{v1}",
+                    "AAAA\n".repeat(TEXT)
+                ),
+                1,
+            ),
+            (String::new(), 0),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let read = assert_reads_as_the_library(Some(&path), None);
+            assert_eq!(read, roots, "{}", &text[..text.len().min(3000)]);
+        }
+        assert_eq!(
+            assert_reads_as_the_library(Some(&scratch.0.join("gone")), None),
+            0
+        );
+    }
+
+    #[test]
+    fn a_certificate_can_be_cut_by_the_buffer_anywhere() {
+        let mut roots = Roots::default();
+        let text = CERTIFICATES.as_bytes();
+        for end in 0..=text.len() {
+            let done = roots.add_plain(&text[..end]);
+            roots.add_plain(&text[done..]);
+            assert_eq!(roots.store.len(), 5, "cut at {end}");
+            roots.store.roots.clear();
+        }
+    }
+
+    #[test]
+    fn a_folder_gives_each_root_of_its_files_once() {
+        let scratch = Scratch::new();
+        let (bundle, folder) = (scratch.0.join("bundle.pem"), scratch.0.join("certs"));
+        fs::create_dir_all(folder.join("folder.pem")).unwrap();
+        fs::write(&bundle, pem("root-a")).unwrap();
+        for name in ["root-a", "root-v1", "root-names"] {
+            fs::write(folder.join(name), pem(name)).unwrap();
+        }
+        fs::write(folder.join("folder.pem/inner.pem"), pem("root-long")).unwrap();
+        fs::write(folder.join("notes.txt"), "no certificate").unwrap();
+        symlink("root-v1", folder.join("0a1b2c3d.0")).unwrap();
+        symlink("gone", folder.join("4e5f6a7b.0")).unwrap();
+        symlink(&bundle, folder.join("bundle.pem")).unwrap();
+        assert_eq!(assert_reads_as_the_library(Some(&bundle), Some(&folder)), 3);
+        assert_eq!(assert_reads_as_the_library(None, Some(&folder)), 3);
+    }
 }
