@@ -746,18 +746,25 @@ async fn pooled<T: Send + 'static>(
 
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
 /// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
-async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
-    let mut writer = BodyWriter::new(tx);
-    writer.write(request.prefix).await?;
-    if api == Api::Anthropic {
-        let mut log = LogWindow::over(request.items);
-        anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
-    } else {
-        writer.write_items(request.items).await?;
-    }
-    writer.write(b"]}").await?;
-    writer.flush().await?;
-    writer.tx.send(Piece::End).await.map_err(|_| Stop::Closed)
+/// Boxed, because a review holds the futures of several sends inside each other.
+fn write_body(
+    tx: mpsc::Sender<Piece>,
+    api: Api,
+    request: &Request<'_>,
+) -> Pin<Box<impl Future<Output = Result<(), Stop>>>> {
+    Box::pin(async move {
+        let mut writer = BodyWriter::new(tx);
+        writer.write(request.prefix).await?;
+        if api == Api::Anthropic {
+            let mut log = LogWindow::over(request.items);
+            anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
+        } else {
+            writer.write_items(request.items).await?;
+        }
+        writer.write(b"]}").await?;
+        writer.flush().await?;
+        writer.tx.send(Piece::End).await.map_err(|_| Stop::Closed)
+    })
 }
 
 /// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the

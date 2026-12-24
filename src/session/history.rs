@@ -73,7 +73,10 @@ impl LogFile {
             let (mut buffer, mut at) = (buffer, at);
             while !buffer.is_empty() {
                 match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
-                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(0) => {
+                        let short = "failed to fill whole buffer";
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, short));
+                    }
                     Ok(read) => {
                         buffer = &mut buffer[read..];
                         at += read as u64;
