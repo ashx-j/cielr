@@ -726,7 +726,14 @@ mod tests {
             )
             .await;
             let child = pid(&scratch.path("child")).await;
-            let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
+            // The child's id can be in its file before cielR has read what the command printed.
+            let seen = loop {
+                let seen = call("bash_output", json!({"taskId": task}), &ctx).await;
+                if text(&seen) != "(no output yet)" {
+                    break seen;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
             assert_eq!(text(&seen), "up");
             assert!(seen.background.is_none());
 
