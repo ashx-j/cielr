@@ -17,14 +17,15 @@ delay  From the write of a piece of text by the server to its arrival at the cli
 idle   60 s of idle time, from 1 s after the last answer. All rounds idle at once. CPU has threads that came and went, the
        wakeups and switches do not.
 back   The first prompt after that idle time, until its first request arrived. `regained` is the memory against the end of the
-       idle time, `grown` against its start. Memory that was only dropped while idle shows in `regained` and `faults`.
+       idle time, `grown` against its start, `after` all of it. Memory that was only dropped while idle shows in `regained` and
+       `faults`. When `after` is smaller than main's, a thread only comes to hold later what main's held from its start.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
        `told early` counts what the client got while a file that cielR syncs held bytes that were not synced yet: answers to its
        requests, such as the end of a turn, and updates of tool calls. The release does the latter for calls that only read.
        `KB told before a byte is safe` is what the client had when a byte of such a file was synced, on average over the bytes.
 """
-import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
+import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, resource, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 import lab
@@ -33,6 +34,7 @@ from lab import coding, small
 IDLE = 60
 TRACING = Path("/sys/kernel/tracing/instances/climb")
 CGROUP = Path("/sys/fs/cgroup/climb")
+FILES = resource.getrlimit(resource.RLIMIT_NOFILE)  # The idle threads of all rounds need more, cielR gets what it always has.
 CLIENT, SERVER = {3}, {2}  # lab.py keeps cielR on processor 0.
 
 # The smallest difference that counts, as (absolute, share of main's value). The larger of both holds.
@@ -46,6 +48,7 @@ STEPS = {
     "*switches": (0.5, 0),
     "idle.*cpu ms": (0.1, 0.05),
     "idle.*MiB": (0.016, 0.005),
+    "back.*after*": (0.016, 0.005),
     "back.*MiB": (0.032, 0.05),
     "back.*faults": (3, 0.03),
     "back.*cpu ms": (0.1, 0.04),
@@ -62,7 +65,7 @@ STEPS = {
 }
 # More resumed handshakes are no loss, and fewer or more syncs both are.
 # What must not even happen once in a while, so 1 pair beyond all of main's values makes it "rarely worse".
-NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.*", "net.connections")
+NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.* files", "left.* processes", "net.connections")
 SMALLER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
 
 
@@ -86,6 +89,7 @@ class Lab(lab.Lab):
 
     def before(self):
         super().before()
+        resource.setrlimit(resource.RLIMIT_NOFILE, FILES)
         if self.group: (self.group / "cgroup.procs").write_text("0")
 
     def open(self):
@@ -338,7 +342,7 @@ class Idler:
         step = {"faults": faults(x.pid) - count, "cpu ms": x.cpu() - cpu}
         x.wait(); l.model.think = 0; time.sleep(0.5)
         after = rollup(x.pid)
-        step |= {"regained total MiB": after[0] - memory[0], "regained own MiB": after[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1]}
+        step |= {"regained total MiB": after[0] - memory[0], "regained own MiB": after[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1], "after total MiB": after[0], "after own MiB": after[1]}
         out |= {f"back.{self.case}.{k}": v for k, v in step.items()}
         if self.case == "turn":
             out |= {f"left.after turn {k}": v for k, v in self.left.items()} | {f"left.after idle {k}": v for k, v in left.items()}
@@ -377,7 +381,8 @@ def leave(l, _):
                 threading.Thread(target=x.p.stdout.read, daemon=True).start()
                 at = time.monotonic()
                 x.p.stdin.close() if way == "eof" else x.p.send_signal(signal.SIGTERM)
-                assert select.select([gone], [], [], 20)[0], "cielR did not exit within 20 s"
+                ended = select.poll(); ended.register(gone, select.POLLIN)
+                assert ended.poll(20_000), "cielR did not exit within 20 s"
                 times.append((time.monotonic() - at) * 1000)
                 os.close(gone); x.p.wait(); l.model.piece = 0
                 if way == "term": x.p.stdin.close()
@@ -460,6 +465,7 @@ def play(binaries, rounds, only, out, idle, seed):
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER, for `outlived`.
     threading.excepthook = lambda e: None if issubclass(e.exc_type, (OSError, ValueError)) else threading.__excepthook__(e)
     sys.setswitchinterval(0.0002)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (FILES[1], FILES[1]))
     labs, idlers, ready = [], [], []
     def note(name, round, part, run):
         try: result = run()
@@ -474,6 +480,8 @@ def play(binaries, rounds, only, out, idle, seed):
                     if not only or part in only: note(name, r, part, lambda: run(l, b.sid))
                     # Whatever a part used up, the next one starts from the same state with every binary.
                     l.rng = random.Random(f"{seed + r} {part}")
+                    for c in l.model.conns: c.close()
+                    l.model.conns.clear()
                 ready.append((name, r, l, b.sid))
                 print(f"round {r + 1} of {rounds}: {name} played", file=sys.stderr, flush=True)
         # Only now, because `outlived` would take them for leftovers.
