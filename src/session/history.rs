@@ -77,18 +77,17 @@ impl History {
         let (mut reader, header) = LogReader::open(&paths)?;
         // A first pass finds the last compaction and keeps no line, so loading holds the
         // current history and not every line of the log.
-        let mut start = reader.position();
-        while let Some(peek) = reader.next()? {
-            if peek.kind == Kind::Compaction {
-                start = reader.line_start();
-            }
-        }
+        let first = reader.position();
+        let start = reader.last_compaction()?.unwrap_or(first);
         let whole_len = reader.position().offset;
         let mut next_seq = reader.last_seq + 1;
+        // The lines before it only have to be valid.
+        reader.rewind(first, start.offset)?;
+        while reader.next()?.is_some() {}
         reader.rewind(start, whole_len)?;
         let mut entries = Vec::new();
-        while reader.next()?.is_some() {
-            add(&mut entries, reader.entry()?);
+        while let Some(entry) = reader.next_entry()? {
+            add(&mut entries, entry);
         }
         drop_cut_reasoning(&mut entries);
 
@@ -530,13 +529,52 @@ impl LogReader {
     /// does not read.
     pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
         while self.read_line()? {
-            let peek: Peek = serde_json::from_slice(&self.line).map_err(|_| self.bad_line())?;
+            let peek = self.peek()?;
             if peek.seq > self.last_seq {
                 self.last_seq = peek.seq;
                 return Ok(Some(peek));
             }
         }
         Ok(None)
+    }
+
+    /// `next` and `entry` in one, which parses the line only once.
+    fn next_entry(&mut self) -> Result<Option<Entry>, Error> {
+        while self.read_line()? {
+            let seq = self.start_of_line()?.seq;
+            if seq > self.last_seq {
+                self.last_seq = seq;
+                return self.entry().map(Some);
+            }
+            // A line it drops has to be valid too.
+            self.peek()?;
+        }
+        Ok(None)
+    }
+
+    /// Reads the rest of the log for where its last compaction starts. It does not check that
+    /// the lines are valid.
+    fn last_compaction(&mut self) -> Result<Option<Position>, Error> {
+        let mut last = None;
+        while self.read_line()? {
+            let line = self.start_of_line()?;
+            if line.seq > self.last_seq {
+                self.last_seq = line.seq;
+                if line.kind == Kind::Compaction {
+                    last = Some(self.start);
+                }
+            }
+        }
+        Ok(last)
+    }
+
+    /// What the current line is, from its start alone where `Line::encode` wrote it.
+    fn start_of_line(&self) -> Result<Peek, Error> {
+        Peek::of_start(&self.line).map_or_else(|| self.peek(), Ok)
+    }
+
+    fn peek(&self) -> Result<Peek, Error> {
+        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
     }
 
     /// The line `next` returned, newline included.
@@ -547,11 +585,6 @@ impl LogReader {
     /// The line `next` returned, read whole.
     pub(super) fn entry(&self) -> Result<Entry, Error> {
         serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
-    }
-
-    /// Where the line `next` returned starts.
-    pub(super) fn line_start(&self) -> Position {
-        self.start
     }
 
     /// Where the next line starts: after the whole lines read so far.
