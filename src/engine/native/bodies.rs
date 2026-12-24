@@ -926,8 +926,12 @@ mod tests {
                 check(&forked.unwrap(), &turns[end], api, &case).await;
 
                 // Killed while a call ran.
-                let open = json!({"type": "function_call", "call_id": "open", "name": "read",
-                    "arguments": "{}"});
+                let open = match api {
+                    Api::Anthropic => json!({"type": "tool_use", "id": "open", "name": "read",
+                        "input": {}}),
+                    _ => json!({"type": "function_call", "call_id": "open", "name": "read",
+                        "arguments": "{}"}),
+                };
                 let open = record::ToolCall {
                     call_id: "open".to_owned(),
                     name: "read".to_owned(),
