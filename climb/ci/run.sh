@@ -9,6 +9,7 @@
 # A binary is <label>=<CI run id>[/<artifact>], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
 # `differ` plays differ.py's cases, or those named like `steer,mcp*`, with other seeds on each of 3 runners.
+# It takes several new binaries, and plays each against the first one. 10 seeds on each runner take 5 minutes for each.
 # `judge` runs the repo's judge on a runner. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.

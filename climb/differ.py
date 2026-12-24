@@ -5,7 +5,8 @@ Usage: differ.py <binary A> <binary B> [--seeds N] [--seed FIRST] [--only NAME,.
 
 A case is a function `case_<name>(w)` that plays a session against a `World`. Its choices come from `w.rng`, so a seed
 always plays the same session. `--only` takes names of cases, with `*`. A case marked slow runs only for the first seed,
-unless `--only` names it, and one marked manual only when `--only` names it. `--list` prints them.
+unless `--only` names it, and one marked manual only when `--only` names it. `--list` prints them. `--keep` writes
+the full traces of the plays that differ as JSON.
 
 Each play runs in namespaces of its own (Linux only, no root needed): no network but a loopback, on which the providers'
 host names lead to the fake server, an empty /tmp and /home, and process ids from 1. So paths, ports and process ids are
@@ -1822,7 +1823,7 @@ def main():
         for n in said: print(f"NOTE {where}: {n}")
         if problems: broke += 1; print(f"BROKEN {where}\n{problems[0]}"); continue
         if a[0] == b[0]:
-            if args.keep: args.keep.mkdir(exist_ok=True, parents=True); (args.keep / f"{name}-{seed}.json").write_text(json.dumps(a[0], indent=1))
+            if args.keep and a[0].get("notes"): args.keep.mkdir(exist_ok=True, parents=True); (args.keep / f"{name}-{seed}.json").write_text(json.dumps(a[0], indent=1))
             del seen[key[:2]]; continue
         def more(count):
             again = [((seed, name, side), cases[name], seed, binaries[side]) for _ in range(count) for side in (0, 1)]

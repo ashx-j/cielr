@@ -15,9 +15,13 @@ jobs:
           bash climb/ci/fetch.sh "@BINARIES@"
           seeds="@ONE@"; seeds=${seeds:-25}
           set -- $(for b in @BINARIES@; do echo "bin/${b%%=*}"; done)
-          only="@TWO@"
-          python3 climb/differ.py "$1" "$2" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) ${only:+--only "$only"} --jobs 4 --keep kept 2>&1 | tee differ${{ matrix.n }}.txt
-          exit ${PIPESTATUS[0]}
+          only="@TWO@" main=$1 failed=0; shift
+          for new; do
+            echo "##### ${new#bin/}" | tee -a differ${{ matrix.n }}.txt
+            python3 climb/differ.py "$main" "$new" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) ${only:+--only "$only"} --jobs 4 --keep "kept/${new#bin/}" 2>&1 | tee -a differ${{ matrix.n }}.txt
+            [ "${PIPESTATUS[0]}" = 0 ] || failed=1
+          done
+          exit $failed
         shell: bash
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
