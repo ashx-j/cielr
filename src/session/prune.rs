@@ -21,25 +21,30 @@ pub struct Pruned {
     pub skipped: Vec<String>,
 }
 
-/// Runs `prune` when the last one was `limits::SESSION_PRUNE_EVERY` or longer before `now`,
-/// and returns what it did. `cielr acp` calls it when it starts, after it answered
-/// `initialize`: a prune walks every session, and `initialize` must be answered within 20 ms of
-/// the spawn.
+/// Whether the last prune was `limits::SESSION_PRUNE_EVERY` or longer before `now`. Looks at 1
+/// file.
+pub fn is_due(home: &Path, now: SystemTime) -> bool {
+    let stamp = sessions_dir(home).join(STAMP);
+    let last = fs::metadata(stamp).and_then(|meta| meta.modified()).ok();
+    last.is_none_or(|last| {
+        now.duration_since(last).unwrap_or_default() >= limits::SESSION_PRUNE_EVERY
+    })
+}
+
+/// Runs `prune` when it `is_due`, and returns what it did. `cielr acp` calls it when it starts,
+/// after it answered `initialize`: a prune walks every session, and `initialize` must be answered
+/// within 20 ms of the spawn.
 pub fn prune_if_due(home: &Path, now: SystemTime) -> io::Result<Option<Pruned>> {
-    let dir = sessions_dir(home);
-    let stamp = dir.join(STAMP);
-    let last = fs::metadata(&stamp).and_then(|meta| meta.modified()).ok();
-    if last.is_some_and(|last| {
-        now.duration_since(last).unwrap_or_default() < limits::SESSION_PRUNE_EVERY
-    }) {
+    if !is_due(home, now) {
         return Ok(None);
     }
+    let dir = sessions_dir(home);
     private_dir(&dir)?;
     private_file()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&stamp)?
+        .open(dir.join(STAMP))?
         .set_modified(now)?;
     prune(home, now).map(Some)
 }

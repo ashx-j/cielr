@@ -500,6 +500,79 @@ fn load_reads_no_record_before_the_last_compaction() {
     });
 }
 
+/// Loading looks for the compaction from the log's end, in pieces.
+#[test]
+fn load_finds_the_last_compaction_wherever_a_piece_starts() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let piece = 64 * 1024;
+        let records = |after: usize| {
+            vec![
+                user("one"),
+                compaction(vec![user("first")]),
+                user("two"),
+                // Longer than the first pieces together.
+                compaction(vec![user(&"s".repeat(5 * piece))]),
+                user(&"a".repeat(after)),
+            ]
+        };
+        // The compaction starts right before, at and right after the start of the third piece.
+        let lines = records(0).into_iter().zip(1..).skip(3);
+        let kept: usize = lines
+            .map(|(mut record, seq)| Line::encode(seq, &mut record).0.len())
+            .sum();
+        let third = (1 + 2 + 4) * piece - kept;
+        for (index, after) in [0, piece, third - 1, third, third + 1]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("s{index}");
+            drop(session(&home, &id, records(after)));
+
+            let history = History::load(&home, &id, interrupted).unwrap();
+            let sizes: Vec<usize> = summary(&history).iter().map(String::len).collect();
+            assert_eq!(sizes, [5 * piece, after]);
+        }
+    });
+}
+
+#[test]
+fn a_compaction_line_with_a_repeated_number_is_dropped() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let records = vec![user("one"), compaction(vec![user("first")]), user("two")];
+        drop(session(&home, "s1", records));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(
+            &log,
+            &Line::encode(3, &mut compaction(vec![user("second")])).0,
+        );
+        append_raw(&log, &Line::encode(4, &mut user("three")).0);
+
+        let history = History::load(&home, "s1", interrupted).unwrap();
+        assert_eq!(summary(&history), ["first", "two", "three"]);
+    });
+}
+
+#[test]
+fn a_bad_line_before_the_last_compaction_fails_the_load() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, b"{\"seq\":2,\"user\":{\"role\":}\n");
+        append_raw(
+            &log,
+            &Line::encode(3, &mut compaction(vec![user("summary")])).0,
+        );
+
+        assert!(matches!(
+            History::load(&home, "s1", interrupted),
+            Err(Error::Missing(message)) if message.contains("line 3 ")
+        ));
+    });
+}
+
 #[test]
 fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
     within(LIMIT, || {

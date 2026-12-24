@@ -844,6 +844,34 @@ pub(super) enum Kind {
     Other,
 }
 
+impl Peek {
+    /// Reads only the start of a line that `Line::encode` wrote, which leaves the body unchecked.
+    /// `None` for a line that starts in another way.
+    pub(super) fn of_start(line: &[u8]) -> Option<Peek> {
+        let rest = line.strip_prefix(b"{\"seq\":")?;
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let (seq, rest) = rest.split_at(digits);
+        let kind = rest.strip_prefix(b",\"")?;
+        let kind = &kind[..kind.iter().position(|byte| *byte == b'"')?];
+        Some(Peek {
+            seq: str::from_utf8(seq).ok()?.parse().ok()?,
+            kind: Kind::of(str::from_utf8(kind).ok()?),
+        })
+    }
+}
+
+impl Kind {
+    fn of(key: &str) -> Kind {
+        match key {
+            "compaction" => Kind::Compaction,
+            "turn_end" => Kind::TurnEnd,
+            "config" => Kind::Config,
+            "changed" => Kind::Changed,
+            _ => Kind::Other,
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Peek {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct PeekVisitor;
@@ -864,14 +892,10 @@ impl<'de> Deserialize<'de> for Peek {
                     return Err(de::Error::missing_field("<kind>"));
                 };
                 map.next_value::<de::IgnoredAny>()?;
-                let kind = match kind {
-                    "compaction" => Kind::Compaction,
-                    "turn_end" => Kind::TurnEnd,
-                    "config" => Kind::Config,
-                    "changed" => Kind::Changed,
-                    _ => Kind::Other,
-                };
-                Ok(Peek { seq, kind })
+                Ok(Peek {
+                    seq,
+                    kind: Kind::of(kind),
+                })
             }
         }
 

@@ -242,15 +242,7 @@ impl<B: Body> History<B> {
         interrupted: InterruptedResult,
     ) -> Result<Self, Error> {
         if !B::IN_LOG {
-            // A first pass finds the last compaction and keeps no line, so loading holds the
-            // current history and not every line of the log.
-            let mut start = reader.position();
-            while let Some(peek) = reader.next()? {
-                if peek.kind == Kind::Compaction {
-                    start = reader.line_start();
-                }
-            }
-            reader.rewind(start, reader.position().offset)?;
+            reader.skip_compacted()?;
         }
         let mut entries = Vec::new();
         // A line before the last compaction may hold a record this version cannot read.
@@ -758,6 +750,12 @@ fn last_blob_number(dir: &Path) -> io::Result<u64> {
     Ok(last)
 }
 
+/// How much of a log's end `last_compaction` reads first. Each earlier piece is twice as long.
+const FIRST_PIECE: u64 = 64 * 1024;
+
+/// More than the start of a line that `Peek::of_start` needs to tell a compaction.
+const PEEK_MAX: u64 = 64;
+
 /// A place in a log: a line start and the number of lines before it.
 #[derive(Clone, Copy)]
 pub(super) struct Position {
@@ -844,6 +842,78 @@ impl LogReader {
         Ok(None)
     }
 
+    /// Where the last compaction line starts, or `first`, where the line after the header does.
+    /// Reads the end of the log first, so the lines before the compaction are read only once, by
+    /// `skip_compacted`. Checks neither the line nor its number.
+    fn last_compaction(&mut self, first: u64) -> Result<u64, Error> {
+        let mut end = self.file_len()?;
+        let mut size = FIRST_PIECE;
+        while end > first {
+            let start = end.saturating_sub(size).max(first);
+            let found = self
+                .last_compaction_in(start, end)
+                .map_err(|error| unreadable(&self.path, &error))?;
+            if let Some(found) = found {
+                return Ok(found);
+            }
+            end = start;
+            size *= 2;
+        }
+        Ok(first)
+    }
+
+    /// `last_compaction` among the lines that start from `start` to before `end`.
+    fn last_compaction_in(&mut self, start: u64, end: u64) -> io::Result<Option<u64>> {
+        let mut found = None;
+        // The byte before tells whether a line starts at `start`.
+        let mut at = start - 1;
+        self.reader.seek(SeekFrom::Start(at))?;
+        self.line.clear();
+        while at < end {
+            if self.line.last() != Some(&b'\n') {
+                // Never past `end`, so a line longer than a piece is not read once per piece.
+                let mut rest = self.reader.by_ref().take(end - at);
+                at += rest.skip_until(b'\n')? as u64;
+                if at >= end {
+                    break;
+                }
+            }
+            self.line.clear();
+            let mut line = self.reader.by_ref().take(PEEK_MAX);
+            let read = line.read_until(b'\n', &mut self.line)?;
+            if read == 0 {
+                break;
+            }
+            if Peek::of_start(&self.line).is_some_and(|line| line.kind == Kind::Compaction) {
+                found = Some(at);
+            }
+            at += read as u64;
+        }
+        Ok(found)
+    }
+
+    /// Goes on at the last compaction, so loading holds the current history and not every line of
+    /// the log. The lines before it only have to be valid.
+    fn skip_compacted(&mut self) -> Result<(), Error> {
+        let first = self.position();
+        let start = self.last_compaction(first.offset)?;
+        self.rewind(first, start)?;
+        let mut last = first;
+        while let Some(line) = self.next()? {
+            if line.kind == Kind::Compaction {
+                last = self.start;
+            }
+        }
+        // The line at `start` counts only when it is whole and has a new number.
+        self.limit = u64::MAX;
+        if matches!(self.next()?, Some(line) if line.kind == Kind::Compaction) {
+            last = self.start;
+        }
+        // The buffer kept the size of the longest line so far.
+        self.line = Vec::new();
+        self.rewind(last, u64::MAX)
+    }
+
     fn peek(&self) -> Result<Peek, Error> {
         serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
     }
@@ -858,25 +928,23 @@ impl LogReader {
         serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
     }
 
-    /// Where the line `next` returned starts.
-    pub(super) fn line_start(&self) -> Position {
-        self.start
-    }
-
     /// Where the next line starts: after the whole lines read so far.
     pub(super) fn position(&self) -> Position {
         self.next
     }
 
-    /// Goes back to `to` and reads on up to `limit`, the end of the whole lines a first pass
-    /// found, as if no line had been read since `to`. Frees the line buffer, which kept the
-    /// size of the longest line read so far.
-    pub(super) fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
+    fn file_len(&self) -> Result<u64, Error> {
+        let file = self.reader.get_ref().metadata();
+        file.map(|file| file.len())
+            .map_err(|error| unreadable(&self.path, &error))
+    }
+
+    /// Goes back to `to` and reads on up to `limit`, as if no line had been read since `to`.
+    fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
         self.reader
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
-        self.line = Vec::new();
         Ok(())
     }
 
