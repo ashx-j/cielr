@@ -15,9 +15,13 @@ mod answer;
 mod body;
 mod connect;
 mod connection;
+#[cfg(test)]
+mod golden;
 mod head;
 mod link;
 mod proxy;
+#[cfg(test)]
+mod recorder;
 #[cfg(test)]
 mod tests;
 mod upload;

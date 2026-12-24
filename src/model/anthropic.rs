@@ -371,7 +371,7 @@ impl Parts<'_> {
 
 /// Writes the messages of `items` after `prefix`, the bytes `encode_prefix` made.
 pub(super) async fn write_messages(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_, '_>,
     prefix: &[u8],
     items: &[InputItem],
 ) -> Result<(), Stop> {
@@ -448,7 +448,7 @@ pub(super) async fn write_messages(
 
 /// The `user` message of `results` and the input in `between`, unless it has nothing.
 async fn write_user<'a>(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_, '_>,
     messages: &mut Separated,
     results: impl Iterator<Item = (&'a str, &'a Source<'a>)>,
     between: &[Item<'_>],
@@ -493,7 +493,7 @@ async fn write_user<'a>(
 
 /// Writes the parts that are not blank as text and image blocks.
 async fn write_parts(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_, '_>,
     content: &mut Separated,
     parts: &Parts<'_>,
 ) -> Result<(), Stop> {
@@ -527,7 +527,7 @@ async fn write_parts(
 }
 
 async fn write_text(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_, '_>,
     content: &mut Separated,
     text: &str,
 ) -> Result<(), Stop> {
@@ -543,7 +543,7 @@ async fn write_text(
 /// The `system` message with the tools and the last thinking level in `between`, if any. Right
 /// after a user message, the level counts from its answer on.
 async fn write_system(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_, '_>,
     messages: &mut Separated,
     between: &[Item<'_>],
     defer_loading: bool,
@@ -611,7 +611,7 @@ impl Separated {
         !self.began
     }
 
-    async fn next(&mut self, writer: &mut BodyWriter) -> Result<(), Stop> {
+    async fn next(&mut self, writer: &mut BodyWriter<'_, '_>) -> Result<(), Stop> {
         match std::mem::replace(&mut self.began, true) {
             true => writer.write(b",").await,
             false => Ok(()),

@@ -14,17 +14,14 @@ use std::ops::Add;
 
 use serde::{Deserialize, Serialize};
 
-use reqwest::RequestBuilder;
-use reqwest::header::HeaderValue;
-
 use crate::acp::ErrorClass;
+use crate::http::Request;
 use crate::limits;
 use crate::status::Route;
 
 mod anthropic;
 pub mod catalog;
 pub mod responses;
-mod responses_ws;
 pub mod schema;
 pub mod sse;
 #[cfg(test)]
@@ -102,20 +99,14 @@ impl Api {
     }
 
     /// Adds the headers every request to the API carries, `token` among them.
-    fn sign(self, request: RequestBuilder, token: &str) -> RequestBuilder {
+    fn sign(self, request: Request, token: &str) -> Request {
         match self {
-            Api::ChatGpt | Api::OpenAi => request.bearer_auth(token),
-            Api::Anthropic => {
-                let request = request.header("anthropic-version", anthropic::VERSION);
-                match HeaderValue::from_str(token) {
-                    Ok(mut key) => {
-                        key.set_sensitive(true);
-                        request.header("x-api-key", key)
-                    }
-                    // Fails the request before it is sent.
-                    Err(_) => request.header("x-api-key", token),
-                }
+            Api::ChatGpt | Api::OpenAi => {
+                request.header("authorization", &format!("Bearer {token}"))
             }
+            Api::Anthropic => request
+                .header("anthropic-version", anthropic::VERSION)
+                .header("x-api-key", token),
         }
     }
 
