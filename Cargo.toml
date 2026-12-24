@@ -35,11 +35,17 @@ tokio = { version = "=1.54.1", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+openssl-probe = "=0.2.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustls-native-certs = "=0.8.5"
+rustls-platform-verifier = "=0.7.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "=1.54.1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
+rustls-platform-verifier = "=0.7.1"
 tokio = { version = "=1.54.1", features = ["net"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 

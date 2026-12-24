@@ -229,27 +229,19 @@ impl Default for Timing {
     }
 }
 
-/// The HTTP clients of the process's MCP connections, each made at its first use. Neither uses
-/// a proxy or follows a redirect. The one for `http` URLs, which Ciel's server has, loads no
-/// root certificates, which cost about 70 KiB and 3 ms.
+/// The HTTP client of the process's MCP connections, made at its first use. It uses no proxy and
+/// follows no redirect.
 #[derive(Clone, Default)]
-pub struct HttpClients {
-    plain: Rc<OnceCell<reqwest::Client>>,
-    secure: Rc<OnceCell<reqwest::Client>>,
-}
+pub struct HttpClients(Rc<OnceCell<reqwest::Client>>);
 
 impl HttpClients {
-    fn of(&self, url: &Url) -> reqwest::Result<reqwest::Client> {
-        let builder = http_builder().no_proxy().redirect(Policy::none());
-        let (made, builder) = match url.scheme() {
-            "http" => (&self.plain, builder.tls_certs_only([])),
-            _ => (&self.secure, builder),
-        };
-        if let Some(client) = made.get() {
+    fn get(&self) -> reqwest::Result<reqwest::Client> {
+        if let Some(client) = self.0.get() {
             return Ok(client.clone());
         }
+        let builder = http_builder().no_proxy().redirect(Policy::none());
         let client = builder.build()?;
-        Ok(made.get_or_init(|| client).clone())
+        Ok(self.0.get_or_init(|| client).clone())
     }
 }
 
@@ -294,7 +286,7 @@ impl Client {
                 .map_err(|_| failed(format!("has a bad value for header {header}")))?;
             map.append(header, value);
         }
-        let http = (clients.of(&url))
+        let http = (clients.get())
             .map_err(|error| failed(format!("cannot be used: {}", root_cause(&error))))?;
         let transport = Transport::Http(Http {
             http,
