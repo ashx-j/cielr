@@ -23,9 +23,10 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The most free pages that hold memory. Some do, since a turn takes and drops a buffer of 16 pages
-/// for each piece of a request.
-const KEPT: usize = 16;
+/// The most free pages that hold memory. Each piece of a request takes and drops about 52 of them:
+/// 2 buffers of 16 pages for the body, and 4 of 5 for TLS. With less, every piece would give pages
+/// back and fault them in again.
+const KEPT: usize = 64;
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
