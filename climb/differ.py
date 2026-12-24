@@ -501,7 +501,7 @@ class World:
         self.rng = random.Random(f"{name}/{seed}"); self.seed = seed; self.name = name
         self.route_id = route or self.rng.choice(["chatgpt"] * 3 + ["openai", "anthropic"])
         self.news, self.notes, self.agents, self.sessions, self.groups = threading.Condition(), [], [], [], {}
-        self.alone, self.fresh = set(ALONE), None
+        self.alone, self.fresh, self.cut_off = set(ALONE), None, False
         self.offers_h2, self.silent_tls, self.idle_closed = False, False, threading.Event()
         self.answers, self.env, self.answered, self.reviews, self.holds = 0, {}, [], True, True
         self.policy = lambda agent, message: self.decide(message)
@@ -571,8 +571,10 @@ class World:
         answer = a.answer(message); self.script([]); return answer
     def settle(self, a):
         """Lets the connection of the last answer become free. Only the next request then says whether it came on a connection
-        that was there before: a request that follows an answer at once finds one free or not by chance, in the release too."""
+        that was there before: a request that follows an answer at once finds one free or not by chance, in the release too.
+        So does the first one after a cancel (`cut_off`)."""
         a.quiet(); self.fresh = self.fresh_was = time.monotonic()
+        if self.cut_off: self.fresh, self.cut_off = None, False
     def until(self, true, what):
         end = time.monotonic() + WAIT
         while not true():
@@ -1148,7 +1150,7 @@ def case_steer(w):
             if stage == 3: (WORK / "gate").write_text("go\n")
             [a.answer(m) for m in [message, *more]]
         else:
-            late = rng.random() < 0.5; more = more[:1]  # whether a second one joins the new turn is left to chance
+            w.cut_off = True; late = rng.random() < 0.5; more = more[:1]  # whether a second one joins the new turn is left to chance
             if stage == 6 and rng.random() < 0.5: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": rng.choice(["cancelled", "nonsense"])}}}, cancel(sid), *(more if late else []))
             else: a.send(cancel(sid), *(more if late else []))
             a.answer(message); a.quiet(); go.set()
@@ -1499,9 +1501,8 @@ def case_certs(w):
     rng = w.rng; net = Path("/tmp/net"); (TLS / "dir").mkdir(); (TLS / "empty").mkdir(); (TLS / "both.pem").write_bytes(b"junk\n" + (net / "stranger.pem").read_bytes() + b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" + (net / "ca.pem").read_bytes())
     name = subprocess.run(["openssl", "x509", "-hash", "-noout", "-in", net / "stranger.pem"], capture_output=True, text=True).stdout.strip(); (TLS / "dir" / f"{name}.0").write_bytes((net / "stranger.pem").read_bytes()); (TLS / "dir/README").write_text("x")
     strange, usual = [{"SSL_CERT_FILE": str(net / "stranger.pem")}, {"SSL_CERT_DIR": str(TLS / "dir")}, {"SSL_CERT_FILE": str(TLS / "both.pem")}, {"SSL_CERT_FILE": str(net / "ca.pem"), "SSL_CERT_DIR": str(TLS / "dir")}, {"SSL_CERT_DIR": f"{TLS}/empty:{TLS}/dir"}], [{}, {"SSL_CERT_FILE": str(TLS / "both.pem")}, {"SSL_CERT_FILE": ""}, {"SSL_CERT_FILE": str(net / "ca.pem"), "SSL_CERT_DIR": str(TLS / "missing")}]
-    for _ in range(4):
-        w.server.cert = rng.choice(["good", "unknown"]); w.server.tls12 = rng.random() < 0.3; w.offers_h2 = rng.random() < 0.3
-        one_turn(w, **rng.choice(usual if w.server.cert == "good" else strange), **rng.choice([{}, {"HTTPS_PROXY": None}]))
+    plans = [(cert, rng.random() < 0.3, rng.random() < 0.3, {**rng.choice(usual if cert == "good" else strange), **rng.choice([{}, {"HTTPS_PROXY": None}])}) for cert in rng.choices(["good", "unknown"], k=4)]
+    for w.server.cert, w.server.tls12, w.offers_h2, env in plans: one_turn(w, **env)
 
 @slow
 def case_certs_fail(w):
