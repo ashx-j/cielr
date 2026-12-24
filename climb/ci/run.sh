@@ -4,10 +4,12 @@
 #   run.sh ab <name> "main=51241728392 new=<run id>" "turn long stream+pace" [rounds]
 #   run.sh differ <name> "main=51241728392 new=<run id>" [seeds per runner]
 #   run.sh claude <name> <full commit id>
+#   run.sh judge <name> <full commit id>
 #
 # A binary is <label>=<CI run id>[/<artifact>], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
 # `differ` plays differ.py's cases with other seeds on each of 3 runners.
+# `judge` runs the repo's judge on a runner. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
@@ -33,4 +35,4 @@ done
 sleep 20
 gh run view "$id" -R $repo --json conclusion,jobs -q '.conclusion, (.jobs[]|select(.conclusion!="success")|"\(.name) \(.conclusion)")'
 out=$(mktemp -d); gh run download "$id" -R $repo -D "$out"; echo "raw results: $out"
-cat "$out"/result/result.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
+cat "$out"/result/{result,judge}.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
