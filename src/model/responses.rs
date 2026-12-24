@@ -1852,6 +1852,8 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 mod tests {
     use super::*;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
+    use crate::session::record::Record;
+    use crate::session::tests::history_of;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -2955,6 +2957,33 @@ mod tests {
                 r#""name":"read","output":""}]}"#,
             );
             assert_eq!(String::from_utf8(body).expect("UTF-8"), expected);
+        });
+    }
+
+    #[test]
+    fn items_of_the_log_go_out_whole_wherever_a_piece_ends() {
+        let item = |len: usize| {
+            let json = format!("{{\"text\":\"{}\"}}", "ab".repeat(len / 2));
+            RawValue::from_string(json).expect("valid JSON")
+        };
+        let bodies = [2, 2 * BODY_PIECE, 40, 2, 6000, POOLED_PIECE + 9, 300].map(item);
+        let records = bodies.iter().cloned().map(Record::Assistant).collect();
+        let (_home, history) = history_of(records);
+        let logged: Vec<InputItem> = (history.entries().iter())
+            .filter_map(|entry| entry.record.item())
+            .map(|item| InputItem::Logged(history.slice(item)))
+            .collect();
+        let raw: Vec<InputItem> = bodies.into_iter().map(InputItem::Raw).collect();
+        run(LIMIT, async {
+            for left in (0..40).chain(LOG_READ_MIN - 8..LOG_READ_MIN + 8) {
+                let prefix = vec![b'p'; BODY_PIECE - left];
+                let [read, held] = [&logged, &raw].map(|items| Request {
+                    prefix: &prefix,
+                    items,
+                });
+                let same = collect_body(&read).await == collect_body(&held).await;
+                assert!(same, "{left} bytes left in the first piece");
+            }
         });
     }
 
