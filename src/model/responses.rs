@@ -96,12 +96,13 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
-/// Bytes of request body handed to the connection at a time.
-const BODY_PIECE: usize = 64 * 1024;
+/// Bytes of request body handed to the connection at a time. rustls takes 64 KiB at once, and the
+/// frame of an HTTP chunk, at most 8 bytes, has to fit in too.
+const BODY_PIECE: usize = 64 * 1024 - 16;
 
-/// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
-/// on its own.
-const IMAGE_PIECE: usize = 48 * 1024;
+/// Bytes of an image file read at a time, a `BODY_PIECE` in base64. A multiple of 3, so each piece
+/// encodes on its own.
+const IMAGE_PIECE: usize = BODY_PIECE / 4 * 3;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -345,14 +346,51 @@ enum Piece {
     End,
 }
 
+/// A buffer the connection has. It goes back to the writer once its bytes are sent.
+struct Lent {
+    buf: Vec<u8>,
+    back: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        // A long text made it larger than other pieces need.
+        if buf.capacity() <= 2 * BODY_PIECE {
+            buf.clear();
+            // Without a writer the body ended, and the buffer goes.
+            let _ = self.back.send(buf);
+        }
+    }
+}
+
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about
-/// `BODY_PIECE` bytes, so the body is never whole in memory.
+/// `BODY_PIECE` bytes, so the body is never whole in memory. A piece takes over the buffer of an
+/// earlier one that is sent, since fresh memory for each costs more than sending it.
 pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
     buf: Vec<u8>,
+    back: std::sync::mpsc::Sender<Vec<u8>>,
+    returned: std::sync::mpsc::Receiver<Vec<u8>>,
 }
 
 impl BodyWriter {
+    fn new(tx: mpsc::Sender<Piece>) -> BodyWriter {
+        let (back, returned) = std::sync::mpsc::channel();
+        BodyWriter {
+            tx,
+            buf: Vec::with_capacity(BODY_PIECE),
+            back,
+            returned,
+        }
+    }
+
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
             let take = (BODY_PIECE - self.buf.len().min(BODY_PIECE)).min(bytes.len());
@@ -383,9 +421,15 @@ impl BodyWriter {
         // The runtime looks at the socket first. A provider that refuses the request and closes the
         // connection has its answer read before the next piece fails on it.
         tokio::task::yield_now().await;
-        let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        let piece = Piece::Data(piece.into());
-        self.tx.send(piece).await.map_err(|_| Stop::Closed)
+        let piece = Bytes::from_owner(Lent {
+            buf: std::mem::take(&mut self.buf),
+            back: self.back.clone(),
+        });
+        let sent = self.tx.send(Piece::Data(piece)).await;
+        sent.map_err(|_| Stop::Closed)?;
+        let free = self.returned.try_recv();
+        self.buf = free.unwrap_or_else(|_| Vec::with_capacity(BODY_PIECE));
+        Ok(())
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -425,22 +469,23 @@ impl BodyWriter {
         let mut file = pooled(move || std::fs::File::open(from))
             .await
             .map_err(fail)?;
+        let mut raw = Vec::with_capacity(IMAGE_PIECE);
         loop {
+            let mut buf = std::mem::take(&mut self.buf);
             let read = pooled(move || {
-                let mut piece = Vec::with_capacity(IMAGE_PIECE);
-                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
-                Ok((file, encoded, piece.len() < IMAGE_PIECE))
+                raw.clear();
+                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut raw)?;
+                buf.resize(raw.len().div_ceil(3) * 4, 0);
+                let written =
+                    base64::engine::general_purpose::STANDARD.encode_slice(&raw, &mut buf);
+                written.map_err(io::Error::other)?;
+                Ok((file, raw, buf))
             });
-            let (rest, encoded, last) = read.await.map_err(fail)?;
-            file = rest;
-            if !encoded.is_empty() {
-                let piece = Piece::Data(encoded.into());
-                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
-            }
-            if last {
+            (file, raw, self.buf) = read.await.map_err(fail)?;
+            if raw.len() < IMAGE_PIECE {
                 return Ok(());
             }
+            self.flush().await?;
         }
     }
 
@@ -495,10 +540,7 @@ async fn pooled<T: Send + 'static>(
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
 /// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
 async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
-    let mut writer = BodyWriter {
-        tx,
-        buf: Vec::with_capacity(BODY_PIECE),
-    };
+    let mut writer = BodyWriter::new(tx);
     writer.write(request.prefix).await?;
     if api == Api::Anthropic {
         anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
@@ -1731,6 +1773,36 @@ mod tests {
         let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
         assert!(written.is_ok(), "the body was written");
         body
+    }
+
+    #[test]
+    fn the_pieces_of_a_body_share_buffers() {
+        run(LIMIT, async {
+            let prefix: Vec<u8> = (0..20 * BODY_PIECE + 1000)
+                .map(|i| (i * 7 % 251) as u8)
+                .collect();
+            let request = Request {
+                prefix: &prefix,
+                items: &[],
+            };
+            let (tx, mut rx) = mpsc::channel(2);
+            let collect = async {
+                let (mut body, mut places) = (Vec::new(), Vec::new());
+                while let Some(Piece::Data(piece)) = rx.recv().await {
+                    body.extend_from_slice(&piece);
+                    places.push(piece.as_ptr());
+                }
+                (body, places)
+            };
+            let (written, (body, mut places)) =
+                join2(write_body(tx, Api::ChatGpt, &request), collect).await;
+            assert!(written.is_ok(), "the body was written");
+            assert!(body == [&prefix[..], b"]}"].concat());
+            places.sort();
+            places.dedup();
+            // 1 in the writer, 2 in the channel, 1 that arrived, and 1 the writer took before that.
+            assert!(places.len() <= 5, "{} buffers", places.len());
+        });
     }
 
     #[test]
