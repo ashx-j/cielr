@@ -4,6 +4,7 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice};
 
 use serde::Serialize;
+use tokio::task::yield_now;
 
 use super::connection::Connection;
 use super::head::Head;
@@ -101,6 +102,8 @@ impl<'a> Upload<'a> {
             return Ok(());
         }
         self.queued = 0;
+        // Lets the runtime see an answer first, which Windows drops when a write fails.
+        yield_now().await;
         let connection = &mut *self.connection;
         self.came = poll_fn(|cx| connection.poll_send(cx)).await;
         match self.came {

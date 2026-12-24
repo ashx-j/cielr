@@ -504,7 +504,7 @@ fn an_early_answer_is_read_though_nobody_takes_the_rest() {
 }
 
 /// The rest of the body then hits a closed connection, and sending fails before anyone looked for
-/// the answer.
+/// the answer. Windows drops the answer at that moment, so there the server closes a little later.
 #[test]
 fn an_answer_counts_though_the_server_closes_while_the_body_goes_out() {
     const TRIES: usize = 40;
@@ -515,6 +515,9 @@ fn an_answer_counts_though_the_server_closes_while_the_body_goes_out() {
             stream
                 .write_all(b"HTTP/1.1 429 No\r\ncontent-length: 5\r\n\r\nhello")
                 .unwrap();
+            if cfg!(windows) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     });
     let body = Parts(vec![Part::Bytes(numbers(4_000_000))]);
