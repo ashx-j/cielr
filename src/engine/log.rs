@@ -1,8 +1,13 @@
 //! A thread's session log as both engines keep it: the history and its writer behind a mutex,
-//! and the file work on it, which runs on the blocking pool in the order it was asked for.
+//! and the work on it, which runs in the order it was asked for. Work that syncs, reads files or
+//! waits for a lock runs on the blocking pool (`ordered`). An append without a sync is 1 write into
+//! the page cache, for which 2 thread switches cost more than the write, so on native routes it runs
+//! on the runtime's thread (`ordered_unless`).
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::OwnedMutexGuard;
 
 use super::Failure;
 use crate::prompt::repeats::Latest;
@@ -72,6 +77,34 @@ pub(super) async fn ordered<R: Send + 'static>(
     work: impl FnOnce(&mut Log) -> R + Send + 'static,
 ) -> R {
     let order = order.clone().lock_owned().await;
+    on_pool(log, order, work).await
+}
+
+/// `ordered` for work that may be too short for the blocking pool: it runs on this thread, unless
+/// `waits` says that it may wait for more than an append without a sync, or the log's last write
+/// was slow (`LogWriter::is_slow`). Its caller cannot be dropped midway: `work` never starts, or it
+/// ends.
+pub(super) async fn ordered_unless<R: Send + 'static>(
+    log: &Arc<Mutex<Log>>,
+    order: &Arc<tokio::sync::Mutex<()>>,
+    waits: impl FnOnce(&Log) -> bool,
+    work: impl FnOnce(&mut Log) -> R + Send + 'static,
+) -> R {
+    let order = order.clone().lock_owned().await;
+    {
+        let log = &mut *lock(log);
+        if !waits(log) && !log.writer.as_ref().is_some_and(LogWriter::is_slow) {
+            return work(log);
+        }
+    }
+    on_pool(log, order, work).await
+}
+
+async fn on_pool<R: Send + 'static>(
+    log: &Arc<Mutex<Log>>,
+    order: OwnedMutexGuard<()>,
+    work: impl FnOnce(&mut Log) -> R + Send + 'static,
+) -> R {
     let log = log.clone();
     let work = move || {
         let _order = order;
@@ -123,5 +156,65 @@ pub(super) async fn blocking<T: Send + 'static>(
     match tokio::task::spawn_blocking(work).await {
         Ok(result) => result.map_err(Failure::from),
         Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::session::record::{Header, LOG_VERSION, TurnEnd};
+    use crate::tools::test_support::{Scratch, run_test};
+
+    fn log(home: &Scratch) -> Arc<Mutex<Log>> {
+        let header = Header {
+            version: LOG_VERSION,
+            session_id: "s1".to_owned(),
+            cwd: "/work".to_owned(),
+            route: "chatgpt".to_owned(),
+            registration: None,
+            parent: None,
+            cache_session: None,
+        };
+        let history = History::create(&home.0, header, |_| unreachable!("no calls")).unwrap();
+        let mut log = Log {
+            history,
+            writer: None,
+            order_base: 0,
+            moved: false,
+        };
+        log.lock().unwrap();
+        Arc::new(Mutex::new(log))
+    }
+
+    #[test]
+    fn short_work_leaves_this_thread_only_while_the_disk_is_behind() {
+        run_test(Duration::from_secs(5), async {
+            let home = Scratch::new();
+            let (log, order) = (log(&home), Arc::default());
+            let ran_here = async |waits: bool| {
+                let ran_on = ordered_unless(&log, &order, |_| waits, |_| thread::current().id());
+                ran_on.await == thread::current().id()
+            };
+            assert!(!ran_here(true).await);
+            assert_eq!(ran_here(false).await, cfg!(not(windows)));
+
+            let end = Record::TurnEnd(TurnEnd {
+                turn_id: "t1".to_owned(),
+                used: None,
+                used_seq: None,
+                claude: None,
+            });
+            {
+                let Log {
+                    history, writer, ..
+                } = &mut *lock(&log);
+                let writer = writer.as_mut().unwrap();
+                writer.append_slowly(history, end).unwrap();
+            }
+            assert!(!ran_here(false).await);
+        });
     }
 }

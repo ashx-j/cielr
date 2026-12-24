@@ -47,10 +47,12 @@
 //! together, once the model answered. A `bash_output` or `bash_stop` result that says how a
 //! command ended is logged with such a record instead, and no notice follows.
 //!
-//! Every log operation runs on the blocking pool (`NativeThread::with_log`), with the history
-//! and its writer behind a mutex, so a turn that is dropped midway never loses them. They run
-//! one at a time in the order they were asked for, also when their caller was dropped, so a
-//! dropped turn's last write ends before the next turn reads the history.
+//! Every log operation that syncs, reads or writes other files or waits for the lock runs on the
+//! blocking pool (`NativeThread::with_log`), with the history and its writer behind a mutex, so a
+//! turn that is dropped midway never loses them. The others, most of them an append without a
+//! sync, run on the runtime's thread (`NativeThread::with_log_unless`). All run one at a time in
+//! the order they were asked for, also when their caller was dropped, so a dropped turn's last
+//! write ends before the next turn reads the history.
 
 mod bodies;
 mod compact;
@@ -80,7 +82,7 @@ use self::bodies::{
 use self::compact::{Fit, Room};
 use super::changed::{Changes, Granted, Writes};
 use super::compaction;
-use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
+use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered, ordered_unless};
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
@@ -625,24 +627,34 @@ impl<C: Credentials> NativeThread<C> {
         ordered(&self.log, &self.log_order, work).await
     }
 
+    /// `with_log` for work that runs on this thread unless it `waits` (`ordered_unless`).
+    async fn with_log_unless<R: Send + 'static>(
+        &self,
+        waits: impl FnOnce(&Log) -> bool,
+        work: impl FnOnce(&mut Log) -> R + Send + 'static,
+    ) -> R {
+        ordered_unless(&self.log, &self.log_order, waits, work).await
+    }
+
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
     /// blocks, rejections and offered tools again, because the lock reloads a log another process
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
         let api = self.shared.config.api;
+        let read = move |log: &mut Log| {
+            log.lock()?;
+            let history = &log.history;
+            Ok::<_, session::Error>((
+                Logged::read(history),
+                held_blocks(history),
+                logged_offers(history),
+                Rejections::read(history.entries()),
+                LastUsed::read(history, &want, api),
+            ))
+        };
         let (logged, latest, offers, rejections, last) = self
-            .with_log(move |log| {
-                log.lock()?;
-                let history = &log.history;
-                Ok::<_, session::Error>((
-                    Logged::read(history),
-                    held_blocks(history),
-                    logged_offers(history),
-                    Rejections::read(history.entries()),
-                    LastUsed::read(history, &want, api),
-                ))
-            })
+            .with_log_unless(|log| log.writer.is_none(), read)
             .await?;
         self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
@@ -867,22 +879,25 @@ impl<C: Credentials> Thread for NativeThread<C> {
             };
             (logged, changes)
         };
-        let logged = self
-            .with_log(move |log| {
-                if log.history.prefix().is_none() {
-                    return Ok(None);
-                }
-                let (mut logged, mut changes) = changed(&log.history);
-                if !changes.is_empty() && log.writer.is_none() {
-                    log.lock()?;
-                    (logged, changes) = changed(&log.history);
-                }
-                if !changes.is_empty() {
-                    log.append(changes, true)?;
-                }
-                Ok::<_, session::Error>(Some(logged))
-            })
-            .await?;
+        let has_changes = {
+            let changed = changed.clone();
+            move |log: &Log| log.history.prefix().is_some() && !changed(&log.history).1.is_empty()
+        };
+        let log_changes = move |log: &mut Log| {
+            if log.history.prefix().is_none() {
+                return Ok(None);
+            }
+            let (mut logged, mut changes) = changed(&log.history);
+            if !changes.is_empty() && log.writer.is_none() {
+                log.lock()?;
+                (logged, changes) = changed(&log.history);
+            }
+            if !changes.is_empty() {
+                log.append(changes, true)?;
+            }
+            Ok::<_, session::Error>(Some(logged))
+        };
+        let logged = self.with_log_unless(has_changes, log_changes).await?;
         let mut state = self.state.borrow_mut();
         // A turn that started meanwhile keeps the record of what it logged itself.
         if let (Some(logged), None) = (logged, &state.turn) {
@@ -1340,7 +1355,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(());
         }
         self.thread
-            .with_log(move |log| log.append(records, sync))
+            .with_log_unless(|_| sync, move |log| log.append(records, sync))
             .await
             .map_err(log_failure)?;
         self.wrote.set(true);
@@ -1839,32 +1854,34 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(());
         }
         round.appended.set(start + ended.len());
+        // An image is written to its file and synced.
+        let has_images = (ended.iter().flat_map(|(_, output)| &output.content))
+            .any(|content| matches!(content, tools::Content::Image { .. }));
         let commands = self.thread.context.commands.clone();
-        self.thread
-            .with_log(move |log| {
-                let writer = log.writer()?;
-                let mut records = Vec::with_capacity(ended.len());
-                let mut told = Vec::new();
-                for (call, output) in ended {
-                    records.push(output_record(&call, &output, writer)?);
-                    match output.background {
-                        Some(Background::Started { task_id }) => {
-                            records.extend(commands.started(&task_id).map(Record::BackgroundStart));
-                        }
-                        Some(Background::Told { task_id }) if !told.contains(&task_id) => {
-                            records
-                                .extend(commands.told_record(&task_id).map(Record::BackgroundExit));
-                            told.push(task_id);
-                        }
-                        Some(Background::Told { .. }) | None => {}
+        let append = move |log: &mut Log| {
+            let writer = log.writer()?;
+            let mut records = Vec::with_capacity(ended.len());
+            let mut told = Vec::new();
+            for (call, output) in ended {
+                records.push(output_record(&call, &output, writer)?);
+                match output.background {
+                    Some(Background::Started { task_id }) => {
+                        records.extend(commands.started(&task_id).map(Record::BackgroundStart));
                     }
+                    Some(Background::Told { task_id }) if !told.contains(&task_id) => {
+                        records.extend(commands.told_record(&task_id).map(Record::BackgroundExit));
+                        told.push(task_id);
+                    }
+                    Some(Background::Told { .. }) | None => {}
                 }
-                log.append(records, false)?;
-                for command in told {
-                    commands.told(&command);
-                }
-                Ok(())
-            })
+            }
+            log.append(records, false)?;
+            for command in told {
+                commands.told(&command);
+            }
+            Ok(())
+        };
+        (self.thread.with_log_unless(|_| has_images, append))
             .await
             .map_err(log_failure)?;
         self.wrote.set(true);

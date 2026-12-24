@@ -19,7 +19,8 @@
 //!   replaced.
 //!
 //! Every function here does blocking file work, and `History::lock` sleeps while it waits.
-//! Callers on the runtime run them with `spawn_blocking`. The image budget of the history
+//! Callers on the runtime run them with `spawn_blocking`, but for a `LogWriter::append` that is not
+//! `is_slow`. The image budget of the history
 //! (`limits::HISTORY_IMAGES_MAX_BYTES`) belongs to the engine, which builds the requests; this
 //! layer only stores the image files.
 #![expect(
