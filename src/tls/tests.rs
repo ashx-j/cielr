@@ -15,18 +15,25 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    ClientConfig, ClientConnection, ServerConfig, ServerConnection, SupportedProtocolVersion,
-    version,
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
+    SupportedProtocolVersion, version,
 };
 
-use super::system_roots::{Places, SystemRoots};
+use super::system_roots::{Places, Search, SystemRoots};
 use crate::tools::test_support::Scratch;
 
 const PEMS: &str = include_str!("testdata/chains.pem");
 
 /// The roots every folder of a test trusts. `root-new` is trusted only through `cross-new`,
 /// and `root-fake` and `root-unknown` not at all.
-const TRUSTED: [&str; 5] = ["root-a", "root-a2", "root-names", "root-v1", "root-old"];
+const TRUSTED: [&str; 6] = [
+    "root-a",
+    "root-a2",
+    "root-names",
+    "root-v1",
+    "root-old",
+    "root-long",
+];
 
 /// After the certificates named `-expired` ended, and before any other does.
 const NOW: u64 = 4_102_444_800;
@@ -76,25 +83,24 @@ fn in_child(test: &str, vars: &[(&str, &Path)]) {
 /// A bundle of `TRUSTED` with everything around them that a reader of bundles can trip over.
 fn bundle(folder: &Path) -> PathBuf {
     let (a, unknown) = (pem("root-a"), pem("root-unknown"));
-    let cut: String = pem("root-fake")
-        .lines()
-        .take(4)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let cut: Vec<_> = pem("root-fake").lines().take(4).collect();
     let text = [
-        "A comment before the first certificate\n",
+        "# A comment - with a dash\n",
         "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
         a,
+        &format!("{}\n-----END CERTIFICATE-----\n", cut.join("\n")),
+        pem("root-v1"),
+        pem("root-old"),
+        // `Search::read` leaves the file to rustls's reader from here on.
+        "not at the start of a line: -----BEGIN CERTIFICATE-----\n",
         "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-        &format!("{cut}\n-----END CERTIFICATE-----\n"),
         &pem("root-a2").replace('\n', "\r\n"),
         &unknown.replace("CERTIFICATE", "TRUSTED CERTIFICATE"),
         &unknown.replacen("BEGIN CERTIFICATE-----", "BEGIN CERTIFICATE----", 1),
         &pem("root-names").replace('\n', " \n"),
-        pem("root-v1"),
         a,
-        pem("root-old").trim_end(),
-        "\n-----BEGIN CERTIFICATE-----\nAAAA",
+        pem("root-long"),
+        "-----BEGIN CERTIFICATE-----\nAAAA",
     ]
     .concat();
     let path = folder.join("bundle.pem");
@@ -231,11 +237,26 @@ fn many_chains() {
 #[test]
 #[ignore = "in_child runs it"]
 fn same_roots() {
-    let mut found = Vec::new();
-    Places::of_system().each_certificate(|root| found.push(root));
-    found.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
-    found.dedup();
-    assert_eq!(found, rustls_native_certs::load_native_certs().certs);
+    let anchors = |certs| {
+        let mut store = RootCertStore::empty();
+        store.add_parsable_certificates(certs);
+        store.roots
+    };
+    let roots_of = |subjects: Vec<&[u8]>| {
+        let mut search = Search::new(subjects);
+        Places::of_system().each_file(|path| search.read(path));
+        (search.any, anchors(search.found()))
+    };
+    let expected = anchors(rustls_native_certs::load_native_certs().certs);
+    let subjects = expected.iter().map(|root| &*root.subject).collect();
+    assert_eq!(roots_of(subjects), (!expected.is_empty(), expected.clone()));
+    for wanted in expected.iter().step_by(8) {
+        let same_name = expected
+            .iter()
+            .filter(|root| root.subject == wanted.subject);
+        let (_, found) = roots_of(vec![&*wanted.subject]);
+        assert_eq!(found, same_name.cloned().collect::<Vec<_>>());
+    }
 }
 
 #[test]
@@ -264,6 +285,7 @@ fn reasons() {
     good(&["leaf-a2", "middle-a2"], "good.test");
     good(&["leaf-direct"], "good.test");
     good(&["leaf-v1"], "good.test");
+    good(&["leaf-long"], "good.test");
     good(&["leaf-names", "middle-names"], "good.test");
     good(&["leaf-new", "middle-new", "cross-new"], "good.test");
     good(

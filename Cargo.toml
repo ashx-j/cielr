@@ -35,7 +35,6 @@ tokio = { version = "=1.54.1", features = ["net"] }
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 openssl-probe = "=0.2.2"
-rustls-webpki = { version = "=0.103.17", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustls-native-certs = "=0.8.5"

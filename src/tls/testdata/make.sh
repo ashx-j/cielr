@@ -37,6 +37,7 @@ cert root-names   "Root Names"   root-names   - $long $ca "nameConstraints=criti
 cert root-v1      "Root V1"      root-v1      - $long
 cert root-old     "Root Old"     root-old     - $long $ca
 cert root-new     "Root New"     root-new     - $long $ca
+cert root-long    "Root Long$(printf '/OU=%060d' {1..9})" root-long - $long $ca
 cert root-fake    "Root A"       root-fake    - $long $ca
 cert root-unknown "Root Unknown" root-unknown - $long $ca
 
@@ -61,6 +62,7 @@ cert leaf-fake      "leaf" leaf middle-fake   $long "$san"
 cert leaf-not-ca    "leaf" leaf middle-not-ca $long "$san"
 cert leaf-direct    "leaf" leaf root-a        $long "$san"
 cert leaf-v1        "leaf" leaf root-v1       $long "$san"
+cert leaf-long      "leaf" leaf root-long     $long "$san"
 cert leaf-unknown   "leaf" leaf root-unknown  $long "$san"
 cert leaf-self      "leaf" leaf -             $long "$san"
 
