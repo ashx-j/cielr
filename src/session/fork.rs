@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::value::RawValue;
 
 use super::history::{History, InterruptedResult, LogReader, write_new_log};
-use super::record::{Header, Kind, Line, Record};
+use super::record::{Body, Header, Kind, Line, Record};
 use super::{Error, Paths, ignore_missing, private_dir, prune, sync_dir};
 
 /// Where a fork may start, and what becomes of the `config` lines after that turn.
@@ -37,53 +37,69 @@ pub enum ForkCopy<'a> {
 /// file cannot be read, linked or written. Both name the file. A failed fork leaves no files behind and the source
 /// unchanged. The engine deletes the header-only log of the `session/new` the fork replaces,
 /// with `prune::delete`.
-pub fn fork(
+pub fn fork<B: Body>(
     home: &Path,
     source: &str,
     header: Header,
     turn: Option<&str>,
     copy: ForkCopy<'_>,
     interrupted: InterruptedResult,
-) -> Result<History, Error> {
+) -> Result<History<B>, Error> {
     let from = Paths::new(home, source)?;
     let to = Paths::new(home, &header.session_id)?;
-    let (mut reader, _) = LogReader::open(&from)?;
-    let header_line = Line::header(&header);
-    let written = write_new_log(&to, &header_line, |file| {
-        let mut images = HashSet::new();
-        let (kept, after) = copy_lines(&mut reader, file, turn, copy, &from, &mut images)?;
-        file.set_len(header_line.0.len() as u64 + kept)?;
-        file.seek(SeekFrom::End(0))?;
-        file.write_all(&after)?;
-        // Before the log is renamed into place, so a fork's log never names a missing image.
-        link_blobs(&from, &to, &images)
-    });
+    let (reader, _) = LogReader::open(&from)?;
     // A failed `write_new_log` leaves no log. A load can fail on a copied line that the
     // source's own load skipped, one before the source's last compaction.
-    let forked = written.and_then(|()| {
+    let forked = write_fork(reader, &from, &to, &header, turn, copy).and_then(|()| {
         History::load(home, &header.session_id, interrupted).inspect_err(|_| {
             let _ = fs::remove_file(to.log());
         })
     });
     forked.map_err(|error| {
         let _ = fs::remove_dir_all(to.blobs());
-        match error {
-            Error::Io(error) => Error::Missing(format!(
-                "cannot write the fork's log {}: {error}",
-                to.log().display()
-            )),
-            other => other,
-        }
+        unwritten(&to, error)
     })
+}
+
+/// Writes the log of `to` with what the fork holds of `from`'s, and its images.
+fn write_fork(
+    mut reader: LogReader,
+    from: &Paths,
+    to: &Paths,
+    header: &Header,
+    turn: Option<&str>,
+    copy: ForkCopy<'_>,
+) -> Result<(), Error> {
+    let header_line = Line::header(header);
+    write_new_log(to, &header_line, |file| {
+        let mut images = HashSet::new();
+        let (kept, after) = copy_lines(&mut reader, file, turn, copy, from, &mut images)?;
+        file.set_len(header_line.0.len() as u64 + kept)?;
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&after)?;
+        // Before the log is renamed into place, so a fork's log never names a missing image.
+        link_blobs(from, to, &images)
+    })
+}
+
+/// `error` of a fork that failed, with the name of its log.
+fn unwritten(to: &Paths, error: Error) -> Error {
+    match error {
+        Error::Io(error) => Error::Missing(format!(
+            "cannot write the fork's log {}: {error}",
+            to.log().display()
+        )),
+        other => other,
+    }
 }
 
 /// Appends the engine's own `records` to the fork `history`, which `fork` just made. When that
 /// fails, or they already did, no file of the fork stays.
-pub fn finish(
+pub fn finish<B: Body>(
     home: &Path,
-    mut history: History,
+    mut history: History<B>,
     records: Result<Vec<Record>, Error>,
-) -> Result<History, Error> {
+) -> Result<History<B>, Error> {
     let written = records.and_then(|records| {
         if records.is_empty() {
             return Ok(());
@@ -95,16 +111,10 @@ pub fn finish(
     let Err(error) = written else {
         return Ok(history);
     };
-    let (id, log) = (history.paths().id().to_owned(), history.paths().log());
+    let paths = history.paths().clone();
     drop(history);
-    let _ = prune::delete(home, &id);
-    Err(match error {
-        Error::Io(error) => Error::Missing(format!(
-            "cannot write the fork's log {}: {error}",
-            log.display()
-        )),
-        other => other,
-    })
+    let _ = prune::delete(home, paths.id());
+    Err(unwritten(&paths, error))
 }
 
 /// Whether a thread that `history` was forked from was compacted after the last turn they share.
