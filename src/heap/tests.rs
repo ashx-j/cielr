@@ -35,7 +35,7 @@ impl Block {
             }
         };
         assert!(!start.is_null());
-        assert_eq!(start.addr() % layout.align(), 0);
+        assert!(start.addr().is_multiple_of(layout.align()));
         let block = Block {
             start,
             layout,
@@ -60,7 +60,7 @@ impl Block {
         self.check(self.layout.size());
         let kept = self.layout.size().min(size);
         self.start = unsafe { heap.realloc(self.start, self.layout, size) };
-        assert_eq!(self.start.addr() % self.layout.align(), 0);
+        assert!(self.start.addr().is_multiple_of(self.layout.align()));
         self.layout = Layout::from_size_align(size, self.layout.align()).unwrap();
         self.check(kept);
         self.fill();
@@ -99,7 +99,11 @@ fn churn(heap: &Heap, seed: u64) {
     let mut blocks = Vec::new();
     for step in 0..STEPS {
         // The number of blocks goes up and down, so that slabs and chunks fill and empty.
-        let grow = if step / (STEPS / 8) % 2 == 0 { 6 } else { 2 };
+        let grow = if (step / (STEPS / 8)).is_multiple_of(2) {
+            6
+        } else {
+            2
+        };
         match random.below(10) {
             0 if !blocks.is_empty() => {
                 let at = random.below(blocks.len());
@@ -197,6 +201,59 @@ fn a_run_grows_and_shrinks_in_place() {
     block.resize(&heap, 4 * CHUNK);
     block.free(&heap);
     after.free(&heap);
+    chunks(&heap.lock());
+}
+
+/// Runs `call` while Linux has no memory. It may only use `heap`, since the tests run on one too.
+fn without_memory(call: impl FnOnce() -> *mut u8) {
+    system::FULL.set(true);
+    let start = call();
+    system::FULL.set(false);
+    assert!(start.is_null());
+}
+
+#[test]
+fn without_memory_calls_return_null_and_leave_blocks_alone() {
+    let layout = |size, align| Layout::from_size_align(size, align).unwrap();
+    let sizes = [10, 700, 9 * PAGE, 3 * CHUNK];
+    let heap = Heap::new();
+    for size in sizes {
+        without_memory(|| unsafe { heap.alloc(layout(size, 8)) });
+        without_memory(|| unsafe { heap.alloc_zeroed(layout(size, 8)) });
+        without_memory(|| unsafe { heap.alloc(layout(size, 2 * PAGE)) });
+    }
+    let mut blocks: Vec<Block> = (sizes.iter())
+        .map(|size| Block::new(&heap, layout(*size, 8), false, 9))
+        .collect();
+    for block in &blocks {
+        without_memory(|| unsafe { heap.realloc(block.start, block.layout, 9 * CHUNK) });
+        block.check(block.layout.size());
+    }
+    // The chunk still has room.
+    let small = Block::new(&heap, layout(700, 8), true, 1);
+    small.free(&heap);
+    for block in &mut blocks {
+        block.resize(&heap, 4 * CHUNK);
+    }
+    blocks.into_iter().for_each(|block| block.free(&heap));
+    chunks(&heap.lock());
+}
+
+#[test]
+fn blocks_have_their_alignment() {
+    let heap = Heap::new();
+    for align in [0, 3, 4, 5, 7, 8, 11, 12, 13, 20, 21].map(|bits| 1 << bits) {
+        let blocks: Vec<Block> = [1, 24, 100, 700, 3000, 5000, 70_000, 300_000]
+            .into_iter()
+            .flat_map(|size| [size; 3])
+            .map(|size| Layout::from_size_align(size, align).unwrap())
+            .map(|layout| Block::new(&heap, layout, align % 3 == 1, 5))
+            .collect();
+        for (at, mut block) in blocks.into_iter().enumerate() {
+            block.resize(&heap, [40, 900, 6000, 90_000, 400_000][at % 5]);
+            block.free(&heap);
+        }
+    }
     chunks(&heap.lock());
 }
 

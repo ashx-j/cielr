@@ -2,17 +2,34 @@
 
 pub use calls::{empty, map, map_chunk, remap, unmap};
 
+#[cfg(test)]
+thread_local! {
+    /// Whether Linux has no memory left for this thread.
+    pub static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn full() -> bool {
+    #[cfg(test)]
+    return FULL.get();
+    #[cfg(not(test))]
+    false
+}
+
 #[cfg(not(miri))]
 mod calls {
     use std::ptr::null_mut;
 
     use super::super::{CHUNK, PAGE};
+    use super::full;
 
     /// Maps zeroed memory at a multiple of `align`, or returns null.
     pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
         let size = size.next_multiple_of(PAGE);
         // Linux gives every multiple of `PAGE`. For a larger one, what is too much goes back.
         let extra = if align > PAGE { align } else { 0 };
+        if full() {
+            return null_mut();
+        }
         unsafe {
             let start = libc::mmap(
                 null_mut(),
@@ -56,6 +73,9 @@ mod calls {
     /// Resizes a mapping that may move, or returns null and leaves it as it is.
     pub unsafe fn remap(start: *mut u8, old: usize, new: usize) -> *mut u8 {
         let (old, new) = (old.next_multiple_of(PAGE), new.next_multiple_of(PAGE));
+        if full() {
+            return null_mut();
+        }
         let moved = unsafe { libc::mremap(start.cast(), old, new, libc::MREMAP_MAYMOVE) };
         if moved == libc::MAP_FAILED {
             return null_mut();
@@ -77,14 +97,19 @@ mod calls {
 #[cfg(miri)]
 mod calls {
     use std::alloc::{GlobalAlloc, Layout, System};
+    use std::ptr::null_mut;
 
     use super::super::{CHUNK, PAGE};
+    use super::full;
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size.next_multiple_of(PAGE), align.max(PAGE)).unwrap()
     }
 
     pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
+        if full() {
+            return null_mut();
+        }
         unsafe { System.alloc_zeroed(layout(size, align)) }
     }
 
@@ -97,6 +122,9 @@ mod calls {
     }
 
     pub unsafe fn remap(start: *mut u8, old: usize, new: usize) -> *mut u8 {
+        if full() {
+            return null_mut();
+        }
         unsafe { System.realloc(start, layout(old, PAGE), new.next_multiple_of(PAGE)) }
     }
 

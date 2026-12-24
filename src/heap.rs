@@ -8,11 +8,13 @@
 //!   and the heap never reads or writes free memory.
 //! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
 //!   its last block, and once more than `KEPT` free pages hold memory, Linux gets it back at once.
-//! - 1 lock guards it all, since 1 thread of cielR does nearly all the work.
+//! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
+//!   while the lock is held, so the heap aborts instead.
 
 mod system;
 
 use std::alloc::{GlobalAlloc, Layout};
+use std::process::abort;
 use std::ptr::{self, null_mut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -230,7 +232,9 @@ impl State {
                 });
                 self.slabs[class] = slab;
             }
-            let at = (*slab).free.take().expect("a listed slab has a free block");
+            let Some(at) = (*slab).free.take() else {
+                abort()
+            };
             (*slab).used += 1;
             if (*slab).free.is_empty() {
                 self.unlist(class, slab);
@@ -249,7 +253,9 @@ impl State {
             let slab = &raw mut (*chunk).slabs[first];
             let was_full = (*slab).free.is_empty();
             let at = (offset - first * PAGE) / size;
-            debug_assert_eq!((*slab).free.count(at, 1), 0, "a block was freed twice");
+            if (*slab).free.count(at, 1) != 0 {
+                abort(); // Freed twice.
+            }
             (*slab).free.set(at, 1);
             (*slab).used -= 1;
             if (*slab).used == 0 {
@@ -388,7 +394,9 @@ impl State {
 
 // SAFETY: a block's layout alone says whether it is in a slab, has pages, or is a mapping, so `dealloc`
 // and `realloc` find it where `alloc` made it. `State` marks what is taken, and hands out nothing twice.
+// `inline(never)`, because the calls are all over the program and 1 copy in memory is enough.
 unsafe impl GlobalAlloc for Heap {
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
             if let Some(class) = class_of(layout) {
@@ -401,6 +409,7 @@ unsafe impl GlobalAlloc for Heap {
         }
     }
 
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         unsafe {
             let (block, zero) = match (class_of(layout), run_of(layout)) {
@@ -415,6 +424,7 @@ unsafe impl GlobalAlloc for Heap {
         }
     }
 
+    #[inline(never)]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         unsafe {
             if let Some(class) = class_of(layout) {
@@ -430,6 +440,7 @@ unsafe impl GlobalAlloc for Heap {
         }
     }
 
+    #[inline(never)]
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         unsafe {
             let new = Layout::from_size_align_unchecked(size, layout.align());
