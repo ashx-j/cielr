@@ -37,6 +37,8 @@ id=$(ask gh run list -R $repo --branch "$branch" --limit 1 --json databaseId -q 
 echo "https://github.com/$repo/actions/runs/$id"
 sleep 20
 ask gh run view "$id" -R $repo --json conclusion,jobs -q '.conclusion, (.jobs[]|select(.conclusion!="success")|"\(.name) \(.conclusion)")'
-out=$(mktemp -d); ask gh run download "$id" -R $repo -D "$out"; echo "raw results: $out"
-[ "$mode" != differ ] || { cat "$out"/*/differ*.txt; exit; }
+out=$(mktemp -d); ask gh run download "$id" -R $repo -D "$out"
+# Its recorded sessions are up to 1 GB, and stay with the run on GitHub.
+[ "$mode" != differ ] || { cat "$out"/*/differ*.txt; rm -rf "$out"; echo "recorded sessions: gh run download $id -R $repo"; exit; }
+echo "raw results: $out"
 cat "$out"/result/{result,judge}.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
