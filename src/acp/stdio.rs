@@ -1,14 +1,14 @@
 //! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a pipe or a
-//! socket itself, without ever waiting for the client. Anything else, and every stream on
-//! Windows, has a thread of its own, so a blocked read or write never holds the runtime or one
-//! of its blocking threads. An idle process sleeps in 1 system call per thread.
+//! socket itself, without ever waiting for the client. What stdout has no room for, every other
+//! kind of stream and Windows use a thread per stream, so a blocked read or write never holds
+//! the runtime or one of its blocking threads. An idle process sleeps in 1 system call per thread.
 //!
 //! - `Input` reads stdin and hands on every complete line one read returned, as one batch. A
 //!   batch keeps lines the client wrote together together, so a `session/cancel` written right
 //!   after a prompt is handled before that prompt's work starts.
 //! - `Out` writes lines to stdout in the order they were given.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::io::BufReader;
 use std::io::{self, BufRead, Write};
@@ -172,11 +172,9 @@ pub struct Out {
     direct: RefCell<Option<Box<dyn Write>>>,
     /// To the writer thread. `None` once `finish` ran.
     sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
-    /// The writer thread's work, until the first line for it starts the thread.
-    writer: Cell<Option<Writer>>,
     /// Lines the writer thread was given and has not written.
     queued: Arc<AtomicUsize>,
-    /// Disconnected once `writer` is gone, with its thread if that started.
+    /// Disconnected once the writer thread ended.
     done: mpsc::Receiver<()>,
 }
 
@@ -190,19 +188,25 @@ impl Out {
         Out::new(direct, Box::new(io::stdout()))
     }
 
+    /// Starts the writer thread now, since a process limit may allow no new thread later, in the
+    /// middle of a turn.
     fn new(direct: Option<Box<dyn Write>>, waiting: Box<dyn Write + Send>) -> Out {
         let (sender, lines) = mpsc::channel();
         let (running, done) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
+        let writer = Writer {
+            stdout: waiting,
+            lines,
+            queued: queued.clone(),
+            _running: running,
+        };
+        thread::Builder::new()
+            .name("stdout".into())
+            .spawn(move || writer.run())
+            .expect("a thread starts");
         Out {
             direct: RefCell::new(direct),
             sender: RefCell::new(Some(sender)),
-            writer: Cell::new(Some(Writer {
-                stdout: waiting,
-                lines,
-                queued: queued.clone(),
-                _running: running,
-            })),
             queued,
             done,
         }
@@ -214,7 +218,6 @@ impl Out {
         Out {
             direct: RefCell::new(None),
             sender: RefCell::new(Some(sender)),
-            writer: Cell::new(None),
             queued: Arc::default(),
             done: mpsc::channel().1,
         }
@@ -238,18 +241,11 @@ impl Out {
         }
         self.queued.fetch_add(1, Ordering::Relaxed);
         let _ = sender.send(line);
-        if let Some(writer) = self.writer.take() {
-            thread::Builder::new()
-                .name("stdout".into())
-                .spawn(move || writer.run())
-                .expect("a thread starts");
-        }
     }
 
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: Duration) {
         drop(self.sender.borrow_mut().take());
-        drop(self.writer.take());
         let _ = self.done.recv_timeout(wait);
     }
 }
@@ -372,15 +368,14 @@ mod tests {
         }
 
         #[test]
-        fn a_line_with_room_is_written_at_once_and_starts_no_thread() {
+        fn a_line_with_room_is_written_at_once() {
             for (reader, stdout) in streams() {
                 let out = out(&stdout);
                 out.send(b"{}\n".to_vec());
                 let mut read = [0; 8];
                 let mut reader = NonBlocking::read_end(reader.as_fd()).unwrap();
                 assert_eq!(reader.read(&mut read).unwrap(), 3);
-                let writer = out.writer.take();
-                assert!(writer.is_some());
+                assert_eq!(out.queued.load(Ordering::Acquire), 0);
                 assert!(blocks(&stdout), "the client's flags are untouched");
             }
         }
@@ -408,6 +403,40 @@ mod tests {
                 reader.read_exact(&mut last).unwrap();
                 assert_eq!(&last, b"{}\n");
             }
+        }
+
+        #[test]
+        #[ignore = "the test below runs it in a process of its own"]
+        fn stalled_client_without_new_threads() {
+            let [(reader, stdout), _] = streams();
+            let out = out(&stdout);
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `none` is a valid limit, and it holds for this process alone.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+            let refused = std::thread::Builder::new().spawn(|| ());
+            assert!(refused.is_err(), "the limit does not hold for root");
+            for line in lines() {
+                out.send(line);
+            }
+            let expected = lines().concat();
+            let mut read = vec![0; expected.len()];
+            File::from(reader).read_exact(&mut read).unwrap();
+            assert!(read == expected);
+        }
+
+        #[test]
+        fn a_client_that_does_not_read_costs_no_line_when_no_thread_can_start() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("acp::stdio::tests::polled::stalled_client_without_new_threads")
+                .args(["--exact", "--ignored", "--nocapture"])
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{shown}");
+            assert!(shown.contains("1 passed"), "{shown}");
         }
 
         #[test]
