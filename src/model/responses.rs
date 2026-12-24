@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex, oneshot};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
@@ -941,12 +941,17 @@ struct WireEvent<'a> {
     #[serde(rename = "type", borrow)]
     kind: Cow<'a, str>,
     #[serde(default, borrow)]
-    delta: Option<Cow<'a, str>>,
+    delta: Option<Text<'a>>,
     #[serde(default, borrow)]
     item: Option<&'a RawValue>,
     #[serde(default, borrow)]
     response: Option<&'a RawValue>,
 }
+
+/// A string that is copied only when it has escapes. serde always copies an `Option<Cow<str>>`,
+/// also with `borrow`.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
 #[derive(Deserialize)]
 struct WireResponse<'a> {
@@ -1043,7 +1048,7 @@ impl Stream {
         }
         let event: WireEvent<'_> =
             serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
-        let delta = event.delta.as_deref().unwrap_or("");
+        let delta = event.delta.as_ref().map_or("", |delta| &delta.0);
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
             "response.refusal.delta" => self.emit(on_event, StreamEvent::RefusalDelta(delta)),
@@ -1686,23 +1691,25 @@ impl<C: Credentials> Client<C> {
             })?;
 
         let mut decoder = SseDecoder::default();
+        let remedy = self.credentials.remedy();
+        let mut silence = pin!(sleep_until(first_event));
         loop {
             let deadline = stream
                 .last_event
                 .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => {
+            let chunk = match by(deadline, silence.as_mut(), response.chunk()).await {
+                Some(Ok(Some(chunk))) => chunk,
+                Some(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
                     return Err(stream.broken(lead, None));
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
-                Err(_) if stream.last_event.is_some() => {
+                None if stream.last_event.is_some() => {
                     return Err(stream.broken("The provider went silent mid-stream", None));
                 }
-                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
+                None => return Err(stream.broken("The provider sent no event in time", None)),
             };
             if decoder.push(chunk).is_err() {
                 let lead = "The provider sent an event past the size limit";
@@ -1711,7 +1718,6 @@ impl<C: Credentials> Client<C> {
             let mut got_event = false;
             while let Some(data) = decoder.next_event() {
                 got_event = true;
-                let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     if way.kept {
                         response.finish(self.timing.between_events);
@@ -1835,6 +1841,33 @@ impl<C: Credentials> Client<C> {
         }
         Ok((response, stream))
     }
+}
+
+/// The output of `work`, or `None` when it has none by `deadline`. `timer` serves every wait of a
+/// stream, whose deadline moves on with each event. It stays set for an earlier deadline until
+/// that passes, so an event does not touch the runtime's timers.
+async fn by<T>(
+    deadline: Instant,
+    mut timer: Pin<&mut Sleep>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    if timer.deadline() > deadline {
+        timer.as_mut().reset(deadline);
+    }
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        while timer.as_mut().poll(cx).is_ready() {
+            if timer.deadline() >= deadline {
+                return Poll::Ready(None);
+            }
+            timer.as_mut().reset(deadline);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2369,6 +2402,21 @@ mod tests {
             assert!(error.message.contains("mid-stream"), "{}", error.message);
             // Were the pings events, the stream would last 1.5 s plus 0.4 s.
             assert!(within(elapsed, 400, 1200), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn a_stream_outlives_the_first_event_deadline_and_still_fails_when_silent() {
+        run(LIMIT, async {
+            let mut parts = vec![Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED]))];
+            for _ in 0..6 {
+                parts.push(Part::Delay(Duration::from_millis(100)));
+                parts.push(Part::Bytes(sse_body(&[&delta("Hel")])));
+            }
+            parts.push(Part::Hang);
+            let (error, elapsed) = time_failure(Reply::Sse(parts), 300, 500).await;
+            assert!(error.message.contains("mid-stream"), "{}", error.message);
+            assert!(within(elapsed, 1100, 2100), "{elapsed:?}");
         });
     }
 
