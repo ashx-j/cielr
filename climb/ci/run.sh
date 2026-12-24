@@ -5,6 +5,7 @@
 #   run.sh differ <name> "main=51241728392 new=<run id>" [seeds per runner] [cases]
 #   run.sh claude <name> <full commit id>
 #   run.sh judge <name> <full commit id>
+#   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #
 # A binary is <label>=<CI run id>[/<artifact>], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
@@ -12,6 +13,7 @@
 # It takes several new binaries, and plays each against the first one. 10 seeds on each runner take 5 minutes for each.
 # `judge` runs the repo's judge on a runner. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
+# `soak` plays the named parts of climb/ci/soak.sh, long lives and memory pressure, 1 runner for each and 4 at a time.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3

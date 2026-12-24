@@ -199,4 +199,4 @@ def main():
         if a.keep: print(l.dir, file=sys.stderr)
         else: shutil.rmtree(l.dir, ignore_errors=True)
     print(json.dumps(out))
-main()
+if __name__ == "__main__": main()
