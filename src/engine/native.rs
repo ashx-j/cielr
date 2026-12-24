@@ -109,6 +109,7 @@ use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
 use crate::session::{self, Paths};
+use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
@@ -922,7 +923,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         let head = (self.shared.http.head(&config.url))
             .timeout(config.timing.connect)
             .send();
-        *warming = Some(tokio::spawn(async move {
+        *warming = Some(tasks::spawn(async move {
             // The connection goes back to the pool once its answer is read to the end.
             if let Ok(answer) = head.await {
                 let _ = answer.bytes().await;

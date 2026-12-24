@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 use crate::session;
+use crate::tasks;
 
 /// The end of an output a result is made from.
 pub const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
@@ -33,7 +34,7 @@ impl OutputFile {
             let mut options = session::private_file();
             options.write(true).create(true).truncate(true).open(path)
         };
-        let file = tokio::task::spawn_blocking(open)
+        let file = tasks::spawn_blocking(open)
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;

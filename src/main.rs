@@ -15,6 +15,7 @@ mod prompt;
 mod run;
 mod session;
 mod status;
+mod tasks;
 mod tools;
 
 use std::process::ExitCode;
