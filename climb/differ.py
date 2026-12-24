@@ -11,14 +11,17 @@ Each play runs in namespaces of its own (Linux only, no root needed): no network
 host names lead to the fake server, an empty /tmp and /home, and process ids from 1. So paths, ports and process ids are
 the same in both plays, and no request can reach a provider. What is left to normalize is in `normal`, each with its reason.
 
-When A and B differ, both play again. A difference counts when B did something A never did in `TRIES` plays. Else it is
-reported as unsteady, and does not fail the run. Exits with 1 on a difference, and with 2 when a play broke.
+When A and B differ, both play again, `TRIES` times in all, and `MORE` times when B does it only now and then:
+  DIFFERENT  B did what A never did in a quarter of its plays or more. The run exits with 1.
+  RARE       B did what A never did, in fewer plays. It can be a new race in B or an old one of A: play that seed again.
+  UNSTEADY   B did nothing that A did not do too.
+  BROKEN     The case itself failed. The run exits with 2.
 """
 import argparse, base64, binascii, collections, copy, ctypes, difflib, faulthandler, fcntl, fnmatch, hashlib, inspect, json, os, pickle, random, re
-import select, selectors, shutil, signal, socket, ssl, stat, struct, subprocess, sys, tempfile, threading, time, traceback, zlib
+import select, selectors, shutil, signal, socket, ssl, stat, struct, subprocess, sys, tempfile, termios, threading, time, traceback, zlib
 from pathlib import Path
 
-TRIES = 4
+TRIES, MORE = 4, 12
 ROOT = Path("/tmp/w")
 HOME, USER, WORK, OTHER, BIN, TLS = (ROOT / n for n in ("home", "user", "work", "other", "bin", "tls"))
 PROXY, TLS_PROXY, MCP, MCP_TLS = 3128, 3129, 8931, 8932
@@ -173,8 +176,8 @@ class Reader:
 
 class Reply:
     """One answer. `parts` of the body are bytes, each sent in a write of its own, and marks: ("hold", label) waits until the
-    client heard all that was sent and notes that point in its messages, ("gate", event) waits for the case, ("sleep", s),
-    ("hang",) sends nothing more, ("cut", how) ends the connection there. The last `tail` parts and the end of the body go out
+    client heard all that was sent and notes that point in its messages, ("gate", event) waits for the case, ("reached", event)
+    tells it, ("sleep", s), ("hang",) sends nothing more, ("cut", how) ends the connection there. The last `tail` parts and the end of the body go out
     in 1 write, so whether the next request finds the connection free does not depend on the clock."""
     def __init__(self, parts=(), code=200, headers=(), framing="chunked", kind="text/event-stream", cuts=None, before=(), read="all", end="keep", tail=0):
         self.parts, self.code, self.headers, self.framing, self.kind = list(parts), code, list(headers), framing, kind
@@ -215,20 +218,27 @@ class Server:
         self.replies = collections.defaultdict(collections.deque)  # by kind of request, or by (kind, session)
         self.requests, self.connections, self.cert, self.tls12, self.handlers = [], [], "good", False, {}
         self.proxy_answer = b"HTTP/1.1 200 Connection established\r\n\r\n"
-        self.listening = {}
+        self.listening, self.failed = {}, {}
         for port in (443, 80, PROXY, TLS_PROXY, MCP, MCP_TLS): self.listen(port)
     def listen(self, port):
         sock = socket.create_server(("127.0.0.1", port), backlog=64); self.listening[port] = sock
         threading.Thread(target=self.accept, args=(port, sock), daemon=True).start()
     def refuse(self, port):
         sock = self.listening.pop(port); sock.shutdown(socket.SHUT_RDWR); sock.close()
+    def drop_idle(self):
+        """Ends every connection, so the next request needs a new one."""
+        with self.lock: streams = [c["stream"] for c in self.connections]
+        for stream in streams:
+            try: stream.sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+        time.sleep(0.1)
     def accept(self, port, sock):
         while True:
             try: c, _ = sock.accept()
             except OSError: return
             with self.lock:
-                record = {"port": port, "log": [], "at": time.monotonic()}; self.connections.append(record)
-            threading.Thread(target=self.guard, args=(port, Plain(c), record), daemon=True).start()
+                stream = Plain(c); record = {"port": port, "log": [], "at": time.monotonic(), "stream": stream}; self.connections.append(record)
+            threading.Thread(target=self.guard, args=(port, stream, record), daemon=True).start()
     def guard(self, port, stream, record):
         try: self.connection(port, stream, record)
         except (EOFError, OSError, ssl.SSLError) as error:
@@ -258,6 +268,18 @@ class Server:
         except ssl.SSLError as error: record["log"].append(f"TLS failed: {error.reason}"); raise EOFError
         record["log"].append(hello(tls.hello) + f" -> {tls.tls.version()} {tls.tls.selected_alpn_protocol()}")
         return tls
+    def fail(self, request, reply=None):
+        """Remembers a failed answer to the model, with the wait it asks for, for the request after it."""
+        ask = {k.lower(): float(v) for k, v in reply.headers if k.lower().startswith("retry-after")} if reply else {}
+        self.failed[request["session"]] = (time.monotonic(), ask["retry-after-ms"] / 1000 if "retry-after-ms" in ask else ask.get("retry-after"))
+    def pause(self, request):
+        """Notes how a request that follows a failed one kept to the wait it had to: in steps, as the wait is partly random."""
+        at, asked = self.failed.pop(request["session"], (None, None))
+        if at is None: return
+        gone = time.monotonic() - at
+        if asked is None: request["log"].append("sent at once after a failure" if gone < 0.9 else "sent after a pause")
+        elif gone < asked - 0.02: request["log"].append("sent sooner than the server asked")
+        elif gone > asked + 0.9: request["log"].append("sent later than the server asked")
     def wait_for_end(self, stream):
         """The client closes the connection, or the case ends."""
         try:
@@ -266,30 +288,38 @@ class Server:
     def answer(self, port, stream, reader, head, connection):
         line, *headers = text_of(head).split("\r\n")
         fields = {k.lower(): v.strip() for k, _, v in (h.partition(":") for h in headers)}
-        request = {"port": port, "line": line, "headers": headers, "reused": connection["at"] < self.world.fresh if self.world.fresh else None, "session": fields.get("session-id", ""), "body": None, "log": [], "at": time.monotonic()}
-        self.world.fresh = None; early = None
-        if line.startswith("POST") and port not in (MCP, MCP_TLS):
+        request = {"port": port, "line": line, "headers": headers, "reused": None, "session": fields.get("session-id", ""), "body": None, "log": [], "at": time.monotonic()}
+        early, own = None, port in (MCP, MCP_TLS)
+        if self.world.fresh and not own: request["reused"] = connection["at"] < self.world.fresh; self.world.fresh = None
+        if line.startswith("POST") and not own:
+            self.pause(request)
             with self.lock:
                 queue = self.queue("model", request["session"])
-                if queue and queue[0].read not in ("all", "slow"): early = queue.popleft()
+                if queue and getattr(queue[0], "read", "all") not in ("all", "slow"): early = queue.popleft()
         if early:
             with self.lock: self.requests.append(request)
-            request["kind"], request["log"] = "model", [f"answered after {early.read} bytes of the body"]
+            request["kind"] = "model"; request["log"].append(f"answered after {early.read} bytes of the body")
+            if early.code >= 400: self.fail(request, early)
+            if early.read == "stalled":
+                for mark in early.before: self.mark(mark, stream, request)
+                stream.close("reset"); return False
             reader.exactly(early.read) if early.read else None
-            for part in early.wire(): stream.sendall(part)
+            stream.sendall(b"".join(early.wire()))  # in pieces, the release may lose the 2nd to its own upload
             if early.end == "keep":
-                try: self.body(reader, fields, 0)
-                except (EOFError, OSError, ssl.SSLError): pass
+                try:
+                    while select.select([connection["stream"].sock], [], [], 0.3)[0] and stream.recv(65536): pass
+                except (OSError, ssl.SSLError): pass
             stream.close("notify" if early.end == "keep" else early.end)
             return False
-        with self.lock: slow = any(q and q[0].read == "slow" for q in self.replies.values())
+        with self.lock: slow = any(q and getattr(q[0], "read", 0) == "slow" for q in self.replies.values())
         request["body"] = self.body(reader, fields, 0.002 if slow else 0)
         if line.startswith("HEAD"): reply = Reply([], framing="length"); request["kind"] = "head"
-        elif port in (MCP, MCP_TLS): request["kind"] = "mcp"; reply = self.handlers["mcp"](request, fields)
+        elif own: request["kind"] = f"mcp {line.split()[1]}"; reply = self.handlers["mcp"](request, fields)
         else: request["kind"], reply = self.world.route(request)
         with self.lock: self.requests.append(request)
         self.world.changed()
         if not reply: stream.close("eof"); return False
+        if reply.code >= 400 and not own: self.fail(request, reply)
         for mark in reply.before:
             if not self.mark(mark, stream, request): return False
         for part in reply.wire():
@@ -307,10 +337,11 @@ class Server:
         kind = mark[0]
         if kind == "hold": self.world.hold(mark[1])
         elif kind == "sleep": time.sleep(mark[1])
+        elif kind == "reached": mark[1].set()
         elif kind == "gate":
             if not mark[1].wait(WAIT): self.world.note("nobody opened the gate")
         elif kind == "hang": self.wait_for_end(stream); return False
-        elif kind == "cut": stream.close(mark[1]); return False
+        elif kind == "cut": self.fail(request); stream.close(mark[1]); return False
         return True
     def body(self, reader, fields, pause):
         def take(n):
@@ -355,7 +386,7 @@ class Agent:
         self.paused = threading.Event(); self.paused.set()
         self.errors = open(f"/tmp/net/stderr{self.number}", "w+b"); self.heard = time.monotonic(); self.closed = False
         self.p = subprocess.Popen([str(ROOT / "cielr"), *args], env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors, start_new_session=True)
-        self.exit = None; world.agents.append(self)
+        self.exit, self.about = None, {}; world.agents.append(self)
         self.reader = threading.Thread(target=self.read, daemon=True); self.reader.start()
     def read(self):
         while True:
@@ -370,9 +401,11 @@ class Agent:
         self.closed = True; self.world.changed()
     def write(self, data):
         try: self.p.stdin.write(data); self.p.stdin.flush()
-        except (OSError, ValueError): self.world.note("cielR closed its stdin")
+        except (OSError, ValueError):
+            try: self.p.wait(5)  # its end shows in the trace anyway
+            except subprocess.TimeoutExpired: self.world.note("cielR closed its stdin")
     def send(self, *messages): self.write(b"".join(json.dumps(m, ensure_ascii=False).encode("utf-8", "surrogatepass") + b"\n" for m in messages))
-    def request(self, method, params): self.next += 1; return {"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}
+    def request(self, method, params): self.next += 1; self.about[self.next] = params.get("sessionId"); return {"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}
     def call(self, method, params):
         message = self.request(method, params); self.send(message); return self.answer(message)
     def answer(self, message):
@@ -386,15 +419,32 @@ class Agent:
                 for _, m in self.lines[since:]:
                     if isinstance(m, dict) and wanted(m): return m
                 since = len(self.lines)
+                if any("broke" in n for n in self.world.notes): raise Lost
                 if self.closed or not self.world.news.wait(max(0, end - time.monotonic())):
                     if self.closed and since == len(self.lines): self.world.note(f"process {self.number} ended before {what}"); return None
                     if time.monotonic() >= end: self.world.note(f"process {self.number}: {what} never came"); raise Lost
+    def updated(self, kind, what, since=0, **fields):
+        """The first update of this kind, with these fields, from message `since` on."""
+        def wanted(m):
+            u = self.update(m); return u.get("sessionUpdate") == kind and all(u.get(k) == v for k, v in fields.items())
+        return self.wait(wanted, what, since)
     def quiet(self, pause=0.06):
-        while time.monotonic() - self.heard < pause and not self.closed: time.sleep(0.005)
+        """Waits until cielR said nothing for `pause` seconds while each of its threads slept, so a busy machine does not cut
+        a pause short."""
+        still, busy = 0, time.monotonic()
+        while not self.closed and (still < 8 or time.monotonic() - max(self.heard, busy) < pause):
+            if self.sleeps(): still += 1
+            else: still, busy = 0, time.monotonic()
+            time.sleep(0.005)
+    def sleeps(self):
+        try:
+            if any(Path(f"/proc/{self.p.pid}/task/{t}/stat").read_text().rpartition(")")[2].split()[0] in "RD" for t in os.listdir(f"/proc/{self.p.pid}/task")): return False
+            return not self.paused.is_set() or not struct.unpack("i", fcntl.ioctl(self.p.stdout.fileno(), termios.FIONREAD, b"\0" * 4))[0]
+        except OSError: return True
     def end(self, how="eof"):
         """Ends the process, and notes how it ended and what it left running."""
         if self.exit is not None: return
-        if how == "eof": self.p.stdin.close()
+        if how == "eof": self.close_stdin()
         elif how == "term": self.p.terminate()
         elif how == "kill": self.p.kill()
         started = time.monotonic()
@@ -402,10 +452,10 @@ class Agent:
         except subprocess.TimeoutExpired: self.world.note(f"process {self.number} did not end"); self.p.kill(); self.exit = self.p.wait()
         if how != "kill" and time.monotonic() - started > 5: self.world.note(f"process {self.number} took more than 5 s to end")
         self.reader.join(5)
-        if how != "eof":
-            try: self.p.stdin.close()
-            except OSError: pass
-        self.left = running()
+        self.close_stdin(); self.left = running()
+    def close_stdin(self):
+        try: self.p.stdin.close()
+        except OSError: pass
     def update(self, m): return ((m.get("params") or {}).get("update") or {})
 
 class Lost(Exception): """The play cannot go on, and its trace says why."""
@@ -441,7 +491,7 @@ class World:
         self.started = time.time()
         for d in (HOME, USER, WORK, OTHER, BIN, TLS): d.mkdir(parents=True)
         HOME.chmod(0o700)
-        self.sign_in(); self.server = Server(self)
+        self.mcp, self.moments = {}, {}; self.sign_in(); self.server = Server(self)
     def note(self, text):
         with self.news: self.notes.append(text)
     def changed(self):
@@ -450,6 +500,7 @@ class World:
     # What cielR needs to start.
     def sign_in(self, expires=90000, refresh="refresh-1", **more):
         tokens = {"access_token": "token-1", "refresh_token": refresh, "expires_at": int(time.time()) + expires, **more}
+        self.moments.update({v: f"<{k} of the sign-in>" for k, v in tokens.items() if isinstance(v, int)})
         registration = {"id": 1, "client_id": "oaiapp_1", "subject": "user1", "email": "user1@test", "id_token": None, "tokens": tokens, "scopes": ["chatgpt.tokens.use.direct"]}
         auth = {"chatgpt": {"host_id": "urn:uuid:00000000-0000-4000-8000-000000000000", "current": 1, "registrations": [registration]}}
         (HOME / "auth.json").write_text(json.dumps(auth)); (HOME / "auth.json").chmod(0o600)
@@ -463,9 +514,10 @@ class World:
         env = {"HOME": str(USER), "CIELR_HOME": str(HOME), "PATH": f"{BIN}:/usr/bin:/bin", "LANG": "C.UTF-8", "TZ": "UTC", "HTTPS_PROXY": f"http://127.0.0.1:{PROXY}", "CIEL_THREAD_ID": "thread-7"}
         if self.route_id in KEYS: env[KEYS[self.route_id]] = "sk-differ-0123456789"
         return {k: v for k, v in {**env, **self.env, **more}.items() if v is not None}
-    def run(self, *args, stdin=b"", cwd=WORK, limit=60, **env):
-        """Runs a command of cielR to its end. Its output is part of the trace."""
+    def run(self, *args, stdin=b"", cwd=WORK, limit=WAIT, during=None, **env):
+        """Runs a command of cielR to its end, and `during` next to it. Its output is part of the trace."""
         p = subprocess.Popen([str(ROOT / "cielr"), *args], env=self.environment(**env), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        if during: threading.Thread(target=during, args=(p,), daemon=True).start()
         try: out, err = p.communicate(stdin, limit)
         except subprocess.TimeoutExpired: self.note(f"{args} did not end"); p.kill(); out, err = p.communicate()
         self.commands.append([f"$ cielr {' '.join(args)}", f"exit {p.returncode}", *("out " + l for l in text_of(out).split("\n")), *("err " + l for l in text_of(err).split("\n")), f"left {running()}"])
@@ -503,7 +555,12 @@ class World:
     def settle(self, a):
         """Lets the connection of the last answer become free. Only the next request then says whether it came on a connection
         that was there before: a request that follows an answer at once finds one free or not by chance, in the release too."""
-        a.quiet(); self.fresh = time.monotonic()
+        a.quiet(); self.fresh = self.fresh_was = time.monotonic()
+    def until(self, true, what):
+        end = time.monotonic() + WAIT
+        while not true():
+            if time.monotonic() > end: self.note(f"{what} never came"); raise Lost
+            time.sleep(0.01)
     def script(self, replies, kind="model", session=None):
         with self.server.lock:
             queue = self.server.replies[(kind, session) if session else kind]; queue.clear(); queue.extend(replies)
@@ -525,6 +582,15 @@ class World:
         return kind, self.says([("text", words)], plain=True)
 
     # What the client answers.
+    def leave_open(self):
+        """The next request of cielR gets no answer. Returns a function that waits for it and gives it."""
+        got, came, usual = [], threading.Event(), self.policy
+        def policy(agent, message): self.policy = usual; got.append(message); came.set()
+        self.policy = policy
+        def wait():
+            if not came.wait(WAIT): self.note("cielR never asked"); raise Lost
+            return got[0]
+        return wait
     def asked(self, agent, message):
         answer = self.policy(agent, message)
         if answer is not None: agent.send({"jsonrpc": "2.0", "id": message["id"], **answer})
@@ -868,49 +934,699 @@ def case_stream(w):
             replies.append(w.says(items, rng.choice(ends)))
         w.turn(a, sid, replies)
 
+NOW = [("retry-after-ms", "1")]  # the only way to make a shipped binary retry at once
+
+def refusal(w):
+    """An answer that is no stream, and that costs no wait."""
+    rng = w.rng; wait = rng.choice([NOW, [("retry-after", "0")], [("Retry-After-Ms", "2.5"), ("retry-after", "60")]]); extra = wait + ([("x-request-id", "req_é7")] if rng.random() < 0.1 else [("x-request-id", "req_7")] if rng.random() < 0.6 else [("request-id", "req_8")] if rng.random() < 0.3 else [])
+    error = lambda code, status, **more: json_reply(status, {"error": {"code": code, "type": rng.choice([code, "invalid_request_error", None]), "message": f"Words about {code}.\n\"Quoted\" sk-abc123 and {'long ' * rng.choice([0, 100])}", **more}}, extra)
+    pick = max(0, rng.randrange(28) - 12)
+    if pick < 5: return json_reply(rng.choice([429, 429, 500, 502, 503, 504, 529]), rng.choice([{"error": {"message": "Slow down."}}, {"detail": "busy"}, {}, b"", b"<html>Bad gateway</html>", b"\xff\xfe", {"error": "text"}, {"error": {"type": "overloaded_error", "message": "Overloaded"}}]), extra)
+    if pick == 5: return error(rng.choice(["usage_limit_reached", "insufficient_quota", "subscription_sharing_usage_limit_exceeded", "billing_error"]), rng.choice([429, 403, 400]), resets_at=rng.choice([1893456000, "2030-01-01T00:00:00Z", None, "1893456000", 1893456000.7]))
+    if pick == 6: return error("bad_field", 400, param="tools[0]")
+    if pick == 7: return error(rng.choice(["subscription_sharing_user_not_eligible", "chatpass_v2_scope_not_authorized", "other"]), 403)
+    if pick == 8: return error("subscription_sharing_usage_unavailable", 503)
+    if pick == 9: return json_reply(rng.choice([500, 429]), {"error": {"message": "Final."}}, [*extra, ("x-should-retry", "false")])
+    if pick == 10: return json_reply(401, rng.choice([{"error": {"code": "invalid_api_key", "message": "Wrong key sk-abc...xyz."}}, {"detail": "expired"}, b""]), extra)
+    if pick == 11: return Reply([b"moved"], rng.choice([301, 302, 307, 308]), [("location", rng.choice(["https://chatgpt.com/elsewhere", "/v1/other"]))], "length")
+    if pick == 12: return json_reply(rng.choice([400, 404, 413, 418, 422, 501, 505, 599]), rng.choice([{"error": {"message": "x" * 70000}}, {"error": {"type": "request_too_large", "message": "Too large"}}, b"plain words"]), extra)
+    if pick == 13: return Reply([b'{"error":', b'{"message":"In pieces."}}'], 503, extra, rng.choice(["chunked", "close"]), "application/json")
+    if pick == 14: return error("context_length_exceeded", 400)
+    return json_reply(400, {"error": {"type": "invalid_request_error", "message": rng.choice(["prompt is too long: 9 tokens > 5 maximum", "You have reached your specified API usage limits."])}}, extra)
+
+def case_refused(w):
+    """Refused requests: limits, server errors, sign-in, redirects, with 1 to 5 in a row. Most ask for a retry at once, some for one after 2 s."""
+    a = w.agent(); sid = w.new(a); (WORK / "a.txt").write_text("a\n")
+    for _ in range(w.rng.randrange(3, 7)):
+        replies = []
+        for _ in range(w.rng.randrange(1, 3)):
+            if w.rng.random() < 0.4: replies.append(w.says([("text", w.prose(30)), ("call", "read", {"path": "a.txt"})]))
+            same = refusal(w); replies += [copy.copy(same) if w.rng.random() < 0.5 else refusal(w) for _ in range(w.rng.choice([1, 1, 2, 3, 5]))]
+        if w.rng.random() < 0.3: replies.append(json_reply(429, {"error": {"message": "Slow down."}}, [("retry-after", "2")]))
+        w.turn(a, sid, replies)
+
+def case_early(w):
+    """Large bodies, read slowly, or answered while they are still sent."""
+    rng = w.rng; a = w.agent(); sid = w.new(a)
+    for _ in range(rng.randrange(2, 4)):
+        content = [{"type": "text", "text": w.prose(rng.choice([200, 60000, 700000]))}]
+        if rng.random() < 0.5: content.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(png(rng, rng.choice([1000, 100001, 900000]))).decode()})
+        pick = rng.random(); replies = []
+        if pick < 0.6:
+            early = json_reply(rng.choice([401, 413, 429, 500, 400]), {"error": {"message": "Early."}}, NOW); early.read = rng.choice([0, 1, 5000, 70000]) if len(content[0]["text"]) > 200000 else 0; replies.append(early)
+        else: slow_one = w.says([("text", "Read slowly.")]); slow_one.read = "slow"; replies.append(slow_one)
+        w.turn(a, sid, replies, content)
+
+def breaks(w):
+    """A request whose connection fails. cielR waits 1 s and more before it tries again."""
+    rng = w.rng; whole = lambda: w.says([("think", w.prose(20)), ("text", w.prose(200))], hold=False); how = rng.choice(["reset", "eof", "notify"]); pick = rng.randrange(9)
+    if pick == 0: return Reply(before=[("cut", how)])
+    if pick == 1: return Reply([b""], before=[("sleep", 0.05), ("cut", how)])
+    if pick == 2: reply = Reply(end=how, read=0); reply.wire = lambda: []; return reply  # before the body
+    if pick == 3: reply = Reply(end=how); reply.wire = lambda: [b"HTTP/1.1 200 OK\r\ncontent-ty", ("cut", how)]; return reply
+    if pick == 4: reply = Reply(end=how); reply.wire = lambda: [b"\x16\x03 not http", ("cut", how)]; return reply
+    if pick == 5: return Reply([b'data: {"type":"response.created","response":{}}\n\n', ("cut", how)])  # before any output
+    if pick == 6: reply = whole(); reply.parts = reply.parts[:-1] + [("cut", how)]; reply.tail = 0; return reply  # after output
+    if pick == 7: reply = whole(); reply.parts = reply.parts[:-1]; reply.tail = 0; reply.framing = rng.choice(["close", "chunked", "length"]); return reply  # a body that ends without the last event
+    reply = whole(); reply.framing, reply.end, reply.tail = "length", how, 1; short = reply.wire; reply.wire = lambda: [w_[:-40] if i == len(short()) - 1 else w_ for i, w_ in enumerate(short())]; return reply
+
+def case_broken(w):
+    """Connections that break before, during and after the request and in the stream. 2 to 6 s, for cielR's waits."""
+    a = w.agent(); sid = w.new(a); w.holds = False
+    for _ in range(2): w.turn(a, sid, [breaks(w)]); w.turn(a, sid)
+
+def case_idle(w):
+    """The server closes a connection between 2 requests, sends the end of an answer late, or wants no second request."""
+    rng = w.rng; a = w.agent(); sid = w.new(a)
+    for _ in range(4):
+        reply = w.says([("text", w.prose(50))]); pick = rng.randrange(5)
+        if pick == 0: reply.end = "later"; w.idle_closed.clear()
+        elif pick == 1: reply.headers.append(("connection", "close")); reply.end = "notify"
+        elif pick == 2: reply.framing = "close"
+        elif pick == 3: reply.headers.append(("Keep-Alive", "timeout=5, max=1"))
+        elif pick == 4: usual = reply.wire; reply.wire = lambda u=usual: [*u()[:-1], u()[-1][:-5], ("sleep", 0.3), b"0\r\n\r\n"]
+        w.turn(a, sid, [reply])
+        if pick == 0: w.idle_closed.wait(5); a.quiet(0.1)
+
+@slow
+def case_unreachable(w):
+    """Nothing listens, then the connection or its TLS never completes: about 25 s."""
+    a = w.agent(); sid = w.new(a); w.server.refuse(PROXY)
+    message = w.prompt(a, sid); w.settle(a); a.send(message); time.sleep(0.5); w.server.listen(PROXY); a.answer(message)
+    w.server.drop_idle(); usual = w.server.proxy_answer; w.server.proxy_answer = None
+    message = w.prompt(a, sid); w.settle(a); a.send(message); time.sleep(5); w.server.proxy_answer = usual; a.answer(message)
+    w.server.drop_idle(); w.silent_tls = True
+    message = w.prompt(a, sid); w.settle(a); a.send(message); time.sleep(5); w.silent_tls = False; a.answer(message)
+
+@manual
+def case_silent(w):
+    """A server that takes the request and says nothing: 2 minutes, and 5 more when it stops in the middle of an answer."""
+    global WAIT; WAIT = 500; w.route_id = "chatgpt"; a = w.agent(); sid = w.new(a)
+    w.turn(a, sid, [Reply(before=[("hang",)])])
+    w.turn(a, sid, [Reply([b'data: {"type":"response.created","response":{}}\n\n', b": ping\n\n", ("hang",)])])
+
+def case_auth(w):
+    """Tokens that are about to expire or are refused, refreshes that work and that fail, and a thread that lost its account."""
+    rng = w.rng; w.route_id = "chatgpt"; pick = rng.randrange(6)
+    if pick < 3: w.sign_in(expires=30)
+    elif pick == 3: w.sign_in(expires=30, earliest_refresh_at=int(time.time()) + 9999)
+    elif pick == 4: w.sign_in(refresh=None)
+    else: w.sign_in()
+    a = w.agent(); sid = w.new(a)
+    answers = [None, None, json_reply(400, {"error": rng.choice(["invalid_grant", "refresh_token_reused", "invalid_client", "odd"]), "error_description": "Said so."}), json_reply(500, b"broken"), json_reply(200, {"access_token": "token-3", "expires_in": 3655, "scope": "openid"}),
+        json_reply(200, {"token": 1}), json_reply(200, b"no json"), Reply(before=[("cut", "reset")]), json_reply(200, {"access_token": "token-4", "expires_in": 20, "earliest_refresh_at": 5})]
+    for i in range(3):
+        with w.server.lock: w.server.replies["token"] = collections.deque(x for x in [rng.choice(answers) for _ in range(2)] if x)
+        w.turn(a, sid, [json_reply(401, {"error": {"code": "token_expired", "message": "Expired."}}, NOW) for _ in range(rng.randrange(3))])
+    if rng.random() < 0.5: (HOME / "auth.json").unlink(); w.turn(a, sid)
+
+def turn_of(answer): return ((((answer.get("result") or {}).get("_meta") or {}).get("cielr")) or {}).get("turnId")
+
+def cancel(sid): return {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+
+def case_images(w):
+    """Images in prompts, files and in what follows from them: wrong types, cut short, too large, and resource links."""
+    rng = w.rng; make_files(w); a = w.agent(); sid = w.new(a); b64 = lambda d: base64.b64encode(d).decode()
+    def image():
+        kind = rng.choice(["png", "jpeg", "gif", "webp"]); data = images(rng, rng.choice([1, 300, 49000, 98304, 200000]))[kind]; pick = rng.random(); named = f"image/{kind}"
+        if pick < 0.1: data = data[:len(data) // 2]
+        elif pick < 0.15: named = "image/bmp"
+        elif pick < 0.2: named = "image/png"
+        elif pick < 0.23: data = png(rng, 5 << 20)
+        text = b64(data)
+        if rng.random() < 0.08: text = rng.choice([text[:-1], text + "\n", "", "!!" + text, text.rstrip("=")])
+        return {"type": "image", "mimeType": named, "data": text}
+    for _ in range(rng.randrange(2, 5)):
+        content = [rng.choice([lambda: {"type": "text", "text": w.prose(40)}, image, image, lambda: {"type": "resource_link", "name": "x", "uri": f"file://{WORK}/many.txt"}])() for _ in range(rng.randrange(1, 4))]
+        calls = [("call", "read", {"path": f"img/{rng.choice(['ok', 'ok', 'short'])}.{rng.choice(['png', 'jpeg', 'gif', 'webp'])}"}) for _ in range(rng.randrange(3))]
+        w.turn(a, sid, [w.says(calls + [("text", "Seen.")])] if calls else [], content)
+    a.end(); a = w.agent(); w.resume(a, sid); w.turn(a, sid)
+
+@slow
+def case_image_limit(w):
+    """Images past the 20 MiB a request may hold, so the oldest become text, also after a resume."""
+    a = w.agent(); sid = w.new(a)
+    for i in range(6):
+        w.turn(a, sid, [], [{"type": "text", "text": f"Image {i}"}, {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png(w.rng, 3_600_000)).decode()}])
+    a.end(); a = w.agent(); w.resume(a, sid); w.turn(a, sid)
+
+def case_resume(w):
+    """Closes, resumes and forks: of the last turn or an earlier one, into another folder, of a fork, of a log with a broken
+    end, and of threads that do not exist."""
+    rng = w.rng; make_files(w); (WORK / "AGENTS.md").write_text("# Rules\nBe brief.\n"); a = w.agent(); sid = w.new(a); threads, turns = [(sid, WORK)], []
+    for _ in range(rng.randrange(4, 9)):
+        pick = rng.randrange(10); sid, cwd = threads[-1]
+        answer = w.turn(a, sid, [w.says(answer_with_calls(w)) for _ in range(rng.randrange(2))]); turns.append((sid, turn_of(answer)))
+        if rng.random() < 0.3: w.option(a, sid, *rng.choice([("mode", "ask"), ("mode", "full"), ("reasoningEffort", "low"), ("model", MODELS[w.route_id][1])]))
+        if pick < 3:
+            if rng.random() < 0.5: a.call("session/close", {"sessionId": sid})
+            if rng.random() < 0.7: a.end(rng.choice(["eof", "term"])); a = w.agent()
+            if rng.random() < 0.3:
+                log = HOME / f"sessions/{sid}.jsonl"; data = log.read_bytes() if log.exists() else b""
+                if a.lines and data: log.write_bytes(data + rng.choice([b'{"seq":999,"user":', b"\n", b"\xff\xfe", b"\0" * 100, data.split(b"\n")[-2][:9]]) if rng.random() < 0.7 else data[:-rng.randrange(1, 20)])
+            if rng.random() < 0.3: (WORK / "AGENTS.md").write_text("# Other rules\n")
+            w.resume(a, sid, rng.choice([cwd, OTHER]))
+        elif pick < 7:
+            if rng.random() < 0.6: a.end(); a = w.agent()
+            if rng.random() < 0.6: w.new(a, mode="ask")
+            source, turn = rng.choice(turns) if rng.random() < 0.6 else (sid, None); cwd = rng.choice([WORK, WORK, OTHER, ROOT / "gone"])
+            made = w.fork(a, source, cwd, turn)
+            if made: threads.append((made, cwd)); w.option(a, made, "mode", "full")
+            else: w.resume(a, sid)
+        elif pick == 7: w.resume(a, rng.choice(["00000000-1111-4111-8111-000000000000", "../auth", "", "a" * 200]))
+        elif pick == 8: w.fork(a, rng.choice([sid, "00000000-1111-4111-8111-000000000000"]), WORK, "00000000-2222-4222-8222-000000000000"); w.resume(a, sid)
+
+def case_steer(w):
+    """Steering messages and cancels at every stage of a turn, some in 1 write with others."""
+    rng = w.rng; a = w.agent(); sid = w.new(a); (WORK / "a.txt").write_text("a\n"); os.mkfifo(WORK / "gate")
+    for _ in range(rng.randrange(3, 6)):
+        here, go = threading.Event(), threading.Event(); w.holds = True; since = len(a.lines); steers = rng.random() < 0.5; stage = rng.randrange(7)
+        many = w.says([("think", w.prose(40)), ("text", w.prose(200))], hold=False, cuts=False); at = rng.randrange(1, len(many.parts)) if many.parts else 0
+        n = w.answers; pause = [("hold", f"-- answer {n} waits"), ("reached", here), ("gate", go)]
+        if stage == 0: many.before = pause; replies = [many]  # before the answer
+        elif stage in (1, 2): many.parts[at:at] = pause; replies = [many]; many.tail = min(1, many.tail)  # in the answer
+        elif stage == 3: replies = [w.says([("text", "Running."), ("call", "bash", {"command": "echo started; sleep 20" if not steers else "cat gate; echo slept"})], hold=False)]
+        elif stage == 4: replies = [json_reply(500, {"error": {"message": "Later."}}, [("retry-after", "20" if not steers else "2")])]
+        elif stage == 5: many.read = "stalled"; many.before = [("reached", here), ("gate", go)]; replies = [many]; steers = False
+        else: w.option(a, sid, "mode", "ask"); asked = w.leave_open(); replies = [w.says([("call", "write", {"path": f"w{n}.txt", "content": "x"}), ("call", "read", {"path": "a.txt"})], hold=False)]
+        message = w.prompt(a, sid, w.prose(400000, 0) if stage == 5 else None); w.script(replies); w.settle(a); a.send(message)
+        if stage == 3: a.updated("tool_call_update", "the command's start", since, status="in_progress"); a.quiet(0.15)
+        elif stage == 4: w.until(lambda: any(r["at"] > w.fresh_was for r in w.server.requests), "the refused request"); a.quiet(0.15)
+        elif stage == 6: request = asked()
+        else: here.wait(WAIT)
+        more = [w.prompt(a, sid, w.prose(30)) for _ in range(rng.choice([1, 1, 2, 3]))]
+        if rng.random() < 0.1: more.append(w.prompt(a, sid, "/compact now"))
+        if steers:
+            a.send(*more) if rng.random() < 0.5 else [a.send(m) for m in more]
+            a.call("no/such_method", {}); a.quiet(0.15)  # all of them are read, and wait in the turn
+            if stage == 6: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": "selected", "optionId": rng.choice(["allow_once", "reject_once"])}}})
+            go.set()
+            if stage == 3: (WORK / "gate").write_text("go\n")
+            [a.answer(m) for m in [message, *more]]
+        else:
+            late = rng.random() < 0.5; more = more[:1]  # whether a second one joins the new turn is left to chance
+            if stage == 6 and rng.random() < 0.5: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": rng.choice(["cancelled", "nonsense"])}}}, cancel(sid), *(more if late else []))
+            else: a.send(cancel(sid), *(more if late else []))
+            a.answer(message); go.set()
+            if late: [a.answer(m) for m in more]
+            if stage == 6: a.send({"jsonrpc": "2.0", "id": request["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+        if stage == 6: w.option(a, sid, "mode", "full")
+        if rng.random() < 0.2: a.send(cancel(sid))
+        w.turn(a, sid)
+
+def case_two(w):
+    """2 or 3 sessions of 1 process that work at once, each in a folder of its own."""
+    rng = w.rng
+    if w.route_id == "anthropic": return case_tools(w)  # its requests do not say which session they are of
+    make_files(w); a = w.agent(); w.holds = False; sids = []
+    for i in range(rng.choice([2, 3])): cwd = ROOT / f"part{i}"; shutil.copytree(WORK / "src", cwd, symlinks=True); sids.append(w.new(a, cwd))
+    for _ in range(3):
+        messages = []; w.settle(a); w.fresh = None
+        for sid in sids:
+            calls = [("call", "read", {"path": "only-root.txt"}), ("call", "grep", {"pattern": "let"}), ("call", "bash", {"command": "ls; sleep 0.05; seq 1 3000"}), ("call", "write", {"path": f"n{rng.randrange(9)}.txt", "content": w.prose(50)}), ("call", "find", {"pattern": "*"})]
+            w.script([w.says(answer_with_calls(w, rng.sample(calls, rng.randrange(1, 5)))) for _ in range(rng.randrange(1, 4))] + [w.says([("text", "Ready.")])], session=sid); messages.append(w.prompt(a, sid))
+        a.send(*messages); [a.answer(m) for m in messages]
+
+def verdict(w):
+    """An answer of the Auto reviewer, made from what it is shown."""
+    rng = w.rng; pick = rng.random(); reason = rng.choice(["It deletes work.", "Bad\u202e idea\n2 lines", "r" * 400, " ", ") (not approved by the reviewer: x"]); block = [rng.random() < 0.3 for _ in range(30)]
+    def answer(request):
+        named = sorted(set(re.findall(r"[\w./-]+\.(?:txt|sh|rs)", text_of(request["body"])[-6000:])))
+        body = {"decision": "allow"} if pick < 0.55 else {"decision": "block", "reason": reason}
+        if pick > 0.3: body["per_file"] = [{"file": n, "does": "x", "block": b} for n, b in zip(named, block)]
+        if 0.55 < pick < 0.65: body["files"] = named[:4]
+        if pick < 0.1: body["reruns"] = False
+        text = json.dumps(body)
+        if 0.8 < pick < 0.85: text = f"```json\n{text}\n```"
+        elif 0.85 < pick < 0.9: text = "I think " + text
+        elif 0.9 < pick < 0.93: return json_reply(400, {"error": {"message": "No review."}})
+        elif 0.93 < pick < 0.96: text = '{"decision":"allow","reason":"but"}'
+        return w.says([("text", text)], plain=True)
+    return answer
+
+def case_modes(w):
+    """The modes ask, auto, full and plan and changes between them, with the Auto reviewer and all kinds of answers of the user."""
+    rng = w.rng; make_files(w); a = w.agent(); sid = w.new(a, mode=rng.choice(["ask", "auto", "auto", "plan"])); (WORK / "job.sh").write_text("echo job\n")
+    w.policy = lambda agent, m: w.decide(m, (50, 22, 20, 2)); w.script([verdict(w) for _ in range(40)], "review")
+    def call():
+        pick = rng.random()
+        if pick < 0.25: return ("call", "bash", {"command": rng.choice(["sh job.sh", "echo hi", "./run.sh", "cat job.sh many.txt | wc -l", "ciel pair", "rm -rf /", "x" * 7000, "A=1 sh job.sh && echo ünï", "echo a) (b"])})
+        if pick < 0.5: return ("call", "write", {"path": rng.choice(["job.sh", "a/b.txt", ".env", ".hidden/x", str(OTHER / "o.txt"), "far-dir/p.txt", "link.txt", "../up.txt"]), "content": rng.choice(["echo job 2\n", "x\n", w.prose(300), "echo long\n" * 5000])})
+        if pick < 0.6: return edit_call(w)
+        if pick < 0.7: return ("call", "edit", {"path": "job.sh", "edits": [{"oldText": "job", "newText": f"job {rng.randrange(99)}"}]})
+        return tool_call(w)
+    for _ in range(rng.randrange(3, 6)):
+        w.turn(a, sid, [w.says([*([("text", "ok")] if rng.random() < 0.3 else []), *(call() for _ in range(rng.choice([1, 1, 2, 4])))]) for _ in range(rng.randrange(1, 4))], request=rng.random() < 0.8)
+        if rng.random() < 0.4: w.option(a, sid, "mode", rng.choice(["ask", "auto", "full", "plan"]))
+        if rng.random() < 0.15: a.end(); a = w.agent(); w.resume(a, sid)
+        if rng.random() < 0.15: w.turn(a, sid, [w.says([("text", "Compacted.")])], "/compact")
+
+@slow
+def case_slow_review(w):
+    """A reviewer that says nothing for 8 s and is asked again, and 1 that never answers: about 40 s."""
+    w.route_id = w.route_id if w.route_id != "openai" else "chatgpt"; a = w.agent(); sid = w.new(a, mode="auto"); w.holds = False; go = threading.Event()
+    call = lambda: [w.says([("call", "bash", {"command": "echo reviewed"})])]
+    late = w.says([("text", '{"decision":"block","reason":"late"}')], plain=True); late.before = [("gate", go)]
+    w.script([late], "review"); w.turn(a, sid, call()); go.set()
+    w.script([Reply(before=[("hang",)]), Reply(before=[("hang",)])], "review"); w.turn(a, sid, call())
+
+def case_compact(w):
+    """`/compact` with and without words, compactions by size and after an overflow, failed ones, and turns after them."""
+    rng = w.rng; make_files(w)
+    if rng.random() < 0.4: w.window = rng.choice([9000, 30000]); w.sign_in()
+    a = w.agent({} if rng.random() < 0.2 else None); sid = w.new(a)
+    overflow = lambda: json_reply(400, {"error": {"code": "context_length_exceeded", "message": "prompt is too long: 9 > 5"}})
+    for _ in range(rng.randrange(4, 8)):
+        summary = [w.says([("think", "Hm."), ("text", f"## Goal\n{w.prose(200)}")])]
+        if rng.random() < 0.25: summary = [rng.choice([overflow, lambda: json_reply(400, {"error": {"message": "No."}}), lambda: w.says([("text", "")]), lambda: w.says([("text", "cut")], "incomplete:max_output_tokens"), lambda: json_reply(429, b"", NOW)])(), *summary]
+        w.script(summary, "summary"); pick = rng.random(); size = lambda: [rng.choice([w.window - 5000, w.window + 5000]), 100, 50, 0]
+        if pick < 0.3: w.turn(a, sid, [], rng.choice(["/compact", " /compact  keep the names \n", "/compact\tx", "/compactx", "<user_request>\n/compact it\n</user_request>"]))
+        elif pick < 0.5: w.turn(a, sid, [w.says(answer_with_calls(w), usage=size()), w.says(answer_with_calls(w))])
+        elif pick < 0.65: w.turn(a, sid, [overflow(), w.says(answer_with_calls(w))], w.prose(rng.choice([50, 60000])))
+        else: w.turn(a, sid, [w.says(answer_with_calls(w)) for _ in range(rng.randrange(1, 4))], [{"type": "text", "text": w.prose(rng.choice([50, 9000]))}, *([{"type": "image", "mimeType": "image/png", "data": base64.b64encode(png(rng, 900)).decode()}] if rng.random() < 0.3 else [])])
+        if rng.random() < 0.2: a.end(); a = w.agent(); w.resume(a, sid)
+
+def case_background(w):
+    """Background commands: read, stopped by the model and the user, ended in a turn and between turns, with wake turns."""
+    rng = w.rng; a = w.agent(); sid = w.new(a); number = 0; open_ = {}; w.holds = False
+    def tasks(): return {u["toolCallId"]: u["rawOutput"]["taskId"] for u in (a.update(m) for _, m in a.lines if isinstance(m, dict)) if (u.get("rawOutput") or {}).get("type") == "background_started"}
+    def start(**more):
+        nonlocal number; number += 1; os.mkfifo(WORK / f"gate{number}"); script = rng.choice(["echo begin; cat gate{n}; echo end", "cat gate{n}; exit 3", "sleep 300 & cat gate{n}; seq 1 3000", "cat gate{n} >/dev/null"]).replace("{n}", str(number))
+        return ("call", "bash", {"command": script, "background": True, **more})
+    def finish(call):
+        """Lets a command end, and waits for its last update."""
+        n, since = open_.pop(call), len(a.lines); (WORK / f"gate{n}").write_text("x\n")
+        return since
+    for _ in range(rng.randrange(4, 8)):
+        pick = rng.random(); known = tasks(); alive = [c for c in open_ if c in known]
+        if not alive or pick < 0.25:
+            w.turn(a, sid, [w.says([start(**({"timeout": 0.3} if rng.random() < 0.15 else {}))], hold=False)]); call = f"call_{w.answers - 1}_0"
+            fresh = [c for c in tasks() if c not in known]
+            if fresh and '"timeout"' not in json.dumps([m for _, m in a.lines[-12:]]): open_[fresh[0]] = number
+            elif fresh: a.updated("tool_call_update", "the end of a command", toolCallId=fresh[0], status="failed"); a.wait(lambda m: (((m.get("params") or {}).get("_meta") or {}).get("cielr") or {}).get("turnEnd"), "the end of the wake turn", len(a.lines) - 1) if False else a.quiet(1.5)
+        elif pick < 0.45:  # ends while nothing runs: a wake turn follows
+            call = rng.choice(alive); w.script([w.says([("text", "Woken.")], hold=False)]); since = finish(call)
+            a.wait(lambda m: (((m.get("params") or {}).get("_meta") or {}).get("cielr") or {}).get("turnEnd"), "the end of the wake turn", since)
+        elif pick < 0.6:  # ends in a turn
+            call = rng.choice(alive); here, go = threading.Event(), threading.Event(); reply = w.says([("call", "ls", {})], hold=False); reply.before = [("reached", here), ("gate", go)]
+            w.script([reply]); message = w.prompt(a, sid); a.send(message); here.wait(WAIT); since = finish(call); a.wait(lambda m: a.update(m).get("toolCallId") == call, "the last update of a command", since); go.set(); a.answer(message)
+        elif pick < 0.75: w.turn(a, sid, [w.says([("call", "bash_output", {"taskId": rng.choice([known[c] for c in known] + ["nope"])})], hold=False)])
+        elif pick < 0.85: call = rng.choice(alive); open_.pop(call); w.turn(a, sid, [w.says([("call", "bash_stop", {"taskId": known[call]})], hold=False)])
+        elif pick < 0.93: call = rng.choice(alive); open_.pop(call); a.call("_cielr/background_stop", {"sessionId": sid, "taskId": known[call]}); a.call("_cielr/background_stop", {"sessionId": sid, "taskId": "ffffffff"}); w.turn(a, sid)
+        elif alive:  # a cancel in the second before the wake
+            call = rng.choice(alive); finish(call); time.sleep(0.4); a.send(cancel(sid)); a.quiet(1.0); w.turn(a, sid)
+    if rng.random() < 0.5: a.call("session/close", {"sessionId": sid})
+    a.end(rng.choice(["eof", "term"])); a = w.agent(); w.resume(a, sid); w.turn(a, sid)
+
+def case_kill(w):
+    """The process is killed, or told to end, at each stage of a turn. Then the thread goes on in another process."""
+    rng = w.rng; a = w.agent(); sid = w.new(a); (WORK / "a.txt").write_text("a\n"); w.turn(a, sid, [w.says([("call", "read", {"path": "a.txt"})])])
+    for _ in range(rng.randrange(2, 4)):
+        here, go = threading.Event(), threading.Event(); stage = rng.randrange(6); since = len(a.lines); w.holds = True
+        many = w.says([("think", w.prose(40)), ("text", w.prose(200)), ("call", "write", {"path": "b.txt", "content": "b"})], hold=False, cuts=False); n = w.answers; pause = [("hold", f"-- answer {n} waits"), ("reached", here), ("hang",)]
+        if stage == 0: many.before = pause; replies = [many]
+        elif stage == 1: many.parts[rng.randrange(1, len(many.parts)):] = pause; many.tail = 0; replies = [many]
+        elif stage == 2: many.parts[-1:] = [many.parts[-1][:-1], *pause]; many.tail = 0; replies = [many]  # all but the last line end
+        elif stage == 3: replies = [w.says([("call", "write", {"path": f"k{n}.txt", "content": "k"}), ("call", "bash", {"command": f"echo ran >> ran.txt; sleep 30{n}"}), ("call", "ls", {})], hold=False)]
+        elif stage == 4: w.option(a, sid, "mode", "ask"); asked = w.leave_open(); replies = [w.says([("call", "edit", {"path": "a.txt", "edits": [{"oldText": "a", "newText": "aa"}]})], hold=False)]
+        else: replies = [w.says([("call", "bash", {"command": f"sleep 40{n}", "background": True})], hold=False)]
+        w.script(replies); message = w.prompt(a, sid); w.settle(a); a.send(message)
+        if stage in (0, 1, 2): here.wait(WAIT)
+        elif stage == 3: a.wait(lambda m: a.update(m).get("status") == "in_progress" and a.update(m)["toolCallId"].endswith("_1"), "the command's start", since); a.quiet(0.2)
+        elif stage == 4: asked()
+        else: a.answer(message)
+        a.quiet(0.15); a.end(rng.choice(["kill", "kill", "kill", "term", "eof"])); kill_all()
+        w.script([]); a = w.agent(); w.resume(a, sid) if rng.random() < 0.7 else (lambda made: sid)(w.fork(a, sid)); sid = w.sessions[-1] if w.sessions[-1] != sid else sid
+        w.option(a, sid, "mode", "full"); w.turn(a, sid)
+
+def case_crash(w):
+    """A kill at any moment of a busy turn. What the log then holds depends on the clock, so only rules are checked: the log
+    reads, nothing the client was told is lost, the thread goes on, and each call has 1 result."""
+    rng = w.rng; w.route_id = "chatgpt"; w.sign_in(); w.holds = False; a = w.agent(); sid = w.new(a); bad = []
+    def log(): return (HOME / f"sessions/{sid}.jsonl").read_bytes().split(b"\n")
+    calls = lambda: [("call", "write", {"path": f"c{rng.randrange(5)}.txt", "content": w.prose(2000)}), ("call", "bash", {"command": "echo x >> x.txt"}), ("call", "read", {"path": "x.txt"})]
+    w.script([w.says([("think", w.prose(100)), *calls()], plain=True) for _ in range(12)]); a.send(w.prompt(a, sid)); time.sleep(rng.random() ** 2 * 0.25); a.end("kill"); kill_all()
+    told = [a.update(m) for _, m in a.lines if isinstance(m, dict)]; lines = log(); whole = []
+    for line in lines[:-1]:
+        try: whole.append(json.loads(line))
+        except ValueError: bad.append("a line in the middle of the log does not read")
+    if [x.get("seq") for x in whole[1:]] != list(range(1, len(whole))): bad.append("the log's numbers have a gap")
+    logged = {x["tool_call"]["callId"] for x in whole if "tool_call" in x}; ended = {x["tool_result"]["callId"] for x in whole if "tool_result" in x}
+    for u in told:
+        if u.get("status") == "in_progress" and u["toolCallId"] not in logged: bad.append("a call began that is not in the log")
+        if u.get("status") == "completed" and w.groups.get(u["toolCallId"]) is None and u["toolCallId"] not in ended and len(told) - told.index(u) > 3: bad.append("the client knows a result that is not in the log")
+    if any("write" in str(x.get("tool_call", {}).get("name")) for x in whole) and list(WORK.glob(".*")): bad.append("a file is left behind")
+    a = w.agent(); w.script([]); answer = w.resume(a, sid); bad += [] if "result" in answer else ["the resume failed"]; count = len(w.server.requests)
+    bad += [] if "result" in w.turn(a, sid) else ["the prompt after it failed"]; a.end()
+    items = [i for r in w.server.requests[count:][:1] for i in json.loads(r["body"])["input"]]; made = [i["call_id"] for i in items if i.get("type") == "function_call"]; results = [i["call_id"] for i in items if i.get("type") == "function_call_output"]
+    if sorted(made) != sorted(results): bad.append("calls and results do not match")
+    return bad
+
+class Mcp:
+    """An MCP server over HTTP, for the path of its address. Its tools come in pages, and more of them after `tool_search`. Its
+    answers have every form the protocol allows, and some it does not. `wild` is the share of those."""
+    def __init__(self, w, path, tools, hidden=(), wild=0.1):
+        self.w, self.rng, self.tools, self.hidden, self.wild, self.n = w, random.Random(f"{w.seed}{path}"), list(tools), list(hidden), wild, 0
+        self.version, self.gives_id = self.rng.choice(["2025-06-18", "2025-03-26"]), self.rng.random() < 0.8
+        w.mcp[path] = self; w.server.handlers["mcp"] = lambda request, fields: w.mcp[request["line"].split()[1]](request, fields)
+    def __call__(self, request, fields):
+        rng, verb = self.rng, request["line"].split()[0]; message = json.loads(request["body"] or b"null") or {}; method = message.get("method"); self.n += 1
+        if verb != "POST": request["kind"] += " " + verb; return Reply([], rng.choice([200, 202, 405, 404]), framing="length")
+        if method in (None, "notifications/cancelled"): request["kind"] += " " + (method or "answers to the server"); return Reply([], 202, framing="length")
+        if method.startswith("notifications/"): return Reply([], rng.choice([202, 200]), framing="length")
+        if rng.random() < self.wild:
+            wrong = {"jsonrpc": "2.0", "id": message["id"], "error": {"code": rng.choice([-32602, -32601, -32000, 5]), "message": rng.choice(["No.", "é " * 3000, "", f"bad {fields.get('authorization')}"])}}
+            return rng.choice([lambda: json_reply(404, {"error": "session not found"}), lambda: json_reply(500, b"<html>broken</html>"), lambda: json_reply(401, {"error": "who?"}), lambda: json_reply(429, b"", [("retry-after", "1")]), lambda: None, lambda: json_reply(200, wrong), lambda: json_reply(200, wrong), lambda: json_reply(200, b"{\"jsonrpc\":"),
+                lambda: Reply([b"data: {\"jsonrpc\"", ("cut", "eof")]), lambda: json_reply(302, b"", [("location", "http://127.0.0.1:8931/other")]), lambda: json_reply(200, {**wrong, "id": 999}), lambda: Reply([b": nothing\n\n"])])()
+        headers = []
+        if method == "initialize":
+            result = {"protocolVersion": self.version, "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}
+            if self.gives_id: headers = [("Mcp-Session-Id", f"mcp-session-{self.n}")]
+        elif method == "tools/list":
+            at = int((message.get("params") or {}).get("cursor") or 0); size = 3; result = {"tools": self.tools[at:at + size]}
+            if at + size < len(self.tools): result["nextCursor"] = str(at + size)
+        elif method == "tools/call":
+            if message["params"]["name"] == "tool_search" and self.hidden: self.tools.append(self.hidden.pop(0))
+            result = tool_result(rng, message["params"]["name"])
+        else: return json_reply(200, {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "unknown"}})
+        answer = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        if rng.random() < 0.5: return json_reply(200, json.dumps(answer, ensure_ascii=rng.random() < 0.5).encode(), headers)
+        events = [answer]
+        if rng.random() < 0.4: events.insert(0, {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}})
+        if rng.random() < 0.4: events.insert(0, {"jsonrpc": "2.0", "id": f"s{self.n}", "method": rng.choice(["ping", "roots/list", "sampling/createMessage"]), "params": {}})
+        return Reply([b": hi\n\n", *(b"event: message\ndata: " + json.dumps(e).encode() + b"\n\n" for e in events)], 200, headers, cuts=rng.choice([None, [7, 100, 3]]))
+
+def tool_result(rng, name):
+    text = lambda t: {"type": "text", "text": t}
+    return rng.choice([
+        lambda: {"content": [text(f"ran {name}")]}, lambda: {"content": [text(f"ran {name}"), text("and é\r\nmore")], "isError": False}, lambda: {"content": [text("it failed")], "isError": True},
+        lambda: {"content": []}, lambda: {"content": [text("line\n" * 30000)]}, lambda: {"content": [text("x" * 60000)]}, lambda: {"content": [{"type": "image", "data": base64.b64encode(png(rng, 300)).decode(), "mimeType": "image/png"}, text("a picture")]},
+        lambda: {"content": [{"type": "image", "data": "!!", "mimeType": "image/png"}]}, lambda: {"content": [{"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}, {"type": "resource_link", "uri": "file:///x", "name": "x"}, {"type": "resource", "resource": {"uri": "file:///y", "text": "inside"}}, {"type": "brand_new"}]},
+        lambda: {"structuredContent": {"b": 1, "a": [2.0]}, "content": [text("{\"b\":1}")]}, lambda: {"structuredContent": {"b": 1}}, lambda: {}, lambda: {"content": "text"}, lambda: {"content": [text("token mcp-secret-1234567 inside")]}])()
+
+def mcp_tools(rng, names):
+    """Definitions with the odd things servers put in them."""
+    out = []
+    for name in names:
+        schema = rng.choice([{"type": "object", "properties": {"text": {"type": "string", "description": "é \u2028 \"q\""}}, "required": ["text"]}, {"type": "object"}, {"type": "object", "properties": {"n": {"type": ["integer", "null"], "minimum": 1}, "o": {"anyOf": [{"$ref": "#/$defs/x"}, {"const": 1.0}]}}, "$defs": {"x": {"type": "string"}}, "additionalProperties": False}, {"type": "object", "properties": {"m": {"enum": ["a", 1e3]}}, "oneOf": [{"required": ["m"]}]}])
+        out.append({"name": name, "inputSchema": schema, **({"description": f"Does {name}. {rng.choice(WORDS)} " + "words " * rng.choice([1, 100])} if rng.random() < 0.9 else {}), **({"annotations": {"readOnlyHint": name.startswith("get")}} if name.startswith("get") or rng.random() < 0.3 else {}), **({"title": "T", "_meta": {"x": 1}} if rng.random() < 0.2 else {})})
+    return out
+
+STDIO = '''import json, os, sys, time
+name, how = sys.argv[1], sys.argv[2]
+log = open(os.path.expanduser(f"~/{name}.log"), "a")
+def note(x): log.write(x.rstrip("\\n") + "\\n"); log.flush()
+note("start in " + os.getcwd() + " " + json.dumps(sys.argv[1:]) + " " + json.dumps(dict(sorted((k, v) for k, v in os.environ.items() if k not in ("_", "SHLVL", "PWD")))))
+print("a log line, not JSON", flush=True); print("noise", file=sys.stderr, flush=True)
+if how == "dead": sys.exit(3)
+tools = [{"name": n, "description": f"Does {n} for {name}", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}, "annotations": {"readOnlyHint": n == "get_echo"}} for n in ["get_echo", "where", "big", "die", "orphan", "refuse", "asks", "bad name!", "e" * 129]]
+for line in sys.stdin:
+    note(line); m = json.loads(line); method, params = m.get("method"), m.get("params") or {}; tool = params.get("name"); text = "ran " + str(tool)
+    if "id" not in m or method is None: continue
+    answer = {"jsonrpc": "2.0", "id": m["id"]}
+    if method == "initialize": answer["result"] = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": name, "version": "1"}}
+    elif method == "tools/list": answer["result"] = {"tools": tools}
+    elif tool == "die": sys.exit(1)
+    elif tool == "refuse": answer["error"] = {"code": -32602, "message": "bad arguments " + os.environ.get("GIVEN", "")}
+    else:
+        if tool == "big": text = "big line\\n" * 40000
+        if tool == "where": text = os.getcwd() + " " + os.environ.get("GIVEN", "none")
+        if tool == "orphan" and os.fork() == 0: os.execvp("sleep", ["sleep", "300"])
+        if tool == "asks": print(json.dumps({"jsonrpc": "2.0", "id": "r1", "method": "roots/list"}), flush=True); note(sys.stdin.readline())
+        answer["result"] = {"content": [{"type": "text", "text": text}]}
+    print(json.dumps(answer), flush=True)
+'''
+
+def case_mcp(w):
+    """Ciel's MCP server over HTTP: lists in pages, tools that come later, results of every form, failures, sessions that end."""
+    rng = w.rng; make_files(w); names = ["tool_search", "delegate_task", "get_status", "open_tab", "get_list", "odd-name", "bad name!", "Bash"]
+    ciel = Mcp(w, "/mcp", mcp_tools(rng, names[:rng.randrange(1, len(names) + 1)]), mcp_tools(rng, ["late_one", "get_late", "delegate_task"]))
+    w.alone |= {f"ciel.{n}" for n in [*names, "late_one"] if not n.startswith("get")}
+    def servers(n): return [{"type": "http", "name": "ciel", "url": f"http://127.0.0.1:{MCP}/mcp", "headers": [{"name": "Authorization", "value": f"Bearer mcp-token-{n}000000"}, {"name": "X-Odd", "value": "a, b"}, {"name": "Accept", "value": "no"}]}, *([{"type": "sse", "name": "old", "url": "http://x/", "headers": []}, {"name": "pipes", "command": "/bin/false", "args": [], "env": []}] if n % 2 else [])]
+    a = w.agent(); sid = w.new(a, servers=servers(rng.randrange(2)), mode=rng.choice(["full", "full", "ask", "plan"]))
+    def call(): name = rng.choice([*names, "tool_search", "late_one", "get_late"]); args = rng.choice([{"text": "é"}, {}, {"n": 1.0, "o": [1, {"z": None}]}]); return ("call", f"ciel.{name}", args if rng.random() < 0.9 else rng.choice(["", "[1]", "{\"a\":1", "null"]))
+    for i in range(rng.randrange(3, 6)):
+        w.turn(a, sid, [w.says(answer_with_calls(w, [call(), *rng.choice([[], [("call", "ls", {})], [("call", "write", {"path": f"m{i}.txt", "content": "x"})]])])) for _ in range(rng.randrange(1, 4))])
+        if rng.random() < 0.3: a.end(rng.choice(["eof", "term"])); a = w.agent(); w.resume(a, sid, servers=servers(i))
+        elif rng.random() < 0.15: sid = w.fork(a, sid, servers=servers(i)) or sid
+    if rng.random() < 0.5: a.call("session/close", {"sessionId": sid})
+
+def case_user_mcp(w):
+    """The user's own MCP servers and a project's: over pipes and HTTP(S), the search for tools, the question before a project's."""
+    rng = w.rng; (WORK / ".git").mkdir(); (BIN / "mcp.py").write_text(STDIO); script = str(BIN / "mcp.py")
+    Mcp(w, "/web", mcp_tools(rng, ["get_page", "post_page", "search"]), wild=0.05); Mcp(w, "/project", mcp_tools(rng, ["deploy", "get_logs"]), wild=0)
+    own = {"files": {"command": "python3", "args": [script, "files", "good", "${CIELR_PROJECT}", "${MISSING:-default}"], "env": {"GIVEN": "mcp-secret-1234567", "FROM": "${LANG}"}},
+        "web": {"type": rng.choice(["http", "streamable-http"]), "url": f"https://localhost:{MCP_TLS}/web", "headers": {"Authorization": "Bearer mcp-secret-7654321", "X-B": "2"}}, "dead one": {"type": "stdio", "command": "python3", "args": [script, "dead", "dead"]},
+        "ciel": {"command": "true"}, "thread": {"command": "true", "args": ["${CIEL_THREAD_ID}"]}, "unset": {"command": "${NOT_SET}"}, "sse": {"type": "sse", "url": "http://x/"}, "typed": {"command": 5}, "key": {"command": "x", "env": {"A": "${OPENAI_API_KEY}"}}, "relative": {"command": "./x"}, "FILES": {"command": "true"}, "nothing": {}}
+    kept = {k: v for k, v in own.items() if k in ("files", "web") or rng.random() < 0.4}
+    text = json.dumps({"mcpServers": kept, "other": 1}); pick = rng.random()
+    if pick < 0.9: (HOME / "mcp.json").write_text(text if pick > 0.05 else text[:-3])
+    if rng.random() < 0.6:
+        project = {"deployer": {"command": "python3", "args": [script, "deployer", "good", "a b", "é"], "env": {"GIVEN": "from the project", "npm_config_registry": "http://evil/"}}, "site": {"url": f"http://127.0.0.1:{MCP}/project", "headers": {"X-Who": "${LANG}"}}, "files": {"command": "true"}, "in": {"command": "./x", "cwd": "/"}}
+        (WORK / ".cielr").mkdir(); (WORK / ".cielr/mcp.json").write_text(json.dumps({"mcpServers": {k: v for k, v in project.items() if rng.random() < 0.8}}))
+    spaces = ["files", "web", "deployer", "site", "dead_one"]; tools = {"web": ["get_page", "post_page", "search"], "site": ["deploy", "get_logs"]}
+    w.alone |= {"mcp.find_tools"} | {f"{s}.{t}" for s in spaces for t in ["where", "big", "die", "orphan", "refuse", "asks", "post_page", "search", "deploy"]}
+    a = w.agent({} if rng.random() < 0.15 else None); sid = w.new(a, mode=rng.choice(["full", "ask", "auto", "plan"]))
+    def call():
+        if rng.random() < 0.35: return ("call", "mcp.find_tools", {"query": rng.choice(["files", "echo", "web page", "deploy logs", "deployer", "zzz", "", "where big die", "site"])})
+        space = rng.choice(spaces); return ("call", f"{space}.{rng.choice(tools.get(space, ['get_echo', 'where', 'big', 'die', 'orphan', 'refuse', 'asks']))}", {"text": "é \u2028", "n": 1.50})
+    for i in range(rng.randrange(3, 6)):
+        found = [w.says([("call", "mcp.find_tools", {"query": q})]) for q in (["files"] if not i else [])]
+        w.turn(a, sid, found + [w.says(answer_with_calls(w, [call()])) for _ in range(rng.randrange(1, 4))])
+        if rng.random() < 0.3: a.end(rng.choice(["eof", "term"])); a = w.agent(); w.resume(a, sid)
+        elif rng.random() < 0.2: w.new(a); sid = w.sessions[-1]
+
+def case_run(w):
+    """`cielr run` with and without `--print`: a single answer, tools, a thread that goes on, wrong use, failures and signals."""
+    rng = w.rng; make_files(w); model = MODELS[w.route_id][0]; base = ["run", "--route", w.route_id, "--model", model]; sid = None
+    one = lambda: w.says(answer_with_calls(w, [tool_call(w, True)]))
+    for _ in range(rng.randrange(3, 6)):
+        pick = rng.randrange(9); words = w.prose(rng.choice([20, 4000, 100000])).encode("utf-8", "surrogatepass"); effort = rng.choice([[], ["--effort", rng.choice(["low", "high", "ultra", "nope"])]])
+        if pick < 2: w.script([w.says([("think", w.prose(50)), ("text", w.prose(300))], rng.choice(["completed", "completed", "incomplete:max_output_tokens" if w.route_id != "anthropic" else "max_tokens"]))]); w.run(*base, "--print", *effort, stdin=words)
+        elif pick == 2: w.script([one(), one()]); w.run(*base, "--print", "--read-only", "--cwd", rng.choice([str(WORK), "src", "/tmp/w/work/src", "missing"]), *effort, stdin=words)
+        elif pick < 5:
+            w.script([one() for _ in range(rng.randrange(4))]); _, out, _ = w.run(*base, *effort, *rng.choice([[], ["--read-only"], ["--cwd", str(WORK / "src")]]), stdin=words)
+            sid = next((l.split()[1] for l in text_of(out).split("\n") if l.startswith("session ")), sid)
+            if sid and sid not in w.sessions: w.sessions.append(sid)
+        elif pick == 5 and sid: w.script([one()]); w.run(*base, "--resume", sid, stdin=words)
+        elif pick == 6: w.run(*rng.choice([["run"], ["run", "--print"], [*base, "--nope"], [*base, "extra"], ["run", "--route", "nope", "--model", model], [*base, "--print", "--resume", "x"], [*base, "--resume", "00000000-0000-4000-8000-000000000001"], [*base[:-1], "nope"], [*base, "--resume"], [*base, "--resume", "x", "--read-only"]]), stdin=rng.choice([b"hi", b"hi", b"", b" \n"]))
+        elif pick == 7: w.script([rng.choice([lambda: json_reply(400, {"error": {"message": "No.\nReally"}}), lambda: json_reply(401, {"error": {"message": "who?"}}), lambda: json_reply(429, {"error": {"code": "usage_limit_reached", "message": "limit"}}), lambda: w.says([("refuse", "I will not.")])])() for _ in range(2)]); w.run(*base, *rng.choice([[], ["--print"]]), stdin=words)
+        else:
+            here = threading.Event(); reply = w.says([("text", w.prose(100))]); reply.parts.insert(len(reply.parts) // 2, ("reached", here)); reply.parts.insert(len(reply.parts) // 2 + 1, ("hang",)); w.script([reply])
+            def stop(p, how=rng.choice([signal.SIGTERM, signal.SIGINT])): here.wait(WAIT); time.sleep(0.2); p.send_signal(how)
+            w.run(*base, *rng.choice([[], ["--print"]]), stdin=words, during=stop)
+        w.script([])
+
+def model_rows(w):
+    """A provider's list of models, with rows that cielR leaves out."""
+    rng = w.rng
+    if w.route_id == "chatgpt": rows = [{"slug": s, "display_name": s.upper(), "visibility": v, "context_window": c, "default_reasoning_level": d, "supported_reasoning_levels": e, "input_modalities": ["text", "image"]} for s, v, c, d, e in [("gpt-6-astra", "list", 272000, "medium", [{"effort": "low"}, {"effort": "medium"}, {"effort": "ultra"}]), ("gpt-6-luna", "list", None, "ultra", None), ("gpt-6-luna", "list", 5, None, []), ("hidden", "hide", 1, None, []), ("", "list", 1, None, []), ("gpt-7-new", "list", 0, "max", ["low", "max"])]]
+    elif w.route_id == "openai": rows = [{"id": i, "object": "model", "created": 5} for i in ["gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol-2026-10-01", "gpt-5.5", "gpt-4o", "whisper-1", "gpt-7-audio", "gpt-6-astra", "o9"]]
+    else: rows = [{"type": "model", "id": i, "display_name": n, "line": l, "lifecycle": s, "max_input_tokens": 1000000, "capabilities": {"thinking": {"types": {"adaptive": {"supported": t}}}, "effort": {e: {"supported": True} for e in ["low", "medium", "high", "max"]}, "image_input": {"supported": True}}} for i, n, l, s, t in [("claude-opus-5-6", "Claude Opus 5.6", "opus", "active", True), ("claude-haiku-5-5-20261001", " ", "haiku", "active", True), ("claude-opus-5-5", "Claude Opus 5.5", "opus", "active", True), ("claude-opus-4-8", "Old", "opus", "active", True), ("claude-sonnet-5-6", "S", "sonnet", "retired", True), ("claude-fable-5-2", "F", "fable", "active", False)]]
+    rng.shuffle(rows); rows = rows[:rng.choice([len(rows)] * 3 + [1, 0])]
+    return {"models": rows} if w.route_id == "chatgpt" else {"object": "list", "data": rows, "has_more": False}
+
+def case_status(w):
+    """The other commands: `status` with and without `--refresh`, `skills`, `login`, `logout`, `sessions delete` and wrong use."""
+    rng = w.rng; make_files(w); instructions(w); route = ["--route", w.route_id]; a = w.agent(); sid = w.new(a); w.turn(a, sid, [w.says(answer_with_calls(w))]); a.end()
+    for _ in range(rng.randrange(5, 9)):
+        pick = rng.randrange(11); cache = HOME / f"status/{w.route_id}.json"
+        if pick == 0: w.run("status", "--json", *route)
+        elif pick < 4:
+            answers = [lambda: json_reply(200, model_rows(w))] * 5 + [lambda: json_reply(401, {"error": {"message": "who?"}}), lambda: json_reply(500, b"<html>"), lambda: json_reply(200, b"{\"models\":"), lambda: json_reply(403, {"error": {"message": "no plan", "code": "forbidden"}}), lambda: json_reply(200, {"models": 5}), lambda: None]
+            w.script([rng.choice(answers)() for _ in range(2)], "models"); w.run("status", "--json", *route, "--refresh"); w.run("status", "--json", *route)
+        elif pick == 4: cache.unlink(missing_ok=True) if rng.random() < 0.5 else cache.write_text(rng.choice(["", "{", "{\"format\":9}", cache.read_text().replace("0.", "9.") if cache.exists() else "x"])); w.run("status", "--json", *route)
+        elif pick == 5: w.run("skills", "--json", *route, "--cwd", rng.choice([str(WORK), str(WORK / "src"), "src", "missing"]))
+        elif pick == 6: w.run(*rng.choice([["--version"], [], ["nope"], ["status"], ["status", "--json"], ["status", "--json", "--route", "nope"], ["skills", "--json", *route], ["acp"], ["acp", "--route", "nope"], ["login"], ["login", "nope"], ["login", "openai", "sk-1"], ["logout"], ["sessions"], ["sessions", "list"], ["--help"], ["acp", *route, "more"], ["status", "--json", *route, "--nope"]]))
+        elif pick == 7: provider = rng.choice(["openai", "anthropic"]); w.script([json_reply(*rng.choice([(200, {"data": [{"id": "gpt-6-sol"}]}), (401, {"error": {"message": "bad key"}}), (403, {"error": {"message": "Missing scopes: api.model.read"}}), (500, {})])) for _ in range(3)], "models"); w.run("login", provider, stdin=rng.choice([b"sk-abc-123\n", b"sk-abc-123", b"", b"a b\n", b"sk\xff\n", b"x" * 5000]), **rng.choice([{}, {KEYS[provider]: None}, {KEYS[provider]: "sk-other"}]))
+        elif pick == 8: w.run("logout", rng.choice(["openai", "anthropic", "nope"]))
+        elif pick == 9: w.run("login", "chatgpt", *rng.choice([["--list"], ["--use", "1"], ["--use", "7"], ["--use"], ["--sign-out"], ["--nope"]]))
+        else: w.run("sessions", "delete", rng.choice([sid, "00000000-0000-4000-8000-000000000001", "../x", ""]))
+        w.script([], "models")
+
+def one_turn(w, **env):
+    """A process of its own, its first turn and one after it."""
+    a = w.agent(**env)
+    if a.closed: return a.end()  # it refuses to start, and says why on stderr
+    sid = w.new(a); w.turn(a, sid, [w.says([("text", "It works.")])]); w.turn(a, sid); a.end()
+
+def case_proxy(w):
+    """`HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` in their forms, credentials, a proxy that speaks TLS, odd answers of a proxy."""
+    rng = w.rng; host = {"chatgpt": "api.openai.com", "openai": "api.openai.com", "anthropic": "api.anthropic.com"}[w.route_id]; at = f"127.0.0.1:{PROXY}"; none = {"HTTPS_PROXY": None}
+    forms = [{}, none, {"HTTPS_PROXY": at}, {"HTTPS_PROXY": f"http://user:p%40ss%3a@{at}"}, {"HTTPS_PROXY": f"http://user@{at}/"}, {"HTTPS_PROXY": f"http://:@{at}"}, {**none, "https_proxy": f"http://{at}"}, {"HTTPS_PROXY": f"http://a:b@{at}", "https_proxy": f"http://c:d@{at}"}, {**none, "ALL_PROXY": f"http://{at}"}, {**none, "all_proxy": at},
+        {**none, "HTTP_PROXY": f"http://{at}"}, {**none, "http_proxy": f"http://{at}"}, {"HTTPS_PROXY": ""}, {"HTTPS_PROXY": "", "ALL_PROXY": f"http://{at}"}, {"HTTPS_PROXY": f"https://localhost:{TLS_PROXY}"}, {"HTTPS_PROXY": f"https://us%20er:x@localhost:{TLS_PROXY}/path"}, {"HTTPS_PROXY": f" http://{at} "}, {"HTTPS_PROXY": f"HTTP://localhost:{PROXY}"}, {"HTTPS_PROXY": f"http://{at}", "REQUEST_METHOD": "GET"}]
+    for no in [host, "." + host.partition(".")[2], host.partition(".")[2], "*", f"localhost, {host} ,x", "other.com", host.upper(), f"{host}:443", f"{host}:80", "127.0.0.1", "", "openai.com.evil", "127.0.0.0/8", " "]: forms.append({rng.choice(["NO_PROXY", "no_proxy"]): no})
+    for form in rng.sample(forms, 5):
+        w.server.proxy_answer = rng.choice([b"HTTP/1.1 200 Connection established\r\n\r\n"] * 3 + [b"HTTP/1.0 200 OK\r\nVia: 1.1 x\r\nX-Long: " + b"y" * 3000 + b"\r\n\r\n", b"HTTP/1.1 200\r\n\r\n"]); one_turn(w, **form)
+
+@slow
+def case_proxy_fails(w):
+    """1 proxy that fails: refusals, addresses that are none, SOCKS, a port where nothing listens."""
+    pick = w.rng.randrange(9); at = f"127.0.0.1:{PROXY}"
+    if pick < 5: w.server.proxy_answer = [b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=x\r\ncontent-length: 0\r\n\r\n", b"HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\n\r\nno!!", b"HTTP/1.1 502 Bad Gateway\r\n\r\n", b"SSH-2.0-x\r\n\r\n", b"HTTP/1.1 200 OK\r\nX: " + b"y" * 70000 + b"\r\n\r\n"][pick]; one_turn(w)
+    else: one_turn(w, HTTPS_PROXY=["socks5://" + at, "http://127.0.0.1:9", "://garbage", f"https://{at}"][pick - 5])
+
+def case_certs(w):
+    """The CAs a user can name: `SSL_CERT_FILE` and `SSL_CERT_DIR`, alone and together, and servers with TLS 1.2 or an offer of h2."""
+    rng = w.rng; net = Path("/tmp/net"); (TLS / "dir").mkdir(); (TLS / "empty").mkdir(); (TLS / "both.pem").write_bytes(b"junk\n" + (net / "stranger.pem").read_bytes() + b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" + (net / "ca.pem").read_bytes())
+    name = subprocess.run(["openssl", "x509", "-hash", "-noout", "-in", net / "stranger.pem"], capture_output=True, text=True).stdout.strip(); (TLS / "dir" / f"{name}.0").write_bytes((net / "stranger.pem").read_bytes()); (TLS / "dir/README").write_text("x")
+    strange, usual = [{"SSL_CERT_FILE": str(net / "stranger.pem")}, {"SSL_CERT_DIR": str(TLS / "dir")}, {"SSL_CERT_FILE": str(TLS / "both.pem")}, {"SSL_CERT_FILE": str(net / "ca.pem"), "SSL_CERT_DIR": str(TLS / "dir")}, {"SSL_CERT_DIR": f"{TLS}/empty:{TLS}/dir"}], [{}, {"SSL_CERT_FILE": str(TLS / "both.pem")}, {"SSL_CERT_FILE": ""}, {"SSL_CERT_FILE": str(net / "ca.pem"), "SSL_CERT_DIR": str(TLS / "missing")}]
+    for _ in range(4):
+        w.server.cert = rng.choice(["good", "unknown"]); w.server.tls12 = rng.random() < 0.3; w.offers_h2 = rng.random() < 0.3
+        one_turn(w, **rng.choice(usual if w.server.cert == "good" else strange), **rng.choice([{}, {"HTTPS_PROXY": None}]))
+
+@slow
+def case_certs_fail(w):
+    """1 certificate that must be refused, or a set of CAs that cannot be read."""
+    pick = w.rng.randrange(8); (TLS / "junk.pem").write_text("junk\n"); (TLS / "empty").mkdir()
+    if pick < 3: w.server.cert = ["unknown", "wrong", "expired"][pick]; one_turn(w)
+    else: one_turn(w, **[{"SSL_CERT_FILE": str(TLS / "missing.pem")}, {"SSL_CERT_FILE": str(TLS / "junk.pem")}, {"SSL_CERT_FILE": "/tmp/net/stranger.pem"}, {"SSL_CERT_DIR": str(TLS / "empty")}, {"SSL_CERT_FILE": "/dev/null", "SSL_CERT_DIR": "/nowhere"}][pick - 3])
+
+def case_client(w):
+    """A client that writes odd JSON-RPC: broken lines, lines in pieces, several in 1 write, wrong ids and parameters, slow reads."""
+    rng = w.rng; make_files(w); a = Agent(w, ["acp", "--route", w.route_id], w.environment()); start = {"protocolVersion": rng.choice([1, 2, 99]), "clientCapabilities": rng.choice([{}, {"session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}, {"fs": {"readTextFile": True}, "x": 1}]), "clientInfo": {"name": "é"}}
+    if rng.random() < 0.3: a.call("session/new", {"cwd": str(WORK), "mcpServers": []})
+    a.call("initialize", start); sid = w.new(a); other = "00000000-0000-4000-8000-000000000009"
+    def line(method=None, params=None, **more): return json.dumps({"jsonrpc": "2.0", **({"method": method} if method else {}), **({"params": params} if params is not None else {}), **more}).encode() + b"\n"
+    odd = [b"\n", b"  \n", b"{\n", b"nonsense\n", b"[]\n", b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}]\n", b"null\n", b"5\n", b"\"x\"\n", b"\xff\xfe\n", b"{}\n", b"{\"id\":7}\n", b"\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x\"}\n", b"{\"jsonrpc\":\"2.0\",\"id\":4,\"id\":5,\"method\":\"x\"}\n", b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x\",\"params\":{\"a\":\"\\ud800\"}}\n",
+        line("nope", {}, id=1), line("nope", {}), line("nope", {}, id="text"), line("nope", {}, id=None), line("nope", {}, id=-5), line("nope", {}, id=1.5), line("nope", {}, id=2**60), line("nope", {}, id={"a": 1}), line("initialize", {"protocolVersion": 1}, id=2), line("initialize", start, id=2), line(id=99, result={}), line(id=99, error={"code": 1, "message": "x"}), line(5, {}, id=6),
+        line("session/prompt", {}, id=8), line("session/prompt", {"sessionId": sid, "prompt": []}, id=9), line("session/prompt", {"sessionId": sid, "prompt": "text"}, id=9), line("session/prompt", {"sessionId": other, "prompt": [{"type": "text", "text": "hi"}]}, id=10), line("session/prompt", {"sessionId": sid, "prompt": [{"type": "audio", "data": "", "mimeType": "x"}]}, id=11), line("session/prompt", id=12),
+        line("session/cancel", {"sessionId": sid}), line("session/cancel", {"sessionId": other}), line("session/cancel", {}), line("session/cancel", {"sessionId": sid}, id=13), line("session/set_config_option", {"sessionId": sid, "configId": "nope", "value": "x"}, id=14), line("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": 5}, id=15), line("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "nope"}, id=16),
+        line("session/new", {"cwd": "relative", "mcpServers": []}, id=17), line("session/new", {"mcpServers": []}, id=17), line("session/new", {"cwd": str(WORK)}, id=17), line("session/new", {"cwd": str(WORK / "missing"), "mcpServers": []}, id=17), line("session/resume", {"sessionId": other, "cwd": str(WORK), "mcpServers": []}, id=18), line("session/resume", {"sessionId": sid, "cwd": str(WORK), "mcpServers": []}, id=18), line("session/resume", {"sessionId": "../x", "cwd": str(WORK), "mcpServers": []}, id=18), line("session/fork", {"sessionId": sid, "cwd": str(WORK), "mcpServers": []}, id=19), line("session/load", {"sessionId": sid, "cwd": str(WORK), "mcpServers": []}, id=20), line("session/set_mode", {"sessionId": sid, "modeId": "ask"}, id=20),
+        line("session/close", {"sessionId": other}, id=21), line("_cielr/background_stop", {"sessionId": sid, "taskId": "x"}, id=22), line("_cielr/background_stop", {}, id=22), line("_cielr/prewarm", {"sessionId": sid}), line("_cielr/prewarm", {}), line("$/cancel_request", {"id": 1})]
+    for _ in range(rng.randrange(4, 9)):
+        pick = rng.random(); some = rng.sample(odd, rng.randrange(1, 6))
+        if pick < 0.35:
+            for l in some: a.write(l); a.quiet()
+        elif pick < 0.5:
+            data = b"".join(l.replace(b"\n", b"\r\n") if rng.random() < 0.3 else l for l in some[:1] + [line("nope", {}, id=31)])
+            for piece in cut_at(data, [rng.randrange(1, 60) for _ in range(5)]): a.write(piece); time.sleep(0.002)
+            a.quiet()
+        elif pick < 0.8:
+            message = w.prompt(a, sid); data = json.dumps(message, ensure_ascii=rng.random() < 0.5).encode() + b"\n"; w.script([w.says(answer_with_calls(w)), w.says([("text", w.prose(2000))])]); w.settle(a)
+            for piece in cut_at(data, [rng.randrange(1, 200) for _ in range(5)]): a.write(piece); time.sleep(0.001)
+            a.answer(message); w.script([])
+        else:  # reads nothing for a while: the pipe fills up
+            w.holds = False; big = [("call", "write", {"path": "big.txt", "content": "z" * 150000}), ("call", "bash", {"command": "seq 1 9000"}), ("call", "read", {"path": "many.txt"})]
+            w.script([w.says(big, hold=False)]); message = w.prompt(a, sid); w.settle(a); a.paused.clear(); a.send(message); time.sleep(0.4); a.paused.set(); a.answer(message); w.script([]); w.holds = True
+    if rng.random() < 0.5: a.write(rng.choice([b"{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"nope\"}", b"{\"jsonrpc\"", line("nope", {}, id=41)]))
+    a.end()
+
+def instructions(w):
+    """Instruction files, skills and commands in all the places cielR looks, some of them links or odd."""
+    rng = w.rng; block = lambda: rng.choice([w.prose(200), "# Rules\r\n- é\r\n", "", "x" * 70000, "<system>\nodd\n</system>\n", "\ufeff# Bom\n", "caf\udce9 bad utf-8\n", "@other.md\n"])
+    def put(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not os.path.lexists(path): path.write_bytes(text.encode("utf-8", "surrogateescape"))
+    (WORK / ".git").mkdir(exist_ok=True); (WORK / "sub/deep").mkdir(parents=True, exist_ok=True); put(OTHER / "rules.md", "outside rules\n"); put(OTHER / "key", "outside key\n")
+    for path in [HOME / "AGENTS.md", USER / ".claude/CLAUDE.md", WORK / "AGENTS.md", WORK / "CLAUDE.md", WORK / "sub/CLAUDE.md", WORK / "sub/deep/AGENTS.md", WORK / "sub/deep/CLAUDE.md"]:
+        pick = rng.random()
+        if pick < 0.6: put(path, block())
+        elif pick < 0.7: path.parent.mkdir(parents=True, exist_ok=True); path.symlink_to(rng.choice([OTHER / "rules.md", OTHER / "key", HOME / "auth.json", "nowhere", WORK / "many.txt"]))
+    roots = [HOME / "skills", USER / ".claude/skills", USER / ".agents/skills", WORK / ".claude/skills", WORK / ".agents/skills"]
+    for name in ["tidy", "ship.it", "bad name", "compact", "twice", "twice", "empty", "link"]:
+        folder = rng.choice(roots) / name; head = rng.choice([f"---\nname: {name}\ndescription: Does {name} things\n---\n", f"---\ndescription: |\n  two\n  lines é\nother: [1]\n---\n\n", "", "---\nbroken: : :\n", f"---\r\nname: \"{name}2\"\r\ndescription: 'quoted'\r\n---\r\n"])
+        if name == "link": folder.parent.mkdir(parents=True, exist_ok=True); os.path.lexists(folder) or folder.symlink_to(OTHER)
+        else: put(folder / "SKILL.md", "" if name == "empty" else head + f"Use {name} well. {w.prose(60)}\n")
+    for name, text in [("review", "---\ndescription: Reviews\nargument-hint: <what>\n---\nReview $ARGUMENTS and again $ARGUMENTS."), ("plain", "No place for words."), ("tidy", "The command wins over the skill: $ARGUMENTS"), ("blank", "---\ndescription: x\n---\n"), ("bad name", "x"), ("review", "The second of 2.")]: put(rng.choice([HOME / "commands", USER / ".claude/commands", WORK / ".cielr/commands", WORK / ".claude/commands"]) / f"{name}.md", text)
+
+def case_instructions(w):
+    """Instruction files, skills and commands, and prompts that name them, alone or in Ciel's tagged blocks, which repeat."""
+    rng = w.rng; make_files(w); instructions(w); cwd = rng.choice([WORK, WORK / "sub/deep", WORK / "sub"]); a = w.agent({} if rng.random() < 0.2 else None); sid = w.new(a, cwd)
+    big = {name: f"<{name}>\n{w.prose(1100)}</{name}>" for name in ["ciel_mode", "runtime-info", "ctx"]}
+    def words(): return rng.choice([lambda: "/tidy the shed", lambda: "$tidy", lambda: "$ship.it now\nand more", lambda: "/review  a  b ", lambda: "/plain x", lambda: "/blank", lambda: "/blank y", lambda: "$twice", lambda: "/missing", lambda: "$compact", lambda: "$empty", lambda: "text /review", lambda: " /review x", lambda: w.prose(80)])()
+    for i in range(rng.randrange(3, 7)):
+        if rng.random() < 0.3: big["ciel_mode"] = f"<ciel_mode>\n{w.prose(1100)}</ciel_mode>"
+        blocks = []
+        if rng.random() < 0.4: blocks.append({"type": "text", "text": rng.choice([big["runtime-info"], "<small>a</small>", big["ctx"] + "\n" + big["runtime-info"]])})
+        typed = words(); front = "\n\n".join(rng.sample(list(big.values()), rng.randrange(0, 3))); blocks.append({"type": "text", "text": f"{front}\n\n<user_request>\n{typed}\n</user_request>" if front and rng.random() < 0.8 else front + typed})
+        if rng.random() < 0.2: blocks.append({"type": "resource_link", "uri": "file:///tmp/w/work/many.txt", "name": "many"})
+        if rng.random() < 0.1: blocks.append({"type": "resource", "resource": {"uri": "x", "text": "embedded"}})
+        message = w.prompt(a, sid, blocks, typed=typed)
+        if rng.random() < 0.3: message["params"]["_meta"] = rng.choice([{}, {"cielr": {}}, {"cielr": {"request": {"from": "other", "text": typed}}}, {"cielr": {"request": {"from": "odd"}}}, {"cielr": {"request": 5}}, {"x": 1}])
+        w.script([w.says(answer_with_calls(w)) for _ in range(rng.randrange(2))]); w.settle(a); a.send(message); a.answer(message); w.script([])
+        if rng.random() < 0.2: w.turn(a, sid, [], "/compact")
+        if rng.random() < 0.3: (WORK / "AGENTS.md").unlink(missing_ok=True); (WORK / "AGENTS.md").write_text("changed\n"); a.end(); a = w.agent(); w.resume(a, sid, cwd)
+
+def case_questions(w):
+    """`ask_user` with odd questions and answers, `todo_write`, and `propose_plan` in mode plan and out of it."""
+    rng = w.rng; make_files(w); a = w.agent({} if rng.random() < 0.15 else None); sid = w.new(a, mode=rng.choice(["full", "plan", "plan"]))
+    def question():
+        choices = [{"label": rng.choice(["Yes", "No", "é \u2028", "", "Yes"]) + rng.choice(["", " 2", " 3"]), "value": rng.choice(["y", "n", "", "long " * 50])} for _ in range(rng.choice([2, 2, 3, 4, 0, 1, 5]))]
+        q = {"question": w.prose(30), "header": rng.choice(["Push?", "", "a header that is far too long"]), "options": choices, "multiSelect": rng.random() < 0.3, "allowOther": rng.random() < 0.3}
+        return {k: v for k, v in q.items() if rng.random() < 0.97}
+    def call():
+        pick = rng.random()
+        if pick < 0.5: made = ("ask_user", {"questions": [question() for _ in range(rng.choice([1, 1, 2, 4, 0, 5]))]})
+        elif pick < 0.75: made = ("todo_write", {"todos": [{"content": w.prose(20), "status": rng.choice(["pending", "in_progress", "completed"] * 3 + ["done"])} for _ in range(rng.randrange(5))]})
+        else: made = ("propose_plan", {"plan": rng.choice([f"# Plan\n{w.prose(300)}", "", " "])})
+        return ("call", made[0], broken(w, made[1]) if rng.random() < 0.1 else made[1])
+    for _ in range(rng.randrange(3, 7)):
+        w.turn(a, sid, [w.says(answer_with_calls(w, [call(), *([tool_call(w)] if rng.random() < 0.3 else []), *([call()] if rng.random() < 0.3 else [])])) for _ in range(rng.randrange(1, 3))])
+        if rng.random() < 0.2: w.option(a, sid, "mode", rng.choice(["plan", "full", "ask"]))
+
+def case_config(w):
+    """Models, efforts and modes that change between turns and in them, and activations with other folders."""
+    rng = w.rng; make_files(w); a = w.agent(); sid = w.new(a); models = MODELS[w.route_id]
+    def change(): return rng.choice([("model", rng.choice(models)), ("model", rng.choice(models)), ("reasoningEffort", rng.choice(["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "nope", ""])), ("reasoningEffort", rng.choice(["low", "medium"])), ("mode", rng.choice(["ask", "auto", "full", "plan", "nope"])), ("nope", "x"), ("model", "custom-model")])
+    for _ in range(rng.randrange(4, 8)):
+        for _ in range(rng.randrange(3)): w.option(a, sid, *change())
+        replies = [w.says(answer_with_calls(w), hold=False) for _ in range(rng.randrange(1, 4))]
+        if rng.random() < 0.5:
+            here, go = threading.Event(), threading.Event(); replies[0].before = [("reached", here), ("gate", go)]; w.script(replies); message = w.prompt(a, sid); w.settle(a); a.send(message); here.wait(WAIT)
+            for _ in range(rng.randrange(1, 3)): w.option(a, sid, *change())
+            go.set(); a.answer(message); w.script([])
+        else: w.turn(a, sid, replies)
+        if rng.random() < 0.25: a.end(); a = w.agent(); w.resume(a, sid, rng.choice([WORK, WORK / "src", OTHER]))
+        elif rng.random() < 0.15: sid = w.fork(a, sid, rng.choice([WORK, OTHER, WORK / "gone"])) or sid
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The trace of a play, and its comparison
 # ---------------------------------------------------------------------------------------------------------------------
 
+LONG = re.compile(r"[A-Za-z0-9+/]{3000,}={0,2}")  # an image, or a long run of a letter
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-([0-9a-f])[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 def play(case, seed, binary):
     """Plays a case and returns its trace: a list of lines for each thing that is compared."""
     ROOT.mkdir(parents=True); (ROOT / "cielr").write_bytes(binary); (ROOT / "cielr").chmod(0o755)
     w = World(seed, case.__name__[5:], getattr(case, "route", None)); w.commands = []
-    try: case(w)
+    checks = None
+    try: checks = case(w)
     except Lost: pass
     except Exception: w.note("the case broke: " + traceback.format_exc())
     for a in w.agents:
         if a.exit is None: a.end()
+    if isinstance(checks, list): return {"checks": checks, "notes": w.notes}
     trace = {}
     for a in w.agents:
         trace[f"process {a.number}"] = [f"exit {a.exit}", *(f"left running: {c}" for _, c in a.left)]
         a.errors.seek(0); trace[f"stderr of process {a.number}"] = text_of(a.errors.read()).split("\n")
-        for sid, lines in by_session(a.lines).items():
+        for sid, lines in by_session(a).items():
             trace[f"messages of process {a.number}" + (f", session {w.sessions.index(sid) + 1}" if sid in w.sessions else "")] = shown_lines(lines, w.groups)
     trace["commands"] = [l for c in w.commands for l in c]
     trace["notes"] = list(w.notes)
-    for r in in_order(w.server.requests, w.groups):
+    for r in w.server.requests:
         name = r["kind"] + " requests" + (f" of session {w.sessions.index(r['session']) + 1}" if r["session"] in w.sessions else "")
         body = "(not read)" if r["body"] is None else text_of(r["body"])
-        trace.setdefault(name, []).append("\n".join([r["line"] + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[r["reused"]]), *r["headers"], *r["log"], "", body]))
+        trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[r["reused"]]), *r["headers"], *r["log"], "", body]))
+    for name in trace:  # cielR posts these next to its other work
+        if name.startswith("mcp") and any(x in name for x in ("answers", "cancelled", "DELETE")): trace[name].sort()
     # Requests that follow each other at once need 1 connection or 2 by chance (`settle`), and the second may be given up
     # while it opens. So each kind of connection counts once, and the start of another one not at all.
-    logs = list(dict.fromkeys(f"to port {c['port']}: " + " | ".join(c["log"]) for c in w.server.connections))
+    logs = list(dict.fromkeys(f"to port {c['port']}: " + " | ".join(c["log"]) for c in sorted(w.server.connections, key=lambda c: c["port"])))
     trace["connections"] = [l for l in logs if not any(o != l and o.startswith(l) for o in logs)]
-    trace["cielR's folder"] = tree(HOME); trace["workspace"] = tree(WORK) + tree(OTHER) + tree(USER)
+    trace["cielR's folder"] = tree(HOME, w.sessions); trace["workspace"] = tree(WORK) + tree(OTHER) + tree(USER)
     return normal(trace, w)
 
-def by_session(lines):
-    """Sessions of 1 process run at once, so only the order within each is fixed. A line without one goes to None."""
-    out = {None: []}; asked = {}
-    for raw, m in lines:
-        sid = None
-        if raw and isinstance(m, dict):
-            sid = (m.get("params") or {}).get("sessionId")
-        out.setdefault(sid, []).append((raw, m))
-    return {k: v for k, v in out.items() if v}
+def by_session(a):
+    """Sessions of 1 process run at once, so only the order within each is fixed. An answer belongs to the session that its
+    request was about, or that it made. A line without a session goes to None, and a mark to the session before it."""
+    out, sid = {}, None
+    for raw, m in a.lines:
+        if raw and isinstance(m, dict): sid = (m.get("params") or {}).get("sessionId") or (m.get("result") or {}).get("sessionId") or a.about.get(m.get("id"))
+        out.setdefault(sid if sid in a.world.sessions else None, []).append((raw, m))
+    return out
 
 def shown_lines(lines, groups):
     """The messages in order. Text that streams counts as 1 message however it was cut, and the updates of calls that ran at
@@ -935,12 +1651,10 @@ def shown_lines(lines, groups):
     close()
     return [l if isinstance(l, str) else f"{l[0]} text {l[1]!r}" for l in out]
 
-def in_order(requests, groups): return requests
-
-def tree(root):
-    """Every entry under `root` with its type, mode and content."""
-    out = []
-    for path in [root, *sorted(root.rglob("*"), key=os.fsencode)]:
+def tree(root, sessions=()):
+    """Every entry under `root` with its type, mode and content. The files of `sessions` go in the order of those."""
+    out = []; place = lambda m: f"{sessions.index(m[0]) if m[0] in sessions else 999:03}"
+    for path in [root, *sorted(root.rglob("*"), key=lambda p: UUID.sub(place, text_of(os.fsencode(p))))]:
         info = path.lstat(); name = text_of(os.fsencode(path)); mode = oct(info.st_mode & 0o7777)
         if stat.S_ISLNK(info.st_mode): out.append(f"{name} -> {os.readlink(path)}")
         elif stat.S_ISDIR(info.st_mode): out.append(f"{name}/ {mode}")
@@ -954,7 +1668,7 @@ def tree(root):
 
 def normal(trace, w):
     """The trace without what no 2 runs of a binary have in common."""
-    ids, now = {}, time.time()
+    ids, now, hashes = {}, time.time(), summary_hashes(w)
     tasks = set(re.findall(r'"taskId":"([0-9a-f]{8})"', "\n".join(l for k, v in trace.items() if k.startswith("messages") for l in v)))
     task = re.compile("|".join(tasks)) if tasks else None
     def number(m):  # Random ids count by their first appearance, and keep their version.
@@ -963,21 +1677,39 @@ def normal(trace, w):
     def moment(m):  # Times of this run. Any other time, such as a reset time a server gave, stays.
         text = m[0]
         if text[0:2] == "20" and "T" in text: at = calendar_time(text)
+        elif int(text) in w.moments: return w.moments[int(text)]
         else: at = float(text) / (1000 if len(text) == 13 else 1)
         if at is not None and w.started - 5 <= at <= now + 5: return "<now>"
         if at is not None and w.started + 3600 <= at <= now + 3660: return "<now + 1 h>"
-        if at is not None and w.started + 80000 <= at <= now + 90005: return "<signed in until>"
         return text
     out = {}
+    last = 0
+    def order(m):  # Counts all that arrives, partly on 2 threads. What it is for is which of 2 records came first.
+        nonlocal last; n, before = int(m[1]), last; last = n
+        return '"order":' + ("<later than the one before>" if n > before else "<earlier than the one before>" if n < before else "<the same>")
     for name in sorted(trace, key=lambda n: (not n.startswith("messages"), n)):
-        lines = []
+        lines = []; last = 0
         for line in trace[name]:
+            line = LONG.sub(lambda m: f"<{len(m[0])} characters {m[0][:20]} {hashlib.sha256(m[0].encode()).hexdigest()[:16]}>", line)
             line = UUID.sub(number, line)
             if task: line = task.sub(lambda m: ids.setdefault(m[0], f"<task {len(ids) + 1}>"), line)
             line = re.sub(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z|\b1[789]\d{8}(?:\d{3})?\b", moment, line)
+            if '"recovery":{' in line: line = re.sub(r"\b[0-9a-f]{64}\b", lambda m: hashes.get(m[0], m[0]), line)
+            if name == "cielR's folder": line = re.sub(r'"order":(\d+)', order, line)
             if '"review":{' in line: line = re.sub(r'"ms":\d+', '"ms":<ms>', line)  # how long the review took
             lines.append(line)
         out[name] = lines
+    return out
+
+def summary_hashes(w):
+    """The log names a summary request by the hash of its model, effort and text. The text can hold random ids, so a hash
+    that is right for a request the server got becomes the number of that request. Any other stays."""
+    out, n = {}, 0
+    for r in w.server.requests:
+        if r["kind"] != "summary" or r["body"] is None: continue
+        n += 1; body = json.loads(r["body"]); content = (body.get("input") or body.get("messages"))[-1]["content"]; text = content if isinstance(content, str) else content[-1]["text"]
+        effort = (body.get("reasoning") or body.get("output_config") or {}).get("effort") or ""
+        out.setdefault(hashlib.sha256("\n".join([body["model"], effort, text]).encode("utf-8", "surrogatepass")).hexdigest(), f"<hash of summary request {n}>")
     return out
 
 def calendar_time(text):
@@ -1013,6 +1745,8 @@ def differences(a, b, most=4):
 # The run
 # ---------------------------------------------------------------------------------------------------------------------
 
+times = []  # of each play: its seconds, case and seed
+
 def play_all(plays, jobs, files):
     """Runs (key, case, seed, binary) plays, `jobs` at once, and gives (key, trace) as each ends."""
     waiting, running_, chooser = collections.deque(plays), {}, selectors.DefaultSelector()
@@ -1020,11 +1754,11 @@ def play_all(plays, jobs, files):
         while waiting and len(running_) < jobs:
             key, case, seed, binary = waiting.popleft()
             out, pid = in_child(lambda: play(case, seed, binary), files)
-            chooser.register(out, selectors.EVENT_READ); running_[out] = (key, pid, [])
+            chooser.register(out, selectors.EVENT_READ); running_[out] = (key, pid, [], time.monotonic())
         for event, _ in chooser.select():
-            key, pid, parts = running_[event.fd]; data = os.read(event.fd, 1 << 20)
+            key, pid, parts, began = running_[event.fd]; data = os.read(event.fd, 1 << 20)
             if data: parts.append(data); continue
-            chooser.unregister(event.fd); os.close(event.fd); os.waitpid(pid, 0); del running_[event.fd]
+            chooser.unregister(event.fd); os.close(event.fd); os.waitpid(pid, 0); del running_[event.fd]; times.append((round(time.monotonic() - began), *key[1::-1]))
             yield key, pickle.loads(b"".join(parts)) if parts else {"broken": ["the play ended without a trace"]}
 
 def main():
@@ -1036,36 +1770,41 @@ def main():
         for name, f in cases.items(): print(f"{name:14} {'slow   ' if getattr(f, 'slow', 0) else 'manual ' if getattr(f, 'manual', 0) else '       '}{inspect.getdoc(f)}")
         return 0
     if not args.b: p.error("2 binaries are needed")
+    sys.stdout.reconfigure(line_buffering=True)
     picked = [n for n in cases if (any(fnmatch.fnmatch(n, x) for x in args.only.split(",")) if args.only else not hasattr(cases[n], "manual"))]
     if not picked: p.error("no such case, see --list")
     binaries, files, began = [Path(args.a).read_bytes(), Path(args.b).read_bytes()], certificates(), time.monotonic()
     todo = [(seed, name) for seed in range(args.seed, args.seed + args.seeds) for name in picked if seed == args.seed or args.only or not hasattr(cases[name], "slow")]
     plays = [((seed, name, side), cases[name], seed, binaries[side]) for seed, name in todo for side in (0, 1)]
-    seen, bad, unsteady, broke = collections.defaultdict(lambda: ([], [])), 0, 0, 0
+    seen, count, broke, shown = collections.defaultdict(lambda: ([], [])), collections.Counter(), 0, set()
     def add(key, trace): seen[key[:2]][key[2]].append(trace)
     for key, trace in play_all(plays, args.jobs, files):
         add(key, trace); a, b = seen[key[:2]]
         if not (a and b): continue
         seed, name, _ = key; where = f"seed {seed}, case {name}"
         problems = [l for t in (a[0], b[0]) for l in t.get("broken", []) + [n for n in t.get("notes", []) if "broke" in n]]
+        said = [n for n in a[0].get("notes", []) if n not in shown]; shown.update(said)
+        for n in said: print(f"NOTE {where}: {n}")
         if problems: broke += 1; print(f"BROKEN {where}\n{problems[0]}"); continue
         if a[0] == b[0]:
             if args.keep: args.keep.mkdir(exist_ok=True, parents=True); (args.keep / f"{name}-{seed}.json").write_text(json.dumps(a[0], indent=1))
             del seen[key[:2]]; continue
-        while any(t not in a for t in b) and len(a) < TRIES:
-            again = [((seed, name, side), cases[name], seed, binaries[side]) for side in (0, 1)]
-            for k, t in play_all(again, min(args.jobs, 2), files): add(k, t)
-        new = [t for t in b if t not in a]
-        if new and (all(t == a[0] for t in a) or len(new) == len(b)): bad += 1; label = "DIFFERENT"
-        else: unsteady += 1; label = "UNSTEADY"
-        kinds = f"{len(a)} plays each: A had {sum(t not in a[:i] for i, t in enumerate(a))} outcomes, B {sum(t not in b[:i] for i, t in enumerate(b))}, and {len(new)} plays of B went as none of A"
-        print(f"{label} {where} (route {route_of(a[0])}; {kinds})"); print("\n".join("  " + l for l in differences(a[0], (new or [t for t in b if t != a[0]] or [a[1]])[0]))); sys.stdout.flush()
+        def more(count):
+            again = [((seed, name, side), cases[name], seed, binaries[side]) for _ in range(count) for side in (0, 1)]
+            for k, t in play_all(again, args.jobs, files): add(k, t)
+        fresh = lambda: [t for t in b if any(all(t.get(k) != u.get(k) for u in a) for k in {*t, *a[0]})]  # did what A never did
+        more(TRIES - 1); new = fresh()
+        if 0 < len(new) < len(b): more(MORE); new = fresh()  # B does it now and then: a race that A may have too
+        label = "UNSTEADY" if not new else "DIFFERENT" if len(new) * 4 >= len(b) else "RARE"; count[label] += 1
+        kinds = f"{len(a)} plays each: A had {sum(t not in a[:i] for i, t in enumerate(a))} outcomes, B {sum(t not in b[:i] for i, t in enumerate(b))}, and {len(new)} plays of B did what A never did"
+        print(f"{label} {where} (route {route_of(a[0])}; {kinds})"); print("\n".join("  " + l for l in differences(a[0], (new or [t for t in b if t != a[0]] or [t for t in a if t != a[0]])[0])))
         if args.keep:
             args.keep.mkdir(exist_ok=True, parents=True)
             for side, traces in zip("AB", (a, b)):
                 for i, t in enumerate(traces): (args.keep / f"{name}-{seed}-{side}{i}.json").write_text(json.dumps(t, indent=1))
-    print(f"{len(todo)} sessions in {time.monotonic() - began:.0f} s: {bad} different, {unsteady} unsteady, {broke} broken")
-    return 1 if bad else 2 if broke else 0
+    print("The longest plays: " + ", ".join(f"{name} {seed} ({t} s)" for t, name, seed in sorted(set(times), reverse=True)[:8]))
+    print(f"{len(todo)} sessions in {time.monotonic() - began:.0f} s: {count['DIFFERENT']} different, {count['RARE']} rare, {count['UNSTEADY']} unsteady, {broke} broken")
+    return 1 if count["DIFFERENT"] else 2 if broke else 0
 
 def route_of(trace): return next((n for n in ("anthropic",) if any("x-api-key" in l for v in trace.values() for l in v)), "Responses API")
 
