@@ -8,7 +8,8 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   peak    small turns, 1 huge turn, idle time, small turns. `--kind` is images, text, edits or resume, `--leave` closes the thread
           after the peak. With `--strace` it counts memory calls of each turn, and its CPU numbers mean nothing.
   burst   the huge turns of `peak` again and again, each in a thread of its own, to time them.
-  wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate.
+  wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
+          `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
   claude  the Claude route with the real Claude Code of CLAUDE, which reaches nothing but a fake Anthropic through a proxy.
   win     start, turns and a large turn on Windows, where the user's root store has to hold the lab's CA.
@@ -377,17 +378,29 @@ def count_calls(x, spans):
     for name, a, b in spans: got = collections.Counter(n for t, n in seen if a <= t <= b); rows[name].append(got)
     for name, got in rows.items(): say(at="calls: " + name, label=x.w.label, kind=x.w.a.kind, turns=len(got), **{n: statistics.mean(g[n] for g in got) for n in ("madvise", "mmap", "munmap", "mremap", "brk", "futex")})
 
+def big(w): return {"call": "read", "args": {"path": "src/big.rs"}}
+def grep(w): return {"call": "grep", "args": {"pattern": w.rng.choice(W) + r"_\d+7 ", "limit": 3000, "context": 2}}
+def find(w): return {"call": "find", "args": {"pattern": "**/*.txt", "limit": 5000}}
+WIDE = {  # what the 8 calls are
+    "mixed": lambda w: [grep(w), find(w)] * 3 + [w.read(), big(w)],
+    "grep": lambda w: [grep(w) for _ in range(8)],
+    "find": lambda w: [find(w)] * 8,
+    "read": lambda w: [w.read() for _ in range(8)],
+    "usual": lambda w: [w.grep(), {"call": "grep", "args": {"pattern": w.rng.choice(W) + "_1", "path": "src"}}, {"call": "find", "args": {"pattern": "*.rs", "path": "src"}}, *(w.read() for _ in range(5))],
+}
 def wide(a):
-    ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]; rows = {x: [] for x in xs}; spans = {x: [] for x in xs}
+    ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]; rows = {x: [] for x in xs}; spans = {x: [] for x in xs}; name = a.kind + (" one by one" if a.serial else ""); perf = []
     for w in ws:
         for n in range(1500): p = w.dir / f"work/wide/{n % 40}/{n}.txt"; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(w.code(8000))
     for x in xs: x.new()
+    if a.perf: perf = [subprocess.Popen(["sudo", "perf", "record", "-q", "-F", "1999", "-g", "-p", str(x.pid), "-o", f"{a.perf}-{x.w.label}"]) for x in xs]; time.sleep(2)
     for i in range(a.turns):
         for x in xs[::1 if i % 2 else -1]:
-            w = x.w; many = lambda: [{"call": "grep", "args": {"pattern": w.rng.choice(W) + r"_\d+7 ", "limit": 3000, "context": 2}} if n % 2 else {"call": "find", "args": {"pattern": "**/*.txt", "limit": 5000}} for n in range(6)] + [w.read(), {"call": "read", "args": {"path": "src/big.rs"}}]
-            script = [many(), many(), [{"text": w.text(300)}]]; c, f, v, s = x.cpu(), x.faults(), x.switches(), time.monotonic(); t = time.time(); got = x.turn(script); s = time.monotonic() - s; spans[x].append(("wide", t, time.time())); rows[x].append((x.cpu() - c, s * 1e3, x.faults() - f, x.switches() - v)); assert got == "end_turn", got
-            if i % 10 == 9: x.close(x.sid); x.new()
-    for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.trace and count_calls(x, spans[x]); x.w.end()
+            w = x.w; calls = WIDE[a.kind](w) + WIDE[a.kind](w); step = 1 if a.serial else 8
+            script = [calls[n:n + step] for n in range(0, 16, step)] + [[{"text": w.text(300)}]]; c, f, v, s = x.cpu(), x.faults(), x.switches(), time.monotonic(); t = time.time(); got = x.turn(script); s = time.monotonic() - s; spans[x].append((name, t, time.time())); rows[x].append((x.cpu() - c, s * 1e3, x.faults() - f, x.switches() - v)); assert got == "end_turn", got
+            if i % 10 == 9: old = x.sid; x.new(); x.close(old)
+    for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", kind=name, label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.trace and count_calls(x, spans[x]); x.w.end()
+    for p in perf: p.wait(60)
 
 def crowd(a):
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
@@ -478,7 +491,7 @@ def main():
     if sys.argv[1] == "table": return table(sys.argv[2:])
     if sys.argv[1] == "certs": certs(); return print(lab.CERTS / "ca.pem")
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
-    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
+    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
     {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
