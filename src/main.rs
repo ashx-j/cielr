@@ -15,6 +15,7 @@ mod prompt;
 mod run;
 mod session;
 mod status;
+mod tls;
 mod tools;
 
 use std::process::ExitCode;
@@ -28,8 +29,7 @@ const SUBCOMMANDS: [&str; 7] = [
 
 fn main() -> ExitCode {
     // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
-    // build. rustls then has no crypto provider until this installs ring as the default, and
-    // building the first HTTP client would panic without it.
+    // build. This makes ring the crypto provider of `tls::client_config` and of reqwest.
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("no crypto provider is installed before main");

@@ -41,11 +41,11 @@ use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
-use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
+use crate::{identity, tls};
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -1148,6 +1148,7 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
 pub fn http_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .pool_idle_timeout(None)
+        .tls_backend_preconfigured(tls::client_config())
         .user_agent(format!("{}/{}", identity::NAME, identity::VERSION))
 }
 
