@@ -104,7 +104,7 @@ impl SseDecoder {
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
-                    Data::Line(from, to) => String::from_utf8_lossy(&self.buf[*from..*to]),
+                    Data::Line(from, to) => lossy(&self.buf[*from..*to]),
                     Data::Joined(text) => Cow::Borrowed(text.as_str()),
                     Data::None => unreachable!("checked above"),
                 });
@@ -118,14 +118,14 @@ impl SseDecoder {
             self.data = match std::mem::take(&mut self.data) {
                 Data::None => Data::Line(value_start, line_end),
                 Data::Line(from, to) => {
-                    let mut text = String::from_utf8_lossy(&self.buf[from..to]).into_owned();
+                    let mut text = lossy(&self.buf[from..to]).into_owned();
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
                 Data::Joined(mut text) => {
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
             };
@@ -133,17 +133,22 @@ impl SseDecoder {
     }
 }
 
-/// The first LF or CR of `bytes`. Looks at whole blocks first, which the compiler turns into
-/// vector instructions: a line of a model's stream has a few hundred bytes.
+/// The first LF or CR of `bytes`. Counts the ones of a whole block first, which the compiler turns
+/// into vector instructions.
 fn line_end(bytes: &[u8]) -> Option<usize> {
-    let ends = |byte: &u8| matches!(byte, b'\n' | b'\r');
+    let ends = |byte: &u8| (*byte == b'\n') | (*byte == b'\r');
     let (blocks, _) = bytes.as_chunks::<32>();
     let clear = (blocks.iter())
-        .take_while(|block| !block.iter().fold(false, |found, byte| found | ends(byte)))
+        .take_while(|block| block.iter().map(|byte| u8::from(ends(byte))).sum::<u8>() == 0)
         .count();
     let from = clear * 32;
     let offset = bytes[from..].iter().position(ends)?;
     Some(from + offset)
+}
+
+/// `String::from_utf8_lossy`, which reads valid text a byte at a time, after a faster check.
+fn lossy(bytes: &[u8]) -> Cow<'_, str> {
+    str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 #[cfg(test)]
