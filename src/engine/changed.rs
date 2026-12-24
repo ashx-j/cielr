@@ -13,6 +13,7 @@ use super::log::{Log, blocking, lock};
 use crate::approvals::Target;
 use crate::approvals::files::{self, Content, NamedChange};
 use crate::session::record::{ChangeState, Changed, Lines, Record};
+use crate::tasks;
 use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
@@ -157,10 +158,7 @@ pub(super) trait Changes {
             let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
             read(&changed, &command, &workspace, &Private::of(&context))
         };
-        match tokio::task::spawn_blocking(work).await {
-            Ok(result) => Some(result),
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        Some(tasks::blocking(work).await)
     }
 
     /// Marks `cited`, the files a request named as the reason of its block, as accepted by the user,

@@ -64,6 +64,7 @@ use crate::model::responses::{self, Timing, http_client};
 use crate::model::{Api, ModelError};
 use crate::prompt::instructions::Homes;
 use crate::status::Route;
+use crate::tasks;
 use crate::tools::Content;
 use print::PrintHome;
 
@@ -446,7 +447,7 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
@@ -464,7 +465,7 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
     Ok(async move {
         ctrl_c.recv().await;
-        tokio::spawn(async move {
+        tasks::spawn(async move {
             ctrl_c.recv().await;
             exit_at_second_signal();
         });

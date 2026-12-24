@@ -27,6 +27,7 @@ use crate::acp::ErrorClass;
 use crate::identity;
 use crate::limits;
 use crate::model::{Credentials, ModelError};
+use crate::tasks;
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -1071,7 +1072,7 @@ pub(super) async fn blocking<T: Send + 'static>(
             format!("cielR could not use its sign-in file: {detail}"),
         )
     };
-    tokio::task::spawn_blocking(work)
+    tasks::spawn_blocking(work)
         .await
         .map_err(|error| failed(error.to_string()))?
         .map_err(|error| failed(error.to_string()))

@@ -51,6 +51,7 @@ use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
+use crate::tasks::{blocking, spawn_local};
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
@@ -454,10 +455,7 @@ impl<T: Thread + 'static> Session<T> {
         let id = self.next_prompt.get();
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
-        let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
-                .await
-                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        let built = blocking(move || prompt::build(id, content, sent, latest, &catalog)).await;
         if self.cancels.get() != cancels {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
@@ -488,7 +486,7 @@ impl<T: Thread + 'static> Session<T> {
             },
         };
         let view = self.open_view(Some((request, id)));
-        tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Prompt(prompt)));
+        spawn_local(self.clone().run_turn(view.clone(), Work::Prompt(prompt)));
         drop(arrival);
         view.wait_started().await;
     }
@@ -511,7 +509,7 @@ impl<T: Thread + 'static> Session<T> {
         }
         let view = self.open_view(Some((request, prompt)));
         let work = Work::Compact(instructions);
-        tokio::task::spawn_local(self.clone().run_turn(view.clone(), work));
+        spawn_local(self.clone().run_turn(view.clone(), work));
         view.wait_started().await;
     }
 
@@ -534,7 +532,7 @@ impl<T: Thread + 'static> Session<T> {
                 return;
             }
             let view = self.open_view(None);
-            tokio::task::spawn_local(self.clone().run_turn(view.clone(), Work::Wake));
+            spawn_local(self.clone().run_turn(view.clone(), Work::Wake));
             view.wait_started().await;
         }
     }

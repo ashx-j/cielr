@@ -41,6 +41,7 @@ use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
 use crate::status::Route;
+use crate::tasks::{self, blocking, spawn_local};
 
 /// The process's state: its engine, the client, and the open sessions by id.
 pub struct Agent<E: Engine> {
@@ -163,27 +164,29 @@ impl<E: Engine + 'static> Agent<E> {
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
                 let home = self.home.clone();
-                tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
+                drop(tasks::spawn_blocking(move || {
+                    prune::prune_if_due(&home, SystemTime::now())
+                }));
             }
             ClientRequest::NewSession(new) => {
                 let servers = http_servers(new.mcp_servers);
-                spawn(async move { agent.new_session(id, new.cwd, servers).await });
+                spawn_local(async move { agent.new_session(id, new.cwd, servers).await });
             }
             ClientRequest::ResumeSession(resume) => {
                 let servers = http_servers(resume.mcp_servers);
-                spawn(async move { agent.resume(id, resume.session_id, servers).await });
+                spawn_local(async move { agent.resume(id, resume.session_id, servers).await });
             }
             ClientRequest::ForkSession(fork) => {
-                spawn(async move { agent.fork(id, fork).await });
+                spawn_local(async move { agent.fork(id, fork).await });
             }
             ClientRequest::CloseSession(close) => {
-                spawn(async move { agent.close(id, close.session_id).await });
+                spawn_local(async move { agent.close(id, close.session_id).await });
             }
             ClientRequest::Prompt(prompt) => {
                 if let Some(session) = self.session(&id, &prompt.session_id) {
                     self.no_longer_unprompted(session.id());
                     let (content, sent) = prompt.into_parts();
-                    spawn(session.prompt(id, content, sent));
+                    spawn_local(session.prompt(id, content, sent));
                 }
             }
             ClientRequest::SetConfigOption(set) => {
@@ -198,13 +201,13 @@ impl<E: Engine + 'static> Agent<E> {
                     // A log that cannot be written leaves the change to the next turn and to close.
                     if set.config_id == "mode" {
                         // After a crash the agent must not have more rights than the client was told.
-                        spawn(async move {
+                        spawn_local(async move {
                             let _ = session.thread.log_settings().await;
                             answer(&session);
                         });
                     } else {
                         answer(&session);
-                        spawn(async move {
+                        spawn_local(async move {
                             let _ = session.thread.log_settings().await;
                         });
                     }
@@ -212,7 +215,7 @@ impl<E: Engine + 'static> Agent<E> {
             }
             ClientRequest::BackgroundStop(stop) => {
                 if let Some(session) = self.session(&id, &stop.session_id) {
-                    spawn(async move {
+                    spawn_local(async move {
                         match session.stop_command(&stop.task_id).await {
                             Ok(()) => agent.peer.answer(id, Empty {}),
                             Err(error) => agent.peer.fail(Some(id), error),
@@ -439,7 +442,7 @@ impl<E: Engine + 'static> Agent<E> {
         self.sessions
             .borrow_mut()
             .insert(session.id().to_owned(), session.clone());
-        spawn(session.clone().wake_turns());
+        spawn_local(session.clone().wake_turns());
         session
     }
 }
@@ -528,17 +531,6 @@ fn http_servers(servers: Vec<McpServer>) -> Vec<HttpServer> {
 
 fn empty_params() -> &'static RawValue {
     serde_json::from_str("{}").expect("{} is JSON")
-}
-
-fn spawn(task: impl Future<Output = ()> + 'static) {
-    tokio::task::spawn_local(task);
-}
-
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(value) => value,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
 }
 
 /// Runs the futures at once on this task and waits for all of them.

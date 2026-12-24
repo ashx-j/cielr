@@ -9,6 +9,7 @@ use crate::prompt::repeats::Latest;
 use crate::session;
 use crate::session::history::{History, LogWriter};
 use crate::session::record::{Entry, Record};
+use crate::tasks;
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
 pub(super) struct Log {
@@ -77,10 +78,7 @@ pub(super) async fn ordered<R: Send + 'static>(
         let _order = order;
         work(&mut lock(&log))
     };
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+    tasks::blocking(work).await
 }
 
 /// The latest block of each name the `Held` records of `history` name.
@@ -120,8 +118,5 @@ pub(super) fn log_failure(error: io::Error) -> Failure {
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
 ) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result.map_err(Failure::from),
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
+    tasks::blocking(work).await.map_err(Failure::from)
 }
