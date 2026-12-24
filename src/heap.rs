@@ -26,6 +26,8 @@ const LARGEST_RUN: usize = 64;
 /// The most free pages that hold memory. Some do, since a turn takes and drops a buffer of 16 pages
 /// for each piece of a request.
 const KEPT: usize = 16;
+/// The most slabs one passes on its way to its place in the list of its class.
+const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
 const HEAD: usize = size_of::<Chunk>().div_ceil(PAGE);
 
@@ -163,7 +165,7 @@ struct State {
     chunks: *mut Chunk,
     /// Free pages that still hold memory, in all chunks.
     kept: usize,
-    /// For each class, its slabs with a free block, sorted by address.
+    /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
 
@@ -271,12 +273,14 @@ impl State {
         }
     }
 
-    /// Puts a slab in its class's list.
+    /// Puts a slab in its class's list, by address among the first `MOST_PASSED`.
     unsafe fn list(&mut self, class: usize, slab: *mut Slab) {
         unsafe {
             let (mut previous, mut next) = (null_mut::<Slab>(), self.slabs[class]);
-            while !next.is_null() && next < slab {
+            let mut passed = 0;
+            while !next.is_null() && next < slab && passed < MOST_PASSED {
                 (previous, next) = (next, (*next).next);
+                passed += 1;
             }
             (*slab).previous = previous;
             (*slab).next = next;
