@@ -21,12 +21,16 @@ job=$(git show "FETCH_HEAD:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s
 git update-index --add --cacheinfo "100644,$(git hash-object -w --stdin <<<"$job"),.github/workflows/run.yml"
 commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "Run $mode for $name")
 git push -q origin "$commit:refs/heads/$branch"
-for _ in $(seq 30); do
-  id=$(gh run list -R $repo --branch "$branch" --limit 1 --json databaseId -q '.[].databaseId'); [ -n "$id" ] && break; sleep 4
+for _ in 1 2 3 4 5; do
+  sleep 12; id=$(gh run list -R $repo --branch "$branch" --limit 1 --json databaseId -q '.[].databaseId'); [ -n "$id" ] && break
 done
 echo "https://github.com/$repo/actions/runs/$id"
-gh run watch "$id" -R $repo --interval 20 >/dev/null || true
-git push -q origin --delete "$branch"
+# The run deletes its branch at its end. Asking git for that costs none of the 5,000 API calls per hour that all agents share.
+for ((i = 1; ; i++)); do
+  sleep 30; [ -z "$(git ls-remote origin "refs/heads/$branch")" ] && break
+  ((i % 20)) || [ "$(gh run view "$id" -R $repo --json status -q .status)" != completed ] || { git push -q origin --delete "$branch"; break; }
+done
+sleep 20
 gh run view "$id" -R $repo --json conclusion,jobs -q '.conclusion, (.jobs[]|select(.conclusion!="success")|"\(.name) \(.conclusion)")'
 out=$(mktemp -d); gh run download "$id" -R $repo -D "$out"; echo "raw results: $out"
 cat "$out"/result/result.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt

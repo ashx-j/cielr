@@ -66,7 +66,8 @@ release's, also not by a little.
   you have now: 1 `ab` and 1 `differ` for a finished head, not for every commit, and not a second one while the first waits.
   Cancel what you no longer need (`gh run cancel <id>`). A run that shows up as cancelled was cut by the lead: start it again
   once if you still need it. A workflow of your own uses at most 3 jobs.
-- Wait for CI with `gh run watch <id> --exit-status` as a background command, not in a loop, and never end your turn with
+- All agents and T3 share 5,000 calls to GitHub's API per hour, and we have used them up once. Wait for CI with
+  `gh run watch <id> --exit-status --interval 120` as a background command, never with a shorter interval or a loop of your own, and never end your turn with
   nothing left that wakes you.
 - The lab is for you. The judge (`scripts/judge.sh`) and the exam run on another machine, only the lead starts them.
 - Commit in clear steps, keep the branch rebased on `origin/main`, and leave the pull request as a draft. The lead merges.
