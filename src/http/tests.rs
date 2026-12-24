@@ -1,0 +1,765 @@
+//! Requests to servers that speak raw bytes, each on a thread of its own.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+use super::proxy::Scheme;
+use super::*;
+use crate::model::testkit::run;
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Runs `server` with a listener on a port of its own.
+fn serve<T: Send + 'static>(
+    server: impl FnOnce(TcpListener) -> T + Send + 'static,
+) -> (u16, JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, std::thread::spawn(move || server(listener)))
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+}
+
+fn read_until(stream: &mut impl Read, end: &[u8]) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(end) {
+        let mut byte = [0];
+        assert_eq!(
+            stream.read(&mut byte).unwrap(),
+            1,
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        bytes.push(byte[0]);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn read_head(stream: &mut impl Read) -> String {
+    read_until(stream, b"\r\n\r\n")
+}
+
+/// The sizes of a body's chunks, and what they hold.
+fn read_chunks(stream: &mut impl Read) -> (Vec<usize>, Vec<u8>) {
+    let (mut sizes, mut body) = (Vec::new(), Vec::new());
+    loop {
+        let size = usize::from_str_radix(read_until(stream, b"\r\n").trim_end(), 16).unwrap();
+        let mut chunk = vec![0; size + 2];
+        stream.read_exact(&mut chunk).unwrap();
+        assert!(chunk.ends_with(b"\r\n"));
+        if size == 0 {
+            return (sizes, body);
+        }
+        sizes.push(size);
+        body.extend_from_slice(&chunk[..size]);
+    }
+}
+
+fn plain() -> Client {
+    Client::with(None, Proxies::default())
+}
+
+fn url(text: impl AsRef<str>) -> Url {
+    Url::parse(text.as_ref()).unwrap()
+}
+
+fn get(port: u16) -> Request {
+    Request::new("GET", url(format!("http://127.0.0.1:{port}/")))
+}
+
+async fn body_of(answer: &mut Answer) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await? {
+        body.extend_from_slice(chunk);
+    }
+    Ok(body)
+}
+
+/// Gets `answers`, each of which has the body "hello", and gives the ports they came from.
+async fn hello(client: &Client, port: u16, answers: usize) {
+    for _ in 0..answers {
+        let mut answer = client.send(get(port), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    }
+}
+
+/// A body of parts, some of them as JSON strings.
+struct Parts(Vec<Part>);
+
+enum Part {
+    Bytes(Vec<u8>),
+    Json(String),
+}
+
+impl Body for Parts {
+    type Error = Halted;
+
+    async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
+        for part in &self.0 {
+            match part {
+                Part::Bytes(bytes) => upload.write(bytes).await?,
+                Part::Json(text) => upload.write_json(text).await?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn numbers(length: usize) -> Vec<u8> {
+    (0..length).map(|at| (at % 251) as u8).collect()
+}
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+
+#[test]
+fn a_request_says_what_it_did_before() {
+    let head = |request: &Request, proxy: Option<&Proxy>, length| {
+        String::from_utf8(request.head(proxy, length)).unwrap()
+    };
+    let post = Request::new("POST", url("https://api.test/v1/responses?a=b"))
+        .header("Authorization", "Bearer tok")
+        .header("accept", "text/event-stream");
+    let agent = format!("user-agent: cielr/{}\r\n", identity::VERSION);
+    assert_eq!(
+        head(&post, None, Length::Chunked),
+        format!(
+            "POST /v1/responses?a=b HTTP/1.1\r\nauthorization: Bearer tok\r\n\
+             accept: text/event-stream\r\n{agent}host: api.test\r\n\
+             transfer-encoding: chunked\r\n\r\n"
+        )
+    );
+
+    let proxy = Proxy {
+        scheme: Scheme::Http,
+        host: "proxy".into(),
+        port: 80,
+        credentials: Some("Basic eA==".into()),
+    };
+    let ask = Request::new("HEAD", url("http://us:er@a.test:81/x"));
+    assert_eq!(
+        head(&ask, Some(&proxy), Length::NoBody),
+        format!(
+            "HEAD http://a.test:81/x HTTP/1.1\r\nauthorization: Basic dXM6ZXI=\r\naccept: */*\r\n\
+             {agent}proxy-authorization: Basic eA==\r\nhost: a.test:81\r\n\r\n"
+        )
+    );
+    // The proxy of an https address gets its credentials with `CONNECT`, and the server none.
+    assert!(!head(&post, Some(&proxy), Length::NoBody).contains("proxy"));
+
+    // The user's own headers replace the client's, but the length is always the body's.
+    let own = Request::new("POST", url("http://us:er@a.test/"))
+        .header("x-one", "1")
+        .header("authorization", "Bearer mine")
+        .header("host", "b.test")
+        .header("user-agent", "mine")
+        .header("content-length", "0")
+        .header("transfer-encoding", "gzip");
+    assert_eq!(
+        head(&own, None, Length::Known(17)),
+        "POST / HTTP/1.1\r\nauthorization: Bearer mine\r\nx-one: 1\r\nhost: b.test\r\n\
+         user-agent: mine\r\naccept: */*\r\ncontent-length: 17\r\n\r\n"
+    );
+}
+
+#[test]
+fn an_unusable_header_fails_before_any_connection() {
+    let request = get(1).header("authorization", "a\r\nb: c");
+    let sent = run(LIMIT, async { plain().send(request, b"").await.map(drop) });
+    assert!(matches!(sent, Err(Error::Unusable(_))), "{sent:?}");
+}
+
+#[test]
+fn answers_arrive_whole_however_they_are_cut() {
+    let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: x\r\n\r\n";
+    let answers = [
+        String::from_utf8(OK.to_vec()).unwrap(),
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+         2;x=y\r\nhe\r\n3\r\nllo\r\n0\r\na: b\r\n\r\n"
+            .to_owned(),
+        format!("{interim}HTTP/1.1 200\r\ncontent-length: 5\r\n\r\nhello"),
+    ];
+    let count = 2 * answers.len();
+    let (port, server) = serve(move |listener| {
+        let mut stream = accept(&listener);
+        for cut in [1, 1000] {
+            for answer in &answers {
+                read_head(&mut stream);
+                for piece in answer.as_bytes().chunks(cut) {
+                    stream.write_all(piece).unwrap();
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+    });
+    run(LIMIT, hello(&plain(), port, count));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_body_without_a_length_ends_with_the_connection() {
+    let (port, _server) = serve(|listener| {
+        for answer in [
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.0 200 OK\r\n\r\nhello",
+        ] {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    });
+    run(LIMIT, hello(&plain(), port, 2));
+}
+
+#[test]
+fn an_answer_without_a_body_leaves_the_connection_to_the_next_request() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        assert!(read_head(&mut stream).starts_with("HEAD / "));
+        stream
+            .write_all(b"HTTP/1.1 405 No\r\ncontent-length: 500\r\n\r\n")
+            .unwrap();
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .unwrap();
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let head = Request::new("HEAD", url(format!("http://127.0.0.1:{port}")));
+        let mut answer = client.send(head, b"").await.unwrap();
+        assert_eq!(
+            (answer.status(), answer.chunk().await.unwrap()),
+            (405, None)
+        );
+        // Dropped without a look at its body.
+        assert_eq!(client.send(get(port), b"").await.unwrap().status(), 204);
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_connection_that_ended_or_said_too_much_is_not_used_again() {
+    let (port, server) = serve(|listener| {
+        let close = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello";
+        let more = [OK, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil"].concat();
+        let mut held = Vec::new();
+        for answer in [close.as_slice(), &more] {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(answer).unwrap();
+            held.push(stream);
+        }
+        // Closed right after its answer, before the next request.
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        drop(stream);
+        // What nobody asked for arrives later.
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil")
+            .unwrap();
+        held.push(stream);
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+    });
+    run(LIMIT, async {
+        let client = plain();
+        for _ in 0..5 {
+            hello(&client, port, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_request_goes_out_once() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        // The next request arrives whole, and the connection breaks without an answer.
+        read_head(&mut stream);
+        drop(stream);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(listener.accept().is_err(), "the request came again");
+    });
+    run(LIMIT, async {
+        let client = plain();
+        hello(&client, port, 1).await;
+        let sent = client.send(get(port), b"").await.map(drop).unwrap_err();
+        assert!(matches!(sent, Error::Send(..)), "{sent:?}");
+        assert_eq!(sent.cause(), "connection closed before message completed");
+        assert_eq!(
+            sent.to_string(),
+            format!("error sending request for url (http://127.0.0.1:{port}/)")
+        );
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_dropped_answer_closes_the_connection_unless_its_end_is_here() {
+    let (port, server) = serve(|listener| {
+        let mut first = accept(&listener);
+        read_head(&mut first);
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\nstart")
+            .unwrap();
+        // The client went away.
+        assert_eq!(first.read(&mut [0]).unwrap_or(0), 0);
+        let mut second = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut second);
+            second.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        drop(client.send(get(port), b"").await.unwrap());
+        drop(client.send(get(port), b"").await.unwrap());
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_finished_answer_gives_its_connection_back_when_the_rest_came() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhe\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+    });
+    run(LIMIT, async {
+        let client = plain();
+        client.send(get(port), b"").await.unwrap().finish(LIMIT);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_chunked_body_arrives_as_written() {
+    let long = "a \"quoted\" text\n".repeat(20_000);
+    let json = serde_json::to_vec(&long).unwrap();
+    let bytes = numbers(37 * upload::PIECE + 100);
+    let expected = [
+        b"[".as_slice(),
+        &bytes,
+        &json,
+        &json,
+        &bytes[..70_000],
+        b"]",
+    ]
+    .concat();
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        let mut bodies = Vec::new();
+        for _ in 0..3 {
+            let head = read_head(&mut stream);
+            assert!(
+                head.ends_with("transfer-encoding: chunked\r\n\r\n"),
+                "{head}"
+            );
+            bodies.push(read_chunks(&mut stream));
+            stream.write_all(OK).unwrap();
+        }
+        bodies
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let parts = Parts(vec![
+            Part::Bytes(b"[".to_vec()),
+            Part::Bytes(bytes.clone()),
+            Part::Json(long.clone()),
+            Part::Json(long),
+            Part::Bytes(bytes[..70_000].to_vec()),
+            Part::Bytes(b"]".to_vec()),
+        ]);
+        let whole_piece = Parts(vec![Part::Bytes(bytes[..upload::PIECE].to_vec())]);
+        for body in [&parts, &whole_piece, &Parts(Vec::new())] {
+            let connected = client.connect(get(port)).await.unwrap();
+            let answer = connected.stream(body).await;
+            assert_eq!(answer.ok().map(|answer| answer.status()), Some(200));
+        }
+    });
+    let bodies = server.join().unwrap();
+    let (sizes, body) = &bodies[0];
+    assert!(
+        *body == expected,
+        "{} bytes of {}",
+        body.len(),
+        expected.len()
+    );
+    let (last, full) = sizes.split_last().unwrap();
+    assert!(full.iter().all(|size| *size == upload::PIECE) && *last <= upload::PIECE);
+    assert_eq!(bodies[1].0, [upload::PIECE]);
+    assert_eq!(bodies[2], (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn an_early_answer_ends_the_upload() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 413 Too Large\r\ncontent-length: 5\r\n\r\nhello")
+            .unwrap();
+        // Nobody reads the body, whose sender would wait forever.
+        let mut next = accept(&listener);
+        read_head(&mut next);
+        next.write_all(OK).unwrap();
+        drop(stream);
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let connected = client.connect(get(port)).await.unwrap();
+        let body = Parts(vec![Part::Bytes(numbers(30_000_000))]);
+        let Ok(mut answer) = connected.stream(&body).await else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.status(), 413);
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        // Its connection still waits for the rest of that body.
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_may_answer_before_it_reads_the_whole_body() {
+    let body = numbers(10_000_000);
+    let expected = body.clone();
+    let (port, server) = serve(move |listener| {
+        let mut stream = accept(&listener);
+        assert!(read_head(&mut stream).ends_with("content-length: 10000000\r\n\r\n"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+            .unwrap();
+        let mut body = vec![0; expected.len()];
+        stream.read_exact(&mut body).unwrap();
+        assert!(body == expected);
+        stream.write_all(b"hello").unwrap();
+    });
+    run(LIMIT, async {
+        let mut answer = plain().send(get(port), &body).await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_source_that_fails_ends_the_request() {
+    struct Broken;
+    #[derive(Debug)]
+    struct NoFile;
+    impl From<Halted> for NoFile {
+        fn from(_: Halted) -> NoFile {
+            panic!("the connection is fine")
+        }
+    }
+    impl Body for Broken {
+        type Error = NoFile;
+        async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), NoFile> {
+            upload.write(&numbers(20 * upload::PIECE)).await?;
+            Err(NoFile)
+        }
+    }
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        rest
+    });
+    run(LIMIT, async {
+        let connected = plain().connect(get(port)).await.unwrap();
+        assert!(matches!(
+            connected.stream(&Broken).await,
+            Err(Unanswered::Body(NoFile))
+        ));
+    });
+    // The server cannot take it for a whole one.
+    assert!(!server.join().unwrap().ends_with(b"0\r\n\r\n"));
+}
+
+#[test]
+fn what_is_no_answer_fails_with_its_reason() {
+    let endless = format!("HTTP/1.1 200 OK\r\na: {}", "x".repeat(500_000));
+    let cases = [
+        ("", "connection closed before message completed"),
+        (
+            "HTTP/1.1 200 OK\r\ncont",
+            "connection closed before message completed",
+        ),
+        ("garbage", "invalid HTTP version parsed"),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+            "invalid content-length parsed",
+        ),
+        (&*endless, "message head is too large"),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nabc",
+            "end of file before message length reached",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab",
+            "end of file before message length reached",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5",
+            "unexpected EOF during chunk size line",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+            "Invalid chunk size line: missing size digit",
+        ),
+    ];
+    for (answer, why) in cases {
+        let bytes = answer.to_owned();
+        let (port, _server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            let _ = stream.write_all(bytes.as_bytes());
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.read(&mut [0]);
+        });
+        let failed = run(LIMIT, async {
+            let mut answer = plain().send(get(port), b"").await?;
+            body_of(&mut answer).await
+        });
+        assert_eq!(
+            failed.unwrap_err().cause(),
+            why,
+            "{:?}",
+            &answer[..answer.len().min(60)]
+        );
+    }
+
+    let (port, _) = serve(drop);
+    std::thread::sleep(Duration::from_millis(50));
+    let refused = run(LIMIT, async {
+        plain().send(get(port), b"").await.map(drop)
+    });
+    let refused = refused.unwrap_err();
+    assert!(matches!(refused, Error::Connect(..)));
+    assert!(refused.cause().contains("refused"), "{}", refused.cause());
+}
+
+fn certificate() -> CertificateDer<'static> {
+    CertificateDer::from(include_bytes!("testdata/cert.der").as_slice())
+}
+
+/// Trusts the test certificate only. It is one for `localhost` and `model.test`.
+fn trusting() -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key = PrivatePkcs8KeyDer::from(include_bytes!("testdata/key.der").as_slice());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate()], PrivateKeyDer::Pkcs8(key))
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(), stream)
+}
+
+/// Answers a chunked request with "hello", then 1 without a body.
+fn answer_twice(mut stream: StreamOwned<ServerConnection, impl Read + Write>, expected: &[u8]) {
+    read_head(&mut stream);
+    let (_, body) = read_chunks(&mut stream);
+    assert!(body == expected);
+    stream.conn.refresh_traffic_keys().unwrap();
+    stream.write_all(OK).unwrap();
+    assert_eq!(stream.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    read_head(&mut stream);
+    stream.write_all(OK).unwrap();
+    stream.flush().unwrap();
+}
+
+async fn ask_twice(client: &Client, url: Url, body: &[u8]) {
+    let request = Request::new("POST", url.clone());
+    let connected = client.connect(request).await.unwrap();
+    let answer = connected
+        .stream(&Parts(vec![Part::Bytes(body.to_vec())]))
+        .await;
+    let mut answer = answer.unwrap_or_else(|_| panic!("no answer"));
+    assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+    assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+}
+
+#[test]
+fn requests_go_through_tls() {
+    let body = numbers(3_000_000);
+    let expected = body.clone();
+    let (port, server) = serve(move |listener| answer_twice(secured(accept(&listener)), &expected));
+    let client = Client::with(Some(trusting()), Proxies::default());
+    let url = url(format!("https://localhost:{port}/"));
+    run(LIMIT, ask_twice(&client, url, &body));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_certificate_for_another_name_or_from_nobody_fails() {
+    let ask = |config: ClientConfig, host: &str| {
+        let (port, _server) = serve(|listener| {
+            let mut stream = secured(accept(&listener));
+            assert!(stream.read(&mut [0]).is_err(), "the client sent a request");
+        });
+        let client = Client::with(Some(config), Proxies::default());
+        let request = Request::new("GET", url(format!("https://{host}:{port}/")));
+        run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err()
+    };
+    let other_name = ask(trusting(), "127.0.0.1");
+    assert!(matches!(other_name, Error::Connect(..)), "{other_name:?}");
+    assert!(
+        other_name.cause().contains("certificate not valid"),
+        "{}",
+        other_name.cause()
+    );
+    let nobody = ask(tls::client_config().unwrap(), "localhost");
+    assert!(
+        nobody.cause().contains("invalid peer certificate"),
+        "{}",
+        nobody.cause()
+    );
+}
+
+/// Without the message that ends TLS in order, anyone on the way may have cut the body.
+#[test]
+fn a_body_cut_off_below_tls_fails() {
+    let (port, _server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhel").unwrap();
+        stream.flush().unwrap();
+        stream.sock.shutdown(Shutdown::Write).unwrap();
+        let _ = stream.sock.read_to_end(&mut Vec::new());
+    });
+    let client = Client::with(Some(trusting()), Proxies::default());
+    let request = Request::new("GET", url(format!("https://localhost:{port}/")));
+    let cut = run(LIMIT, async {
+        let mut answer = client.send(request, b"").await.unwrap();
+        body_of(&mut answer).await
+    });
+    assert!(matches!(cut, Err(Error::Body(_))), "{cut:?}");
+}
+
+fn through(scheme: Scheme, port: u16) -> Client {
+    let proxy = Proxy {
+        scheme,
+        host: "localhost".into(),
+        port,
+        credentials: Some("Basic eA==".into()),
+    };
+    Client::with(Some(trusting()), Proxies::all_through(proxy))
+}
+
+const TUNNEL: &str = "CONNECT model.test:443 HTTP/1.1\r\nHost: model.test:443\r\n";
+
+#[test]
+fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
+    fn tunnel(mut stream: impl Read + Write, expected: &[u8]) {
+        let asked = read_head(&mut stream);
+        assert!(asked.starts_with(TUNNEL), "{asked}");
+        assert!(
+            asked.ends_with("\r\nproxy-authorization: Basic eA==\r\n\r\n"),
+            "{asked}"
+        );
+        stream.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        answer_twice(secured(stream), expected);
+    }
+    let body = numbers(1_000_000);
+    for scheme in [Scheme::Http, Scheme::Https] {
+        let (over_tls, expected) = (scheme == Scheme::Https, body.clone());
+        let (port, server) = serve(move |listener| {
+            let stream = accept(&listener);
+            match over_tls {
+                false => tunnel(stream, &expected),
+                true => tunnel(secured(stream), &expected),
+            }
+        });
+        let client = through(scheme, port);
+        run(LIMIT, ask_twice(&client, url("https://model.test/"), &body));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_proxy_that_opens_no_tunnel_fails_the_request() {
+    let long = format!("HTTP/1.1 200 OK\r\na: {}", "x".repeat(9000));
+    for (answer, why) in [
+        (
+            "HTTP/1.1 407 No\r\n\r\n",
+            "tunnel error: proxy authorization required",
+        ),
+        ("HTTP/1.1 502 No\r\n\r\n", "tunnel error: unsuccessful"),
+        ("", "tunnel error: unexpected end of file"),
+        (&*long, "tunnel error: proxy response headers too long"),
+    ] {
+        let answer = answer.to_owned();
+        let (port, _server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(answer.as_bytes()).unwrap();
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.read(&mut [0]);
+        });
+        let request = Request::new("GET", url("https://model.test/"));
+        let client = through(Scheme::Http, port);
+        let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
+        assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
+        assert_eq!(failed.cause(), why);
+    }
+}
+
+#[test]
+fn a_socks_proxy_fails_every_request() {
+    let client = through(Scheme::Socks("socks5".into()), 1);
+    for address in ["http://a.test/", "https://a.test/"] {
+        let request = Request::new("GET", url(address));
+        let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
+        assert_eq!(failed.cause(), "unsupported scheme socks5");
+    }
+}

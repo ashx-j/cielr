@@ -1,0 +1,244 @@
+//! The bytes of 1 connection: a TCP stream, and the layers of TLS over it.
+//!
+//! Whoever asks a link for bytes polls the socket itself. No task stands between them, so a piece
+//! of an answer costs 1 wake and 1 read.
+
+use std::io::{self, IoSlice, Read, Write};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+use super::url::bare;
+
+pub enum Link {
+    Tcp(Tcp),
+    Tls(Box<Tls>),
+}
+
+pub struct Tcp {
+    stream: TcpStream,
+    /// Queued bytes. Those before `written` are out.
+    queue: Vec<u8>,
+    written: usize,
+}
+
+pub struct Tls {
+    /// What carries the encrypted bytes. TLS itself on the way to an `https` proxy.
+    under: Link,
+    session: ClientConnection,
+}
+
+impl Link {
+    pub fn tcp(stream: TcpStream) -> Link {
+        Link::Tcp(Tcp {
+            stream,
+            queue: Vec::new(),
+            written: 0,
+        })
+    }
+
+    /// Does the TLS handshake with `host` over this link. The last flight of it may still be
+    /// queued afterwards, and goes out with the first bytes sent.
+    pub async fn secured(self, config: Arc<ClientConfig>, host: &str) -> io::Result<Link> {
+        let name = ServerName::try_from(bare(host).to_owned()).map_err(io::Error::other)?;
+        let mut session = ClientConnection::new(config, name).map_err(io::Error::other)?;
+        // The writer of a request bounds what it queues.
+        session.set_buffer_limit(None);
+        let mut tls = Tls {
+            under: self,
+            session,
+        };
+        std::future::poll_fn(|cx| tls.poll_handshake(cx)).await?;
+        Ok(Link::Tls(Box::new(tls)))
+    }
+
+    /// Reads into `into`. 0 bytes mean that the peer ended the connection in order.
+    pub fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<usize>> {
+        match self {
+            Link::Tcp(tcp) => {
+                let before = into.filled().len();
+                ready!(Pin::new(&mut tcp.stream).poll_read(cx, into))?;
+                Poll::Ready(Ok(into.filled().len() - before))
+            }
+            Link::Tls(tls) => tls.poll_read(cx, into),
+        }
+    }
+
+    /// Queues `parts` as if they were 1 text. `poll_flush` sends what is queued.
+    pub fn queue(&mut self, parts: &[IoSlice<'_>]) -> io::Result<()> {
+        match self {
+            Link::Tcp(tcp) => {
+                parts
+                    .iter()
+                    .for_each(|part| tcp.queue.extend_from_slice(part));
+                Ok(())
+            }
+            Link::Tls(tls) => tls.queue(parts).map(drop),
+        }
+    }
+
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Link::Tcp(tcp) => tcp.poll_flush(cx),
+            Link::Tls(tls) => tls.poll_flush(cx),
+        }
+    }
+
+    pub fn is_flushed(&self) -> bool {
+        match self {
+            Link::Tcp(tcp) => tcp.queue.is_empty(),
+            Link::Tls(tls) => !tls.session.wants_write() && tls.under.is_flushed(),
+        }
+    }
+
+    /// Sends the encrypted `parts` of a layer above, or some of them.
+    fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        parts: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_flush(cx))?;
+        match self {
+            Link::Tcp(tcp) => Pin::new(&mut tcp.stream).poll_write_vectored(cx, parts),
+            Link::Tls(tls) => {
+                let queued = tls.queue(parts)?;
+                match tls.poll_flush(cx) {
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    _ => Poll::Ready(Ok(queued)),
+                }
+            }
+        }
+    }
+}
+
+impl Tcp {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.written < self.queue.len() {
+            let rest = &self.queue[self.written..];
+            match ready!(Pin::new(&mut self.stream).poll_write(cx, rest))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                sent => self.written += sent,
+            }
+        }
+        // A large body leaves nothing behind on an idle connection.
+        self.queue = Vec::new();
+        self.written = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Tls {
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.session.is_handshaking() {
+            // It reads even while the socket takes no more, so 2 full sockets cannot wait for
+            // each other.
+            if let Poll::Ready(Err(error)) = self.poll_flush(cx) {
+                return Poll::Ready(Err(error));
+            }
+            if ready!(self.poll_receive(cx))? == 0 {
+                let error = io::Error::new(io::ErrorKind::UnexpectedEof, "tls handshake eof");
+                return Poll::Ready(Err(error));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.session.reader().read(into.initialize_unfilled()) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(error)),
+                Ok(read) => {
+                    into.advance(read);
+                    return Poll::Ready(Ok(read));
+                }
+            }
+            ready!(self.poll_receive(cx))?;
+        }
+    }
+
+    /// Reads encrypted bytes from below once, and decrypts the records they complete. rustls
+    /// takes care of session tickets, key updates and alerts among them.
+    fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut under = Blocking {
+            link: &mut self.under,
+            cx,
+        };
+        let read = match self.session.read_tls(&mut under) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+            read => read?,
+        };
+        let processed = self.session.process_new_packets();
+        if self.session.wants_write() && !self.session.is_handshaking() || processed.is_err() {
+            // The answer to a key update, or the alert that says why the connection ends. It goes
+            // out if the socket takes it now, and an error of it shows at the next read.
+            let _ = self.poll_flush(cx);
+        }
+        processed.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Poll::Ready(Ok(read))
+    }
+
+    fn queue(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.session.writer().write_vectored(parts)
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.session.wants_write() {
+            let mut under = Blocking {
+                link: &mut self.under,
+                cx,
+            };
+            match self.session.write_tls(&mut under) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                sent => sent?,
+            };
+        }
+        self.under.poll_flush(cx)
+    }
+}
+
+/// A link as rustls reads and writes it. `WouldBlock` stands for a wait, whose waker is set.
+struct Blocking<'a, 'b> {
+    link: &'a mut Link,
+    cx: &'a mut Context<'b>,
+}
+
+impl Read for Blocking<'_, '_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        match self.link.poll_read(self.cx, &mut ReadBuf::new(into)) {
+            Poll::Ready(read) => read,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+}
+
+impl Write for Blocking<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[IoSlice::new(bytes)])
+    }
+
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self.link.poll_write(self.cx, parts) {
+            Poll::Ready(written) => written,
+            Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

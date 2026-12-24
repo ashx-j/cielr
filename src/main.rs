@@ -6,6 +6,7 @@ mod approvals;
 mod auth;
 mod endpoints;
 mod engine;
+mod http;
 mod identity;
 mod limits;
 mod mcp;
@@ -15,6 +16,7 @@ mod prompt;
 mod run;
 mod session;
 mod status;
+mod tls;
 mod tools;
 
 use std::process::ExitCode;

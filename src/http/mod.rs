@@ -1,0 +1,397 @@
+//! cielR's HTTP/1.1 client, for every request cielR makes.
+//!
+//! - `url` and `proxy` say where a request goes, `connect` opens the way there, and `link` is that
+//!   way: a TCP stream with the layers of TLS over it.
+//! - `connection` adds the bytes that arrived, `head` and `body` read an answer in them, and
+//!   `answer` hands it out.
+//! - `upload` sends a request body while it is written.
+//!
+//! The client starts no task and has no timer: a request runs only while its caller waits for it,
+//! and the caller sets the deadlines. An idle connection stays open until its next use, which
+//! notices when the server closed it meanwhile. The client never follows a redirect, and it sends
+//! a request once: what goes out twice is the caller's decision.
+
+mod answer;
+mod body;
+mod connect;
+mod connection;
+mod head;
+mod link;
+mod proxy;
+#[cfg(test)]
+mod tests;
+mod upload;
+mod url;
+
+use std::fmt;
+use std::io::{self, IoSlice};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rustls::ClientConfig;
+use rustls::client::Resumption;
+
+pub use answer::Answer;
+pub use head::{BadHeader, Headers, reason};
+pub use upload::{Body, Halted, Upload};
+pub use url::{BadUrl, Url, file_url};
+
+use connection::Connection;
+use proxy::{Proxies, Proxy};
+
+use crate::{identity, tls};
+
+/// Sends requests and keeps the connections between them. Clones share the connections.
+#[derive(Clone)]
+pub struct Client(Arc<Shared>);
+
+struct Shared {
+    tls: Option<Tls>,
+    proxies: Proxies,
+    /// Open connections without a request, each next to where it leads.
+    idle: Mutex<Vec<(Origin, Connection)>>,
+}
+
+/// A connection takes requests for 1 of these.
+#[derive(Clone, PartialEq, Eq)]
+struct Origin {
+    https: bool,
+    host: String,
+    port: u16,
+}
+
+/// Where a connection goes when its answer ended.
+struct Home {
+    client: Client,
+    origin: Origin,
+}
+
+/// The same trust for 2 kinds of peers.
+#[derive(Clone)]
+struct Tls {
+    to_servers: Arc<ClientConfig>,
+    /// An `https` proxy, on the way to a server that gets TLS of its own.
+    to_proxies: Arc<ClientConfig>,
+}
+
+impl Client {
+    /// A client that uses the proxies of the environment.
+    pub fn new() -> Result<Client, rustls::Error> {
+        let config = tls::client_config()?;
+        Ok(Client::with(Some(config), Proxies::from_env()))
+    }
+
+    /// A client that uses no proxy. Without `tls` it reaches `http` addresses only, and loads no
+    /// certificates.
+    pub fn direct(tls: bool) -> Result<Client, rustls::Error> {
+        let config = tls.then(tls::client_config).transpose()?;
+        Ok(Client::with(config, Proxies::default()))
+    }
+
+    fn with(config: Option<ClientConfig>, proxies: Proxies) -> Client {
+        Client(Arc::new(Shared {
+            tls: config.map(Tls::from),
+            proxies,
+            idle: Mutex::default(),
+        }))
+    }
+
+    /// The same client without its connections and TLS sessions, so nothing leads a server back
+    /// to the machine that this one talks to.
+    pub fn apart(&self) -> Client {
+        let config = self.0.tls.as_ref().map(|tls| {
+            let mut config = ClientConfig::clone(&tls.to_servers);
+            config.resumption = Resumption::default();
+            config
+        });
+        Client::with(config, self.0.proxies.clone())
+    }
+
+    /// Finds or opens the connection for `request`. Until it is there, no byte of the request
+    /// went out.
+    pub async fn connect(&self, request: Request) -> Result<Connected, Error> {
+        if let Some(why) = request.unusable {
+            return Err(Error::Unusable(why.to_owned()));
+        }
+        let url = &request.url;
+        let origin = Origin {
+            https: url.https,
+            host: url.host().to_owned(),
+            port: url.port(),
+        };
+        let proxy = self.0.proxies.of(url.https, url.host());
+        let connection = match self.idle(&origin) {
+            Some(connection) => connection,
+            None => {
+                // On the heap, since it is large and most requests find a connection.
+                let link = Box::pin(connect::open(url, proxy, self.0.tls.as_ref())).await;
+                let failed = |cause| Error::Connect(url.to_string(), cause);
+                Connection::new(link.map_err(failed)?)
+            }
+        };
+        Ok(Connected {
+            connection,
+            home: Home {
+                client: self.clone(),
+                origin,
+            },
+            request,
+        })
+    }
+
+    pub async fn send(&self, request: Request, body: &[u8]) -> Result<Answer, Error> {
+        self.connect(request).await?.send(body).await
+    }
+
+    fn idle(&self, origin: &Origin) -> Option<Connection> {
+        let mut idle = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let newest = idle.iter().rposition(|(other, _)| other == origin)?;
+            let (_, mut connection) = idle.remove(newest);
+            if connection.is_idle() {
+                return Some(connection);
+            }
+        }
+    }
+}
+
+impl Home {
+    fn keep(self, connection: Connection) {
+        // A server that said more than its answer cannot be trusted to answer the next request.
+        if connection.unread().is_empty() && connection.link.is_flushed() {
+            let idle = &self.client.0.idle;
+            let mut idle = idle.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.push((self.origin, connection));
+        }
+    }
+}
+
+impl From<ClientConfig> for Tls {
+    fn from(to_servers: ClientConfig) -> Tls {
+        let mut to_proxies = to_servers.clone();
+        to_proxies.alpn_protocols.clear();
+        Tls {
+            to_servers: Arc::new(to_servers),
+            to_proxies: Arc::new(to_proxies),
+        }
+    }
+}
+
+/// A request without its body.
+pub struct Request {
+    method: &'static str,
+    url: Url,
+    headers: Headers,
+    /// Why it cannot go out.
+    unusable: Option<&'static str>,
+}
+
+/// How a request says where its body ends.
+enum Length {
+    NoBody,
+    Known(usize),
+    Chunked,
+}
+
+impl Request {
+    pub fn new(method: &'static str, url: Url) -> Request {
+        Request {
+            method,
+            url,
+            headers: Headers::default(),
+            unusable: None,
+        }
+    }
+
+    /// Adds a header. The client adds the ones that every request has, unless they are here.
+    pub fn header(mut self, name: &str, value: &str) -> Request {
+        if self.headers.add(name, value).is_err() {
+            self.unusable = Some("a header's name or value has a character that none may have");
+        }
+        self
+    }
+
+    /// Starts with `headers`, in place of any so far.
+    pub fn headers(mut self, headers: &Headers) -> Request {
+        self.headers = headers.clone();
+        self
+    }
+
+    /// The text of the head. `proxy` is the one that takes requests in plain text.
+    fn head(&self, proxy: Option<&Proxy>, length: Length) -> Vec<u8> {
+        let Request {
+            method,
+            url,
+            headers,
+            ..
+        } = self;
+        let proxy = proxy.filter(|_| !url.https);
+        let mut head = match proxy {
+            Some(_) => format!("{method} {url} HTTP/1.1\r\n"),
+            None => format!("{method} {} HTTP/1.1\r\n", url.target()),
+        }
+        .into_bytes();
+        let mut line = |name: &str, value: &[u8]| {
+            for part in [name.as_bytes(), b": ", value, b"\r\n"] {
+                head.extend_from_slice(part);
+            }
+        };
+        // The name and password of the address come first, and `authorization` in their place.
+        if let Some(credentials) = url.credentials() {
+            let own = headers.get("authorization");
+            line("authorization", own.unwrap_or(credentials.as_bytes()));
+        }
+        for (name, value) in headers.iter() {
+            let is_written = name == "authorization" && url.credentials().is_some();
+            // A length other than the body's would make the rest of it a request of its own.
+            if !is_written && !matches!(name, "content-length" | "transfer-encoding") {
+                line(name, value);
+            }
+        }
+        let mut default = |name: &str, value: &str| {
+            if headers.get(name).is_none() {
+                line(name, value.as_bytes());
+            }
+        };
+        default("accept", "*/*");
+        default("user-agent", &user_agent());
+        if let Some(credentials) = proxy.and_then(|proxy| proxy.credentials.as_deref()) {
+            default("proxy-authorization", credentials);
+        }
+        default("host", &url.authority());
+        match length {
+            Length::NoBody => {}
+            Length::Known(bytes) => line("content-length", bytes.to_string().as_bytes()),
+            Length::Chunked => line("transfer-encoding", b"chunked"),
+        }
+        head.extend_from_slice(b"\r\n");
+        head
+    }
+}
+
+fn user_agent() -> String {
+    format!("{}/{}", identity::NAME, identity::VERSION)
+}
+
+/// A request and the connection it will go out on.
+pub struct Connected {
+    request: Request,
+    connection: Connection,
+    home: Home,
+}
+
+/// Why `Connected::stream` got no answer.
+pub enum Unanswered<E> {
+    Http(Error),
+    /// The source of the body failed.
+    Body(E),
+}
+
+impl Connected {
+    /// Sends the request with `body`, and waits for the answer's head.
+    pub async fn send(mut self, body: &[u8]) -> Result<Answer, Error> {
+        let head = self.head(match body.len() {
+            0 => Length::NoBody,
+            bytes => Length::Known(bytes),
+        });
+        match self.connection.link.queue(&[&head, body].map(IoSlice::new)) {
+            Ok(()) => self.answer().await,
+            Err(cause) => Err(self.failed(cause)),
+        }
+    }
+
+    /// Sends the request with the chunks `body` writes, and waits for the answer's head. An answer
+    /// that comes earlier ends the body.
+    pub async fn stream<B: Body>(mut self, body: &B) -> Result<Answer, Unanswered<B::Error>> {
+        let head = self.head(Length::Chunked);
+        let mut upload = Upload::new(&mut self.connection, head);
+        let written = body.write_to(&mut upload).await;
+        let ended = match written {
+            Ok(()) => upload.end(),
+            Err(error) => match upload.halted() {
+                Some(Ok(head)) => {
+                    // The server still waits for the rest of the body.
+                    let answer = Answer::new(head, false, self.connection, None);
+                    let url = self.request.url;
+                    return answer
+                        .map_err(|cause| Unanswered::Http(Error::Send(url.to_string(), cause)));
+                }
+                Some(Err(cause)) => Err(cause),
+                None => return Err(Unanswered::Body(error)),
+            },
+        };
+        match ended {
+            Ok(()) => self.answer().await.map_err(Unanswered::Http),
+            Err(cause) => Err(Unanswered::Http(self.failed(cause))),
+        }
+    }
+
+    fn head(&self, length: Length) -> Vec<u8> {
+        let Request { url, .. } = &self.request;
+        let proxy = self.home.client.0.proxies.of(url.https, url.host());
+        self.request.head(proxy, length)
+    }
+
+    /// Sends what is queued, and waits for the answer's head.
+    async fn answer(mut self) -> Result<Answer, Error> {
+        let head = std::future::poll_fn(|cx| self.connection.poll_head(cx)).await;
+        let head = head.map_err(|cause| self.failed(cause))?;
+        let asked_for_head = self.request.method == "HEAD";
+        let home = (!self.request.headers.close_the_connection()).then_some(self.home);
+        Answer::new(head, asked_for_head, self.connection, home)
+            .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
+    }
+
+    fn failed(&self, cause: io::Error) -> Error {
+        Error::Send(self.request.url.to_string(), cause)
+    }
+}
+
+/// Why a request failed. The strings are the address it went to, without a password.
+#[derive(Debug)]
+pub enum Error {
+    /// The address or a header cannot be used, so trying again is no use.
+    Unusable(String),
+    /// No connection, so the server got nothing.
+    Connect(String, io::Error),
+    /// The connection broke, or no HTTP came back, before the answer's body.
+    Send(String, io::Error),
+    /// The answer's body broke off.
+    Body(io::Error),
+}
+
+impl Error {
+    /// What failed, without the address.
+    pub fn what(&self) -> &'static str {
+        match self {
+            Error::Unusable(_) => "builder error",
+            Error::Connect(..) | Error::Send(..) => "error sending request",
+            Error::Body(_) => "error decoding response body",
+        }
+    }
+
+    /// Why, such as `Connection refused (os error 111)`.
+    pub fn cause(&self) -> String {
+        match self {
+            Error::Unusable(why) => why.clone(),
+            Error::Connect(_, cause) | Error::Send(_, cause) | Error::Body(cause) => {
+                cause.to_string()
+            }
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.what())?;
+        match self {
+            Error::Connect(url, _) | Error::Send(url, _) => write!(f, " for url ({url})"),
+            Error::Unusable(_) | Error::Body(_) => Ok(()),
+        }
+    }
+}
+
+impl From<BadUrl> for Error {
+    fn from(error: BadUrl) -> Error {
+        Error::Unusable(error.to_string())
+    }
+}
