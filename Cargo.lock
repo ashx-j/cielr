@@ -99,6 +99,7 @@ dependencies = [
  "http-body",
  "ignore",
  "libc",
+ "memchr",
  "percent-encoding",
  "regex",
  "reqwest",

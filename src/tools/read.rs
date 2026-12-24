@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use base64::Engine;
+use memchr::{memchr, memchr_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -46,17 +47,13 @@ pub async fn run(
 
 fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
     refuse_special(path, &args.path)?;
-    let mut file = File::open(path).map_err(|e| format!("Could not read {}: {e}", args.path))?;
-    let mut magic = Vec::with_capacity(12);
-    (&mut file)
-        .take(12)
-        .read_to_end(&mut magic)
-        .map_err(|e| format!("Could not read {}: {e}", args.path))?;
-    if let Some(mime_type) = image_type(&magic) {
-        return read_image(file, mime_type, &args.path);
+    let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(fail)?);
+    let start = reader.fill_buf().map_err(fail)?;
+    if let Some(mime_type) = image_type(start) {
+        return read_image(reader.into_inner(), mime_type, &args.path);
     }
-    file.rewind().map_err(|e| e.to_string())?;
-    read_text(file, args, cancel)
+    read_text(reader, args, cancel)
 }
 
 /// The type of an image file by its first bytes, if a provider takes that type.
@@ -140,10 +137,14 @@ enum Stop {
     Bytes,
 }
 
-fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+fn read_text(
+    reader: BufReader<File>,
+    args: &Args,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
     let start = count(args.offset.as_ref()).unwrap_or(1).max(1);
     let user_limit = count(args.limit.as_ref()).unwrap_or(usize::MAX);
-    let mut lines = Lines::new(file, cancel);
+    let mut lines = Lines::new(reader, cancel);
     while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
 
     let mut shown_text = Vec::new();
@@ -173,7 +174,9 @@ fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutpu
         shown_text.extend_from_slice(&line);
         shown += 1;
     }
-    while lines.next(None).map_err(|e| e.to_string())?.is_some() {}
+    if stop != Stop::End {
+        lines.count_rest().map_err(|e| e.to_string())?;
+    }
     let total = lines.total();
     if start > total.max(1) {
         return Err(format!(
@@ -227,9 +230,9 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(file: File, cancel: &'a CancelSignal) -> Self {
+    fn new(reader: BufReader<File>, cancel: &'a CancelSignal) -> Self {
         Lines {
-            reader: BufReader::with_capacity(64 * 1024, file),
+            reader,
             cancel,
             at: 1,
             ended_line: true,
@@ -241,15 +244,11 @@ impl<'a> Lines<'a> {
     fn next(&mut self, mut keep: Option<&mut Vec<u8>>) -> std::io::Result<Option<usize>> {
         let mut length = 0;
         loop {
-            // Checked once per 64 KiB read from the file, not once per line.
-            if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
-                return Err(std::io::Error::other("Operation aborted"));
-            }
-            let buffer = self.reader.fill_buf()?;
+            let buffer = self.buffer()?;
             if buffer.is_empty() {
                 return Ok((length > 0).then_some(length));
             }
-            let newline = buffer.iter().position(|&b| b == b'\n');
+            let newline = memchr(b'\n', buffer);
             let piece = &buffer[..newline.unwrap_or(buffer.len())];
             if let Some(keep) = keep.as_deref_mut() {
                 let room = (TOOL_RESULT_MAX_BYTES + 1).saturating_sub(keep.len());
@@ -264,6 +263,29 @@ impl<'a> Lines<'a> {
                 return Ok(Some(length));
             }
         }
+    }
+
+    /// Reads the rest of the file.
+    fn count_rest(&mut self) -> std::io::Result<()> {
+        loop {
+            let buffer = self.buffer()?;
+            let Some(last) = buffer.last() else {
+                return Ok(());
+            };
+            let (used, ended_line) = (buffer.len(), *last == b'\n');
+            self.at += memchr_iter(b'\n', buffer).count();
+            self.ended_line = ended_line;
+            self.reader.consume(used);
+        }
+    }
+
+    /// What was read and not used yet, empty at the end of the file.
+    fn buffer(&mut self) -> std::io::Result<&[u8]> {
+        // Checked once per 64 KiB read from the file, not once per line.
+        if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("Operation aborted"));
+        }
+        self.reader.fill_buf()
     }
 
     /// Lines in the file, once it was read to the end.
