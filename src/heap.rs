@@ -29,6 +29,9 @@ const KEPT: usize = 16;
 /// Pages the head of a chunk takes.
 const HEAD: usize = size_of::<Chunk>().div_ceil(PAGE);
 
+/// Every class is a multiple of it, and so is where a block starts.
+const ALIGN: usize = 16;
+
 /// The size of a block and the pages of a slab, for each class.
 #[rustfmt::skip]
 const CLASSES: [(usize, usize); 26] = [
@@ -39,12 +42,12 @@ const CLASSES: [(usize, usize); 26] = [
 ];
 const LARGEST_CLASS: usize = CLASSES[CLASSES.len() - 1].0;
 
-/// The smallest class for each size, in steps of 16 bytes.
-static CLASS_OF: [u8; LARGEST_CLASS / 16 + 1] = {
-    let mut classes = [0; LARGEST_CLASS / 16 + 1];
+/// The smallest class for each size, in steps of `ALIGN`.
+static CLASS_OF: [u8; LARGEST_CLASS / ALIGN + 1] = {
+    let mut classes = [0; LARGEST_CLASS / ALIGN + 1];
     let (mut at, mut class) = (0, 0);
     while at < classes.len() {
-        if at * 16 > CLASSES[class].0 {
+        if at * ALIGN > CLASSES[class].0 {
             class += 1;
         }
         classes[at] = class as u8;
@@ -180,19 +183,18 @@ fn chunk_of(block: *mut u8) -> (*mut Chunk, usize) {
 }
 
 /// The class of a block, or `None` when it is too large for a slab.
-fn class_of(layout: Layout) -> Option<usize> {
-    let (size, align) = (layout.size(), layout.align());
-    let class = usize::from(*CLASS_OF.get(size.div_ceil(16))?);
-    if align <= 16 {
+fn class_of(size: usize, align: usize) -> Option<usize> {
+    let class = usize::from(*CLASS_OF.get(size.div_ceil(ALIGN))?);
+    if align <= ALIGN {
         return Some(class);
     }
     (class..CLASSES.len()).find(|class| CLASSES[*class].0.is_multiple_of(align))
 }
 
 /// The pages of a block that is not in a slab, or `None` when it is a mapping of its own.
-fn run_of(layout: Layout) -> Option<usize> {
-    let pages = layout.size().div_ceil(PAGE);
-    (pages <= LARGEST_RUN && layout.align() <= PAGE).then_some(pages)
+fn run_of(size: usize, align: usize) -> Option<usize> {
+    let pages = size.div_ceil(PAGE);
+    (pages <= LARGEST_RUN && align <= PAGE).then_some(pages)
 }
 
 impl Heap {
@@ -392,19 +394,77 @@ impl State {
     }
 }
 
-// SAFETY: a block's layout alone says whether it is in a slab, has pages, or is a mapping, so `dealloc`
-// and `realloc` find it where `alloc` made it. `State` marks what is taken, and hands out nothing twice.
-// `inline(never)`, because the calls are all over the program and 1 copy in memory is enough.
-unsafe impl GlobalAlloc for Heap {
+// The calls are all over the program, so what they pass counts. Nearly every block has at most
+// `ALIGN`, which the `_usual` functions leave out, and only 1 copy of each function is in memory.
+impl Heap {
     #[inline(never)]
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    unsafe fn alloc_usual(&self, size: usize) -> *mut u8 {
+        unsafe { self.take(size, ALIGN) }
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_aligned(&self, size: usize, align: usize) -> *mut u8 {
+        unsafe { self.take(size, align) }
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc_usual(&self, block: *mut u8, size: usize) {
+        unsafe { self.give(block, size, ALIGN) }
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc_aligned(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { self.give(block, size, align) }
+    }
+
+    unsafe fn take(&self, size: usize, align: usize) -> *mut u8 {
         unsafe {
-            if let Some(class) = class_of(layout) {
+            if let Some(class) = class_of(size, align) {
                 return self.lock().block(class);
             }
-            match run_of(layout) {
+            match run_of(size, align) {
                 Some(pages) => self.lock().pages(pages).0,
-                None => system::map(layout.size(), layout.align()),
+                None => system::map(size, align),
+            }
+        }
+    }
+
+    unsafe fn give(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe {
+            if let Some(class) = class_of(size, align) {
+                return self.lock().free_block(block, class);
+            }
+            match run_of(size, align) {
+                Some(pages) => {
+                    let (chunk, offset) = chunk_of(block);
+                    self.lock().free_pages(chunk, offset / PAGE, pages);
+                }
+                None => system::unmap(block, size, align),
+            }
+        }
+    }
+}
+
+// SAFETY: a block's size and alignment alone say whether it is in a slab, has pages, or is a mapping,
+// so `dealloc` and `realloc` find it where `alloc` made it. `State` marks what is taken, and hands out
+// nothing twice.
+unsafe impl GlobalAlloc for Heap {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            match layout.align() {
+                ..=ALIGN => self.alloc_usual(layout.size()),
+                align => self.alloc_aligned(layout.size(), align),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe {
+            match layout.align() {
+                ..=ALIGN => self.dealloc_usual(block, layout.size()),
+                align => self.dealloc_aligned(block, layout.size(), align),
             }
         }
     }
@@ -412,44 +472,29 @@ unsafe impl GlobalAlloc for Heap {
     #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         unsafe {
-            let (block, zero) = match (class_of(layout), run_of(layout)) {
+            let (size, align) = (layout.size(), layout.align());
+            let (block, zero) = match (class_of(size, align), run_of(size, align)) {
                 (Some(class), _) => (self.lock().block(class), false),
                 (None, Some(pages)) => self.lock().pages(pages),
-                (None, None) => (system::map(layout.size(), layout.align()), true),
+                (None, None) => (system::map(size, align), true),
             };
             if !zero && !block.is_null() {
-                block.write_bytes(0, layout.size());
+                block.write_bytes(0, size);
             }
             block
         }
     }
 
     #[inline(never)]
-    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         unsafe {
-            if let Some(class) = class_of(layout) {
-                return self.lock().free_block(block, class);
-            }
-            match run_of(layout) {
-                Some(pages) => {
-                    let (chunk, offset) = chunk_of(block);
-                    self.lock().free_pages(chunk, offset / PAGE, pages);
-                }
-                None => system::unmap(block, layout.size(), layout.align()),
-            }
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        unsafe {
-            let new = Layout::from_size_align_unchecked(size, layout.align());
-            let (from, to) = (class_of(layout), class_of(new));
+            let (size, align) = (layout.size(), layout.align());
+            let (from, to) = (class_of(size, align), class_of(new_size, align));
             if from.is_some() && from == to {
                 return block;
             }
             if from.is_none() && to.is_none() {
-                match (run_of(layout), run_of(new)) {
+                match (run_of(size, align), run_of(new_size, align)) {
                     (Some(old), Some(new)) => {
                         if new == old {
                             return block;
@@ -467,16 +512,16 @@ unsafe impl GlobalAlloc for Heap {
                             return block;
                         }
                     }
-                    (None, None) if layout.align() <= PAGE => {
-                        return system::remap(block, layout.size(), size);
+                    (None, None) if align <= PAGE => {
+                        return system::remap(block, size, new_size);
                     }
                     _ => {}
                 }
             }
-            let moved = self.alloc(new);
+            let moved = self.take(new_size, align);
             if !moved.is_null() {
-                ptr::copy_nonoverlapping(block, moved, layout.size().min(size));
-                self.dealloc(block, layout);
+                ptr::copy_nonoverlapping(block, moved, size.min(new_size));
+                self.give(block, size, align);
             }
             moved
         }
