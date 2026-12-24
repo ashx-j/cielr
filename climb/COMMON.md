@@ -53,15 +53,19 @@ release's, also not by a little.
   run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
 - Measure on the runners: `git show origin/climb/lab:climb/ci/run.sh > /tmp/run-<attempt>.sh`, then
   `bash /tmp/run-<attempt>.sh ab <attempt> "main=51241728392 new=<your CI run>" "start turn long stream stream+pace fleet" 10`.
-  It plays climb/lab.py on 6 runners, in turns, prints medians and the change with its spread, and leaves the raw results in a
+  It plays climb/lab.py on 3 runners, in turns, prints medians and the change with its spread, and leaves the raw results in a
   folder. Keep it as a background command, so that you get woken. Several of them can run at once. 51241728392 is main at 61688f2.
 - Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
-  climb/differ.py on 8 runners with 25 random seeds each.
+  climb/differ.py on 3 runners with 25 random seeds each.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]` also runs on a laptop, once.
   `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
   needs a build with symbols and frame pointers and never goes into a pull request.
+- GitHub gives us 20 runners at once for everybody, and 224 jobs once waited for them. Start a run when it answers a question
+  you have now: 1 `ab` and 1 `differ` for a finished head, not for every commit, and not a second one while the first waits.
+  Cancel what you no longer need (`gh run cancel <id>`). A run that shows up as cancelled was cut by the lead: start it again
+  once if you still need it. A workflow of your own uses at most 3 jobs.
 - Wait for CI with `gh run watch <id> --exit-status` as a background command, not in a loop, and never end your turn with
   nothing left that wakes you.
 - The lab is for you. The judge (`scripts/judge.sh`) and the exam run on another machine, only the lead starts them.

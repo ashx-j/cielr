@@ -6,8 +6,8 @@
 #   run.sh claude <name> <full commit id>
 #
 # A binary is <label>=<CI run id>[/<artifact>], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
-# `ab` plays each scenario of lab.py `rounds` (10) times on 6 runners, in turns, and takes the median of the runners' changes.
-# `differ` plays differ.py's cases with other seeds on each of 8 runners.
+# `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
+# `differ` plays differ.py's cases with other seeds on each of 3 runners.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3

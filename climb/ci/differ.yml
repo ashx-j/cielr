@@ -6,7 +6,7 @@ jobs:
   play:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    strategy: { fail-fast: false, matrix: { n: [0, 1, 2, 3, 4, 5, 6, 7] } }
+    strategy: { fail-fast: false, matrix: { n: [0, 1, 2] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -15,7 +15,7 @@ jobs:
           bash climb/ci/fetch.sh "@BINARIES@"
           seeds="@ONE@"; seeds=${seeds:-25}
           set -- $(for b in @BINARIES@; do echo "bin/${b%%=*}"; done)
-          python3 climb/differ.py "$1" "$2" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) --jobs 3 --keep kept 2>&1 | tee differ${{ matrix.n }}.txt
+          python3 climb/differ.py "$1" "$2" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) --jobs 4 --keep kept 2>&1 | tee differ${{ matrix.n }}.txt
           exit ${PIPESTATUS[0]}
         shell: bash
       - if: always()
