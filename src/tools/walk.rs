@@ -7,7 +7,8 @@
 
 use std::cell::OnceCell;
 use std::ffi::OsString;
-use std::fs::{self, FileType};
+use std::fs::{self, File, FileType};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
@@ -281,12 +282,8 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
         return Some(git.to_owned());
     }
     let first_line = |file: &Path| {
-        let text = fs::read(file).ok()?;
-        let line = text.split(|&byte| byte == b'\n').next()?;
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        String::from_utf8(line.to_owned())
-            .ok()
-            .filter(|line| !line.is_empty())
+        let mut lines = BufReader::new(File::open(file).ok()?).lines();
+        lines.next()?.ok().filter(|line| !line.is_empty())
     };
     let own = PathBuf::from(first_line(git)?.strip_prefix("gitdir: ")?);
     let shared = first_line(&own.join("commondir"))?;
@@ -350,9 +347,12 @@ mod tests {
             3 => {
                 let own = folder.join("own");
                 fs::create_dir_all(own.join("shared/info")).unwrap();
-                write_file(&own.join("commondir"), "./shared\n");
+                let ends = ["\n", "\r\n", "", "\r"];
+                let shared = format!("./shared{}", numbers.pick(&ends));
+                write_file(&own.join("commondir"), shared);
                 write_file(&own.join("shared/info/exclude"), numbers.pick(&rules));
-                write_file(&folder.join(GIT), format!("gitdir: {}\n", own.display()));
+                let git = format!("gitdir: {}{}", own.display(), numbers.pick(&ends));
+                write_file(&folder.join(GIT), git);
             }
             _ => {}
         }
