@@ -46,8 +46,10 @@ release's, also not by a little.
 - Read `AGENTS.md` and the module docs of what you change. Then branch from `origin/main` under the name the lead gave.
 - **GitHub builds, tests and measures. The laptops do not.** homeserver reached a load of 65 with its swap full, and 26 builds
   waited in 1 queue. The repo is public, so its runners cost nothing and many run at once. On a laptop run only
-  `agent-build cargo check` and single tests in a debug build, 1 at a time. No release or LTO build, no full test suite, no
-  measuring loop, no stress run that lasts longer than 2 minutes, and never anything heavy outside `agent-build`.
+  `nice -n 19 ionice -c 3 agent-build cargo check`, 1 at a time and only when it saves you a push. Everything else goes to the
+  runners: tests, clippy, `--all-targets`, release and LTO builds, measuring, fuzzing, Miri, callgrind and stress runs.
+- Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
+  agent. Delete the ones you no longer need in your own worktree and scratchpad.
 - Open a **draft** pull request early (repo `ashx-j/cielr`, base `main`) and push. CI runs clippy and all tests and builds the
   release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
   run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
