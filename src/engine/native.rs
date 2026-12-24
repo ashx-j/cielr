@@ -2075,11 +2075,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.uninterrupted(self.sink.delivered()).await;
         }
         let covered = matches!(permission, Permission::Covered);
+        let approved = allowed || reviewed.get();
+        let mut now = None;
         // A command still running in the background may have moved a symlink meanwhile.
-        if (allowed || covered || matches!(permission, Permission::Allow))
-            && lands_in(location, cwd).await != Ok(target.clone())
-        {
-            permission = Permission::Refuse(MOVED.to_owned());
+        if allowed || covered || matches!(permission, Permission::Allow) {
+            let (still, read) = self
+                .still_lands_in(location, target.as_ref(), approved)
+                .await;
+            now = read;
+            if !still {
+                permission = Permission::Refuse(MOVED.to_owned());
+            }
         }
         // An allow read in the same batch as a cancel resolves before the cancel is seen.
         if self.cancel.is_cancelled() {
@@ -2091,12 +2097,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             | Permission::AllowOnce
             | Permission::AllowAlways => Ok(Granted {
                 target,
-                approved: allowed || reviewed.get(),
+                approved,
                 covered,
                 grant: grant.filter(|_| covered),
                 loads_once: loads_once.get() && !allowed,
                 judged: judged.take(),
                 unfit: unfit.take(),
+                now,
             }),
             Permission::Reject(reason) | Permission::Refuse(reason) => {
                 let refused = Record::Acted(review::acted(call, true));
