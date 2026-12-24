@@ -629,18 +629,25 @@ pub enum Of {
 /// image. An MCP tool's schema may have a parameter of that name.
 pub const IMAGE_KEY: &str = "\"blob\":";
 
+/// A message or a tool result of a native route.
+#[derive(Deserialize)]
+struct Stored<'a> {
+    #[serde(default, borrow)]
+    role: Cow<'a, str>,
+    #[serde(borrow, alias = "output")]
+    content: Vec<StoredPart<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StoredPart<'a> {
+    #[serde(default, borrow)]
+    text: Cow<'a, str>,
+    #[serde(default)]
+    blob: Option<String>,
+}
+
 /// The image files a message or a tool result names, in order.
 pub fn image_names(item: &str) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct Stored {
-        #[serde(alias = "output")]
-        content: Vec<Part>,
-    }
-    #[derive(Deserialize)]
-    struct Part {
-        #[serde(default)]
-        blob: Option<String>,
-    }
     if !item.contains(IMAGE_KEY) {
         return Vec::new();
     }
@@ -651,23 +658,12 @@ pub fn image_names(item: &str) -> Vec<String> {
 
 /// Whether a message is an environment item (`prompt::environment`).
 fn is_environment(message: &str) -> bool {
-    #[derive(Deserialize)]
-    struct Message<'a> {
-        #[serde(borrow)]
-        role: Cow<'a, str>,
-        #[serde(borrow)]
-        content: Vec<Text<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct Text<'a> {
-        #[serde(default, borrow)]
-        text: Cow<'a, str>,
-    }
-    serde_json::from_str::<Message>(message).is_ok_and(|message| {
-        let first = message.content.first();
-        message.role == "developer"
-            && first.is_some_and(|part| part.text.starts_with("<environment>"))
-    })
+    const START: &str = "<environment>";
+    message.contains(START)
+        && serde_json::from_str::<Stored>(message).is_ok_and(|message| {
+            let first = message.content.first();
+            message.role == "developer" && first.is_some_and(|part| part.text.starts_with(START))
+        })
 }
 
 impl<B> Record<B> {
