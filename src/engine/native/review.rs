@@ -14,8 +14,8 @@ use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
     Verdict, needs_review,
 };
+use crate::engine::Prompt;
 use crate::engine::changed::Changes;
-use crate::engine::{Prompt, Sink};
 use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
@@ -50,7 +50,7 @@ impl Reviewed {
     }
 }
 
-impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+impl<C: Credentials> Turn<'_, C> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
     /// that needs no review is allowed, but a `write` or `edit` always gets one while a background
     /// command runs that may load the file later. A steering message that arrives while a review runs may

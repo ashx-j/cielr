@@ -41,10 +41,10 @@ use super::models::{self, Models};
 use super::peer::{Peer, Received};
 use super::prompt::{self, Built};
 use super::questions;
-use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
+use crate::approvals::{self, Answers, Decision, Mode, Verdict};
 use crate::engine::{
-    CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
-    ToolCall, new_id,
+    CompactionState, Ended, Event, Failure, Later, Permission, Prompt, Review, Sink, Steer, Stop,
+    Thread, ToolCall, new_id,
 };
 use crate::limits::TITLE_FILES;
 use crate::model::Usage;
@@ -783,12 +783,7 @@ impl<T: Thread + 'static> Session<T> {
     /// Decides whether `call` may run, by the session's mode. In mode `auto` a call that
     /// `allow_always` does not cover goes to `review`, and the user is asked only when the
     /// reviewer did not approve it, or when they rejected the same call before.
-    async fn permission(
-        &self,
-        view: &View,
-        call: &ToolCall<'_>,
-        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
+    async fn permission(&self, view: &View, call: &ToolCall<'_>, review: Review<'_>) -> Permission {
         if view.cancelled.get().is_some() {
             return Permission::Cancel;
         }
@@ -807,7 +802,7 @@ impl<T: Thread + 'static> Session<T> {
         if mode == Mode::Auto && !call.rejected {
             let thread_model = self.thread.settings().model;
             let model = approvals::review_model(&self.models.borrow().0, &thread_model);
-            let verdict = review(&model).await;
+            let verdict = review(model).await;
             // The user may have changed the mode while the review ran.
             mode = self.mode.get();
             if let Some(permission) = settled(mode) {
@@ -1081,20 +1076,20 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
         self.session.end(self.view, result);
     }
 
-    async fn permission(
-        &self,
-        call: &ToolCall<'_>,
-        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        self.session.permission(self.view, call, review).await
+    fn permission<'a>(
+        &'a self,
+        call: &'a ToolCall<'_>,
+        review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(self.session.permission(self.view, call, review))
     }
 
-    async fn delivered(&self) {
-        self.session.arrivals.delivered().await;
+    fn delivered(&self) -> Later<'_, ()> {
+        Box::pin(self.session.arrivals.delivered())
     }
 
-    async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
-        self.session.ask(self.view, call_id, questions).await
+    fn ask<'a>(&'a self, call_id: &'a str, questions: &'a [Question]) -> Later<'a, Option<Reply>> {
+        Box::pin(self.session.ask(self.view, call_id, questions))
     }
 
     fn window(&self) -> u64 {

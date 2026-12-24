@@ -19,7 +19,7 @@ use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
-use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
+use crate::engine::{CompactionState, Event, Failure, Settings, Stop, ToolSet, new_id};
 use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     COMPACTION_TAIL_RESULT_MAX_BYTES,
@@ -98,7 +98,7 @@ struct CompactionInfo<'a> {
     instructions: Option<&'a str>,
 }
 
-impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+impl<C: Credentials> Turn<'_, C> {
     /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
     /// later request too.

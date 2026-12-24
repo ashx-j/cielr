@@ -103,7 +103,7 @@ pub async fn run(
     call_id: &str,
     input: &Input,
     mode: Mode,
-    sink: &impl Sink,
+    sink: &dyn Sink,
     cancel: &CancelSignal,
 ) -> (ToolOutput, Option<Asked>) {
     let mut asked = None;

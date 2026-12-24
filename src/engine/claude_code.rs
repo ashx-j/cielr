@@ -741,7 +741,7 @@ impl Inner {
     }
 
     /// Runs a turn up to its end, without the `turn_end` record.
-    async fn run<S: Sink>(&self, turn: &Turn<'_, S>, work: Work<'_>) -> Result<Stop, Failure> {
+    async fn run(&self, turn: &Turn<'_>, work: Work<'_>) -> Result<Stop, Failure> {
         // A stop logs that the session is settled, so it must not write after this turn reads the log.
         if !self.starting.get() {
             self.set_upkeep(None);
@@ -784,7 +784,7 @@ impl Inner {
 
     /// Runs `work` as a turn. A prompt fails while another turn runs that takes steering, and
     /// `/compact` waits for its end.
-    async fn turn(self: &Rc<Self>, work: Work<'_>, sink: &impl Sink) -> Ended {
+    async fn turn(self: &Rc<Self>, work: Work<'_>, sink: &dyn Sink) -> Ended {
         let steerable = !matches!(work, Work::Compact(_));
         let (cancel, wake) = (CancelSignal::default(), Rc::new(Notify::new()));
         let id = new_id();
@@ -913,7 +913,7 @@ impl Thread for ClaudeThread {
         &self.0.context.cwd
     }
 
-    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
+    async fn turn(&self, prompt: Prompt, sink: &dyn Sink) -> Ended {
         self.0.turn(Work::Prompt(prompt), sink).await
     }
 
@@ -999,7 +999,7 @@ impl Thread for ClaudeThread {
         self.0.state.borrow().latest.clone()
     }
 
-    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
+    async fn compact(&self, instructions: Option<&str>, sink: &dyn Sink) -> Ended {
         self.0.turn(Work::Compact(instructions), sink).await
     }
 
@@ -1016,7 +1016,7 @@ impl Thread for ClaudeThread {
         self.0.state.borrow().turn.is_none() && self.0.context.commands.waking().is_some()
     }
 
-    async fn wake(&self, sink: &impl Sink) -> Ended {
+    async fn wake(&self, sink: &dyn Sink) -> Ended {
         self.0.turn(Work::Wake, sink).await
     }
 

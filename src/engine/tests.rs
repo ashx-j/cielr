@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use super::native::{Config, Native, NativeThread};
 use super::{
-    Engine, Event, Failure, Listen, NewThread, Part, Permission, Prompt, Settings, Sink, Steer,
-    Stop, Thread, ToolSet,
+    Engine, Event, Failure, Later, Listen, NewThread, Part, Permission, Prompt, Review, Settings,
+    Sink, Steer, Stop, Thread, ToolSet,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
@@ -991,13 +991,15 @@ impl Sink for AllowWithCancel<'_> {
         record(&self.seen, &event);
     }
 
-    async fn permission(
-        &self,
-        _call: &super::ToolCall<'_>,
-        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        self.thread.interrupt();
-        Permission::Allow
+    fn permission<'a>(
+        &'a self,
+        _call: &'a super::ToolCall<'_>,
+        _review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(async move {
+            self.thread.interrupt();
+            Permission::Allow
+        })
     }
 }
 
@@ -1011,21 +1013,23 @@ struct ReviewOnBrokenLog<'t> {
 impl Sink for ReviewOnBrokenLog<'_> {
     fn event(&self, _event: Event<'_>) {}
 
-    async fn permission(
-        &self,
-        _call: &super::ToolCall<'_>,
-        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        self.thread.break_log();
-        let model = ReviewModel {
-            id: "gpt-6.2".to_owned(),
-            effort: None,
-        };
-        let Verdict::Block { reason, .. } = review(&model).await else {
-            panic!("a review that cannot be logged is a block");
-        };
-        self.reason.replace(reason.clone());
-        Permission::Reject(reason)
+    fn permission<'a>(
+        &'a self,
+        _call: &'a super::ToolCall<'_>,
+        review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(async move {
+            self.thread.break_log();
+            let model = ReviewModel {
+                id: "gpt-6.2".to_owned(),
+                effort: None,
+            };
+            let Verdict::Block { reason, .. } = review(model).await else {
+                panic!("a review that cannot be logged is a block");
+            };
+            self.reason.replace(reason.clone());
+            Permission::Reject(reason)
+        })
     }
 }
 
@@ -1072,30 +1076,34 @@ struct SteerAfterVerdict<'t> {
 impl Sink for SteerAfterVerdict<'_> {
     fn event(&self, _event: Event<'_>) {}
 
-    async fn permission(
-        &self,
-        _call: &super::ToolCall<'_>,
-        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        let model = ReviewModel {
-            id: "gpt-6.2".to_owned(),
-            effort: None,
-        };
-        match review(&model).await {
-            Verdict::Allow { .. } => Permission::Allow,
-            Verdict::Block { reason, .. } => Permission::Reject(reason),
-        }
+    fn permission<'a>(
+        &'a self,
+        _call: &'a super::ToolCall<'_>,
+        review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(async move {
+            let model = ReviewModel {
+                id: "gpt-6.2".to_owned(),
+                effort: None,
+            };
+            match review(model).await {
+                Verdict::Allow { .. } => Permission::Allow,
+                Verdict::Block { reason, .. } => Permission::Reject(reason),
+            }
+        })
     }
 
-    async fn delivered(&self) {
-        self.waits.set(self.waits.get() + 1);
-        if self.waits.get() == 2 {
-            let message = Prompt {
-                asked: approvals::asked("Do not touch it.", ""),
-                ..prompt(2, "Do not touch it.")
-            };
-            self.thread.steer(message).unwrap();
-        }
+    fn delivered(&self) -> Later<'_, ()> {
+        Box::pin(async {
+            self.waits.set(self.waits.get() + 1);
+            if self.waits.get() == 2 {
+                let message = Prompt {
+                    asked: approvals::asked("Do not touch it.", ""),
+                    ..prompt(2, "Do not touch it.")
+                };
+                self.thread.steer(message).unwrap();
+            }
+        })
     }
 }
 
@@ -1131,13 +1139,15 @@ struct AllowAfterMove<'t>(&'t Scratch);
 impl Sink for AllowAfterMove<'_> {
     fn event(&self, _event: Event<'_>) {}
 
-    async fn permission(
-        &self,
-        _call: &super::ToolCall<'_>,
-        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        link_folder(&self.0.0, &self.0.file("docs"));
-        Permission::Allow
+    fn permission<'a>(
+        &'a self,
+        _call: &'a super::ToolCall<'_>,
+        _review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(async move {
+            link_folder(&self.0.0, &self.0.file("docs"));
+            Permission::Allow
+        })
     }
 }
 
@@ -1540,23 +1550,31 @@ impl Sink for Answering<'_> {
         record(&self.seen, &event);
     }
 
-    async fn permission(
-        &self,
-        call: &super::ToolCall<'_>,
-        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        self.asked.borrow_mut().push(call.call_id.to_owned());
-        Permission::Allow
+    fn permission<'a>(
+        &'a self,
+        call: &'a super::ToolCall<'_>,
+        _review: Review<'a>,
+    ) -> Later<'a, Permission> {
+        Box::pin(async move {
+            self.asked.borrow_mut().push(call.call_id.to_owned());
+            Permission::Allow
+        })
     }
 
-    async fn ask(&self, _call_id: &str, questions: &[Question]) -> Option<user::Reply> {
-        if self.cancel {
-            self.thread.interrupt();
-        }
-        Some(user::Reply {
-            order: 1,
-            by_user: true,
-            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+    fn ask<'a>(
+        &'a self,
+        _call_id: &'a str,
+        questions: &'a [Question],
+    ) -> Later<'a, Option<user::Reply>> {
+        Box::pin(async {
+            if self.cancel {
+                self.thread.interrupt();
+            }
+            Some(user::Reply {
+                order: 1,
+                by_user: true,
+                answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+            })
         })
     }
 }

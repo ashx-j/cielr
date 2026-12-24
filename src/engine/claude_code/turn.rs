@@ -55,8 +55,8 @@ use crate::approvals::{self, Mode, Owner, ReviewModel, Target, Verdict, needs_re
 use crate::engine::changed::{Changes, Granted, Writes};
 use crate::engine::log::{Log, lock, log_failure};
 use crate::engine::{
-    AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, lands_in,
-    new_id,
+    AFTER_PLAN, Event, Failure, MOVED, Part, Permission, Prompt, Sink, Stop, ToolCall, boxed,
+    lands_in, new_id,
 };
 use crate::identity::NAME;
 use crate::limits::{CLAUDE_CODE_INTERRUPT_WAIT, CLAUDE_CODE_LINE_MAX_BYTES};
@@ -130,13 +130,13 @@ impl Drop for Lease<'_> {
 }
 
 /// A running turn.
-pub(super) struct Turn<'t, S> {
+pub(super) struct Turn<'t> {
     pub thread: &'t Inner,
     pub id: String,
     pub cancel: CancelSignal,
     /// Signalled when a steering message or a new thinking level waits.
     pub wake: Rc<Notify>,
-    pub sink: &'t S,
+    pub sink: &'t dyn Sink,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     pub wrote: Cell<bool>,
     /// Claude Code let go of every frame, and its session holds what the log does.
@@ -372,7 +372,7 @@ async fn next_done<'c>(calls: &mut Vec<Running<'c>>) -> (Running<'c>, Vec<u8>) {
     .await
 }
 
-impl<S: Sink> Turn<'_, S> {
+impl Turn<'_> {
     pub fn emit(&self, event: Event<'_>) {
         self.sink.event(event);
     }
@@ -1729,7 +1729,7 @@ impl<S: Sink> Turn<'_, S> {
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
-            permission = self.sink.permission(&asked, review) => permission,
+            permission = self.sink.permission(&asked, boxed(review)) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
             () = cancel.cancelled() => Permission::Refuse(CANCELLED.to_owned()),
             () = steered.notified() => Permission::Refuse(STEERED.to_owned()),
@@ -1799,7 +1799,7 @@ impl<S: Sink> Turn<'_, S> {
     }
 }
 
-impl<S: Sink> Changes for Turn<'_, S> {
+impl Changes for Turn<'_> {
     fn log(&self) -> &Arc<Mutex<Log>> {
         &self.thread.log
     }

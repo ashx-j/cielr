@@ -16,7 +16,7 @@ use super::turn::{Live, Turn};
 use super::wire::Compacted;
 use crate::engine::compaction::IMAGE_TOKENS;
 use crate::engine::log::log_failure;
-use crate::engine::{CompactionState, Event, Failure, Part, Prompt, Sink, new_id};
+use crate::engine::{CompactionState, Event, Failure, Part, Prompt, new_id};
 use crate::limits::{
     CLAUDE_COMPACTION_NEAR_TOKENS, CLAUDE_COMPACTION_RESERVE_TOKENS, COMPACTION_CEILING_TOKENS,
 };
@@ -66,7 +66,7 @@ impl Compactions {
     }
 }
 
-impl<S: Sink> Turn<'_, S> {
+impl Turn<'_> {
     /// Whether Claude Code may compact before it sends `prompt` to the model.
     pub fn compaction_near(&self, prompt: &Prompt) -> bool {
         let ceiling = match self.sink.window() {
