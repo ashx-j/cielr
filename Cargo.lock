@@ -69,6 +69,7 @@ dependencies = [
  "ignore",
  "libc",
  "memchr",
+ "openssl-probe",
  "percent-encoding",
  "regex",
  "ring",
