@@ -196,11 +196,11 @@ def peak(l, long):
         "resume": lambda x: (x.resume(long), x.turn(small(l))),
         "compact": lambda x: x.turn([[{"text": l.text(3000)}]], text="/compact"),
     }
-    out = {}
+    out, home, whole = {}, l.dir / "home", l.dir / "whole"
     for name, play in phases.items():
+        if name == "compact": shutil.copytree(home, whole)
         p = Peak(l); x = l.start()
-        if name in ("resume", "compact"): pass
-        elif name != "start": x.new()
+        if name not in ("start", "resume", "compact"): x.new()
         if name == "compact": x.resume(long); x.turn(small(l))
         if play: time.sleep(0.1); p.begin(x); play(x)
         else:
@@ -208,6 +208,8 @@ def peak(l, long):
             x.new()
         time.sleep(0.02)
         out |= {f"peak.{name}.{k}": v for k, v in p.end(x).items()}
+    # The parts after this one need the long thread as it was.
+    shutil.rmtree(home); whole.rename(home)
     l.files.pop(big); (l.dir / "work" / big).unlink()
     return out
 
