@@ -1,7 +1,9 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::thread;
 
-use super::{Bits, CHUNK, CLASSES, HEAD, Heap, KEPT, LARGEST_RUN, PAGE, PAGES, State, system};
+use super::{
+    Bits, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, LAST_LIMIT, PAGE, PAGES, State, system,
+};
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
 
@@ -136,7 +138,7 @@ fn chunks(state: &State) -> usize {
         chunk = head.next;
     }
     assert_eq!(kept, state.kept);
-    assert!(kept <= KEPT);
+    assert!(kept <= state.limit && state.limit <= LAST_LIMIT);
     chunks
 }
 
@@ -202,6 +204,29 @@ fn a_run_grows_and_shrinks_in_place() {
     block.free(&heap);
     after.free(&heap);
     chunks(&heap.lock());
+}
+
+#[test]
+fn the_pieces_of_a_request_take_the_same_pages_again() {
+    let heap = Heap::new();
+    let piece = || {
+        let mut state = heap.lock();
+        let mut fresh = 0;
+        let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
+            let (start, zero) = state.pages(count);
+            start.write(1);
+            fresh += usize::from(zero);
+            (start.addr() % CHUNK / PAGE, count)
+        });
+        let chunk = state.chunks;
+        for (first, count) in runs {
+            unsafe { state.free_pages(chunk, first, count) };
+        }
+        fresh
+    };
+    let first: usize = (0..4).map(|_| piece()).sum();
+    assert!(first > 0);
+    assert_eq!((0..100).map(|_| piece()).sum::<usize>(), 0);
 }
 
 /// Runs `call` while Linux has no memory. It may only use `heap`, since the tests run on one too.

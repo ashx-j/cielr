@@ -7,7 +7,7 @@
 //! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
 //!   and the heap never reads or writes free memory.
 //! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
-//!   its last block, and once more than `KEPT` free pages hold memory, Linux gets it back at once.
+//!   its last block, and once too many free pages hold memory, Linux gets it back at once.
 //! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
 //!   while the lock is held, so the heap aborts instead.
 
@@ -23,10 +23,12 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The most free pages that hold memory. Each piece of a request takes and drops about 52 of them:
-/// 2 buffers of 16 pages for the body, and 4 of 5 for TLS. With less, every piece would give pages
-/// back and fault them in again.
-const KEPT: usize = 64;
+/// How many free pages may hold memory at first. The limit doubles each time it is passed.
+const FIRST_LIMIT: usize = 8;
+/// Where the limit stops. Each piece of a request takes and drops about 52 pages: 2 buffers of 16
+/// for the body, and 4 of 5 for TLS. With less, every piece would give pages back and fault them in
+/// again.
+const LAST_LIMIT: usize = 64;
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
@@ -166,6 +168,8 @@ struct State {
     chunks: *mut Chunk,
     /// Free pages that still hold memory, in all chunks.
     kept: usize,
+    /// The most `kept` may be.
+    limit: usize,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
@@ -205,6 +209,7 @@ impl Heap {
         Heap(Mutex::new(State {
             chunks: null_mut(),
             kept: 0,
+            limit: FIRST_LIMIT,
             slabs: [null_mut(); CLASSES.len()],
         }))
     }
@@ -367,7 +372,7 @@ impl State {
             (*chunk).kept.set(first, count);
             (*chunk).free_pages += count;
             self.kept += count;
-            if self.kept > KEPT {
+            if self.kept > self.limit {
                 self.give_back();
             }
         }
@@ -395,6 +400,7 @@ impl State {
                 link = &raw mut (*chunk).next;
             }
             self.kept = 0;
+            self.limit = (self.limit * 2).min(LAST_LIMIT);
         }
     }
 }
