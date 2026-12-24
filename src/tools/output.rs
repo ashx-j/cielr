@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use memchr::{memchr_iter, memrchr};
+use memchr::memrchr;
 use tokio::io::AsyncWriteExt;
 
 use super::truncate::{self, format_size};
@@ -107,7 +107,7 @@ pub struct Counts {
 impl Counts {
     pub fn add(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u64;
-        self.newlines += memchr_iter(b'\n', bytes).count() as u64;
+        self.newlines += bytecount::count(bytes, b'\n') as u64;
         self.ends_with_newline = bytes.last() == Some(&b'\n');
         match memrchr(b'\n', bytes) {
             Some(last) => {

@@ -23,7 +23,7 @@ use std::path::Path;
 
 use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
-use memchr::{memchr, memchr_iter, memrchr};
+use memchr::{memchr, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -479,7 +479,7 @@ fn lines_end(text: &[u8], at: usize) -> usize {
 /// How many lines `text` holds. The last one may have no newline.
 fn count_lines(text: &[u8]) -> usize {
     let open_line = text.last().is_some_and(|&byte| byte != b'\n');
-    memchr_iter(b'\n', text).count() + usize::from(open_line)
+    bytecount::count(text, b'\n') + usize::from(open_line)
 }
 
 /// The line that starts at `at`, with its newline.

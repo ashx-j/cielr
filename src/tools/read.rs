@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
 use base64::Engine;
-use memchr::{memchr, memchr_iter};
+use memchr::memchr;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -272,7 +272,7 @@ impl<'a> Lines<'a> {
                 return Ok(());
             };
             let (used, ended_line) = (buffer.len(), *last == b'\n');
-            self.at += memchr_iter(b'\n', buffer).count();
+            self.at += bytecount::count(buffer, b'\n');
             self.ended_line = ended_line;
             self.reader.consume(used);
         }
