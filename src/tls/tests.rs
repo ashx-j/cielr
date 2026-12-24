@@ -1,7 +1,6 @@
 //! Each test runs in a process of its own (`in_child`), because the system's roots are found
 //! through the environment. `testdata/make.sh` made the certificates.
 
-use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
