@@ -1167,7 +1167,7 @@ def verdict(w):
 def case_modes(w):
     """The modes ask, auto, full and plan and changes between them, with the Auto reviewer and all kinds of answers of the user."""
     rng = w.rng; make_files(w); a = w.agent(); sid = w.new(a, mode=rng.choice(["ask", "auto", "auto", "plan"])); (WORK / "job.sh").write_text("echo job\n")
-    w.policy = lambda agent, m: w.decide(m, (50, 22, 20, 2)); w.script([verdict(w) for _ in range(40)], "review")
+    likes = rng.choice([(50, 22, 20, 2), (50, 22, 20, 2), (15, 10, 70, 0)]); made = []; w.policy = lambda agent, m: w.decide(m, likes); w.script([verdict(w) for _ in range(40)], "review")
     def call():
         pick = rng.random()
         if pick < 0.25: return ("call", "bash", {"command": rng.choice(["sh job.sh", "echo hi", "./run.sh", "cat job.sh many.txt | wc -l", "ciel pair", "rm -rf /", "x" * 7000, "A=1 sh job.sh && echo ünï", "echo a) (b"])})
@@ -1175,8 +1175,11 @@ def case_modes(w):
         if pick < 0.6: return edit_call(w)
         if pick < 0.7: return ("call", "edit", {"path": "job.sh", "edits": [{"oldText": "job", "newText": f"job {rng.randrange(99)}"}]})
         return tool_call(w)
+    def maybe_again():  # the thread keeps what the user rejected and allowed
+        if not made or rng.random() < 0.7: made.append(call())
+        return made[-1] if rng.random() < 0.7 else rng.choice(made)
     for _ in range(rng.randrange(3, 6)):
-        w.turn(a, sid, [w.says([*([("text", "ok")] if rng.random() < 0.3 else []), *(call() for _ in range(rng.choice([1, 1, 2, 4])))]) for _ in range(rng.randrange(1, 4))], request=rng.random() < 0.8)
+        w.turn(a, sid, [w.says([*([("text", "ok")] if rng.random() < 0.3 else []), *(maybe_again() for _ in range(rng.choice([1, 1, 2, 4])))]) for _ in range(rng.randrange(1, 4))], request=rng.random() < 0.8)
         if rng.random() < 0.4: w.option(a, sid, "mode", rng.choice(["ask", "auto", "full", "plan"]))
         if rng.random() < 0.15: a.end(); a = w.agent(); w.resume(a, sid)
         if rng.random() < 0.15: w.turn(a, sid, [w.says([("text", "Compacted.")])], "/compact")
@@ -1601,7 +1604,7 @@ def play(case, seed, binary):
     trace = {}
     for a in w.agents:
         trace[f"process {a.number}"] = [f"exit {a.exit}", *(f"left running: {c}" for _, c in a.left)]
-        a.errors.seek(0); trace[f"stderr of process {a.number}"] = text_of(a.errors.read()).split("\n")
+        a.errors.seek(0); trace[f"stderr of process {a.number}"] = by_server(text_of(a.errors.read()).split("\n"))
         for sid, lines in by_session(a).items():
             trace[f"messages of process {a.number}" + (f", session {w.sessions.index(sid) + 1}" if sid in w.sessions else "")] = shown_lines(lines, w.groups)
     trace["commands"] = [l for c in w.commands for l in c]
@@ -1618,6 +1621,16 @@ def play(case, seed, binary):
     trace["connections"] = [l for l in logs if not any(o != l and o.startswith(l) for o in logs)]
     trace["cielR's folder"] = tree(HOME, w.sessions); trace["workspace"] = tree(WORK) + tree(OTHER) + tree(USER)
     return normal(trace, w)
+
+def by_server(lines):
+    """Warnings about the tools of MCP servers that were listed at once, in the order of the servers."""
+    out, block = [], []
+    for line in [*lines, None]:
+        server = re.search(r"leaving out tool .* of MCP server ([^:]+):", line or "")
+        if server: block.append((server[1], line)); continue
+        out += [l for _, l in sorted(block, key=lambda x: x[0])]; block = []
+        if line is not None: out.append(line)
+    return out
 
 def by_session(a):
     """Sessions of 1 process run at once, so only the order within each is fixed. An answer belongs to the session that its
@@ -1770,7 +1783,7 @@ def main():
         for name, f in cases.items(): print(f"{name:14} {'slow   ' if getattr(f, 'slow', 0) else 'manual ' if getattr(f, 'manual', 0) else '       '}{inspect.getdoc(f)}")
         return 0
     if not args.b: p.error("2 binaries are needed")
-    sys.stdout.reconfigure(line_buffering=True)
+    sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace")
     picked = [n for n in cases if (any(fnmatch.fnmatch(n, x) for x in args.only.split(",")) if args.only else not hasattr(cases[n], "manual"))]
     if not picked: p.error("no such case, see --list")
     binaries, files, began = [Path(args.a).read_bytes(), Path(args.b).read_bytes()], certificates(), time.monotonic()
