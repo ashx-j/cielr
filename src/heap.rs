@@ -1,0 +1,476 @@
+//! cielR's heap on Linux. It holds little memory in a process that is idle most of the time, since
+//! every open thread is a process of its own.
+//!
+//! - Blocks come from chunks of 1 MiB, cut into pages of 4 KiB. A small block shares a slab, 1 or
+//!   more pages, with blocks of its class. A larger one has whole pages to itself, and one above
+//!   `LARGEST_RUN` pages is a mapping of its own.
+//! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
+//!   and the heap never reads or writes free memory.
+//! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
+//!   its last block, and once more than `KEPT` free pages hold memory, Linux gets it back at once.
+//! - 1 lock guards it all, since 1 thread of cielR does nearly all the work.
+
+mod system;
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::ptr::{self, null_mut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+const PAGE: usize = 4096;
+const CHUNK: usize = 1 << 20;
+const PAGES: usize = CHUNK / PAGE;
+/// The most pages a run in a chunk has.
+const LARGEST_RUN: usize = 64;
+/// The most free pages that hold memory. Some do, since a turn takes and drops a buffer of 16 pages
+/// for each piece of a request.
+const KEPT: usize = 16;
+/// Pages the head of a chunk takes.
+const HEAD: usize = size_of::<Chunk>().div_ceil(PAGE);
+
+/// The size of a block and the pages of a slab, for each class.
+#[rustfmt::skip]
+const CLASSES: [(usize, usize); 26] = [
+    (16, 1), (32, 1), (48, 1), (64, 1), (80, 1), (96, 1), (112, 1), (128, 1),
+    (160, 1), (192, 1), (224, 1), (256, 1), (320, 1), (384, 1), (448, 1), (512, 1),
+    (640, 1), (768, 1), (896, 2), (1024, 1), (1280, 1), (1536, 3), (2048, 1), (2560, 5),
+    (3072, 3), (3584, 7),
+];
+const LARGEST_CLASS: usize = CLASSES[CLASSES.len() - 1].0;
+
+/// The smallest class for each size, in steps of 16 bytes.
+static CLASS_OF: [u8; LARGEST_CLASS / 16 + 1] = {
+    let mut classes = [0; LARGEST_CLASS / 16 + 1];
+    let (mut at, mut class) = (0, 0);
+    while at < classes.len() {
+        if at * 16 > CLASSES[class].0 {
+            class += 1;
+        }
+        classes[at] = class as u8;
+        at += 1;
+    }
+    classes
+};
+
+/// A bit for each of up to 256 things: the pages of a chunk or the blocks of a slab.
+#[derive(Clone, Copy)]
+struct Bits([u64; 4]);
+
+impl Bits {
+    const EMPTY: Bits = Bits([0; 4]);
+
+    fn first(count: usize) -> Bits {
+        let mut bits = Bits::EMPTY;
+        bits.set(0, count);
+        bits
+    }
+
+    /// Calls `act` with each word that has some of these bits, and a mask of them.
+    fn each(at: usize, count: usize, mut act: impl FnMut(usize, u64)) {
+        let (mut at, end) = (at, at + count);
+        while at < end {
+            let (word, bit) = (at / 64, at % 64);
+            let len = (64 - bit).min(end - at);
+            act(word, (u64::MAX >> (64 - len)) << bit);
+            at += len;
+        }
+    }
+
+    fn set(&mut self, at: usize, count: usize) {
+        Bits::each(at, count, |word, mask| self.0[word] |= mask);
+    }
+
+    fn clear(&mut self, at: usize, count: usize) {
+        Bits::each(at, count, |word, mask| self.0[word] &= !mask);
+    }
+
+    /// How many of these are set.
+    fn count(&self, at: usize, count: usize) -> usize {
+        let mut set = 0;
+        Bits::each(at, count, |word, mask| {
+            set += (self.0[word] & mask).count_ones()
+        });
+        set as usize
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    /// Takes the lowest set bit out.
+    fn take(&mut self) -> Option<usize> {
+        let word = self.0.iter().position(|word| *word != 0)?;
+        let bit = self.0[word].trailing_zeros() as usize;
+        self.0[word] &= self.0[word] - 1;
+        Some(word * 64 + bit)
+    }
+
+    /// The first run of set bits from `from` on, as its start and length.
+    fn run(&self, from: usize) -> Option<(usize, usize)> {
+        let find = |from: usize, flip: u64| {
+            let mut word = from / 64;
+            let mut bits = (*self.0.get(word)? ^ flip) & (u64::MAX << (from % 64));
+            while bits == 0 {
+                word += 1;
+                bits = self.0.get(word)? ^ flip;
+            }
+            Some(word * 64 + bits.trailing_zeros() as usize)
+        };
+        let start = find(from, 0)?;
+        Some((start, find(start, u64::MAX).unwrap_or(256) - start))
+    }
+
+    /// The first `count` set bits in a row.
+    fn fit(&self, count: usize) -> Option<usize> {
+        let mut from = 0;
+        loop {
+            let (start, len) = self.run(from)?;
+            if len >= count {
+                return Some(start);
+            }
+            from = start + len;
+        }
+    }
+}
+
+/// Blocks of 1 class.
+struct Slab {
+    free: Bits,
+    /// Its neighbours in `State::slabs`, while it has a free block.
+    next: *mut Slab,
+    previous: *mut Slab,
+    used: usize,
+}
+
+/// The head of a chunk, at its start.
+struct Chunk {
+    next: *mut Chunk,
+    free_pages: usize,
+    free: Bits,
+    /// Free pages that still hold memory.
+    kept: Bits,
+    /// For each page of a slab, the slab's first page.
+    slab_of: [u8; PAGES],
+    /// For each first page of a slab.
+    slabs: [Slab; PAGES],
+}
+
+struct State {
+    chunks: *mut Chunk,
+    /// Free pages that still hold memory, in all chunks.
+    kept: usize,
+    /// For each class, its slabs with a free block, sorted by address.
+    slabs: [*mut Slab; CLASSES.len()],
+}
+
+pub struct Heap(Mutex<State>);
+
+// SAFETY: the pointers lead to chunks, which no thread owns.
+unsafe impl Send for State {}
+
+/// The chunk of a block, and the block's offset in it.
+fn chunk_of(block: *mut u8) -> (*mut Chunk, usize) {
+    let offset = block.addr() % CHUNK;
+    // The block's own pointer may only reach the block.
+    (
+        ptr::with_exposed_provenance_mut(block.addr() - offset),
+        offset,
+    )
+}
+
+/// The class of a block, or `None` when it is too large for a slab.
+fn class_of(layout: Layout) -> Option<usize> {
+    let (size, align) = (layout.size(), layout.align());
+    let class = usize::from(*CLASS_OF.get(size.div_ceil(16))?);
+    if align <= 16 {
+        return Some(class);
+    }
+    (class..CLASSES.len()).find(|class| CLASSES[*class].0.is_multiple_of(align))
+}
+
+/// The pages of a block that is not in a slab, or `None` when it is a mapping of its own.
+fn run_of(layout: Layout) -> Option<usize> {
+    let pages = layout.size().div_ceil(PAGE);
+    (pages <= LARGEST_RUN && layout.align() <= PAGE).then_some(pages)
+}
+
+impl Heap {
+    pub const fn new() -> Heap {
+        Heap(Mutex::new(State {
+            chunks: null_mut(),
+            kept: 0,
+            slabs: [null_mut(); CLASSES.len()],
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    /// Takes a block of a class, or returns null when Linux has no memory.
+    unsafe fn block(&mut self, class: usize) -> *mut u8 {
+        let (size, pages) = CLASSES[class];
+        unsafe {
+            let mut slab = self.slabs[class];
+            if slab.is_null() {
+                let (start, _) = self.pages(pages);
+                if start.is_null() {
+                    return start;
+                }
+                let (chunk, offset) = chunk_of(start);
+                let first = offset / PAGE;
+                (&mut (*chunk).slab_of)[first..first + pages].fill(first as u8);
+                slab = &raw mut (*chunk).slabs[first];
+                slab.write(Slab {
+                    free: Bits::first(pages * PAGE / size),
+                    next: null_mut(),
+                    previous: null_mut(),
+                    used: 0,
+                });
+                self.slabs[class] = slab;
+            }
+            let at = (*slab).free.take().expect("a listed slab has a free block");
+            (*slab).used += 1;
+            if (*slab).free.is_empty() {
+                self.unlist(class, slab);
+            }
+            let (chunk, _) = chunk_of(slab.cast());
+            let first = slab.offset_from_unsigned((&raw const (*chunk).slabs).cast());
+            chunk.cast::<u8>().add(first * PAGE + at * size)
+        }
+    }
+
+    unsafe fn free_block(&mut self, block: *mut u8, class: usize) {
+        let (size, pages) = CLASSES[class];
+        unsafe {
+            let (chunk, offset) = chunk_of(block);
+            let first = usize::from((*chunk).slab_of[offset / PAGE]);
+            let slab = &raw mut (*chunk).slabs[first];
+            let was_full = (*slab).free.is_empty();
+            let at = (offset - first * PAGE) / size;
+            debug_assert_eq!((*slab).free.count(at, 1), 0, "a block was freed twice");
+            (*slab).free.set(at, 1);
+            (*slab).used -= 1;
+            if (*slab).used == 0 {
+                if !was_full {
+                    self.unlist(class, slab);
+                }
+                self.free_pages(chunk, first, pages);
+            } else if was_full {
+                self.list(class, slab);
+            }
+        }
+    }
+
+    /// Puts a slab in its class's list.
+    unsafe fn list(&mut self, class: usize, slab: *mut Slab) {
+        unsafe {
+            let (mut previous, mut next) = (null_mut::<Slab>(), self.slabs[class]);
+            while !next.is_null() && next < slab {
+                (previous, next) = (next, (*next).next);
+            }
+            (*slab).previous = previous;
+            (*slab).next = next;
+            if !next.is_null() {
+                (*next).previous = slab;
+            }
+            if previous.is_null() {
+                self.slabs[class] = slab;
+            } else {
+                (*previous).next = slab;
+            }
+        }
+    }
+
+    unsafe fn unlist(&mut self, class: usize, slab: *mut Slab) {
+        unsafe {
+            let Slab { next, previous, .. } = *slab;
+            if !next.is_null() {
+                (*next).previous = previous;
+            }
+            if previous.is_null() {
+                self.slabs[class] = next;
+            } else {
+                (*previous).next = next;
+            }
+        }
+    }
+
+    /// Takes `count` pages in a row, kept ones first, and says whether they are all zero. The pointer
+    /// is null when Linux has no memory.
+    unsafe fn pages(&mut self, count: usize) -> (*mut u8, bool) {
+        unsafe {
+            let mut found = None;
+            let mut chunk = self.chunks;
+            while !chunk.is_null() {
+                if (*chunk).free_pages >= count {
+                    if let Some(first) = (*chunk).kept.fit(count) {
+                        found = Some((chunk, first));
+                        break;
+                    }
+                    if found.is_none() {
+                        found = (*chunk).free.fit(count).map(|first| (chunk, first));
+                    }
+                }
+                chunk = (*chunk).next;
+            }
+            let (chunk, first) = match found {
+                Some(found) => found,
+                None => {
+                    let chunk = system::map_chunk().cast::<Chunk>();
+                    if chunk.is_null() {
+                        return (null_mut(), false);
+                    }
+                    chunk.expose_provenance();
+                    (*chunk).next = self.chunks;
+                    (*chunk).free_pages = PAGES - HEAD;
+                    (*chunk).free.set(HEAD, PAGES - HEAD);
+                    self.chunks = chunk;
+                    (chunk, HEAD)
+                }
+            };
+            let kept = self.take_pages(chunk, first, count);
+            (chunk.cast::<u8>().add(first * PAGE), kept == 0)
+        }
+    }
+
+    /// Takes these free pages, and says how many of them were kept.
+    unsafe fn take_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) -> usize {
+        unsafe {
+            let kept = (*chunk).kept.count(first, count);
+            (*chunk).free.clear(first, count);
+            (*chunk).kept.clear(first, count);
+            (*chunk).free_pages -= count;
+            self.kept -= kept;
+            kept
+        }
+    }
+
+    /// Takes back pages of a block or a slab.
+    unsafe fn free_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) {
+        unsafe {
+            (*chunk).free.set(first, count);
+            (*chunk).kept.set(first, count);
+            (*chunk).free_pages += count;
+            self.kept += count;
+            if self.kept > KEPT {
+                self.give_back();
+            }
+        }
+    }
+
+    /// Gives the memory of all kept pages back to Linux, and every empty chunk but 1.
+    unsafe fn give_back(&mut self) {
+        unsafe {
+            let mut link = &raw mut self.chunks;
+            let mut spare = false;
+            while !(*link).is_null() {
+                let chunk = *link;
+                if (*chunk).free_pages == PAGES - HEAD {
+                    if spare {
+                        *link = (*chunk).next;
+                        system::unmap(chunk.cast(), CHUNK, CHUNK);
+                        continue;
+                    }
+                    spare = true;
+                }
+                while let Some((first, count)) = (*chunk).kept.run(0) {
+                    system::empty(chunk.cast::<u8>().add(first * PAGE), count * PAGE);
+                    (*chunk).kept.clear(first, count);
+                }
+                link = &raw mut (*chunk).next;
+            }
+            self.kept = 0;
+        }
+    }
+}
+
+// SAFETY: a block's layout alone says whether it is in a slab, has pages, or is a mapping, so `dealloc`
+// and `realloc` find it where `alloc` made it. `State` marks what is taken, and hands out nothing twice.
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            if let Some(class) = class_of(layout) {
+                return self.lock().block(class);
+            }
+            match run_of(layout) {
+                Some(pages) => self.lock().pages(pages).0,
+                None => system::map(layout.size(), layout.align()),
+            }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            let (block, zero) = match (class_of(layout), run_of(layout)) {
+                (Some(class), _) => (self.lock().block(class), false),
+                (None, Some(pages)) => self.lock().pages(pages),
+                (None, None) => (system::map(layout.size(), layout.align()), true),
+            };
+            if !zero && !block.is_null() {
+                block.write_bytes(0, layout.size());
+            }
+            block
+        }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe {
+            if let Some(class) = class_of(layout) {
+                return self.lock().free_block(block, class);
+            }
+            match run_of(layout) {
+                Some(pages) => {
+                    let (chunk, offset) = chunk_of(block);
+                    self.lock().free_pages(chunk, offset / PAGE, pages);
+                }
+                None => system::unmap(block, layout.size(), layout.align()),
+            }
+        }
+    }
+
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        unsafe {
+            let new = Layout::from_size_align_unchecked(size, layout.align());
+            let (from, to) = (class_of(layout), class_of(new));
+            if from.is_some() && from == to {
+                return block;
+            }
+            if from.is_none() && to.is_none() {
+                match (run_of(layout), run_of(new)) {
+                    (Some(old), Some(new)) => {
+                        if new == old {
+                            return block;
+                        }
+                        let (chunk, offset) = chunk_of(block);
+                        let first = offset / PAGE;
+                        let mut state = self.lock();
+                        if new < old {
+                            state.free_pages(chunk, first + new, old - new);
+                            return block;
+                        }
+                        let (end, more) = (first + old, new - old);
+                        if end + more <= PAGES && (*chunk).free.count(end, more) == more {
+                            state.take_pages(chunk, end, more);
+                            return block;
+                        }
+                    }
+                    (None, None) if layout.align() <= PAGE => {
+                        return system::remap(block, layout.size(), size);
+                    }
+                    _ => {}
+                }
+            }
+            let moved = self.alloc(new);
+            if !moved.is_null() {
+                ptr::copy_nonoverlapping(block, moved, layout.size().min(size));
+                self.dealloc(block, layout);
+            }
+            moved
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
