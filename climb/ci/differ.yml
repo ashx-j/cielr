@@ -15,7 +15,8 @@ jobs:
           bash climb/ci/fetch.sh "@BINARIES@"
           seeds="@ONE@"; seeds=${seeds:-25}
           set -- $(for b in @BINARIES@; do echo "bin/${b%%=*}"; done)
-          python3 climb/differ.py "$1" "$2" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) --jobs 4 --keep kept 2>&1 | tee differ${{ matrix.n }}.txt
+          only="@TWO@"
+          python3 climb/differ.py "$1" "$2" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) ${only:+--only "$only"} --jobs 4 --keep kept 2>&1 | tee differ${{ matrix.n }}.txt
           exit ${PIPESTATUS[0]}
         shell: bash
       - if: always()

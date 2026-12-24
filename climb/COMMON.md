@@ -56,7 +56,8 @@ release's, also not by a little.
   It plays climb/lab.py on 3 runners, in turns, prints medians and the change with its spread, and leaves the raw results in a
   folder. Keep it as a background command, so that you get woken. Several of them can run at once. 51241728392 is main at 61688f2.
 - Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
-  climb/differ.py on 3 runners with 25 random seeds each.
+  climb/differ.py on 3 runners with 25 random seeds each. It prints every difference with its seed and case. To see one again, give
+  the seeds and the case after it: `... 25 'steer,mcp*'`, or run `python3 climb/differ.py <main> <new> --only steer --seed 20` once.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
 - For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]` also runs on a laptop, once.
