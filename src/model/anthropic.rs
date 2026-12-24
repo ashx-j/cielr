@@ -1127,7 +1127,7 @@ mod tests {
             "\u{1}",
             "\\n",
         ] {
-            assert_eq!(is_blank(&raw(text)), text.trim().is_empty(), "{text:?}");
+            assert_eq!(is_blank(&raw(&text)), text.trim().is_empty(), "{text:?}");
         }
     }
 
