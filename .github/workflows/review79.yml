@@ -1,0 +1,16 @@
+name: review 79
+on: { push: { branches: ["climb/review-79-lab"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}" }
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { n: [0, 1] } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bash climb/ci/fetch.sh "main=51241728392 new=51645063283"
+          python3 climb/steer79.py bin/main bin/new fuzz $((1000 + ${{ matrix.n }} * 1000)) 120 4 -v
