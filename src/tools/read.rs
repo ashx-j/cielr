@@ -17,6 +17,7 @@ use super::{
     CancelSignal, Content, Private, ToolContext, ToolOutput, blocking, count, refuse_special,
     resolve, text_output,
 };
+use crate::image::BASE64;
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -123,7 +124,7 @@ fn read_image(
             Content::Text(format!("Read image file [{mime_type}]")),
             Content::Image {
                 mime_type,
-                data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                data: BASE64.encode(&bytes),
             },
         ],
         ..ToolOutput::default()

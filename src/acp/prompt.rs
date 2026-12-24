@@ -11,13 +11,12 @@
 //!
 //! `build` reads files and blocks: callers run it on the blocking pool.
 
-use base64::Engine as _;
-
 use super::client::{Request, Sender};
 use super::common::ContentBlock;
 use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
+use crate::image;
 use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
@@ -81,7 +80,9 @@ pub fn build(
                 }
                 parts.push(Part::Text(checked.text.into_owned()));
             }
-            ContentBlock::Image { data, mime_type } => parts.push(image(&data, &mime_type)?),
+            ContentBlock::Image { data, mime_type } => {
+                parts.push(image(data.into_owned(), &mime_type)?);
+            }
             ContentBlock::ResourceLink { uri, .. } => parts.push(Part::Text(uri.into_owned())),
         }
     }
@@ -163,7 +164,7 @@ fn command(text: &str) -> Option<(usize, &str)> {
 }
 
 /// An image content block as an engine part.
-fn image(data: &str, mime_type: &str) -> Result<Part, Failure> {
+fn image(mut data: String, mime_type: &str) -> Result<Part, Failure> {
     let Some(mime) = IMAGE_TYPES.into_iter().find(|known| *known == mime_type) else {
         return Err(Failure::internal(format!(
             "The prompt holds an image of type {mime_type}, and cielR reads only PNG, JPEG, GIF and WebP images."
@@ -173,9 +174,10 @@ fn image(data: &str, mime_type: &str) -> Result<Part, Failure> {
     if data.len() / 4 * 3 > IMAGE_MAX_BYTES + 3 {
         return Err(too_large());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
-        .map_err(|_| Failure::internal("The prompt holds an image that is not valid base64."))?;
+    data.truncate(data.trim_end().len());
+    data.drain(..data.len() - data.trim_start().len());
+    let bytes = image::decode(data)
+        .ok_or_else(|| Failure::internal("The prompt holds an image that is not valid base64."))?;
     if bytes.len() > IMAGE_MAX_BYTES {
         return Err(too_large());
     }

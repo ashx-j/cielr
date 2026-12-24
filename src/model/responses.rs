@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use http_body::Frame;
 use serde::ser::SerializeStruct;
@@ -42,11 +41,12 @@ use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
+use crate::image::ImageText;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
-use crate::session::history::{LogFile, LogSlice, changed};
+use crate::session::history::{LogSlice, SessionFile, changed};
 use crate::session::sum::Sum;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -102,8 +102,8 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// frame of an HTTP chunk, which has to fit in too, is at most 9 bytes.
 const BODY_PIECE: usize = 64 * 1024 - 16;
 
-/// The same once the body needed a file read on the blocking pool, since each such read costs a
-/// trip to another thread.
+/// The same once a read of the log needed the blocking pool, since each such read costs a trip to
+/// another thread.
 const POOLED_PIECE: usize = 256 * 1024 - 16;
 
 /// A log read into less free space than this waits for the next piece.
@@ -353,7 +353,7 @@ pub(super) enum Stop {
 /// to the end of a `piece` when `ahead` of them are of use. Returns how many. What the page cache
 /// lacks comes from the blocking pool, and then `piece` grows.
 async fn read_log(
-    log: &Arc<LogFile>,
+    log: &Arc<SessionFile>,
     at: u64,
     buffer: &mut Buffer,
     piece: &mut usize,
@@ -603,38 +603,21 @@ impl BodyWriter {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
-    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool.
+    /// Writes an image file as base64, read in pieces, so a large image never sits in memory whole.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
-        self.piece = POOLED_PIECE;
-        let mut raw = Vec::new();
+        let mut image = ImageText::new(path.to_owned());
         loop {
-            let piece = self.piece;
-            // A multiple of 3 bytes, so each piece encodes to base64 on its own.
-            let len = (piece - self.buffer().await?.filled) / 4 * 3;
-            let mut buffer = std::mem::take(&mut self.buffer);
-            let read = pooled(move || {
-                raw.clear();
-                raw.reserve_exact(len);
-                (&file).take(len as u64).read_to_end(&mut raw)?;
-                let encoded = raw.len().div_ceil(3) * 4;
-                base64::engine::general_purpose::STANDARD
-                    .encode_slice(&raw, buffer.free(encoded))
-                    .map_err(io::Error::other)?;
-                buffer.filled += encoded;
-                Ok((file, raw, buffer))
-            });
-            (file, raw, self.buffer) = read.await.map_err(fail)?;
-            if raw.len() < len {
+            // Base64 comes in groups of 4 characters.
+            if self.piece - self.buffer().await?.filled < 4 {
+                self.flush().await?;
+            }
+            let room = self.piece - self.buffer().await?.filled;
+            let read = image.read(self.buffer.free(room)).await;
+            let (written, more) = read.map_err(|error| Stop::Io(path.to_owned(), error))?;
+            self.buffer.filled += written;
+            if !more {
                 return self.flush_full().await;
             }
-            self.flush().await?;
         }
     }
 
@@ -1911,6 +1894,7 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -2036,7 +2020,7 @@ mod tests {
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
-        std::fs::write(&path, vec![1; 4 * POOLED_PIECE]).unwrap();
+        std::fs::write(&path, vec![1; 4 * BODY_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -3168,7 +3152,7 @@ mod tests {
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
         // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..POOLED_PIECE * 2 + 1000)
+        let image: Vec<u8> = (0..BODY_PIECE * 2 + 1000)
             .map(|i| (i * 7 % 251) as u8)
             .collect();
         std::fs::write(&path, &image).expect("the image is written");
