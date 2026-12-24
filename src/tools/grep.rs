@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use ignore::overrides::OverrideBuilder;
+use ignore::overrides::{Override, OverrideBuilder};
 use memchr::memmem::Finder;
 use memchr::{memchr, memchr_iter, memrchr};
 use regex::bytes::{Regex, RegexBuilder};
@@ -29,9 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::{self, format_size};
+use super::walk::Walk;
 use super::{
     CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, walk, with_notices, with_slashes,
+    text_output, with_notices, with_slashes,
 };
 use crate::limits::{
     GREP_DEFAULT_MATCHES, GREP_LINE_MAX_BYTES, GREP_MAX_CONTEXT_LINES, GREP_MAX_LINE_CHARS,
@@ -81,9 +82,9 @@ fn grep(
     cancel: &CancelSignal,
 ) -> Result<ToolOutput, String> {
     private.check(root, args.path.as_deref().unwrap_or("."))?;
-    let is_dir = std::fs::metadata(root)
-        .map_err(|_| format!("Path not found: {}", root.display()))?
-        .is_dir();
+    let metadata =
+        std::fs::metadata(root).map_err(|_| format!("Path not found: {}", root.display()))?;
+    let is_dir = metadata.is_dir();
     let search = Search {
         pattern: Pattern::new(args)?,
         context: count(args.context.as_ref())
@@ -94,7 +95,7 @@ fn grep(
             .max(1),
     };
 
-    let mut walker = walk(root, private, true);
+    let mut globs = Override::empty();
     if let Some(glob) = &args.glob {
         let base = if is_dir {
             root
@@ -103,27 +104,27 @@ fn grep(
         };
         let mut filter = OverrideBuilder::new(base);
         filter.add(&with_slashes(glob)).map_err(|e| e.to_string())?;
-        walker.overrides(filter.build().map_err(|e| e.to_string())?);
+        globs = filter.build().map_err(|e| e.to_string())?;
     }
 
     let mut found = Found::default();
     let mut buffer = vec![0; READ_BYTES];
-    for entry in walker.build() {
-        if cancel.is_cancelled() {
-            return Err("Operation aborted".into());
-        }
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-            continue;
-        }
-        let shown = if is_dir {
-            relative(root, entry.path())
-        } else {
-            entry.file_name().to_string_lossy().into_owned()
-        };
-        search.file(entry.path(), &shown, &mut buffer, &mut found, cancel)?;
-        if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
-            break;
+    if metadata.is_file() {
+        let shown = root.file_name().unwrap_or_default().to_string_lossy();
+        search.file(root, &shown, &mut buffer, &mut found, cancel)?;
+    } else if is_dir {
+        for entry in Walk::all(root, private, globs) {
+            if cancel.is_cancelled() {
+                return Err("Operation aborted".into());
+            }
+            if !entry.kind.is_file() {
+                continue;
+            }
+            let shown = relative(root, &entry.path);
+            search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
+            if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
+                break;
+            }
         }
     }
     if found.matches == 0 {

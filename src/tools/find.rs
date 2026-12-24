@@ -7,13 +7,15 @@
 use std::path::Path;
 
 use globset::GlobBuilder;
+use ignore::overrides::Override;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::{self, format_size};
+use super::walk::Walk;
 use super::{
     CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, walk, with_notices, with_slashes,
+    text_output, with_notices, with_slashes,
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
@@ -68,24 +70,19 @@ fn find(
         .map_err(|e| e.to_string())?
         .compile_matcher();
 
-    let walker = walk(root, private, true);
     let mut found = Vec::new();
-    for entry in walker.build() {
+    for entry in Walk::all(root, private, Override::empty()) {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
         let hit = if whole_path {
-            glob.is_match(entry.path())
+            glob.is_match(&entry.path)
         } else {
-            glob.is_match(entry.file_name())
+            glob.is_match(&entry.name)
         };
         if hit {
-            let mut path = relative(root, entry.path());
-            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            let mut path = relative(root, &entry.path);
+            if entry.kind.is_dir() {
                 path.push('/');
             }
             found.push(path);
