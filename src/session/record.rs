@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use memchr::{memchr2, memmem};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -658,7 +659,7 @@ struct StoredPart<'a> {
 
 /// The image files a message or a tool result names, in order.
 pub fn image_names(item: &str) -> Vec<String> {
-    if !item.contains(IMAGE_KEY) {
+    if memmem::find(item.as_bytes(), IMAGE_KEY.as_bytes()).is_none() {
         return Vec::new();
     }
     let stored = serde_json::from_str::<Stored>(item);
@@ -821,7 +822,7 @@ impl Record {
 }
 
 fn one_line(body: &mut Box<RawValue>) {
-    if body.get().contains(['\n', '\r']) {
+    if memchr2(b'\n', b'\r', body.get().as_bytes()).is_some() {
         let text = body.get().replace(['\n', '\r'], " ");
         *body = RawValue::from_string(text).expect("whitespace between tokens stays valid JSON");
     }
