@@ -129,6 +129,10 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// `PLAN.md`). The runtime is built with this as its `max_blocking_threads`.
 pub const BLOCKING_THREADS: usize = 4;
 
+/// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
+/// size, and a process has only a few pipes and connections.
+pub const IO_EVENTS: usize = 64;
+
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
 /// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
 pub const TOOL_RESULT_MAX_LINES: usize = 2000;
