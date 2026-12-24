@@ -1,0 +1,569 @@
+//! The tool registry and cielR's own tools. The registry marks each tool read-only or not and lists tools in one fixed order.
+//!
+//! The engine uses this module in 4 steps:
+//!
+//! 1. [`TOOLS`] lists the tools in their fixed order, each with the name, description and JSON
+//!    schema the model sees. [`find`] looks a call's tool up by name.
+//! 2. [`Scheduler::run_in_order`] runs one model answer's calls: consecutive read-only calls at
+//!    once, every other call alone, results in the model's order.
+//! 3. [`Input::parse`] reads each call's arguments once, and everything that looks at the call
+//!    reads that. Each call runs through [`run`] with a [`CancelSignal`]. An interrupt calls
+//!    [`CancelSignal::cancel`], which kills a running command's process group.
+//! 4. The [`ToolOutput`] holds the content blocks for the model and whether the call failed,
+//!    plus the ACP `diff` and `rawOutput` for the tool card.
+//!
+//! Behavior is lunR's `packages/coding-agent/src/core/tools/` at `4b03013b`, with the changes in
+//! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
+//! Every file tool checks its path against [`private`], and the walks of `grep`, `find` and
+//! `ls` leave private paths out.
+#![allow(warnings)]
+
+pub mod background;
+mod bash;
+mod edit;
+mod find;
+mod grep;
+mod input;
+mod ls;
+mod output;
+mod private;
+mod read;
+mod registry;
+mod saved;
+mod shell;
+mod truncate;
+pub mod user;
+mod write;
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::Number;
+use tokio::sync::watch;
+
+pub use read::{has_image_end, image_type};
+pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
+
+#[cfg(windows)]
+pub use shell::remove_command_files;
+pub use shell::shell;
+
+pub use input::Input;
+
+pub use saved::cut_result;
+
+pub use private::{Private, UNREACHABLE, file_key, leads_out, real, same_path};
+
+/// One content block of a tool result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    Text(String),
+    /// An image, base64 encoded. At most `limits::IMAGE_MAX_BYTES` before encoding.
+    Image {
+        mime_type: &'static str,
+        data: String,
+    },
+}
+
+/// The result of one tool call.
+#[derive(Debug, Default)]
+pub struct ToolOutput {
+    /// What the model gets back.
+    pub content: Vec<Content>,
+    /// Whether the call failed. The model sees a failed tool result, ACP status `failed`.
+    pub is_error: bool,
+    /// `write` and `edit`: the file's full old and new text, for the ACP `diff` content.
+    pub diff: Option<FileDiff>,
+    /// `bash`: the ACP `rawOutput`, `{"exitCode": <n or null>}` plus `"outputPath"` when cut.
+    pub raw_output: Option<serde_json::Value>,
+    pub background: Option<Background>,
+}
+
+/// What a call did with a background command, for the engine to log with its result.
+#[derive(Debug)]
+pub enum Background {
+    /// The call goes on until the command ends.
+    Started { task_id: String },
+    /// The result says how the command ended, so no notice does.
+    Told { task_id: String },
+}
+
+/// A file change, as ACP's `diff` content shows it. `old_text` is `None` for a new file.
+#[derive(Debug, PartialEq)]
+pub struct FileDiff {
+    pub path: PathBuf,
+    pub old_text: Option<String>,
+    pub new_text: String,
+}
+
+/// Where a call runs. One per thread; the session layer fills it.
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// The thread's working folder. Relative paths in a call resolve against it.
+    pub cwd: PathBuf,
+    /// Where `bash` writes each command's full output: `<session id>.out/`. Created if missing.
+    pub output_dir: PathBuf,
+    /// The thread's background commands.
+    pub commands: background::Commands,
+    /// The output folders of the threads this one was forked from, whose results name files there.
+    /// The file tools may read them.
+    pub parent_output_dirs: Vec<PathBuf>,
+}
+
+/// Tells a running call to stop. Cloned into each call of a turn; the engine calls
+/// [`CancelSignal::cancel`] on an interrupt. Once cancelled it stays cancelled.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal(Arc<watch::Sender<bool>>);
+
+impl CancelSignal {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Completes once [`CancelSignal::cancel`] was called.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this waits.
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+/// Runs one call with `input`.
+///
+/// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
+/// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
+/// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
+/// started. A background command keeps running. The tools that talk to the user run through
+/// [`user::run`] instead.
+pub async fn run(
+    input: Input,
+    call_id: &str,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> ToolOutput {
+    if cancel.is_cancelled() {
+        return failure("Operation aborted".into());
+    }
+    let read_only = matches!(
+        input,
+        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_) | Input::BashOutput(_)
+    );
+    let work = async {
+        match input {
+            Input::Read(args) => read::run(args, ctx, cancel).await,
+            Input::Grep(args) => grep::run(args, ctx, cancel).await,
+            Input::Find(args) => find::run(args, ctx, cancel).await,
+            Input::Ls(args) => ls::run(args, ctx, cancel).await,
+            Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
+            Input::BashOutput(args) => ctx.commands.output(args).await,
+            Input::BashStop(args) => ctx.commands.stop(args).await,
+            Input::Write(args) => write::run(args, ctx).await,
+            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Invalid { error, .. } => Err(error),
+            Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
+                Err("This tool does not run here".into())
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
+    };
+    result.unwrap_or_else(failure)
+}
+
+/// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
+pub fn is_object(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+}
+
+/// A failed result with `message` as its only content.
+pub fn failure(message: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(message)],
+        is_error: true,
+        ..ToolOutput::default()
+    }
+}
+
+/// A successful result with `text` as its only content.
+pub fn text_output(text: String) -> ToolOutput {
+    ToolOutput {
+        content: vec![Content::Text(text)],
+        ..ToolOutput::default()
+    }
+}
+
+/// Resolves a path from the model against `cwd`, as lunR does: a leading `@` is dropped, `~`
+/// is the home folder, and Unicode spaces become plain spaces. On Windows it takes a path as Git
+/// Bash prints it too.
+fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    let path: String = path
+        .strip_prefix('@')
+        .unwrap_or(path)
+        .chars()
+        .map(|c| match c {
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            c => c,
+        })
+        .collect();
+    let home = || std::env::home_dir().unwrap_or_default();
+    if path == "~" {
+        return home();
+    }
+    let in_home = path.strip_prefix("~/").or_else(|| {
+        let rest = path.strip_prefix(r"~\");
+        rest.filter(|_| cfg!(windows))
+    });
+    if let Some(rest) = in_home {
+        return home().join(rest);
+    }
+    let path = match from_git_bash(&path) {
+        Some(path) if cfg!(windows) => path,
+        _ => path.into(),
+    };
+    // `components` drops `.` parts, so "." resolves to the cwd itself.
+    cwd.join(path).components().collect()
+}
+
+/// `C:\x` for Git Bash's `/c/x`, and the temp folder for its `/tmp`. Windows would read `/c/x` as
+/// `C:\c\x`, so a `write` would make that folder.
+pub fn from_git_bash(path: &str) -> Option<PathBuf> {
+    let (first, rest) = match path.strip_prefix('/')?.split_once('/') {
+        Some((first, rest)) => (first, rest),
+        None => (&path[1..], ""),
+    };
+    match first.as_bytes() {
+        [drive] if drive.is_ascii_alphabetic() => {
+            let drive = drive.to_ascii_uppercase() as char;
+            Some(format!("{drive}:\\{rest}").into())
+        }
+        b"tmp" => Some(std::env::temp_dir().join(rest)),
+        _ => None,
+    }
+}
+
+/// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
+/// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
+/// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
+/// It leaves out the `private` paths, and `.git` folders when `skip_git` is set.
+fn walk(root: &Path, private: Private, skip_git: bool) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            !(skip_git && entry.file_name() == ".git") && !private.hides(entry.path())
+        });
+    builder
+}
+
+/// A path under `root` as the search tools print it: relative, with `/` between parts.
+fn relative(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
+}
+
+/// A glob with `/` between folders. On Windows a model also writes `\`, which elsewhere escapes
+/// the next character.
+fn with_slashes(glob: &str) -> Cow<'_, str> {
+    match cfg!(windows) {
+        true => windows_glob_with_slashes(glob).into(),
+        false => glob.into(),
+    }
+}
+
+/// A `\` before a bracket stays the escape it is in `app/\[id\]/*.tsx`. Before a brace it is one
+/// only when the closing brace has one too, since `src\{a,b}\*.rs` names folders.
+fn windows_glob_with_slashes(glob: &str) -> String {
+    let braces = glob.contains(r"\}");
+    let next = glob.chars().skip(1).chain(std::iter::once(' '));
+    (glob.chars().zip(next))
+        .map(|pair| match pair {
+            ('\\', '[' | ']') => '\\',
+            ('\\', '{' | '}') if braces => '\\',
+            ('\\', _) => '/',
+            (other, _) => other,
+        })
+        .collect()
+}
+
+/// Ends a search tool's text with lunR's notice line, `[first. second]`, when there are notices.
+fn with_notices(mut text: String, notices: &[String]) -> String {
+    if !notices.is_empty() {
+        text.push_str("\n\n[");
+        text.push_str(&notices.join(". "));
+        text.push(']');
+    }
+    text
+}
+
+/// Fails when `path` exists and is not a regular file once symlinks are followed: a FIFO or a
+/// device such as `/dev/zero` could block a pool thread forever, and Windows
+/// throws away what is written to `nul`. A missing path passes, for the caller to report or
+/// create.
+fn refuse_special(path: &Path, shown: &str) -> Result<(), String> {
+    let regular = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => !is_windows_device(path),
+    };
+    match regular {
+        true => Ok(()),
+        false => Err(format!("Not a regular file: {shown}")),
+    }
+}
+
+/// Whether Windows opens a device for `path`: `\\.\COM1`, or a reserved name such as `nul` in any
+/// folder, which `absolute` turns into `\\.\nul`.
+fn is_windows_device(path: &Path) -> bool {
+    cfg!(windows)
+        && std::path::absolute(path)
+            .is_ok_and(|path| path.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
+}
+
+/// Runs file work on tokio's blocking pool, off the reactor.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Tool task failed: {e}"))?
+}
+
+/// A number argument the model may send as an integer or a float. Negative and fractional
+/// values are clamped to the whole number below, at least 0.
+fn count(value: Option<&Number>) -> Option<usize> {
+    value.and_then(Number::as_f64).map(|v| {
+        if v.is_finite() && v > 0.0 {
+            v as usize
+        } else {
+            0
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{from_git_bash, windows_glob_with_slashes};
+
+    #[test]
+    fn a_backslash_in_a_windows_glob_is_a_slash_unless_it_escapes_a_bracket() {
+        for (glob, expected) in [
+            (r"src\**\*.rs", "src/**/*.rs"),
+            (r"app/\[id\]/*.tsx", r"app/\[id\]/*.tsx"),
+            (r"src\{a,b}\*.rs", "src/{a,b}/*.rs"),
+            (r"src/\{a\}\*.rs", r"src/\{a\}/*.rs"),
+        ] {
+            assert_eq!(windows_glob_with_slashes(glob), expected);
+        }
+    }
+
+    #[test]
+    fn git_bash_paths_become_windows_paths() {
+        let windows = |path| from_git_bash(path).map(|path| path.to_str().unwrap().to_owned());
+        assert_eq!(
+            windows("/c/Users/a.txt").as_deref(),
+            Some(r"C:\Users/a.txt")
+        );
+        assert_eq!(windows("/d").as_deref(), Some(r"D:\"));
+        assert_eq!(
+            from_git_bash("/tmp/x"),
+            Some(std::env::temp_dir().join("x"))
+        );
+        for other in ["c/x", "/code/x", "//c/x", "/", "/tmpx", "/é/x"] {
+            assert_eq!(windows(other), None, "{other}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_resolves_the_same_from_every_way_to_write_it() {
+        use std::path::{Path, PathBuf};
+
+        use super::resolve;
+        let cwd = Path::new(r"C:\work");
+        for path in [
+            "src/a.rs",
+            r"src\a.rs",
+            "/c/work/src/a.rs",
+            "C:/work/./src/a.rs",
+        ] {
+            assert_eq!(
+                resolve(cwd, path),
+                PathBuf::from(r"C:\work\src\a.rs"),
+                "{path}"
+            );
+        }
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(resolve(cwd, r"~\a"), home.join("a"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{CancelSignal, ToolContext, ToolOutput};
+
+    /// Runs `test` on a runtime built like cielR's, and fails it after `limit`.
+    pub fn run_test<F: Future>(limit: Duration, test: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(crate::limits::BLOCKING_THREADS)
+            .build()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(limit, test).await })
+            .expect("the test ran past its time limit")
+    }
+
+    /// A scratch folder that is removed when dropped.
+    pub struct Scratch(pub PathBuf);
+
+    impl Scratch {
+        pub fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("cielr-test-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        pub fn context(&self) -> ToolContext {
+            ToolContext {
+                cwd: self.0.clone(),
+                output_dir: self.0.join("session.out"),
+                commands: super::background::Commands::default(),
+                parent_output_dirs: Vec::new(),
+            }
+        }
+
+        pub fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the tool named `name` in `ctx` with `arguments`.
+    pub async fn call(name: &str, arguments: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        super::run(
+            super::Input::parse(super::find(name), &arguments.to_string()),
+            "call_1",
+            ctx,
+            &CancelSignal::default(),
+        )
+        .await
+    }
+
+    /// The text of a result's first content block.
+    pub fn text(output: &ToolOutput) -> &str {
+        match &output.content[0] {
+            super::Content::Text(text) => text,
+            super::Content::Image { .. } => panic!("expected text, got an image"),
+        }
+    }
+
+    pub fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The process id the OS knows a shell's `$$` or `$!` by, as shell text.
+    pub fn os_pid(shell_pid: &str) -> String {
+        match cfg!(windows) {
+            true => format!("$(cat /proc/{shell_pid}/winpid)"),
+            false => shell_pid.to_owned(),
+        }
+    }
+
+    /// `path` as a shell command can name it without quotes.
+    pub fn in_shell(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', "/")
+    }
+
+    /// `path` as a JSON string holds it.
+    pub fn in_json(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', r"\\")
+    }
+
+    /// Makes `link` lead to the folder `target`. On Windows a junction, which any user may make.
+    pub fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            // `mklink` takes a `/` for a switch.
+            let [link, target] = [link, target].map(|path| path.components().collect::<PathBuf>());
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Whether `pid` is gone.
+    #[cfg(windows)]
+    pub fn dead(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: plain Win32 calls on a handle this function owns.
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if process.is_null() {
+                return true;
+            }
+            let ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+            CloseHandle(process);
+            ended
+        }
+    }
+
+    /// When `pid` started, in 100 ns steps from 1601. `None` when it is gone or not ours to ask.
+    #[cfg(windows)]
+    pub fn created(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let mut times = [FILETIME::default(); 4];
+        let [created, ended, kernel, user] = &mut times;
+        // SAFETY: plain Win32 calls on a handle this function owns.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            GetProcessTimes(process, created, ended, kernel, user);
+            CloseHandle(process);
+        }
+        Some(u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime))
+    }
+
+    /// Whether `pid` is gone or a zombie waiting to be reaped.
+    #[cfg(unix)]
+    pub fn dead(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z')),
+        }
+    }
+}

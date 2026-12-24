@@ -16,6 +16,10 @@ mod run;
 mod session;
 mod status;
 mod tools;
+#[allow(warnings)]
+mod tools_old;
+#[allow(warnings)]
+mod climb;
 
 use std::process::ExitCode;
 
@@ -45,6 +49,7 @@ fn main() -> ExitCode {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
+        ["climb", rest @ ..] => { climb::main(rest); ExitCode::SUCCESS }
         ["acp", rest @ ..] => acp::main(rest),
         ["login", rest @ ..] => auth::login::main(rest),
         ["logout", rest @ ..] => auth::login::logout(rest),
