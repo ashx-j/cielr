@@ -47,6 +47,7 @@ mod tests;
 use std::cell::RefCell;
 use std::mem;
 use std::path::Path;
+use std::pin::Pin;
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -103,7 +104,7 @@ pub trait Thread {
     /// for it to end, then starts its own. A call while a turn still takes steering fails with
     /// class `internal` and starts no turn. A turn's future may be dropped: the thread then
     /// treats its tool calls without a logged result as interrupted.
-    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended;
+    async fn turn(&self, prompt: Prompt, sink: &dyn Sink) -> Ended;
 
     /// Adds `prompt` to the running turn: it reaches the model with the turn's next request.
     /// Returns the turn's id. Gives the prompt back when no turn takes it any more, so the
@@ -156,7 +157,7 @@ pub trait Thread {
     /// Runs a turn that compacts the history, with the user's instructions for the summary
     /// (`/compact`). It waits for a running turn to end first, and reports like `turn`, with
     /// no `Event::Kept`. A thread with nothing to compact fails with class `internal`.
-    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended;
+    async fn compact(&self, instructions: Option<&str>, sink: &dyn Sink) -> Ended;
 
     /// A prompt is likely soon (`_cielr/prewarm`): open the provider connection, or start
     /// Claude Code.
@@ -174,7 +175,7 @@ pub trait Thread {
 
     /// Runs a turn whose only input is the notice of the background commands that ended. It
     /// takes steering like any turn, and ends without a request when nothing is to tell.
-    async fn wake(&self, sink: &impl Sink) -> Ended;
+    async fn wake(&self, sink: &dyn Sink) -> Ended;
 
     /// Stops a background command for the user (`_cielr/background_stop`) and waits until it is
     /// gone. Its end starts no turn: the model hears of it with the running turn's next request
@@ -343,8 +344,19 @@ impl Steer {
     }
 }
 
+/// What a `Sink` answers later, boxed so that `Sink` can be a trait object.
+pub type Later<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// The Auto review of a call, which `Sink::permission` starts with the model to ask.
+pub type Review<'a> = Box<dyn FnOnce(ReviewModel) -> Later<'a, Verdict> + 'a>;
+
+fn boxed<'a>(review: impl AsyncFnOnce(&ReviewModel) -> Verdict + 'a) -> Review<'a> {
+    Box::new(|model| Box::pin(async move { review(&model).await }))
+}
+
 /// Where a turn reports its events and asks whether a call may run. The ACP layer sends each
-/// event as a `session/update` and asks the user with `session/request_permission`.
+/// event as a `session/update` and asks the user with `session/request_permission`. A trait
+/// object, because the engines are large and each sink type would add a copy of them.
 pub trait Sink {
     /// One event of the turn.
     fn event(&self, event: Event<'_>);
@@ -357,21 +369,27 @@ pub trait Sink {
     /// read-only nor Ciel's, after its `Event::ToolCall` and before its `Event::ToolRunning`.
     /// An interrupt ends the wait as `Permission::Cancel`. `review` asks the Auto reviewer with
     /// that model, and allows a call that needs no review.
-    async fn permission(
-        &self,
-        call: &ToolCall<'_>,
-        review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission;
+    fn permission<'a>(
+        &'a self,
+        call: &'a ToolCall<'_>,
+        review: Review<'a>,
+    ) -> Later<'a, Permission>;
 
     /// Completes once every message of the user's that arrived is in the turn's steering queue,
     /// for the Auto review and the request after an allowed call, which must not miss one that is
     /// still on its way.
-    async fn delivered(&self) {}
+    fn delivered(&self) -> Later<'_, ()> {
+        Box::pin(async {})
+    }
 
     /// Asks the user the questions of `ask_user` call `call_id` and waits for the
     /// answers. `None` when the user declined or cancelled the form, or no user can see it.
-    async fn ask(&self, _call_id: &str, _questions: &[Question]) -> Option<Reply> {
-        None
+    fn ask<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _questions: &'a [Question],
+    ) -> Later<'a, Option<Reply>> {
+        Box::pin(async { None })
     }
 
     /// The context window of the turn's model in tokens, or 0 when unknown. Compaction keeps
@@ -422,12 +440,8 @@ impl<F: FnMut(Event<'_>)> Sink for Listen<F> {
         (self.0.borrow_mut())(event);
     }
 
-    async fn permission(
-        &self,
-        _call: &ToolCall<'_>,
-        _review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
-    ) -> Permission {
-        Permission::Allow
+    fn permission<'a>(&'a self, _: &'a ToolCall<'_>, _: Review<'a>) -> Later<'a, Permission> {
+        Box::pin(async { Permission::Allow })
     }
 }
 

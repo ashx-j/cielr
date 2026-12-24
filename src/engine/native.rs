@@ -83,8 +83,8 @@ use super::compaction;
 use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
-    Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    restore,
+    Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, boxed, lands_in, new_id,
+    of_route, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -109,6 +109,7 @@ use crate::session::record::{
     self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
 };
 use crate::session::{self, Paths};
+use crate::tasks;
 use crate::tools::background::Exit;
 use crate::tools::user;
 use crate::tools::{
@@ -686,7 +687,7 @@ impl<C: Credentials> NativeThread<C> {
 
     /// Runs one turn of `work`: a prompt's, a wake's, or a compaction's, which takes no steering
     /// and waits for a running turn to end.
-    async fn run_turn(&self, work: Work<'_>, sink: &impl Sink) -> Ended {
+    async fn run_turn(&self, work: Work<'_>, sink: &dyn Sink) -> Ended {
         let id = new_id();
         let steerable = !matches!(work, Work::Compact(_));
         let cancel = loop {
@@ -802,7 +803,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         &self.context.cwd
     }
 
-    async fn turn(&self, prompt: Prompt, sink: &impl Sink) -> Ended {
+    async fn turn(&self, prompt: Prompt, sink: &dyn Sink) -> Ended {
         self.run_turn(Work::Prompt(prompt), sink).await
     }
 
@@ -903,7 +904,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().latest.clone()
     }
 
-    async fn compact(&self, instructions: Option<&str>, sink: &impl Sink) -> Ended {
+    async fn compact(&self, instructions: Option<&str>, sink: &dyn Sink) -> Ended {
         self.run_turn(Work::Compact(instructions), sink).await
     }
 
@@ -922,7 +923,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         let head = (self.shared.http.head(&config.url))
             .timeout(config.timing.connect)
             .send();
-        *warming = Some(tokio::spawn(async move {
+        *warming = Some(tasks::spawn(async move {
             // The connection goes back to the pool once its answer is read to the end.
             if let Ok(answer) = head.await {
                 let _ = answer.bytes().await;
@@ -942,7 +943,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         self.state.borrow().turn.is_none() && self.context.commands.waking().is_some()
     }
 
-    async fn wake(&self, sink: &impl Sink) -> Ended {
+    async fn wake(&self, sink: &dyn Sink) -> Ended {
         self.run_turn(Work::Wake, sink).await
     }
 
@@ -1001,11 +1002,11 @@ impl<C> Drop for TurnSlot<'_, C> {
 }
 
 /// One running turn of a thread.
-struct Turn<'t, C, S> {
+struct Turn<'t, C> {
     thread: &'t NativeThread<C>,
     id: String,
     cancel: CancelSignal,
-    sink: &'t S,
+    sink: &'t dyn Sink,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
     /// The model began answering `pending`, but the turn failed or was interrupted before the
@@ -1056,7 +1057,7 @@ struct Round {
     appended: Cell<usize>,
 }
 
-impl<C: Credentials, S: Sink> Changes for Turn<'_, C, S> {
+impl<C: Credentials> Changes for Turn<'_, C> {
     fn log(&self) -> &Arc<Mutex<Log>> {
         &self.thread.log
     }
@@ -1074,7 +1075,7 @@ impl<C: Credentials, S: Sink> Changes for Turn<'_, C, S> {
     }
 }
 
-impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+impl<C: Credentials> Turn<'_, C> {
     fn emit(&self, event: Event<'_>) {
         self.sink.event(event);
     }
@@ -2035,7 +2036,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // The sink goes first, so it keeps an answer that was read in the same batch as a cancel.
         let mut permission = tokio::select! {
             biased;
-            permission = self.sink.permission(&asked, review) => permission,
+            permission = self.sink.permission(&asked, boxed(review)) => permission,
             () = self.cancel.cancelled() => Permission::Cancel,
         };
         // Before the cancel below, which may have come together with the answer.

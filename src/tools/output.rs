@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 use crate::session;
+use crate::tasks;
 
 /// The end of an output a result is made from.
 pub const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
@@ -27,7 +28,7 @@ impl OutputFile {
     pub async fn open(dir: &Path, path: &Path) -> Result<OutputFile, String> {
         let fail = |e: io::Error| format!("Could not create {}: {e}", path.display());
         let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || session::private_dir(&dir))
+        tasks::spawn_blocking(move || session::private_dir(&dir))
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;

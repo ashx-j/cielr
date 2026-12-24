@@ -20,7 +20,7 @@ use super::turn::{Frame, Live, Turn};
 use super::{Inner, record, wire};
 use crate::engine::background::{self, Untold};
 use crate::engine::log::{lock, log_failure};
-use crate::engine::{Event, Failure, Sink, new_id};
+use crate::engine::{Event, Failure, new_id};
 use crate::session::record::Record;
 use crate::tools::Input;
 
@@ -55,7 +55,7 @@ impl Inner {
     }
 }
 
-impl<S: Sink> Turn<'_, S> {
+impl Turn<'_> {
     /// Logs and reports the exits of background commands while the turn runs.
     pub async fn follow_exits(&self) -> Infallible {
         let commands = &self.thread.context.commands;

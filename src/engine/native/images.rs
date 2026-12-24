@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::bodies::{PartBody, has_images};
 use super::{Turn, lock, log_failure};
-use crate::engine::{Failure, Sink};
+use crate::engine::Failure;
 use crate::limits::{HISTORY_IMAGES_KEEP_BYTES, HISTORY_IMAGES_MAX_BYTES};
 use crate::model::Credentials;
 use crate::session::record::{Entry, Record};
@@ -98,7 +98,7 @@ fn excess(entries: &[Entry], pending: u64, size: impl Fn(&str) -> u64) -> Vec<St
         .collect()
 }
 
-impl<C: Credentials, S: Sink> Turn<'_, C, S> {
+impl<C: Credentials> Turn<'_, C> {
     /// Leaves the oldest images out of this request and every later one when they pass the limit
     /// together with those of the new input. Logged before the request goes out.
     pub(super) async fn limit_images(&self) -> Result<(), Failure> {
