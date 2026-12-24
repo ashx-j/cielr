@@ -21,8 +21,7 @@
 //! 4. `Thread::close` ends the session and releases its lock.
 //!
 //! Kept prompts: `Event::Kept` names each prompt once its message is in the model's history.
-//! A prompt that never gets one, or gets an `Event::NotKept` after it, is not kept. The ACP
-//! layer answers a steered prompt on `Kept`.
+//! A prompt that never gets one is not kept. The ACP layer answers a steered prompt on it.
 //!
 //! Turn end: when a turn's last step was a model request that finished, that request's
 //! `Event::Usage` has `turn_end: true`. A turn that ended any other way (a cancel during a
@@ -446,16 +445,10 @@ pub enum Event<'a> {
         bytes: usize,
     },
     Thinking(&'a str),
-    /// The prompt is now in the model's history: on the native routes, the model's answer to the
-    /// request it went in began, and its line is written to the session log when that answer
-    /// ends. On route `anthropic` the event waits for that line. On route `claude`, Claude Code
-    /// took it into its own history.
+    /// The prompt is now in the model's history: on the native routes, its line is in the
+    /// session log and the model's answer to the request it went in began. On route `claude`,
+    /// Claude Code took it into its own history.
     Kept {
-        prompt: u64,
-    },
-    /// The line of a prompt reported `Kept` could not be written to the session log, so the
-    /// thread does not hold it. The turn fails.
-    NotKept {
         prompt: u64,
     },
     /// A tool call the model made, sent with its response's other calls before that

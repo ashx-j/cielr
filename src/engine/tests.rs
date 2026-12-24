@@ -201,7 +201,6 @@ enum Seen {
     Started,
     Text(String),
     Kept(u64),
-    NotKept(u64),
     Call(String),
     Running(String),
     Done(String),
@@ -222,7 +221,6 @@ fn record(seen: &RefCell<Vec<Seen>>, event: &Event<'_>) {
         | Event::Notice { .. }
         | Event::Compaction { .. } => return,
         Event::Kept { prompt } => Seen::Kept(*prompt),
-        Event::NotKept { prompt } => Seen::NotKept(*prompt),
         Event::ToolCall(call) => Seen::Call(call.call_id.to_owned()),
         Event::ToolRunning { call_id } => Seen::Running((*call_id).to_owned()),
         Event::ToolDone { call_id, .. } => Seen::Done((*call_id).to_owned()),
@@ -405,9 +403,9 @@ fn a_text_answer() {
             seen,
             [
                 Seen::Started,
-                Seen::Kept(1),
                 Seen::Text("Hel".into()),
                 Seen::Text("lo".into()),
+                Seen::Kept(1),
                 Seen::Usage { turn_end: true },
             ]
         );
@@ -574,7 +572,7 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
                 prompt(1, "write it"),
                 &Listen::new(|event| {
                     if let Event::Kept { .. } = event {
-                        *steered.borrow_mut() = Some(thread.steer(prompt(2, "joins")));
+                        *steered.borrow_mut() = Some(thread.steer(prompt(2, "late")));
                     }
                     record(&seen, &event);
                 }),
@@ -584,14 +582,13 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         let failure = result.expect_err("a cut stream fails the turn");
         assert_eq!(failure.class, ErrorClass::Internal);
         assert!(
-            matches!(steered.into_inner(), Some(Ok(_))),
-            "a steer during the answer joins the turn"
+            matches!(steered.into_inner(), Some(Err(Steer::NoTurn(_)))),
+            "the turn failed, so a steer while it writes the prompt starts a new turn"
         );
         assert!(!scratch.file("x.txt").exists());
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
-        // Output began, so the model got the prompt. It never got the steer.
+        // Output began, so the model got the prompt.
         assert!(seen.contains(&Seen::Kept(1)));
-        assert!(!seen.contains(&Seen::Kept(2)));
         assert_eq!(server.seen().len(), 1);
         assert_eq!(
             kinds(&scratch, thread.id()),
@@ -1191,36 +1188,11 @@ fn an_allow_that_comes_with_a_cancel_never_starts_the_call() {
 }
 
 #[test]
-fn a_prompt_reported_kept_is_taken_back_when_the_log_cannot_hold_it() {
+fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
     let scratch = Scratch::new();
     run(LIMIT, async {
         let server = FakeServer::start(vec![text_answer("o", "k")]).await;
         let engine = engine(&scratch, &server);
-        let thread = new_thread(&engine, &scratch, None).await;
-        let seen = RefCell::new(Vec::new());
-        let ended = thread
-            .turn(
-                prompt(1, "hi"),
-                &Listen::new(|event| {
-                    if let Event::Kept { .. } = event {
-                        thread.break_log();
-                    }
-                    record(&seen, &event);
-                }),
-            )
-            .await;
-        assert_eq!(ended.result.unwrap_err().class, ErrorClass::Internal);
-        assert_eq!(seen.into_inner().last(), Some(&Seen::NotKept(1)));
-    });
-}
-
-#[test]
-fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
-    let scratch = Scratch::new();
-    run(LIMIT, async {
-        let ok = json!({"type": "text", "text": "ok"});
-        let server = FakeServer::start(vec![Reply::blocks(&[ok], "end_turn")]).await;
-        let engine = engine_on(&scratch, server.url(), Api::Anthropic);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());
         let late = RefCell::new(None);
@@ -1229,7 +1201,7 @@ fn an_interrupt_while_the_answer_is_logged_ends_the_turn_cancelled() {
                 prompt(1, "hi"),
                 &Listen::new(|event| {
                     match event {
-                        // On this route it comes once the answer is in the log.
+                        // The request finished, and its answer is in the log.
                         Event::Kept { prompt: 1 } => {
                             thread.steer(prompt(2, "queued")).unwrap();
                             thread.interrupt();

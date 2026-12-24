@@ -981,7 +981,6 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 view.kept.borrow_mut().push(prompt);
                 session.answer_kept(view);
             }
-            Event::NotKept { prompt } => view.kept.borrow_mut().retain(|kept| *kept != prompt),
             Event::ToolCall(call) => {
                 session.update(view, SessionUpdate::ToolCall(cards::tool_call(&call)));
             }

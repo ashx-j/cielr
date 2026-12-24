@@ -64,7 +64,6 @@ impl Sink for Recorder<'_> {
             | Event::Window { .. } => return,
             Event::Notice { title, .. } => format!("notice {title}"),
             Event::Kept { prompt } => format!("kept {prompt}"),
-            Event::NotKept { prompt } => format!("not kept {prompt}"),
             Event::ToolCall(call) => format!("call {}", call.name),
             Event::ToolRunning { .. } | Event::ToolDone { .. } => return,
             Event::BackgroundStarted { .. } => return,

@@ -16,8 +16,8 @@
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept. `Event::Kept` comes as output begins, except on route `anthropic`, where a
-//!   refusal at the end of the answer still drops the input, so it comes with the log write.
+//!   is not kept. When a steering message waits, the prompt before it has to be answered, so
+//!   its lines are written, and synced, while the response still streams (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -65,6 +65,7 @@ use std::convert::Infallible;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -230,6 +231,7 @@ impl<C: Credentials> Native<C> {
                 writes: Writes::default(),
             }),
             turn_ended: Notify::new(),
+            steered: Notify::new(),
             warming: RefCell::new(None),
         }
     }
@@ -351,6 +353,8 @@ pub struct NativeThread<C> {
     state: RefCell<State>,
     /// Signalled when the running turn's slot is freed.
     turn_ended: Notify,
+    /// Signalled when `Turn::owes_answer` may have become true.
+    steered: Notify,
     /// The connection `prewarm` opens. The next request waits for it, so it reuses it.
     warming: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -730,7 +734,6 @@ impl<C: Credentials> NativeThread<C> {
             sink,
             pending: RefCell::new(Vec::new()),
             answered: Cell::new(false),
-            reported: Cell::new(false),
             wrote: Cell::new(false),
             proposed: Cell::new(false),
             closed: Cell::new(false),
@@ -822,6 +825,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
         turn.queued_bytes += size;
         turn.queue.push_back(prompt);
         self.wakes.reset();
+        self.steered.notify_waiters();
         Ok(turn.id.clone())
     }
 
@@ -1013,8 +1017,6 @@ struct Turn<'t, C, S> {
     /// The model began answering `pending`, but the turn failed or was interrupted before the
     /// answer was logged. `turn` writes `pending` once steering is closed.
     answered: Cell<bool>,
-    /// The prompts in `pending` were reported kept as the model began to answer them.
-    reported: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
     /// A `propose_plan` call of the current round succeeded. The round's later calls fail
@@ -1207,7 +1209,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     refusal = Some(failure);
                     continue;
                 }
-                result => result.map_err(|failure| self.name_way_out(failure))?,
+                result => result?,
             };
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
@@ -1619,6 +1621,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
+    /// Whether a steering message waits for the prompts in `pending` to be kept. On route
+    /// `anthropic` they are kept only once the answer ended, since a refusal drops them.
+    fn owes_answer(&self) -> bool {
+        let state = self.thread.state.borrow();
+        let turn = state.turn.as_ref().expect("a running turn has its slot");
+        !turn.queue.is_empty()
+            && self.thread.shared.config.api != Api::Anthropic
+            && (self.pending.borrow().iter()).any(|pending| pending.prompt.is_some())
+    }
+
+    /// Completes once output began and the turn owes an answer.
+    async fn answer_due(&self, output_began: &Cell<bool>) {
+        loop {
+            let steered = self.thread.steered.notified();
+            if output_began.get() && self.owes_answer() {
+                return;
+            }
+            steered.await;
+        }
+    }
+
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
     async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
@@ -1631,16 +1654,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let efforts = self.sink.efforts();
             let takes = |level: &str| has_level && takes_level(efforts, level);
             let (log, paths) = (&self.thread.log, &self.thread.paths);
-            let lent = Lent::new(log, paths, &self.pending.borrow(), takes)?;
+            let lent = Lent::new(log, paths, &self.pending.borrow(), takes)
+                .map_err(|failure| self.name_way_out(failure))?;
             let request = Request {
                 prefix: front,
                 items: &lent.items,
             };
-            let can_be_refused = self.thread.shared.config.api == Api::Anthropic;
             let send = self.thread.client.send(&request, |event| {
-                if !output_began.replace(true) && !can_be_refused {
-                    self.reported.set(true);
-                    self.report_kept(&self.staged_prompts());
+                if !output_began.replace(true) && self.owes_answer() {
+                    self.thread.steered.notify_waiters();
                 }
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
@@ -1650,9 +1672,14 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
                 }
             });
-            tokio::select! {
-                result = send => Some(result),
-                () = self.cancel.cancelled() => None,
+            let mut send = pin!(send);
+            loop {
+                tokio::select! {
+                    result = &mut send => break Some(result),
+                    () = self.cancel.cancelled() => break None,
+                    // A write that fails ends the turn, and its prompts are not kept.
+                    () = self.answer_due(&output_began) => self.commit(Vec::new(), true).await?,
+                }
             }
         };
         // A request that failed or was interrupted before any output leaves its input
@@ -1663,27 +1690,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         match result {
             None => Ok(None),
-            Some(result) => result.map(Some).map_err(Failure::from),
+            Some(result) => result
+                .map(Some)
+                .map_err(|error| self.name_way_out(error.into())),
         }
     }
 
-    fn staged_prompts(&self) -> Vec<u64> {
-        let pending = self.pending.borrow();
-        pending.iter().filter_map(|p| p.prompt).collect()
-    }
-
-    fn report_kept(&self, prompts: &[u64]) {
-        for &prompt in prompts {
-            self.emit(Event::Kept { prompt });
-        }
-    }
-
-    /// Writes the new input, then `answer`, and reports each prompt kept that `request` did not.
-    /// The held blocks of the kept prompts join the thread's latest ones.
+    /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
+    /// the kept prompts join the thread's latest ones.
     async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
-        let prompts = self.staged_prompts();
-        let reported = self.reported.take();
-        let pending = self.pending.take();
+        let pending = mem::take(&mut *self.pending.borrow_mut());
+        let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
         let held: Vec<(String, String)> = pending
             .iter()
             .filter_map(|p| match &p.record {
@@ -1698,18 +1715,13 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         let mut records: Vec<Record> = pending.into_iter().map(|p| p.record).collect();
         records.extend(answer);
-        if let Err(failure) = self.append(records, sync).await {
-            for prompt in prompts.into_iter().filter(|_| reported) {
-                self.emit(Event::NotKept { prompt });
-            }
-            return Err(failure);
-        }
+        self.append(records, sync).await?;
         self.thread.state.borrow_mut().latest.extend(held);
         for command in told {
             self.thread.context.commands.told(&command);
         }
-        if !reported {
-            self.report_kept(&prompts);
+        for prompt in prompts {
+            self.emit(Event::Kept { prompt });
         }
         Ok(())
     }

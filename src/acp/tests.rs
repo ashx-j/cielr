@@ -235,8 +235,8 @@ fn two_steering_prompts_in_one_turn_answer_each_prompt_once() {
 {"from":"client","message":{"jsonrpc":"2.0","id":1073741830,"method":"session/prompt","params":{"sessionId":"<session:main>","prompt":[{"type":"image","mimeType":"image/bmp","data":""}]}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741830,"error":"<any>"}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"tool_call_update","toolCallId":"<tool:ls>","status":"completed","content":"<any>"},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
-{"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"main.rs starts it."}},"_meta":{"cielr":{"turnId":"<turn:1>"}}}}}
+{"from":"agent","message":{"jsonrpc":"2.0","id":1073741828,"result":{"stopReason":"end_turn","usage":{"totalTokens":0,"inputTokens":0,"cachedReadTokens":0,"outputTokens":0,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<session:main>","update":{"sessionUpdate":"usage_update","used":225,"size":272000},"_meta":{"cielr":{"turnId":"<turn:1>","turnEnd":true}}}}}
 {"from":"agent","message":{"jsonrpc":"2.0","id":1073741829,"result":{"stopReason":"end_turn","usage":{"totalTokens":225,"inputTokens":200,"cachedReadTokens":100,"outputTokens":25,"thoughtTokens":0},"_meta":{"cielr":{"kept":true,"turnId":"<turn:1>"}}}}}"#,
     ]);
@@ -282,14 +282,14 @@ fn a_steered_prompt_is_answered_when_the_answer_to_it_begins() {
         acp.send(&[prompt_request(2, &session, "First.")]).await;
         wait_for_requests(&server, 1).await;
         acp.send(&[prompt_request(3, &session, "Second.")]).await;
+        let text = acp.next().await;
+        assert!(is_text(&text), "{text}");
         let first = acp.next().await;
         assert_eq!(first["id"], 2, "{first}");
         assert_eq!(first["result"]["stopReason"], "end_turn");
         assert_eq!(first["result"]["usage"]["totalTokens"], 0);
         let mark = first["result"]["_meta"]["cielr"].clone();
         assert_eq!(mark["kept"], true);
-        let text = acp.next().await;
-        assert!(is_text(&text), "{text}");
         assert_eq!(text["params"]["_meta"]["cielr"]["turnId"], mark["turnId"]);
 
         let lines = acp.lines_until(|line| line["id"] == 3).await;
@@ -350,6 +350,108 @@ fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt(
             );
         });
     }
+}
+
+/// Kills cielR, and returns the request of `prompt` in the thread it resumes.
+async fn request_after_a_kill(
+    mut acp: Acp,
+    scratch: &Scratch,
+    server: &FakeServer,
+    session: &str,
+    prompt: &str,
+) -> String {
+    acp.child.kill().await.unwrap();
+    let mut acp = Acp::start(scratch, server).await;
+    acp.resume(1, session).await;
+    acp.prompt(2, session, prompt).await;
+    acp.end().await;
+    model_bodies(server).pop().unwrap()
+}
+
+#[test]
+fn a_kill_during_a_response_loses_no_prompt_that_was_answered() {
+    for steered in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let begun = begun_reply(Duration::ZERO, [Part::Hang]);
+            let server = FakeServer::start(vec![begun, text_reply("Done.")]).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(2, &session, "First.")]).await;
+            acp.next_where(is_text).await;
+            if steered {
+                acp.send(&[prompt_request(3, &session, "Second.")]).await;
+                let first = acp.next().await;
+                assert_eq!(first["id"], 2, "{first}");
+                assert_eq!(first["result"]["_meta"]["cielr"]["kept"], true);
+            }
+            let next = request_after_a_kill(acp, &scratch, &server, &session, "Third.").await;
+            assert_eq!(next.matches("First.").count(), usize::from(steered));
+            assert!(!next.contains("Second."), "{next}");
+        });
+    }
+}
+
+/// Lets no file of process `pid` grow past `size`, as a full disk does.
+#[cfg(target_os = "linux")]
+fn limit_files(pid: u32, size: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: size,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let pid = pid.try_into().unwrap();
+    // SAFETY: `limit` outlives the call, and the old limit is not asked for.
+    let set = unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prompt_the_full_disk_cannot_hold_is_answered_as_not_kept() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![
+            text_reply("Hi."),
+            begun_reply(Duration::ZERO, [Part::Hang]),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        // SAFETY: `signal` may be called between fork and exec. The write then fails with an
+        // error instead of a signal.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                Ok(())
+            })
+        };
+        let mut acp = Acp::launch(&scratch, "chatgpt", command).await;
+        let session = acp.new_session(&scratch).await;
+        acp.prompt(2, &session, "Hello.").await;
+        acp.send(&[prompt_request(3, &session, "First.")]).await;
+        acp.next_where(is_text).await;
+        let log = scratch.home().join(format!("sessions/{session}.jsonl"));
+        let pid = acp.child.id().unwrap();
+        limit_files(pid, fs::metadata(log).unwrap().len());
+        acp.send(&[prompt_request(4, &session, "Second.")]).await;
+        for id in [3, 4] {
+            let answer = acp.next_where(|line| line["id"].is_u64()).await;
+            assert_eq!(answer["id"], id, "{answer}");
+            assert_eq!(answer["error"]["data"]["class"], "internal", "{answer}");
+            assert_eq!(answer["error"]["data"]["kept"], false);
+        }
+        limit_files(pid, libc::RLIM_INFINITY);
+        // The running thread and the log hold the same.
+        acp.prompt(5, &session, "Third.").await;
+        let running = model_bodies(&server).pop().unwrap();
+        let resumed = request_after_a_kill(acp, &scratch, &server, &session, "Fourth.").await;
+        for request in [running, resumed] {
+            assert!(request.contains("Hello.") && request.contains("Third."));
+            assert!(!request.contains("First.") && !request.contains("Second."));
+        }
+    });
 }
 
 #[test]

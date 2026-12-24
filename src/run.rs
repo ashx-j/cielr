@@ -590,7 +590,6 @@ fn line_of(event: &Event<'_>) -> Option<String> {
         ),
         Event::Notice { title, description } => format!("notice {title}. {description}"),
         Event::Kept { .. }
-        | Event::NotKept { .. }
         | Event::Text(_)
         | Event::TextLost { .. }
         | Event::Thinking(_)
