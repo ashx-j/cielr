@@ -50,7 +50,7 @@ pub struct Url {
     credentials: Option<String>,
 }
 
-/// Why a text is no address cielR can send to. The messages of the first 4 are the `url` crate's.
+/// Why a text is no address cielR can send to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadUrl {
     NoScheme,
@@ -60,8 +60,6 @@ pub enum BadUrl {
     Ipv4,
     Ipv6,
     Scheme,
-    /// It has a character that cielR has no table to turn into ASCII with.
-    International,
 }
 
 impl fmt::Display for BadUrl {
@@ -74,9 +72,6 @@ impl fmt::Display for BadUrl {
             BadUrl::Ipv4 => "invalid IPv4 address",
             BadUrl::Ipv6 => "invalid IPv6 address",
             BadUrl::Scheme => "URL scheme is not allowed",
-            BadUrl::International => {
-                "a domain name with such characters has to be written in its `xn--` form"
-            }
         })
     }
 }
@@ -245,12 +240,13 @@ fn host_of(text: &str) -> Result<String, BadUrl> {
         let address: Ipv6Addr = address.parse().map_err(|_| BadUrl::Ipv6)?;
         return Ok(format!("[{address}]"));
     }
-    let host = percent_decode_str(text)
-        .decode_utf8()
-        .map_err(|_| BadUrl::Host)?;
-    let host = match host.is_ascii() {
-        true => host,
-        false => international(&host)?.into(),
+    let host: Cow<'_, [u8]> = percent_decode_str(text).into();
+    let host = match String::from_utf8(host.to_ascii_lowercase()) {
+        // The tables of `idna` stay out of memory for a name that needs none.
+        Ok(host) if host.is_ascii() && !host.contains("xn--") => host,
+        _ => idna::domain_to_ascii_from_cow(host, idna::AsciiDenyList::URL)
+            .map_err(|_| BadUrl::Host)?
+            .into_owned(),
     };
     if host.is_empty() {
         return Err(BadUrl::NoHost);
@@ -264,87 +260,8 @@ fn host_of(text: &str) -> Result<String, BadUrl> {
     };
     match last.is_some_and(is_number) {
         true => ipv4(&host).map(|address| address.to_string()),
-        false => Ok(host.to_ascii_lowercase()),
+        false => Ok(host),
     }
-}
-
-/// The name in ASCII, as name servers know it. The full standard also folds look-alikes such as
-/// `ａ` and `a` into 1, with tables larger than this client. Here such a name fails, or leads to
-/// 1 that nobody can register.
-fn international(host: &str) -> Result<String, BadUrl> {
-    let labels: Option<Vec<String>> = (host.split('.'))
-        .map(|label| {
-            let label: String = label.chars().flat_map(char::to_lowercase).collect();
-            match label.is_ascii() {
-                true => Some(label),
-                false => punycode(&label).map(|label| format!("xn--{label}")),
-            }
-        })
-        .collect();
-    Ok(labels.ok_or(BadUrl::International)?.join("."))
-}
-
-/// `label` as RFC 3492 encodes it: its ASCII characters, then where each other one goes in, as
-/// the distance from the one before.
-fn punycode(label: &str) -> Option<String> {
-    const BASE: u32 = 36;
-    let digit = |value: u32| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[value as usize]);
-    let chars: Vec<char> = label.chars().collect();
-    let is_known = |c: &char| c.is_ascii() || c.is_alphanumeric();
-    if chars.len() > 63 || !chars.iter().all(is_known) {
-        return None;
-    }
-    let mut encoded: String = chars.iter().filter(|c| c.is_ascii()).collect();
-    let ascii = encoded.len() as u32;
-    if ascii > 0 {
-        encoded.push('-');
-    }
-    let (mut done, mut code, mut delta, mut bias) = (ascii, 128, 0u32, 72);
-    while (done as usize) < chars.len() {
-        let next = chars
-            .iter()
-            .map(|c| *c as u32)
-            .filter(|c| *c >= code)
-            .min()?;
-        delta = delta.checked_add((next - code).checked_mul(done + 1)?)?;
-        code = next;
-        for c in &chars {
-            if (*c as u32) < code {
-                delta += 1;
-            }
-            if *c as u32 != code {
-                continue;
-            }
-            let mut rest = delta;
-            for step in (BASE..).step_by(BASE as usize) {
-                let threshold = step.saturating_sub(bias).clamp(1, 26);
-                if rest < threshold {
-                    encoded.push(digit(rest));
-                    break;
-                }
-                let value = threshold + (rest - threshold) % (BASE - threshold);
-                encoded.push(digit(value));
-                rest = (rest - threshold) / (BASE - threshold);
-            }
-            let halved = if done == ascii {
-                delta / 700
-            } else {
-                delta / 2
-            };
-            let mut spread = halved + halved / (done + 1);
-            bias = 0;
-            while spread > (BASE - 1) * 26 / 2 {
-                spread /= BASE - 1;
-                bias += BASE;
-            }
-            bias += BASE * spread / (spread + 38);
-            delta = 0;
-            done += 1;
-        }
-        delta += 1;
-        code += 1;
-    }
-    Some(encoded)
 }
 
 /// An IPv4 address in any form a browser takes, such as `127.1` or `0x7f000001`.
@@ -446,6 +363,17 @@ mod tests {
             ),
             ("http://例え.テスト/", "http://xn--r8jz45g.xn--zckzah/"),
             ("http://xn--e1afmkfd.a/", "http://xn--e1afmkfd.a/"),
+            ("http://हिन्दी.भारत/", "http://xn--j2bd4cyah0f.xn--h2brj9c/"),
+            (
+                "http://வணக்கம்.இந்தியா/",
+                "http://xn--clca4b6b5azlc.xn--xkc2dl3a5ee0h/",
+            ),
+            ("http://ที่นี่.ไทย/", "http://xn--o3ce7fb7gc.xn--o3cw4h/"),
+            ("http://paral·lel.cat/", "http://xn--parallel-koa.cat/"),
+            ("http://☃.net/", "http://xn--n3h.net/"),
+            ("http://cafe\u{301}.fr/", "http://xn--caf-dma.fr/"),
+            ("http://ｅｘａｍｐｌｅ.com/", "http://example.com/"),
+            ("http://１２７.1/", "http://127.0.0.1/"),
         ] {
             let read = Url::parse(text).map(|url| url.to_string());
             assert_eq!(read.as_deref(), Ok(expected), "{text}");
@@ -471,7 +399,8 @@ mod tests {
             ("http://1.2.3.256/", BadUrl::Ipv4),
             ("http://1.2.3.4.5/", BadUrl::Ipv4),
             ("http://a.1/", BadUrl::Ipv4),
-            ("http://a😀.example/", BadUrl::International),
+            ("http://xn--a/", BadUrl::Host),
+            ("http://a．１/", BadUrl::Ipv4),
         ] {
             assert_eq!(Url::parse(text), Err(expected), "{text}");
         }

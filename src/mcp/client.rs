@@ -782,7 +782,7 @@ struct Http {
     /// The activation's headers, sent unchanged with every request.
     headers: Headers,
     /// `Mcp-Session-Id` from the `initialize` answer, sent with every later request.
-    session_id: RefCell<Option<String>>,
+    session_id: RefCell<Option<Vec<u8>>>,
     protocol_version: Cell<Option<&'static str>>,
     secrets: Rc<Secrets>,
     /// Permits to answer the server's own requests.
@@ -935,7 +935,7 @@ impl Http {
             });
         }
         if kind == Kind::Initialize {
-            let session = response.headers().text(SESSION_ID).map(str::to_owned);
+            let session = response.headers().get(SESSION_ID).map(<[u8]>::to_vec);
             self.session_id.replace(session);
         }
         let Some(id) = id else {

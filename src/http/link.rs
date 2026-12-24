@@ -6,7 +6,7 @@
 use std::io::{self, IoSlice, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
@@ -93,6 +93,15 @@ impl Link {
         }
     }
 
+    /// Ends a connection that no other request goes out on.
+    pub fn end(mut self) {
+        if let Link::Tls(tls) = &mut self
+            && !tls.session.wants_write()
+        {
+            tls.end(&mut Context::from_waker(Waker::noop()));
+        }
+    }
+
     pub fn is_flushed(&self) -> bool {
         match self {
             Link::Tcp(tcp) => tcp.queue.is_empty(),
@@ -161,6 +170,10 @@ impl Tls {
             match self.session.reader().read(into.initialize_unfilled()) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Poll::Ready(Err(error)),
+                Ok(0) => {
+                    self.end(cx);
+                    return Poll::Ready(Ok(0));
+                }
                 Ok(read) => {
                     into.advance(read);
                     return Poll::Ready(Ok(read));
@@ -168,6 +181,13 @@ impl Tls {
             }
             ready!(self.poll_receive(cx))?;
         }
+    }
+
+    /// Tells the peer that TLS ends here in order.
+    fn end(&mut self, cx: &mut Context<'_>) {
+        self.session.send_close_notify();
+        // Nobody waits for it, so a socket that takes no more gets the plain end only.
+        let _ = self.poll_flush(cx);
     }
 
     /// Reads encrypted bytes from below once, and decrypts the records they complete. rustls

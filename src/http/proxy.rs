@@ -77,6 +77,14 @@ impl Proxies {
         }
     }
 
+    #[cfg(test)]
+    pub fn of_variables(variables: &[(&str, &str)]) -> Proxies {
+        Proxies::read(|name| {
+            let value = variables.iter().find(|(set, _)| *set == name)?.1;
+            Some(value.to_owned())
+        })
+    }
+
     pub fn of(&self, https: bool, host: &str) -> Option<&Proxy> {
         let proxy = if https { &self.https } else { &self.http };
         proxy.as_ref().filter(|_| !self.goes_without(bare(host)))
@@ -94,7 +102,8 @@ impl Proxies {
     }
 }
 
-/// Reads a proxy's address, with or without a scheme. One that is none counts as not set.
+/// Reads a proxy's address, with or without a scheme. One that is none counts as not set. One with
+/// a port and no host is a proxy that nothing reaches, so no request goes around it.
 fn proxy(value: &str) -> Option<Proxy> {
     if !value
         .bytes()
@@ -126,7 +135,7 @@ fn proxy(value: &str) -> Option<Proxy> {
         None => host_port.find(':').unwrap_or(host_port.len()),
     };
     let (host, port) = host_port.split_at(host_end);
-    if host.is_empty() {
+    if host_port.is_empty() {
         return None;
     }
     let port = port.strip_prefix(':').and_then(|port| port.parse().ok());
@@ -188,32 +197,25 @@ fn shares(network: IpAddr, address: IpAddr, bits: u8) -> bool {
 mod tests {
     use super::*;
 
-    fn proxies(variables: &[(&str, &str)]) -> Proxies {
-        Proxies::read(|name| {
-            let value = variables.iter().find(|(set, _)| *set == name)?.1;
-            Some(value.to_owned())
-        })
-    }
-
     fn host(proxies: &Proxies, https: bool, host: &str) -> Option<String> {
         proxies.of(https, host).map(|proxy| proxy.host.clone())
     }
 
     #[test]
     fn each_kind_of_address_has_its_own_proxy() {
-        let all = proxies(&[("ALL_PROXY", "all"), ("https_proxy", "lower")]);
+        let all = Proxies::of_variables(&[("ALL_PROXY", "all"), ("https_proxy", "lower")]);
         assert_eq!(host(&all, false, "a").as_deref(), Some("all"));
         assert_eq!(host(&all, true, "a").as_deref(), Some("lower"));
 
-        let both = proxies(&[("HTTPS_PROXY", "upper"), ("https_proxy", "lower")]);
+        let both = Proxies::of_variables(&[("HTTPS_PROXY", "upper"), ("https_proxy", "lower")]);
         assert_eq!(host(&both, true, "a").as_deref(), Some("upper"));
         assert_eq!(host(&both, false, "a"), None);
 
         // A variable set to nothing counts as set.
-        let empty = proxies(&[("HTTPS_PROXY", ""), ("https_proxy", "lower")]);
+        let empty = Proxies::of_variables(&[("HTTPS_PROXY", ""), ("https_proxy", "lower")]);
         assert_eq!(host(&empty, true, "a"), None);
 
-        let cgi = proxies(&[("HTTP_PROXY", "evil"), ("REQUEST_METHOD", "GET")]);
+        let cgi = Proxies::of_variables(&[("HTTP_PROXY", "evil"), ("REQUEST_METHOD", "GET")]);
         assert_eq!(host(&cgi, false, "a"), None);
     }
 
@@ -232,6 +234,7 @@ mod tests {
             read("http://[::1]:3128"),
             plain(Scheme::Http, "[::1]", 3128)
         );
+        assert_eq!(read("http://:3128"), plain(Scheme::Http, "", 3128));
         let socks = Scheme::Socks("socks5h".into());
         assert_eq!(read("socks5h://proxy:1080"), plain(socks, "proxy", 1080));
         for none in [
@@ -254,7 +257,7 @@ mod tests {
     #[test]
     fn no_proxy_lists_domains_addresses_and_networks() {
         let without = " example.com, .dot.org,10.1.0.0/16,192.168.3.4,::1,fe80::/10,1.2.3.4/33";
-        let listed = proxies(&[("ALL_PROXY", "proxy"), ("no_proxy", without)]);
+        let listed = Proxies::of_variables(&[("ALL_PROXY", "proxy"), ("no_proxy", without)]);
         for host in [
             "example.com",
             "API.Example.Com",
@@ -282,11 +285,11 @@ mod tests {
             );
         }
 
-        let star = proxies(&[("ALL_PROXY", "proxy"), ("NO_PROXY", "*")]);
+        let star = Proxies::of_variables(&[("ALL_PROXY", "proxy"), ("NO_PROXY", "*")]);
         assert!(star.of(false, "any.where").is_none());
         // `*` stands for names only.
         assert!(star.of(false, "1.2.3.4").is_some());
-        let wide = proxies(&[("ALL_PROXY", "proxy"), ("NO_PROXY", "0.0.0.0/0")]);
+        let wide = Proxies::of_variables(&[("ALL_PROXY", "proxy"), ("NO_PROXY", "0.0.0.0/0")]);
         assert!(wide.of(false, "1.2.3.4").is_none());
     }
 }

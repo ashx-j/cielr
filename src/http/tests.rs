@@ -1,5 +1,6 @@
 //! Requests to servers that speak raw bytes, each on a thread of its own.
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread::JoinHandle;
@@ -291,6 +292,56 @@ fn a_connection_that_ended_or_said_too_much_is_not_used_again() {
 }
 
 #[test]
+fn an_idle_connection_closes_when_its_server_does() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    run(LIMIT, async {
+        let client = plain();
+        hello(&client, port, 1).await;
+        // No other request comes that could notice it.
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(client.0.idle().is_empty());
+    });
+    server.join().unwrap();
+}
+
+/// tokio shows a task nothing new once it did much work without a pause.
+#[test]
+fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
+    let (port, server) = serve(|listener| {
+        read_head(&mut accept(&listener));
+    });
+    run(LIMIT, async {
+        let mut open = connect::open(&get(port).url, None, None).await.unwrap();
+        open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
+            .unwrap();
+        poll_fn(|cx| open.poll_flush(cx)).await.unwrap();
+        let mut connection = Connection::new(open);
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        poll_fn(|cx| {
+            while Box::pin(task::consume_budget())
+                .as_mut()
+                .poll(cx)
+                .is_ready()
+            {}
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!connection.is_idle());
+    });
+}
+
+#[test]
 fn a_request_goes_out_once() {
     let (port, server) = serve(|listener| {
         let mut stream = accept(&listener);
@@ -448,6 +499,36 @@ fn an_early_answer_ends_the_upload() {
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
         // Its connection still waits for the rest of that body.
         hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+/// The rest of the body then hits a closed connection, and sending fails before anyone looked for
+/// the answer.
+#[test]
+fn an_answer_counts_though_the_server_closes_while_the_body_goes_out() {
+    const TRIES: usize = 40;
+    let (port, server) = serve(|listener| {
+        for _ in 0..TRIES {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 429 No\r\ncontent-length: 5\r\n\r\nhello")
+                .unwrap();
+        }
+    });
+    let body = Parts(vec![Part::Bytes(numbers(4_000_000))]);
+    run(LIMIT, async {
+        for _ in 0..TRIES {
+            let connected = plain().connect(get(port)).await.unwrap();
+            let mut answer = match connected.stream(&body).await {
+                Ok(answer) => answer,
+                Err(Unanswered::Http(error)) => panic!("{error:?}"),
+                Err(Unanswered::Body(Halted)) => panic!("the source is fine"),
+            };
+            assert_eq!(answer.status(), 429);
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        }
     });
     server.join().unwrap();
 }
@@ -685,6 +766,29 @@ fn a_body_cut_off_below_tls_fails() {
     assert!(matches!(cut, Err(Error::Body(_))), "{cut:?}");
 }
 
+#[test]
+fn tls_ends_in_order_on_both_sides() {
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+        // A connection that only breaks off is an error here.
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let request = Request::new("GET", url(format!("https://localhost:{port}/")));
+        let mut answer = client.send(request, b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        while !server.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    server.join().unwrap();
+}
+
 fn through(scheme: Scheme, port: u16) -> Client {
     let proxy = Proxy {
         scheme,
@@ -752,6 +856,24 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
         assert_eq!(failed.cause(), why);
     }
+}
+
+#[test]
+fn a_proxy_without_a_host_is_not_passed_by() {
+    let proxies = Proxies::of_variables(&[("HTTPS_PROXY", "http://:3128")]);
+    let client = Client::with(Some(trusting()), proxies);
+    let (port, server) = serve(|listener| {
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            listener.accept().is_err(),
+            "the request went past the proxy"
+        );
+    });
+    let request = Request::new("GET", url(format!("https://localhost:{port}/")));
+    let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
+    assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
+    server.join().unwrap();
 }
 
 #[test]

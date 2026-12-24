@@ -87,10 +87,10 @@ impl Answer {
                 }
                 Ok(Step::End { skip }) => {
                     connection.take(skip, 0);
-                    if let (Some(connection), Some(home)) =
-                        (self.connection.take(), self.home.take())
-                    {
-                        home.keep(connection);
+                    match (self.connection.take(), self.home.take()) {
+                        (Some(connection), Some(home)) => home.keep(connection),
+                        (Some(connection), None) => connection.link.end(),
+                        (None, _) => {}
                     }
                     return Poll::Ready(Ok(None));
                 }

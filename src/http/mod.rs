@@ -6,9 +6,9 @@
 //!   `answer` hands it out.
 //! - `upload` sends a request body while it is written.
 //!
-//! The client starts no task and has no timer: a request runs only while its caller waits for it,
-//! and the caller sets the deadlines. An idle connection stays open until its next use, which
-//! notices when the server closed it meanwhile. The client never follows a redirect, and it sends
+//! The client has no timer, and a request runs only while its caller waits for it, who sets the
+//! deadlines. An idle connection stays open until its next use or until the server closes it,
+//! which is all that a task waits for. The client never follows a redirect, and it sends
 //! a request once: what goes out twice is the caller's decision.
 
 mod answer;
@@ -28,11 +28,15 @@ mod upload;
 mod url;
 
 use std::fmt;
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::Poll;
 
 use rustls::ClientConfig;
 use rustls::client::Resumption;
+use tokio::runtime::Handle;
+use tokio::task::{self, AbortHandle};
 
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
@@ -51,8 +55,23 @@ pub struct Client(Arc<Shared>);
 struct Shared {
     tls: Option<Tls>,
     proxies: Proxies,
-    /// Open connections without a request, each next to where it leads.
-    idle: Mutex<Vec<(Origin, Connection)>>,
+    idle: Mutex<Vec<Idle>>,
+}
+
+/// An open connection without a request.
+struct Idle {
+    origin: Origin,
+    connection: Connection,
+    watch: Watch,
+}
+
+/// The task that closes an idle connection when its server does.
+struct Watch(AbortHandle);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A connection takes requests for 1 of these.
@@ -147,10 +166,10 @@ impl Client {
     }
 
     fn idle(&self, origin: &Origin) -> Option<Connection> {
-        let mut idle = self.0.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut idle = self.0.idle();
         loop {
-            let newest = idle.iter().rposition(|(other, _)| other == origin)?;
-            let (_, mut connection) = idle.remove(newest);
+            let newest = idle.iter().rposition(|other| other.origin == *origin)?;
+            let mut connection = idle.remove(newest).connection;
             if connection.is_idle() {
                 return Some(connection);
             }
@@ -158,15 +177,49 @@ impl Client {
     }
 }
 
-impl Home {
-    fn keep(self, connection: Connection) {
-        // A server that said more than its answer cannot be trusted to answer the next request.
-        if connection.unread().is_empty() && connection.link.is_flushed() {
-            let idle = &self.client.0.idle;
-            let mut idle = idle.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.push((self.origin, connection));
-        }
+impl Shared {
+    fn idle(&self) -> MutexGuard<'_, Vec<Idle>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+impl Home {
+    fn keep(self, mut connection: Connection) {
+        // A server that said more than its answer cannot be trusted to answer the next request.
+        if !connection.is_idle() {
+            return;
+        }
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        let shared = &self.client.0;
+        let mut idle = shared.idle();
+        let watch = runtime.spawn(close_with_server(Arc::downgrade(shared)));
+        idle.push(Idle {
+            origin: self.origin,
+            connection,
+            watch: Watch(watch.abort_handle()),
+        });
+    }
+}
+
+/// Waits next to the idle connection whose `Watch` runs this. It wakes only when the server says
+/// something, which between 2 requests is that it closed.
+async fn close_with_server(client: Weak<Shared>) {
+    let me = task::id();
+    poll_fn(|cx| {
+        let Some(client) = client.upgrade() else {
+            return Poll::Ready(());
+        };
+        let mut idle = client.idle();
+        let Some(at) = idle.iter().position(|other| other.watch.0.id() == me) else {
+            return Poll::Ready(());
+        };
+        idle[at].connection.poll_unusable(cx).map(|()| {
+            idle.remove(at);
+        })
+    })
+    .await;
 }
 
 impl From<ClientConfig> for Tls {
@@ -207,7 +260,7 @@ impl Request {
     }
 
     /// Adds a header. The client adds the ones that every request has, unless they are here.
-    pub fn header(mut self, name: &str, value: &str) -> Request {
+    pub fn header(mut self, name: &str, value: impl AsRef<[u8]>) -> Request {
         if self.headers.add(name, value).is_err() {
             self.unusable = Some("a header's name or value has a character that none may have");
         }
@@ -313,7 +366,7 @@ impl Connected {
             Ok(()) => upload.end(),
             Err(error) => match upload.halted() {
                 Some(Ok(head)) => {
-                    // The server still waits for the rest of the body.
+                    self.connection.stop_sending();
                     let answer = Answer::new(head, false, self.connection, None);
                     let url = self.request.url;
                     return answer

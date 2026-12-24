@@ -49,6 +49,9 @@ pub async fn open(url: &Url, proxy: Option<&Proxy>, tls: Option<&Tls>) -> io::Re
 /// IPv6 and IPv4, 1 of which may not work here. The kind the system names first gets a head
 /// start of `HTTP_OTHER_FAMILY_AFTER`.
 async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    if host.is_empty() {
+        return Err(io::Error::other("the address has no host"));
+    }
     let addresses: Vec<SocketAddr> = lookup_host((bare(host), port)).await?.collect();
     let preferred = addresses.first().is_some_and(SocketAddr::is_ipv6);
     let (first, second): (Vec<_>, Vec<_>) =

@@ -16,15 +16,9 @@ pub enum BadHeader {
 }
 
 impl Headers {
-    /// Adds a header of a request, whose value is plain ASCII.
-    pub fn add(&mut self, name: &str, value: &str) -> Result<(), BadHeader> {
-        match value.is_ascii() {
-            true => self.insert(name, value.as_bytes()),
-            false => Err(BadHeader::Value),
-        }
-    }
-
-    fn insert(&mut self, name: &str, value: &[u8]) -> Result<(), BadHeader> {
+    /// Adds a header. A value may have bytes outside ASCII, which go out as they are.
+    pub fn add(&mut self, name: &str, value: impl AsRef<[u8]>) -> Result<(), BadHeader> {
+        let value = value.as_ref();
         if name.is_empty() || !name.bytes().all(is_token) {
             return Err(BadHeader::Name);
         }
@@ -170,7 +164,7 @@ pub fn parse(bytes: &[u8]) -> Result<Option<Head>, &'static str> {
     }
     let mut headers = Headers::default();
     for line in answer.headers.iter() {
-        (headers.insert(line.name, line.value)).map_err(|_| "invalid HTTP header parsed")?;
+        (headers.add(line.name, line.value)).map_err(|_| "invalid HTTP header parsed")?;
     }
     Ok(Some(Head {
         status,
@@ -250,7 +244,7 @@ mod tests {
     #[test]
     fn a_header_that_would_split_the_request_is_refused() {
         let mut headers = Headers::default();
-        for value in ["a\r\nb: c", "a\nb", "a\0", "\x7f", "ü"] {
+        for value in ["a\r\nb: c", "a\nb", "a\0", "\x7f"] {
             assert_eq!(headers.add("a", value), Err(BadHeader::Value), "{value:?}");
         }
         for name in ["", "a b", "a:", "a\r\n", "ü"] {

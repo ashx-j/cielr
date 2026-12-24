@@ -2,7 +2,6 @@
 
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
-use std::task::Poll;
 
 use serde::Serialize;
 
@@ -102,13 +101,7 @@ impl<'a> Upload<'a> {
         }
         self.queued = 0;
         let connection = &mut *self.connection;
-        self.halted = poll_fn(|cx| {
-            if let Poll::Ready(answer) = connection.poll_head(cx) {
-                return Poll::Ready(Some(answer));
-            }
-            (connection.link.poll_flush(cx)).map(|sent| sent.err().map(Err))
-        })
-        .await;
+        self.halted = poll_fn(|cx| connection.poll_send(cx)).await;
         match self.halted {
             Some(_) => Err(Halted),
             None => Ok(()),

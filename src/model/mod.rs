@@ -102,7 +102,7 @@ impl Api {
     fn sign(self, request: Request, token: &str) -> Request {
         match self {
             Api::ChatGpt | Api::OpenAi => {
-                request.header("authorization", &format!("Bearer {token}"))
+                request.header("authorization", format!("Bearer {token}"))
             }
             Api::Anthropic => request
                 .header("anthropic-version", anthropic::VERSION)

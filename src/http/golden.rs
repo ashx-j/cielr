@@ -128,6 +128,7 @@ fn mcp_requests_keep_their_bytes() {
             ("X-Two", "a"),
             ("Authorization", "Bearer m"),
             ("x-two", "b"),
+            ("X-User", "Müller"),
         ];
         let url = format!("{}/mcp?x=1", server.url);
         let clients = HttpClients::default();
@@ -138,7 +139,7 @@ fn mcp_requests_keep_their_bytes() {
         );
         expect(
             &server.next(),
-            "POST /mcp?x=1 HTTP/1.1\nx-two: a\nx-two: b\nauthorization: Bearer m\n\
+            "POST /mcp?x=1 HTTP/1.1\nx-two: a\nx-two: b\nauthorization: Bearer m\nx-user: Müller\n\
              content-type: application/json\naccept: application/json, text/event-stream\n",
             &format!("content-length: {}\n\n{body}", body.len()),
         );

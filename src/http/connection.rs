@@ -1,10 +1,13 @@
 //! A link and the bytes that arrived on it.
 
+use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::Range;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker, ready};
 
 use tokio::io::ReadBuf;
+use tokio::task::{unconstrained, yield_now};
 
 use super::head::{self, Head};
 use super::link::Link;
@@ -18,6 +21,16 @@ pub struct Connection {
     buffer: Vec<u8>,
     /// The bytes of `buffer` that arrived and nobody took yet.
     unread: Range<usize>,
+    /// The rest of the request does not go out any more.
+    stopped: bool,
+    failed: Option<FailedSend>,
+}
+
+/// Why sending failed. A server may answer and close while a request still goes out. The answer
+/// is then on this machine already, but tokio notices only after it looked at its sockets again.
+struct FailedSend {
+    error: io::Error,
+    look: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl Connection {
@@ -26,6 +39,8 @@ impl Connection {
             link,
             buffer: vec![0; READ_BYTES],
             unread: 0..0,
+            stopped: false,
+            failed: None,
         }
     }
 
@@ -45,8 +60,8 @@ impl Connection {
     }
 
     /// Reads once, 0 bytes at the end of the connection. While nothing arrives it sends what is
-    /// queued, so a server that answers before it read a whole request goes on getting it. It
-    /// reads first, since a server may close right after an early answer, and sending then fails.
+    /// queued, so a server that answers before it read a whole request goes on getting it. When
+    /// sending fails, what arrived before still counts.
     pub fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.unread.is_empty() {
             self.unread = 0..0;
@@ -65,10 +80,40 @@ impl Connection {
             self.unread.end += read;
             return Poll::Ready(Ok(read));
         }
-        match self.link.poll_flush(cx) {
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            _ => Poll::Pending,
+        if self.stopped {
+            return Poll::Pending;
         }
+        if self.failed.is_none() {
+            match self.link.poll_flush(cx) {
+                Poll::Ready(Err(error)) => {
+                    let look = Box::pin(yield_now());
+                    self.failed = Some(FailedSend { error, look });
+                }
+                _ => return Poll::Pending,
+            }
+        }
+        if let Some(failed) = &mut self.failed {
+            ready!(failed.look.as_mut().poll(cx));
+        }
+        match self.failed.take() {
+            Some(failed) => Poll::Ready(Err(failed.error)),
+            None => Poll::Pending,
+        }
+    }
+
+    /// Sends what is queued. Gives the head of an answer that comes first, or why the connection
+    /// broke.
+    pub fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Head>>> {
+        match self.poll_head(cx) {
+            Poll::Ready(answer) => Poll::Ready(Some(answer)),
+            Poll::Pending if self.link.is_flushed() && self.failed.is_none() => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Leaves the rest of the request unsent, since its answer is here.
+    pub fn stop_sending(&mut self) {
+        self.stopped = true;
     }
 
     /// The head of the answer, after any interim ones.
@@ -91,13 +136,19 @@ impl Connection {
         }
     }
 
-    /// Whether another request can go out on it. Between 2 requests a server has nothing to say,
-    /// so any byte, a close or an error means that it cannot.
+    /// Whether another request can go out on it.
     pub fn is_idle(&mut self) -> bool {
-        self.unread.is_empty()
-            && self.link.is_flushed()
-            && self
-                .poll_fill(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
+        (self.poll_unusable(&mut Context::from_waker(Waker::noop()))).is_pending()
+    }
+
+    /// Waits until no other request can go out on it. Between 2 requests a server has nothing to
+    /// say, so any byte, a close or an error ends it.
+    pub fn poll_unusable(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.unread.is_empty() || !self.link.is_flushed() {
+            return Poll::Ready(());
+        }
+        // tokio has a task that did much work see nothing for a while. That is no silence.
+        let read = unconstrained(poll_fn(|cx| self.poll_fill(cx).map(drop)));
+        pin!(read).poll(cx)
     }
 }
