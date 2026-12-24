@@ -20,7 +20,8 @@ back   The first prompt after that idle time, until its first request arrived. `
        idle time, `grown` against its start. Memory that was only dropped while idle shows in `regained` and `faults`.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
-       `KB told early` is what the client got while a file that cielR syncs held bytes that were not synced yet.
+       `told early` counts what the client got while a file that cielR syncs held bytes that were not synced yet: answers to its
+       requests, such as the end of a turn, and updates of tool calls. The release does the latter for calls that only read.
        `KB told before a byte is safe` is what the client had when a byte of such a file was synced, on average over the bytes.
 """
 import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
@@ -55,10 +56,13 @@ STEPS = {
     "net.receives/request": (0.5, 0.02),
     "disk.bytes": (64, 0.005),
     "disk.kept bytes": (64, 0.005),
+    "disk.calls told early": (1.5, 0),
     "disk.KB told*": (0.05, 0.001),
     "*": (0, 0),
 }
 # More resumed handshakes are no loss, and fewer or more syncs both are.
+# What must not even happen once in a while, so 1 pair beyond all of main's values makes it "rarely worse".
+NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.*", "net.connections")
 SMALLER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
 
 
@@ -396,20 +400,20 @@ def trace(l, _):
     old, conns, opened, reqs = {p for h in homes for p in files(h)}, len(m.conns), m.opened, len(m.reqs)
     l.a.strace, m.piece = str(log), 0.004
     try:
-        x = l.open(); client = f"pipe:[{os.fstat(x.p.stdout.fileno()).st_ino}]"
+        x = l.open(); pipe = f"pipe:[{os.fstat(x.p.stdout.fileno()).st_ino}]"
         x.turn(every_tool(l, 600)); m.drop(); time.sleep(0.2); x.turn(small(l)); time.sleep(0.3); x.end()
     finally: l.a.strace, m.piece = None, 0
     new, reqs = m.conns[conns:], len(m.reqs) - reqs
     out = {"net.sent bytes/request": sum(map(bytes_in, new)) / reqs, "net.connections": m.opened - opened,
            "net.tls full": sum(not c.session_reused for c in new), "net.tls resumed": sum(bool(c.session_reused) for c in new)}
-    seen = calls(log, str(l.dir / "home"), client)
-    kept = {p: n for h in homes for p, n in files(h).items() if p not in old}
+    seen = calls(log, str(l.dir / "home"), pipe, x.lines + x.p.stdout.readlines())
+    new_files = {p: n for h in homes for p, n in files(h).items() if p not in old}
     elsewhere = [p for p in seen.pop("made") if not p.startswith((str(l.dir), "/dev/", "/proc/")) and os.path.exists(p)]
     out |= {f"net.{k}/request": seen.pop(k) / reqs for k in ("sends", "receives")}
-    return out | {f"disk.{k}": v for k, v in seen.items()} | {"disk.kept files": len(kept) + len(elsewhere), "disk.kept bytes": sum(kept.values())}
+    return out | {f"disk.{k}": v for k, v in seen.items()} | {"disk.kept files": len(new_files) + len(elsewhere), "disk.kept bytes": sum(new_files.values())}
 
 
-def calls(log, home, pipe):
+def calls(log, home, pipe, lines):
     """Reads cielR's own calls out of the strace log, without those of its commands."""
     counts, own, begun, commands = collections.Counter(), None, {}, set()
     shown, dirty, told, safe, made = 0, collections.Counter(), [], collections.defaultdict(list), set()
@@ -431,17 +435,22 @@ def calls(log, home, pipe):
             counts["receives"] += name in ("read", "readv", "recvfrom", "recvmsg", "recvmmsg")
         elif result < 0: continue
         elif name in ("write", "writev", "pwrite64", "pwritev", "pwritev2", "sendfile", "copy_file_range"):
-            if path == pipe: shown += result; told.append((result, begun.pop((pid, "dirty"), set())))
+            if path == pipe: shown += result; told.append((shown, begun.pop((pid, "dirty"), set())))
             elif path.startswith(home): counts["bytes"] += result; dirty[path] += result
         elif name in ("fsync", "fdatasync", "syncfs", "sync", "sync_file_range", "msync"):
             counts["syncs"] += 1; safe[path].append((dirty.pop(path, 0), shown))
         elif name in ("open", "openat", "creat") and "O_CREAT" in text and opened: made.add(opened)
-    # A file that cielR never syncs, such as a command's output, promises nothing.
-    early = sum(n for n, files in told if files & safe.keys()) / 1000
+    early, end, n = collections.Counter(), 0, 0
+    for line in lines:
+        end += len(line)
+        while told[n][0] < end: n += 1
+        message = json.loads(line); update = message.get("params", {}).get("update", {}).get("sessionUpdate", "")
+        # A file that cielR never syncs, such as a command's output, promises nothing.
+        if told[n][1] & safe.keys(): early["answers"] += "result" in message; early["calls"] += update.startswith("tool_call")
     for path in safe: safe[path].append((dirty[path], shown))
     parts = [part for path in safe for part in safe[path]]
     late = sum(n * at for n, at in parts) / sum(n for n, _ in parts) / 1000
-    return {**{k: counts[k] for k in ("sends", "receives", "bytes", "syncs")}, "KB told early": early, "KB told before a byte is safe": late, "made": made}
+    return {**{k: counts[k] for k in ("sends", "receives", "bytes", "syncs")}, "answers told early": early["answers"], "calls told early": early["calls"], "KB told before a byte is safe": late, "made": made}
 
 
 PARTS = {"peak": peak, "delay": delay, "exit": leave, "trace": trace}
@@ -517,7 +526,9 @@ def table(sources, every):
             both = [p for p in a if p in b]
             if not both: continue
             d = [b[p] - a[p] for p in both]; m = statistics.median(a[p] for p in both)
-            says = verdict(key, m, d); change = statistics.median(d); s = sorted(d); cut = len(s) // 10
+            says = verdict(key, m, d)
+            if not says and any(fnmatch.fnmatchcase(key, n) for n in NEVER) and max(b.values()) > max(a.values()): says = "rarely worse"
+            change = statistics.median(d); s = sorted(d); cut = len(s) // 10
             row = f"{key:38}{m:12.3f}{statistics.median(b[p] for p in both):12.3f}{change:+12.3f}" + (f"{100 * change / abs(m):+9.1f}%" if m else " " * 10) + f"{f'{s[cut]:+.3f} to {s[-1 - cut]:+.3f}':>26}  {says}"
             rows.append((says, row))
             if says == "worse": worse.append(row)

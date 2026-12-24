@@ -135,7 +135,7 @@ class Lab:
 
 class Acp:
     def __init__(self, lab, cmd, env):
-        self.lab, self.id, self.ups = lab, 0, []
+        self.lab, self.id, self.ups, self.lines = lab, 0, [], []
         self.t0 = time.monotonic()
         self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
         self.pid = self.p.pid
@@ -146,7 +146,7 @@ class Acp:
         return s
     def wait(self):
         while True:
-            l = self.p.stdout.readline(); at = time.monotonic()
+            l = self.p.stdout.readline(); at = time.monotonic(); self.lines.append(l)
             if not l: raise SystemExit("cielr ended: " + (self.lab.dir / "err").read_text()[-500:])
             j = json.loads(l)
             if j.get("id") == self.id:
