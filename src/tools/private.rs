@@ -67,9 +67,16 @@ impl Private {
 
     /// Resolves `paths` and `allowed` once, for every check of the call.
     fn new(paths: &[PathBuf], allowed: &[PathBuf]) -> Private {
-        // A path that leads nowhere holds nothing to protect but itself.
-        let real = |path: &PathBuf| real(path).unwrap_or_else(|| path.clone());
-        let denied: Vec<PathBuf> = paths.iter().map(real).collect();
+        let mut resolved = Vec::new();
+        let mut real = |path: &PathBuf| match real_beside(path, &resolved) {
+            Some(real) => {
+                resolved.push(real.clone());
+                real
+            }
+            // A path that leads nowhere holds nothing to protect but itself.
+            None => path.clone(),
+        };
+        let denied: Vec<PathBuf> = paths.iter().map(&mut real).collect();
         let names = paths
             .iter()
             .chain(&denied)
@@ -80,7 +87,7 @@ impl Private {
         Private {
             denied,
             names,
-            allowed: allowed.iter().map(real).collect(),
+            allowed: allowed.iter().map(&mut real).collect(),
         }
     }
 
@@ -114,7 +121,8 @@ impl Private {
         real(path).is_none_or(|path| self.holds(&path))
     }
 
-    fn holds(&self, real: &Path) -> bool {
+    /// The same as `denies` for a path from `real`.
+    pub fn holds(&self, real: &Path) -> bool {
         let of_process = |file: &Path| PROCESS_FILES.iter().any(|name| file == Path::new(name));
         in_process(real).is_some_and(of_process)
             || !self.allowed.iter().any(|allowed| inside(real, allowed))
@@ -162,6 +170,7 @@ fn private_paths() -> Vec<PathBuf> {
     }
     paths.extend(env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json")));
     paths.extend(env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json")));
+    paths.dedup();
     paths
 }
 
@@ -180,6 +189,13 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 /// opens the file itself there, and the link's text can name another one. On Windows the result
 /// starts with `\\?\`, and `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
+    real_beside(path, &[])
+}
+
+/// `real` for one of several paths that are resolved right after each other. `resolved` holds what
+/// it returned for the ones before. No folder on the way to these is a symlink, so this one looks
+/// only at the others.
+fn real_beside(path: &Path, resolved: &[PathBuf]) -> Option<PathBuf> {
     let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
     // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
     let path = std::path::absolute(path)
@@ -205,8 +221,9 @@ pub fn real(path: &Path) -> Option<PathBuf> {
             Path::new(&part).components().next(),
             Some(Component::Prefix(_))
         );
-        real.push(part);
-        if prefix {
+        real.push(&part);
+        let is_root = cfg!(unix) && part == "/";
+        if prefix || is_root || resolved.iter().any(|path| path.starts_with(&real)) {
             continue;
         }
         if too_long(&real) {
@@ -288,7 +305,10 @@ pub fn file_key(real: &Path) -> PathBuf {
 
 /// Whether 2 file names name the same file, as the OS matches names.
 fn same_name(a: &OsStr, b: &OsStr) -> bool {
-    same_path(Path::new(a), Path::new(b))
+    match cfg!(windows) {
+        true => same_path(Path::new(a), Path::new(b)),
+        false => a == b,
+    }
 }
 
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots
@@ -381,6 +401,18 @@ mod tests {
             real(&scratch.path("cielr/new/x")).unwrap()
         );
         assert!(private.check(&sneaky, "x").is_err());
+    }
+
+    #[test]
+    fn a_symlink_beside_a_resolved_path_is_followed() {
+        let scratch = Scratch::new();
+        private(&scratch);
+        link_folder(&scratch.path("cielr"), &scratch.path("escape"));
+        let resolved = [real(&scratch.path("other/a")).unwrap()];
+        assert_eq!(
+            real_beside(&scratch.path("escape/new"), &resolved),
+            real(&scratch.path("cielr/new"))
+        );
     }
 
     #[test]

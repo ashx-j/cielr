@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use memchr::{memchr_iter, memrchr};
 use tokio::io::AsyncWriteExt;
 
 use super::truncate::{self, format_size};
@@ -26,15 +27,18 @@ impl OutputFile {
     /// Makes `dir` (mode 0700) and opens the file at `path` (mode 0600).
     pub async fn open(dir: &Path, path: &Path) -> Result<OutputFile, String> {
         let fail = |e: io::Error| format!("Could not create {}: {e}", path.display());
-        let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || session::private_dir(&dir))
+        let (dir, path) = (dir.to_owned(), path.to_owned());
+        let open = move || {
+            session::private_dir(&dir)?;
+            let mut options = session::private_file();
+            options.write(true).create(true).truncate(true).open(path)
+        };
+        let file = tokio::task::spawn_blocking(open)
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;
-        let mut options = tokio::fs::OpenOptions::from(session::private_file());
-        options.write(true).create(true).truncate(true);
         Ok(OutputFile {
-            file: options.open(path).await.map_err(fail)?,
+            file: file.into(),
             saved: 0,
             full: false,
         })
@@ -102,11 +106,11 @@ pub struct Counts {
 impl Counts {
     pub fn add(&mut self, bytes: &[u8]) {
         self.total += bytes.len() as u64;
-        self.newlines += bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+        self.newlines += memchr_iter(b'\n', bytes).count() as u64;
         self.ends_with_newline = bytes.last() == Some(&b'\n');
-        match bytes.iter().rposition(|&b| b == b'\n') {
+        match memrchr(b'\n', bytes) {
             Some(last) => {
-                self.ended_line = match bytes[..last].iter().rposition(|&b| b == b'\n') {
+                self.ended_line = match memrchr(b'\n', &bytes[..last]) {
                     Some(before) => (last - before - 1) as u64,
                     None => self.open_line + last as u64,
                 };
