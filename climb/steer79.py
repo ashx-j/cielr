@@ -130,7 +130,9 @@ def fuzz(w):
         if answers[m["id"]] != 1: bad.append(f"{tag} got {answers[m['id']]} answers")
         if mark["kept"]: want.append(tag)
     kept_summary = any("The user's own messages" in t or "<user_messages>" in t for t in texts(w.server.requests[-1]))
-    if [t for t in held if t != p.sent[last["id"]]] != want: bad.append(f"history {held} but kept {want}")
+    # A compaction may leave old prompts to its summary. Then a summary request held each of them.
+    told = set(re.findall(r"\[\[(P\d+)\]\]", "".join(d.text_of(r["body"]) for r in w.server.requests if r["kind"] == "summary" and r["body"])))
+    if held != [t for t in want if t in held or t not in told] + [p.sent[last["id"]]]: bad.append(f"history {held} but kept {want}, summarized {sorted(told)}")
     ended = set()
     for _, m in a.lines:
         if not isinstance(m, dict): continue
