@@ -1,0 +1,139 @@
+"""Keeps `order.txt`, the functions cielR runs, which `build.rs` has the linker put next to each other.
+
+Usage, from the root of the repo:
+  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 10 minutes
+  agent-build python3 -B scripts/layout/layout.py check    says how well the list fits this code
+
+Linux maps a file in pieces of 64 KiB around each page a program touches. With the functions in the
+compiler's order an empty thread held 4.7 of the 7 MiB of code, of which it ran 0.6.
+
+`record` traces the shipped binary in sessions with a fake model, and the test suite, which covers
+the other routes, MCP servers, Auto mode, compaction, errors and the commands. A name leaves out
+what changes without the function: the crate hashes, which `*` stands for, and LLVM's numbers. So a
+list that is too old still builds, and costs memory only for the functions it does not know.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+from tracer import Program, trace
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+ORDER = HERE / "order.txt"
+TARGET = "x86_64-unknown-linux-musl"
+# Apart from target/, because this binary keeps its symbols.
+FOLDER = ROOT / "target/layout"
+# A function that the tests of so many modules run belongs to no feature.
+MANY = 4
+# Code that exists once for each kind of processor. The recording one runs only its own.
+PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
+# What `check` allows, in percent. 30 pull requests later it was 21 and 7, and a thread held 0.5 MiB
+# more than with a new list.
+UNKNOWN_MAX, UNLISTED_MAX = 10, 3
+
+
+def cargo(*arguments, **profile):
+    """Builds the release profile with these changes to it, and returns the path of the program."""
+    profile = {f"CARGO_PROFILE_RELEASE_{name.upper()}": value for name, value in {"strip": "false", **profile}.items()}
+    done = subprocess.run(
+        [Path.home() / ".cargo/bin/cargo", *arguments, "--release", "--locked", "--target", TARGET,
+         "--target-dir", FOLDER, "--message-format", "json-render-diagnostics"],
+        cwd=ROOT, env={**os.environ, **profile}, stdout=subprocess.PIPE, text=True)
+    if done.returncode:
+        raise SystemExit(done.returncode)
+    built = [json.loads(line) for line in done.stdout.splitlines()]
+    return next(made["executable"] for made in built if made.get("executable") and made["profile"]["test"] == ("test" in arguments))
+
+
+# What a symbol says besides the path and the types of a function: a crate's hash, which impl block
+# of its module it is in, places earlier in the same symbol, and the number LLVM gives a copy.
+PASSING = [(r"Cs[0-9A-Za-z]+_(?=\d)", "Cs*_"), (r"(?<=[MX])(s[0-9A-Za-z]*_)?(?=[NCI])", "*"),
+           (r"B[0-9A-Za-z]*_", "B*_"), (r"\.(llvm\.)?\d+$", ".*")]
+
+
+def plain(symbol):
+    for part, wildcard in PASSING if symbol.startswith("_R") else PASSING[-1:]:
+        symbol = re.sub(part, wildcard, symbol)
+    return symbol
+
+
+def names(program, addresses):
+    return {plain(symbol) for address in addresses for symbol in program.functions[address]}
+
+
+def session(program, what):
+    ran, code = trace(program, [sys.executable, "-B", HERE / "session.py", program.path, what], log=FOLDER / f"{what}.log")
+    if code:
+        raise SystemExit(f"The session `{what}` failed: {FOLDER / what}.log")
+    return ran
+
+
+def tests(program):
+    """The names of the tests by module. Those of the Claude route are a module of their own."""
+    listed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
+    modules = {}
+    for line in listed.stdout.splitlines():
+        name = line.removesuffix(": test")
+        module = "claude" if "::claude::" in name else name.split("::")[0]
+        modules.setdefault(module, []).append(name)
+    return modules
+
+
+def record():
+    shipped = Program(cargo("build"))
+    # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
+    # rustc shares generic code between crates and names it after another crate.
+    suite = Program(cargo("test", "--bin", "cielr", "--no-run", lto="off", codegen_units="16", opt_level="2"))
+    known = names(shipped, shipped.functions)
+    groups = {
+        "Every thread, from its start on.": names(shipped, session(shipped, "open")),
+        "Turns with tools and long threads.": names(shipped, session(shipped, "turns")),
+    }
+    groups["What another processor runs in their place."] = {name for name in known if PROCESSORS.search(name)}
+    features = {}
+    for module, chosen in sorted(tests(suite).items()):
+        ran, code = trace(suite, [suite.path, "--exact", *chosen], cwd=ROOT, log=FOLDER / f"{module}.log")
+        print(f"tests of {module}: {len(ran)} functions" + (f", and some failed: {FOLDER / module}.log" if code else ""), flush=True)
+        features[module] = names(suite, ran)
+    often = Counter(name for ran in features.values() for name in ran)
+    groups["Tests of many modules."] = {name for name, count in often.items() if count >= MANY}
+    groups |= {f"Tests of {module}." : ran for module, ran in features.items()}
+    placed, lines = set(), []
+    for title, ran in groups.items():
+        lines += [f"# {title}", *sorted((ran & known) - placed)]
+        placed |= ran
+    ORDER.write_text("\n".join(lines) + "\n")
+    report(shipped)
+
+
+def report(program):
+    """Prints how well the list fits the binary, and returns whether that is good enough."""
+    listed = {line for line in ORDER.read_text().splitlines() if not line.startswith("#")}
+    unknown = listed - names(program, program.functions)
+    ran = [address for what in ("open", "turns") for address in session(program, what)]
+    unlisted = [address for address in ran if not names(program, [address]) & listed]
+    shares = 100 * len(unknown) / len(listed), 100 * len(unlisted) / len(ran)
+    print(f"{len(listed)} functions are listed, {len(unknown)} of them ({shares[0]:.1f}%) are not in this binary.")
+    print(f"{len(ran)} functions ran in the sessions, {len(unlisted)} of them ({shares[1]:.1f}%) are not listed.")
+    # Not traced, because the breakpoints make the pages the process's own.
+    for what in "open", "turns":
+        subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, what], check=True)
+    return shares[0] <= UNKNOWN_MAX and shares[1] <= UNLISTED_MAX
+
+
+def check():
+    if not report(Program(cargo("build"))):
+        raise SystemExit("The list is too old. Write it again: agent-build python3 -B scripts/layout/layout.py record")
+
+
+if __name__ == "__main__":
+    commands = {"record": record, "check": check}
+    if sys.argv[1:] not in [[name] for name in commands]:
+        raise SystemExit(__doc__)
+    commands[sys.argv[1]]()
