@@ -15,11 +15,12 @@
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
 repo=ashx-j/cielr branch=climb-run/$name-$(date +%s)
-lab=refs/climb/lab-$$  # Not FETCH_HEAD, which 2 runs at once would share.
-git fetch -q origin "+climb/lab:$lab"
-lab=$(git rev-parse "${LAB:-FETCH_HEAD}^{commit}")
+own=refs/climb/lab-$$  # Not FETCH_HEAD, which 2 runs at once would share.
+git fetch -q origin "+climb/lab:$own"
+lab=$(git rev-parse "${LAB:-$own}^{commit}")
+git update-ref -d "$own"
 export GIT_INDEX_FILE; GIT_INDEX_FILE=$(mktemp -u)
-trap 'rm -f "$GIT_INDEX_FILE"; git update-ref -d $lab' EXIT
+trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 git read-tree "$lab"
 git rm -rq --cached .github/workflows
 job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
