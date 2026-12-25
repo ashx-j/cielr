@@ -10,6 +10,13 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// Bytes of the lines to the client that may still be unread when a `write` or `edit` starts. Its
+/// own line holds the whole file twice, and without the wait those of several calls pile up.
+pub const UNREAD_MAX_BYTES: usize = 256 * KIB;
+
+/// How long a `write` or `edit` waits for that, in case the client stopped reading.
+pub const UNREAD_WAIT: Duration = Duration::from_secs(1);
+
 /// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to
 /// close, then for its last lines to be written, then for blocking work still running. A
 /// cancelled turn kills its commands at once, so the process is gone within 1 s.

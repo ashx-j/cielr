@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+use crate::unread::Unread;
+
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line {
@@ -109,14 +111,14 @@ impl<R: BufRead> Lines<R> {
 /// Writes lines to stdout, in order, from a thread of its own.
 pub struct Out {
     /// `None` once `finish` ran.
-    sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
+    sender: RefCell<Option<mpsc::Sender<Unread>>>,
     /// Signalled when the writer thread ended.
     done: mpsc::Receiver<()>,
 }
 
 impl Out {
     pub fn start() -> Out {
-        let (sender, lines) = mpsc::channel::<Vec<u8>>();
+        let (sender, lines) = mpsc::channel::<Unread>();
         let (finished, done) = mpsc::channel();
         thread::Builder::new()
             .name("stdout".into())
@@ -144,7 +146,7 @@ impl Out {
 
     /// Sends the lines to a test.
     #[cfg(test)]
-    pub fn to(sender: mpsc::Sender<Vec<u8>>) -> Out {
+    pub fn to(sender: mpsc::Sender<Unread>) -> Out {
         Out {
             sender: RefCell::new(Some(sender)),
             done: mpsc::channel().1,
@@ -154,7 +156,7 @@ impl Out {
     /// Queues one line. `line` ends with its line break.
     pub fn send(&self, line: Vec<u8>) {
         if let Some(sender) = &*self.sender.borrow() {
-            let _ = sender.send(line);
+            let _ = sender.send(Unread::new(line));
         }
     }
 
