@@ -1199,6 +1199,11 @@ impl<C: Credentials> Client<C> {
         self
     }
 
+    /// Whether a request could go out now, with no refresh of the sign-in before it.
+    pub async fn is_ready(&self) -> bool {
+        self.credentials.is_ready().await
+    }
+
     /// Sends one model request and streams its answer. `on_event` hears each output event as
     /// it arrives. Returns the finished items and the usage, or the contract's error class.
     ///
@@ -1324,7 +1329,7 @@ impl<C: Credentials> Client<C> {
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
-        let (mut response, mut upload, mut stream) = self
+        let (mut response, mut stream) = self
             .open(way, request, token, first_event)
             .await
             .map_err(|mut failure| {
@@ -1337,8 +1342,7 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = next_chunk(&mut response, &mut upload);
-            let chunk = match timeout_at(deadline, chunk).await {
+            let chunk = match timeout_at(deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -1387,8 +1391,7 @@ impl<C: Credentials> Client<C> {
     }
 
     /// Sends the request and waits for a successful answer's head, which starts the stream.
-    /// Every failure here comes before the stream started. Also returns what still writes the
-    /// request, for `next_chunk`, when the answer came before its end.
+    /// Every failure here comes before the stream started.
     async fn open(
         &self,
         way: Way<'_>,
@@ -1482,26 +1485,8 @@ impl<C: Credentials> Client<C> {
             }
             return Err(failure);
         }
-        Ok((response, upload, stream))
+        Ok((response, stream))
     }
-}
-
-/// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
-/// the whole request, and to stop there would close the connection before the answer is here.
-async fn next_chunk<U: Future>(
-    response: &mut reqwest::Response,
-    upload: &mut Option<Pin<Box<U>>>,
-) -> reqwest::Result<Option<Bytes>> {
-    let mut chunk = pin!(response.chunk());
-    poll_fn(|cx| {
-        if let Some(rest) = upload
-            && rest.as_mut().poll(cx).is_ready()
-        {
-            *upload = None;
-        }
-        chunk.as_mut().poll(cx)
-    })
-    .await
 }
 
 #[cfg(test)]

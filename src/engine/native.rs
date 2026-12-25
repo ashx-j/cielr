@@ -683,6 +683,15 @@ impl<C: Credentials> NativeThread<C> {
         (prompt, text)
     }
 
+    /// Where a turn's first request goes, if the turn can open its connection now: there is none
+    /// yet, `prewarm` opens none, and the sign-in needs no refresh, which may end the turn.
+    async fn ahead(&self) -> Option<Url> {
+        let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
+        let url = Url::parse(&self.shared.config.url).ok()?;
+        let open = warming || self.shared.http.is_connected(&url);
+        (!open && self.client.is_ready().await).then_some(url)
+    }
+
     /// The MCP tool a call names, if the thread is offered it.
     fn found(&self, call: &Call) -> Option<Found> {
         self.mcp.find(call.namespace.as_deref()?, &call.name)
@@ -1173,7 +1182,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        thread.lock_log().await?;
+        let ahead = async {
+            match prompt {
+                Some(_) => thread.ahead().await,
+                None => None,
+            }
+        };
+        let (locked, ahead) = tokio::join!(thread.lock_log(), ahead);
+        locked?;
+        let _ahead = ahead.map(|url| thread.shared.http.open_ahead(url));
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
         // The user stopped the command this wake was for after the wake was due.

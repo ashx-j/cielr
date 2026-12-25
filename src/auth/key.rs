@@ -168,6 +168,10 @@ impl Credentials for ApiKey {
         }
     }
 
+    async fn is_ready(&self) -> bool {
+        self.token().await.is_ok()
+    }
+
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         self.token().await
     }
