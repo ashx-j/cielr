@@ -84,7 +84,7 @@ use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
-    restore,
+    on_heap, restore,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
@@ -1187,7 +1187,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             self.stage_exits(None).await?;
             self.take_steering().await?;
             self.log_effort().await?;
-            match self.make_room(&mut fit, refusal.take()).await? {
+            match on_heap(self.make_room(&mut fit, refusal.take())).await? {
                 Room::Send => {}
                 Room::Again(new) => {
                     front = new.unwrap_or(front);
@@ -1196,7 +1196,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match self.request(&front.bytes).await {
+            let finished = match on_heap(self.request(&front.bytes)).await {
                 Err(failure)
                     if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
                 {
@@ -1268,7 +1268,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                self.run_tools(calls, callees).await?;
+                on_heap(self.run_tools(calls, callees)).await?;
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -1817,7 +1817,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         failed.borrow_mut().get_or_insert(failure);
                     }
                 };
-                (lane, run)
+                (lane, on_heap(run))
             })
             .collect();
         self.thread.shared.scheduler.run_in_order(runs).await;
@@ -2020,7 +2020,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let (cited, judged) = (RefCell::new(Vec::new()), RefCell::new(None));
         let unfit = RefCell::new(None);
         let review = async |model: &ReviewModel| {
-            let review = self.review(call, owner, target.as_ref(), model).await;
+            let review = on_heap(self.review(call, owner, target.as_ref(), model)).await;
             cited.replace(review.cited);
             judged.replace(review.judged);
             unfit.replace(review.unfit);
