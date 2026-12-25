@@ -122,8 +122,9 @@ impl Pattern {
         let ignore_case = !pattern.chars().any(char::is_uppercase);
         let end = pattern.strip_prefix('*');
         let text = end.unwrap_or(pattern);
-        // Most globs are a name or `*.rs`, and need no regex.
-        if !text.contains(['*', '?', '[', ']', '{', '}', '\\', '/']) {
+        // Most globs are a name or `*.rs`, and need no regex. On Windows a glob matches U+FFFD
+        // with any part of a name that is no Unicode.
+        if !text.contains(['*', '?', '[', ']', '{', '}', '\\', '/', '\u{FFFD}']) {
             return Ok(Pattern::End {
                 text: text.to_owned(),
                 whole: end.is_none(),
@@ -177,6 +178,18 @@ mod tests {
                     "{pattern} {name}"
                 );
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replacement_character_matches_a_name_that_is_no_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_wide(&[0xD800, u16::from(b'a')]);
+        for pattern in ["\u{FFFD}a", "*\u{FFFD}a"] {
+            let glob = globset::Glob::new(pattern).unwrap().compile_matcher();
+            assert!(glob.is_match(&name), "{pattern}");
+            assert!(Pattern::new(pattern).unwrap().is_match(&name), "{pattern}");
         }
     }
 }
