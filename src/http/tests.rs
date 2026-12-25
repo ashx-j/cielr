@@ -8,7 +8,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls::{
+    HandshakeKind, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    SupportedProtocolVersion,
+};
 
 use super::proxy::Scheme;
 use super::*;
@@ -122,6 +125,7 @@ fn numbers(length: usize) -> Vec<u8> {
 }
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+const CLOSE: &[u8] = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello";
 
 #[test]
 fn a_request_says_what_it_did_before() {
@@ -822,11 +826,15 @@ fn certificate() -> CertificateDer<'static> {
 
 /// Trusts the test certificate only. It is one for `localhost` and `model.test`.
 fn trusting() -> ClientConfig {
+    trusting_with(rustls::ALL_VERSIONS)
+}
+
+fn trusting_with(versions: &[&'static SupportedProtocolVersion]) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(certificate()).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -835,6 +843,10 @@ fn trusting() -> ClientConfig {
 }
 
 fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
+    StreamOwned::new(ServerConnection::new(server_config()).unwrap(), stream)
+}
+
+fn server_config() -> Arc<ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = PrivatePkcs8KeyDer::from(include_bytes!("testdata/key.der").as_slice());
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -844,7 +856,7 @@ fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
         .with_single_cert(vec![certificate()], PrivateKeyDer::Pkcs8(key))
         .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(), stream)
+    Arc::new(config)
 }
 
 /// Answers a chunked request with "hello", then 1 without a body.
@@ -881,6 +893,35 @@ fn requests_go_through_tls() {
     let url = url(format!("https://localhost:{port}/"));
     run(LIMIT, ask_twice(&client, url, &body));
     server.join().unwrap();
+}
+
+#[test]
+fn a_new_connection_resumes_the_tls_session_of_the_one_before() {
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let (port, server) = serve(|listener| {
+            let config = server_config();
+            [(); 3].map(|()| {
+                let session = ServerConnection::new(config.clone()).unwrap();
+                let mut stream = StreamOwned::new(session, accept(&listener));
+                read_head(&mut stream);
+                stream.write_all(CLOSE).unwrap();
+                stream.flush().unwrap();
+                stream.conn.handshake_kind() == Some(HandshakeKind::Resumed)
+            })
+        });
+        let mut config = trusting_with(&[version]);
+        config.resumption = tls::no_sessions_yet();
+        let client = Client::with(Some(config), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        run(LIMIT, async {
+            for client in [&client, &client, &client.apart()] {
+                let request = Request::new("GET", url.clone());
+                let mut answer = client.send(request, b"").await.unwrap();
+                assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+            }
+        });
+        assert_eq!(server.join().unwrap(), [false, true, false], "{version:?}");
+    }
 }
 
 /// Such as the answer to an MCP server's own request, right before cielR exits.
