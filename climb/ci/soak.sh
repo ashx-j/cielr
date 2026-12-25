@@ -34,6 +34,26 @@ case $part in
     for kind in mixed grep find read usual; do soak wide --kind $kind --turns 60; soak wide --kind $kind --turns 60 --serial; done
     for n in 1 2 3 4; do soak wide --kind "$n greps" --turns 60; done
     soak wide --kind mixed --turns 20 --strace; soak wide --kind usual --turns 20 --strace ;;
+  cost) sudo apt-get install -y strace >/dev/null; soak cost --turns 60 ;;
+  why-cost) # where small turns spend their time and their page faults, in builds with symbols
+    eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' <(curl -fsSL https://raw.githubusercontent.com/ashx-j/cielr/main/.github/workflows/ci.yml))"
+    curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+    echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+    mkdir -p "$RUNNER_TEMP/zig"; tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+    sudo apt-get update >/dev/null; sudo apt-get install -y linux-tools-common "linux-tools-$(uname -r)" >/dev/null
+    for b in $binaries; do
+      l=${b%%=*} id=${b#*=}; sha=$(gh run view "${id%%/*}" -R ashx-j/cielr --json headSha -q .headSha)
+      git init -q "$RUNNER_TEMP/$l"; git -C "$RUNNER_TEMP/$l" fetch -q --depth 1 https://github.com/ashx-j/cielr "$sha"; git -C "$RUNNER_TEMP/$l" checkout -q FETCH_HEAD
+      (cd "$RUNNER_TEMP/$l"; rustup toolchain install >/dev/null; ZIG=$RUNNER_TEMP/zig/zig CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1 cargo build -q --release --target x86_64-unknown-linux-musl)
+      cp "$RUNNER_TEMP/$l/target/x86_64-unknown-linux-musl/release/cielr" "bin/$l"
+    done
+    for kind in "answer, 200 KB" "1 read, 200 KB"; do
+      soak cost --kind "$kind" --turns 150 --perf "$RUNNER_TEMP/perf"
+      for event in cpu-clock page-faults; do for b in $binaries; do
+        l=${b%%=*}; echo "#### $kind, $event"; sudo perf script -i "$RUNNER_TEMP/perf-$event-$l" --no-inline -F comm,tid,event,ip,sym 2>/dev/null | python3 climb/stacks.py "$l" 150
+      done; done >> profile-why-cost.txt
+      sudo rm -f "$RUNNER_TEMP"/perf-*
+    done ;;
   why) # profiles `wide` in builds with symbols of the commits that the binaries are from
     eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' <(curl -fsSL https://raw.githubusercontent.com/ashx-j/cielr/main/.github/workflows/ci.yml))"
     curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"

@@ -11,6 +11,7 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   burst   the huge turns of `peak` again and again, each in a thread of its own, to time them.
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
           `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
+  cost    what a small turn costs with several histories, by thread. `climb/stacks.py` sums up what `--perf` recorded.
   pages   memory in huge pages, and the mappings it is in.
   deep    how deep the stacks of its threads get with the most nested input that it takes.
   huge    what each process of 1, 5 and 20 holds, `--turns` times, and what its huge pages are in.
@@ -420,6 +421,38 @@ def wide(a):
     for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", kind=name, label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.trace and count_calls(x, spans[x]); x.w.end()
     for p in perf: p.wait(60)
 
+def by_thread(x):
+    """Milliseconds that each thread ran, by name. The pool's threads count as 1."""
+    out = collections.Counter()
+    for t in Path(f"/proc/{x.pid}/task").iterdir():
+        try: name = (t / "comm").read_text().strip(); out["main" if t.name == str(x.pid) else name if name in ("stdin", "stdout") else "pool"] += int((t / "schedstat").read_text().split()[0]) / 1e6
+        except OSError: pass
+    return out
+COST = {  # history, and the turn
+    "answer, new thread": (0, 0, lambda w: [[{"text": w.text(300)}]]), "answer, 200 KB": (200, 0, lambda w: [[{"text": w.text(300)}]]), "answer, 800 KB": (800, 0, lambda w: [[{"text": w.text(300)}]]),
+    "answer, 200 KB and 6 images": (200, 6, lambda w: [[{"text": w.text(300)}]]), "1 read, 200 KB": (200, 0, small), "1 read, 200 KB and 6 images": (200, 6, small),
+    "8 commands, 200 KB": (200, 0, lambda w: [[w.bash("true")] for _ in range(8)] + [[{"text": w.text(300)}]])}
+def cost(a):
+    """What small turns cost, by history and thread. `--kind` names 1 row, and `--perf` records its time and its page faults."""
+    for name, (kb, images, script) in COST.items():
+        if a.kind not in ("images", name): continue
+        ws = both(a, lambda label, b: World(label, b, a)); xs = [w.start() for w in ws]; perf = []; rows = {x: collections.defaultdict(list) for x in xs}
+        for x in xs:
+            x.new(); [x.turn(small(x.w)) for _ in range(3)]; x.new()
+            for n in range(images): x.turn([[{"text": "Seen."}]], more=[x.w.image(150_000)])
+            while kb and (not x.w.model.reqs or x.w.model.reqs[-1][1] - images * 200_000 < kb * 1000): x.turn([[big(x.w)], [{"text": x.w.text(300)}]])
+        if a.perf:
+            for x in xs:
+                for event, how in (("cpu-clock", ["-F", "9999"]), ("page-faults", ["-c", "1"])): perf.append(subprocess.Popen(["sudo", "perf", "record", "-q", "-e", event, *how, "--call-graph", "dwarf,16384", "-p", str(x.pid), "-o", f"{a.perf}-{event}-{x.w.label}"]))
+            time.sleep(3)
+        for i in range(a.turns):
+            for x in xs[::1 if i % 2 else -1]:
+                c, f, v, t, s = x.cpu(), x.faults(), x.switches(), by_thread(x), time.monotonic(); assert x.turn(script(x.w)) == "end_turn"; s = time.monotonic() - s; time.sleep(.03); got = rows[x]; now = by_thread(x)
+                for k, n in {"cpu": x.cpu() - c, "faults": x.faults() - f, "switches": x.switches() - v, "ms": s * 1e3, **{f"cpu_{k}": now[k] - t[k] for k in ("main", "pool", "stdin", "stdout")}}.items(): got[k].append(n)
+        for x in xs: say(at="cost", kind=name, label=x.w.label, kb=x.w.model.reqs[-1][1] / 1000, **{k: statistics.mean(sorted(v)[len(v) // 10:len(v) - len(v) // 10]) for k, v in rows[x].items()}); x.end()
+        for q in perf: q.wait(60)
+        for w in ws: w.end()
+
 def pages(a):
     for n in range(5):
         for label, binary in a.binaries[::1 if n % 2 else -1]:
@@ -592,5 +625,5 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "deep": deep, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "deep": deep, "many": many, "pages": pages, "cost": cost, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
