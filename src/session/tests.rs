@@ -567,7 +567,7 @@ fn a_bad_line_before_the_last_compaction_fails_the_load() {
         );
 
         assert!(matches!(
-            History::load(&home, "s1", interrupted),
+            load(&home, "s1"),
             Err(Error::Missing(message)) if message.contains("line 3 ")
         ));
     });
