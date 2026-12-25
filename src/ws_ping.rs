@@ -38,7 +38,10 @@ async fn run() -> Result<(), String> {
     let home = identity::home().map_err(|error| error.to_string())?;
     let http = responses::http_client().map_err(|error| error.to_string())?;
     let sign_in = SignIn::of(Api::ChatGpt, Store::new(&home), http.clone());
-    let token = sign_in.credentials(None).token().await;
+    let token = sign_in
+        .credentials(sign_in.current().as_deref())
+        .token()
+        .await;
     // Its message can name the account.
     let token = token.map_err(|error| format!("no token: class {:?}", error.class))?;
     let url = Url::parse(&responses::url(Api::ChatGpt)?).map_err(|error| error.to_string())?;
