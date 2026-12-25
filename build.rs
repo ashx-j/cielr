@@ -30,13 +30,31 @@ fn main() {
     // What the list leaves out is cold, apart from cielR's own unnamed constants. Those get new
     // names with every change, and come first among the `.Lanon`. A connection reads ring's. The
     // assembly has 1 section for each file, `.text`.
+    // All that a thread writes of `.data` and `.bss` fits into 1 page, which both share. The 3 large
+    // things in them are at the ends: the symbols of a backtrace, the first keys of the main thread,
+    // and the table of libunwind. The constants before them end with a page too, since Linux would
+    // take 1 to clear the rest.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
 .rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
 }} INSERT BEFORE .gcc_except_table;
-SECTIONS {{ .data.rel.ro : {{\n{pointers}*(.data.rel.ro..Lanon.*) }} }} INSERT AFTER .got;\n"
+SECTIONS {{ .data.rel.ro : {{
+{pointers}*(.data.rel.ro..Lanon.*)
+*(.data.rel.ro .data.rel.ro.*)
+. = ALIGN(4096);
+}} }} INSERT AFTER .got;
+SECTIONS {{ .data : {{
+*(.data.*MAPPINGS_CACHE)
+. = ALIGN(4096);
+*(.data .data.*)
+}} }} INSERT BEFORE .bss;
+SECTIONS {{ .bss : {{
+*(.bss .bss.[!_.]* .bss._[!Z_]* .bss.__[!p]* .bss.__progname*)
+*(.bss.__pthread_tsd_main)
+*(.bss.*)
+}} }} INSERT AFTER .data;\n"
     );
     let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
     fs::write(&path, script).expect("the linker script is writable");
