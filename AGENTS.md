@@ -43,6 +43,7 @@ The tests read the home folder and write to the temp folder. Set `USERPROFILE`, 
 - `reference/ciel-requests.md`: read at the start of every phase.
 - `reference/claude-route.md`: read when working on `engine/claude_code.rs` or `mcp/sdk_server.rs`.
 - `reference/native-routes.md`: read when working on `engine/native.rs`, `model/`, `auth/` or compaction.
+- `reference/http.md`: read when working on `src/http`, `src/tls.rs` or `src/roots.rs`, or when updating rustls.
 - `reference/climb.md`: read before you improve cielR's memory or CPU, or review such a change.
 - `reference/climb-log.md`: every attempt so far to make cielR smaller or faster, also the rejected ones. Read it before you try an idea.
 - `spike/claude-persistent.mjs`: run to see the Claude route work offline, or to recheck it on a new Claude Code version.
