@@ -102,8 +102,8 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// frame of an HTTP chunk, which has to fit in too, is at most 9 bytes.
 const BODY_PIECE: usize = 64 * 1024 - 16;
 
-/// The same once the body needed a file read on the blocking pool, since each such read costs a
-/// trip to another thread.
+/// The same for a run of the log that needs the blocking pool, since each read there costs a trip to
+/// another thread. Images stay with the small piece: they hold a second buffer of 3/4 its size.
 const POOLED_PIECE: usize = 256 * 1024 - 16;
 
 /// A log read into less free space than this waits for the next piece.
@@ -671,7 +671,6 @@ impl<'r> BodyWriter<'r> {
         let (from, reading) = (path.to_owned(), self.reading);
         let open = move || std::fs::File::open(from);
         let mut file = reading.pooled(path, open).await?;
-        self.piece = POOLED_PIECE;
         let mut raw = Vec::new();
         loop {
             let piece = self.piece;
@@ -752,7 +751,8 @@ impl<'r> BodyWriter<'r> {
             }
             self.flush_full().await?;
         }
-        Ok(())
+        self.piece = BODY_PIECE;
+        self.flush_full().await
     }
 
     /// Writes `,` and an item for each of `items`.
