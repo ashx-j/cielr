@@ -47,6 +47,7 @@ mod tests;
 use std::cell::RefCell;
 use std::mem;
 use std::path::Path;
+use std::pin::Pin;
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -637,6 +638,13 @@ async fn lands_in(location: Option<&Path>, cwd: &Path) -> Result<Option<Target>,
         None => Err(UNREACHABLE.to_owned()),
         target => Ok(target),
     }
+}
+
+/// Inlined, so that a large step is made on the heap and no stack frame holds it. A process keeps
+/// every stack page it ever reached.
+#[inline(always)]
+fn on_heap<'f, T>(step: impl Future<Output = T> + 'f) -> Pin<Box<dyn Future<Output = T> + 'f>> {
+    Box::pin(step)
 }
 
 /// A random UUID (version 4), for session and turn ids.
