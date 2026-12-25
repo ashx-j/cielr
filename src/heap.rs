@@ -18,6 +18,8 @@
 //! - Every call leaves `errno` as it is, as the `free` of musl does. Rust frees a path before it reads
 //!   why the call with it failed.
 
+#[cfg(any(target_env = "musl", test))]
+mod c;
 mod system;
 
 use std::alloc::{GlobalAlloc, Layout};
@@ -265,7 +267,8 @@ fn place_of(size: usize, align: usize) -> Place {
     if let Some(class) = class_of(size, align) {
         return Place::Slab(class);
     }
-    match size.div_ceil(PAGE) {
+    // Rust allows a size of 0 for no block, but a run without a page would break the counts.
+    match size.div_ceil(PAGE).max(1) {
         pages if pages <= LARGEST_RUN && align <= PAGE => Place::Run(pages),
         _ => Place::Mapping,
     }
