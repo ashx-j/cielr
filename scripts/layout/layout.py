@@ -2,7 +2,7 @@
 linker put next to each other.
 
 Usage, from the root of the repo:
-  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 15 minutes, with valgrind
+  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 30 minutes, with valgrind
   agent-build python3 -B scripts/layout/layout.py check    says how well the list fits this code
 
 Linux maps a file in pieces of 64 KiB around each page a program touches. With the functions in the
