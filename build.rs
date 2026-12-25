@@ -37,7 +37,8 @@ fn main() {
         }
     }
     // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
-    // runs ring's, so all of it is in front of the listed functions.
+    // runs ring's, so all of it is in front of the listed functions. The code starts with a piece of
+    // 64 KiB, or its groups would lie across other pieces whenever the constants before it change.
     // The C library's constants are the ones that are neither ring's nor in an object of `cielr`. Each
     // connection reads ring's tables, of which one has 148 KiB, and a thread without one stays before them.
     // cielR's own unnamed constants get new names with every change, so the list leaves them out. They
@@ -46,7 +47,7 @@ fn main() {
     // ends of `.data` and `.bss`. The constants before them end with a page, because Linux would take a
     // private one to clear the rest of it.
     let order = format!(
-        "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
+        "SECTIONS {{ .text.hot ALIGN(65536) : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{of_every_turn}*(EXCLUDE_FILE(*libring*) .rodata EXCLUDE_FILE(*libring* */cielr-*.o) .rodata.*)\n*libring*:*(.rodata .rodata.*)\n{constants}}}
 .rodata.cold ALIGN(65536) : {{ *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
