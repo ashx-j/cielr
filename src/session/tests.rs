@@ -372,25 +372,6 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
     });
 }
 
-/// The write of an access time waits for the disk, on the thread every session runs on.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_read_of_the_log_leaves_its_access_time() {
-    let home = TempHome::new();
-    fs::create_dir_all(&*home).unwrap();
-    let path = home.join("log");
-    fs::write(&path, "a line").unwrap();
-    let day = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
-    let accessed = fs::FileTimes::new().set_accessed(day);
-    let file = File::options().write(true).open(&path).unwrap();
-    file.set_times(accessed).unwrap();
-    let file = LogFile::open(path.clone()).unwrap();
-    file.load_ahead(0, 6);
-    file.read_exact_at(&mut [0; 6], 0).unwrap();
-    file.read_cached(&mut [0; 6], 0);
-    assert_eq!(fs::metadata(&path).unwrap().accessed().unwrap(), day);
-}
-
 /// Linux refuses `O_NOATIME` there, so the read goes to the blocking pool.
 #[cfg(target_os = "linux")]
 #[test]

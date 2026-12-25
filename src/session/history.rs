@@ -19,6 +19,7 @@ use super::record::{
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
+use crate::cached;
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -33,8 +34,7 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 pub struct LogFile {
     path: PathBuf,
     file: File,
-    /// Whether `read_cached` may read it.
-    #[cfg(target_os = "linux")]
+    /// Whether `cached::read` may read it.
     never_waits: bool,
     /// A read found that something else changed or cut the file.
     changed: AtomicBool,
@@ -46,17 +46,10 @@ impl LogFile {
         Ok(LogFile::new(path, file))
     }
 
-    /// A read that writes the file's access time waits for the disk, up to 585 ms on a busy ext4,
-    /// also with `RWF_NOWAIT`. Linux leaves that write out only for the owner of the file.
     fn new(path: PathBuf, file: File) -> LogFile {
         LogFile {
             path,
-            #[cfg(target_os = "linux")]
-            never_waits: {
-                use std::os::fd::AsRawFd;
-                // SAFETY: the call takes no pointer.
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 }
-            },
+            never_waits: cached::never_waits(&file),
             file,
             changed: AtomicBool::new(false),
         }
@@ -67,28 +60,11 @@ impl LogFile {
     }
 
     /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
-    /// bytes, 0 when there are none, when the system or the file system has no such read, and when
-    /// the read would write the access time.
+    /// bytes, 0 when `cached` cannot say that all the rest of the log is there.
     pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            if !self.never_waits {
-                return 0;
-            }
-            let part = libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            };
-            let (file, at) = (self.file.as_raw_fd(), at as libc::off_t);
-            // SAFETY: `part` describes `buffer`, which outlives the call.
-            let read = unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) };
-            usize::try_from(read).unwrap_or(0)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (buffer, at);
-            0
+        match self.never_waits {
+            true => cached::read(&self.file, buffer, at),
+            false => 0,
         }
     }
 
