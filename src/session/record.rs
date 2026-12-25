@@ -598,7 +598,7 @@ impl LogItem {
     fn plain(of: Of<'_>, item: &[u8], at: u64) -> LogItem {
         LogItem {
             at,
-            len: item.len().try_into().expect("an item is under 4 GiB"),
+            len: item.len().try_into().expect("no line of a log is longer"),
             sum: Sum::of(item),
             environment: false,
             known: is_known(of, item),

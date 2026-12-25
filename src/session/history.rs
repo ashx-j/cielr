@@ -852,6 +852,9 @@ impl LogWriter {
             return Err(self.log.has_changed());
         }
         let lines = encode(history.next_seq, &mut records);
+        if lines.len() > limits::LOG_LINE_MAX_BYTES {
+            return Err(io::Error::other("the new lines are too long"));
+        }
         if let Err(error) = write(&self.log, &lines, self.committed) {
             self.broken = self.log.file.set_len(self.committed).is_err();
             return Err(error);
@@ -1160,6 +1163,9 @@ impl LogReader {
         }
         let mut unread = &self.buffer[self.line.end..self.whole];
         self.line.end += unread.skip_until(b'\n').expect("memory reads");
+        if self.line.len() > limits::LOG_LINE_MAX_BYTES {
+            return Err(bad(&self.path, "has a line that is too long"));
+        }
         self.took_line();
         Ok(true)
     }

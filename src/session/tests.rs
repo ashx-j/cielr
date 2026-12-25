@@ -891,6 +891,27 @@ fn nothing_is_written_to_a_log_whose_lines_something_else_cut_or_made_longer() {
 }
 
 #[test]
+fn a_line_too_long_for_an_item_is_neither_written_nor_loaded() {
+    within(LIMIT * 4, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+        let long = "a".repeat(limits::LOG_LINE_MAX_BYTES);
+        let failed = writer.append(&mut history, user(&long)).unwrap_err();
+        assert!(failed.to_string().contains("too long"), "{failed}");
+        writer.append(&mut history, user("two")).unwrap();
+        drop(writer);
+        assert_eq!(summary(&load(&home, "s1").unwrap()), ["one", "two"]);
+
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, &Line::encode(3, &mut user(&long)).0);
+        let Err(Error::Missing(message)) = load(&home, "s1") else {
+            panic!("a line that is too long loaded");
+        };
+        assert!(message.contains("too long"), "{message}");
+    });
+}
+
+#[test]
 fn a_log_of_another_format_version_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
