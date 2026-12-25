@@ -77,10 +77,10 @@ jobs:
             play differ.py bin/main bin/checked --seeds 25 --seed 2000 --jobs 4
             play paths.py bin/main bin/checked --seeds 60 --seed 900 --jobs 4
             for errno in 1 13 38; do play blocked.py $errno bin/main bin/checked --seeds 15 --seed 900 --jobs 4; done
-            # The session that showed the heap's change of errno once in 180 plays.
+            # The session that showed the heap's change of errno once in 180 plays. A bare `wait` would wait for `tee` too, forever.
             echo "##### blocked.py 1, asks, seed 910, again and again"; end=$((SECONDS + 1200)) n=0
             while [ $SECONDS -lt $end ] && [ $n -lt 45 ]; do
-              for i in 1 2 3 4; do timeout 600 python3 climb/blocked.py 1 bin/main bin/checked --only asks --seeds 1 --seed 910 --keep "kept/again$i" > "again$i.txt" 2>&1 & done; wait; n=$((n + 1))
+              pids=(); for i in 1 2 3 4; do timeout 600 python3 climb/blocked.py 1 bin/main bin/checked --only asks --seeds 1 --seed 910 --keep "kept/again$i" > "again$i.txt" 2>&1 & pids+=($!); done; wait "${pids[@]}"; n=$((n + 1))
               grep -hE '^(DIFFERENT|RARE|BROKEN)' again?.txt | cut -c1-200
             done; echo "$((n * 4)) plays"
             echo "reports of the checks: $(grep -rh 'CHECKED HEAP' kept 2>/dev/null | wc -l)"; grep -rhA45 -m1 'CHECKED HEAP' kept 2>/dev/null | head -200
