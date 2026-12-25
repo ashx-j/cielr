@@ -15,6 +15,7 @@ Usage: trouble.py <scenario> main=<binary> new=<binary> [--seed N] [--minutes N]
   sleep    the process stands still for minutes (SIGSTOP), and its connection lives or dies meanwhile.
   clock    the clock jumps. Needs root, and a machine of its own.
   client   a client that reads slowly, stops reading, leaves, or writes in pieces. Play it with --socket too.
+  told     what a client that reads slowly or not at all costs a turn, and whether it hears of a call before the provider.
   early    what runs of an answer that breaks off after a call.
   names    no proxy, and a provider's name with dead addresses, a network that goes away, a name that moves. Needs root.
   old      small turns on a kernel without cachestat, which level 3 reads its log with.
@@ -673,6 +674,30 @@ def client_cases():
     return {**more, "stops reading for 5 s": halts(5, 300_000), "stops reading for 40 s": halts(40, 3_000_000), "cancels while it does not read": cancel, "closes stdin in a turn": leaves("stdin"), "closes stdin and does not read": leaves("both"), "sends 20 MB during a turn": huge}
 def client(a): cases(a, client_cases())
 
+def told_cases():
+    """Turns of 24 rounds with 1 call each, for clients that read in several ways: how long they take, and how often the client got a
+    call's last update only after the request with its result had begun. One case at a time, since both are about milliseconds."""
+    rng = random.Random(5); paces = {"reads at once": None, "4 KB every 5 ms": lambda: (4096, .005), "100 bytes every ms": lambda: (100, .001), "200 bytes every 90 ms": lambda: (200, .09), "jerks": lambda: (rng.choice([1, 100, 4096, 1 << 16]), rng.choice([0, 0, 0, .001, .05, .3])), "never": "never", "closes stdout": "deaf"}
+    def told(pace, size, beside=False):
+        def case(w, note):
+            x = begin(w, 2); m = w.model; calls = [lambda: w.bash("true"), w.grep, w.read, lambda: {"call": "find", "args": {"pattern": "*.rs"}}]; other = None
+            if beside: first = x.sid; other = x.new(); x.sid = first
+            if pace == "never": x.hold.clear()
+            elif pace == "deaf": x.deaf = True; time.sleep(.3)
+            else: x.pace = pace
+            for turn in range(1, 4):
+                base, seen = len(m.log), len(x.seen); m.script = [[*([{"text": w.text(size)}] if size else []), calls[n % 4]()] for n in range(24)] + [[{"text": "Yes."}]]; c, t = x.cpu(), time.monotonic(); no = x.prompt("Go.")
+                if beside: until(lambda: len(m.log) > base, 10); m.script.insert(1, [{"text": w.text(400_000)}]); x.sid = other; also = x.prompt("Write."); x.sid = first
+                count = 26 if beside else 25; whole = until(lambda: len(m.log) >= base + count, 200) < 200; log = [q for q in m.log[base:base + count]]; time.sleep(.2); out = {}
+                if pace not in ("never", "deaf"):
+                    x.answer(no); beside and x.answer(also)
+                    if not beside: done = [e[0] for e in x.seen[seen:] if e[1] == "tool_call_update" and e[2] in ("completed", "failed")]; out = {"messages": len(done), "late": sum(a > q["began"] for a, q in zip(done, log[1:])), "late_ms": max([(a - q["began"]) * 1e3 for a, q in zip(done, log[1:])], default=0)}
+                gaps = sorted((b["began"] - a["whole"]) * 1e3 for a, b in zip(log, log[1:]) if b["began"] and a["whole"]); note(f"turn {turn}", ended=whole, rounds_s=log[-1]["began"] - t, round_ms=statistics.median(gaps), worst_ms=gaps[-1], cpu=x.cpu() - c, **out)
+            note("left", **x.mem(False), **x.left()); x.p.stdin.close(); s = time.monotonic(); code = x.p.wait(60); note("exit", code=code, exit_ms=(time.monotonic() - s) * 1e3); x.hold.set()
+        return case
+    return {**{f"{n}{', with text' if size else ''}": told(p, size) for n, p in paces.items() for size in (0, 4000)}, "reads at once, another thread writes": told(None, 0, True), "4 KB every 5 ms, another thread writes": told(paces["4 KB every 5 ms"], 0, True), "never, another thread writes": told("never", 0, True)}
+def told(a): a.jobs = 1; cases(a, told_cases())
+
 def early_cases():
     def broken(calls, ends):
         def case(w, note):
@@ -807,7 +832,7 @@ def table(files):
                 if got and all(isinstance(v, (int, float)) for v in got): vals.append(round(statistics.median(got), 1))
                 else: vals.append(sorted(set(map(str, got))))
             same = all(v == vals[0] for v in vals); number = all(isinstance(v, (int, float)) for v in vals)
-            parts.append(f"{k} {vals[0] if same else ' -> '.join(map(str, vals))}{'' if same or number and k not in ('requests', 'opened', 'ran', 'ran_before_the_end', 'code', 'files', 'sockets', 'logs', 'tasks', 'messages', 'alive', 'answers') else ' !'}")
+            parts.append(f"{k} {vals[0] if same else ' -> '.join(map(str, vals))}{'' if same or number and k not in ('requests', 'opened', 'ran', 'ran_before_the_end', 'code', 'files', 'sockets', 'logs', 'tasks', 'messages', 'alive', 'answers', 'ended') else ' !'}")
         print(f"[{case}] {at}: " + "; ".join(parts))
 
 def main():
@@ -818,5 +843,5 @@ def main():
     p.add_argument("--socket", action="store_true", help="socket pairs for stdin and stdout, as Node gives its children")
     p.add_argument("--sizes", type=lambda t: [float(x) for x in t.split(",")], default=[5, 5, 8, 8, 10, 10, 10, 15, 15, 15, 20, 20, 20, 20, 25, 25, 25, 30, 30, 30])
     a = p.parse_args(); a.strace = False; soak.out = open(a.out, "a") if a.out else sys.stdout; ROOT = a.root
-    {"pauses": pauses, "network": network, "cold": cold, "hang": hang, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers, "old": old}[a.scenario](a)
+    {"pauses": pauses, "network": network, "cold": cold, "hang": hang, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "told": told, "early": early, "names": names, "answers": answers, "old": old}[a.scenario](a)
 if __name__ == "__main__": main()
