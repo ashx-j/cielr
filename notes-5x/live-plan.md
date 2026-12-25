@@ -1,0 +1,9 @@
+# What a live baseline would unlock (Fable, 25 Dec, thread hs c0efa7211dec787b..., read in full there)
+RECOMMENDATION: no scored live benchmark. 1 idea has a large gain: OpenAI's WebSocket mode with previous_response_id (PLAN phase 5, responses_ws.rs is a stub), which sends only new items. Needs an EXACT live check of ~150 requests, not a scored one.
+- CPU in the exam: merged build 2,612 ms. Socket per turn: ~1,640 ms = 1.8x. Socket kept between turns (60 min): ~1,220 ms = 2.5x. Plus #106 (sleep through tool arguments): ~1,000 ms = 3x. 10x impossible (pieces alone 246-456 ms). (On top of level 3 the numbers overlap, not added up.)
+- What a user feels: a 13-request turn with 2 images uploads 49 MB, ~20 s at 20 Mbit/s, with deltas ~1.6 s. OpenAI claims up to ~40% faster end to end for 20+ tool calls.
+- Risk: default image.context_compression can differ over WebSocket; input_tokens of each continuation must equal the full send; both checkable exactly. Plan-route: 1 sentence in "preview limitations", address/auth/fields undocumented.
+- Step 1: throwaway script, 3 rounds on gpt-6-luna, ~10 requests: does the plan route accept socket + previous_response_id + image field? Step 2: 20-round task with 1 tool image, 3x SSE, 3x WebSocket + 3 full replays each, 1 run on the default model: ~150 requests, 4.5 M input tokens (90% cached), 50k output, ~2.5 credits Luna + 7 Sol, < 1/3 of a 5 h Plus window, 10 min. Claude subscription 0.
+- Pass = 0 token difference, same image setting, cached share within 2 points, task 3 of 3, time to first token not higher. All pass: on by default. Tokens differ: pin the setting, once more, else off.
+- #106 needs only Ash's yes + a recording of a real stream's pace (~5 requests). Not worth it: compressed bodies (more CPU, undocumented), HTTP/2, stored responses, image file ids (after deltas), include_obfuscation, smaller images in cielR.
+- Scored benchmark: 200 tasks per arm to see 90 -> 80%, ~2,300 credits.
