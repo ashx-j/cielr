@@ -29,7 +29,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 #[cfg(target_os = "linux")]
 use super::nonblocking::Socket;
 use crate::limits::THREAD_STACK;
-use crate::unread::Unread;
+use crate::unread::UnreadLine;
 
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
@@ -183,7 +183,7 @@ pub struct Out {
     /// writes.
     direct: RefCell<Option<Box<dyn Write>>>,
     /// To the writer thread. `None` once `finish` ran.
-    sender: RefCell<Option<mpsc::Sender<Unread>>>,
+    sender: RefCell<Option<mpsc::Sender<UnreadLine>>>,
     /// Lines the writer thread was given and has not written.
     queued: Arc<AtomicUsize>,
     /// Disconnected once the writer thread ended.
@@ -227,7 +227,7 @@ impl Out {
 
     /// Sends the lines to a test.
     #[cfg(test)]
-    pub fn to(sender: mpsc::Sender<Unread>) -> Out {
+    pub fn to(sender: mpsc::Sender<UnreadLine>) -> Out {
         Out {
             direct: RefCell::new(None),
             sender: RefCell::new(Some(sender)),
@@ -253,7 +253,7 @@ impl Out {
             line.drain(..written);
         }
         self.queued.fetch_add(1, Ordering::Relaxed);
-        let _ = sender.send(Unread::new(line));
+        let _ = sender.send(UnreadLine::new(line));
     }
 
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
@@ -266,7 +266,7 @@ impl Out {
 /// Writes queued lines on a thread of its own, and waits for the client where it must.
 struct Writer {
     stdout: Box<dyn Write + Send>,
-    lines: mpsc::Receiver<Unread>,
+    lines: mpsc::Receiver<UnreadLine>,
     queued: Arc<AtomicUsize>,
     /// Dropped with the writer, which `Out::done` notices.
     _running: mpsc::Sender<()>,
