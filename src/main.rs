@@ -26,6 +26,7 @@ mod run;
 mod session;
 mod status;
 mod tools;
+mod unread;
 
 use std::process::ExitCode;
 
