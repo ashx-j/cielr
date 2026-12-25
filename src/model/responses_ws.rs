@@ -294,7 +294,11 @@ impl<C: Credentials> Client<C> {
             whole: stream.whole.clone(),
             reading: with.reading,
         };
-        let sent = timeout_at(with.first_event, Box::pin(socket.send(&create))).await;
+        let sent = Box::pin(async {
+            unread::CLIENT.before_request().await;
+            socket.send(&create).await
+        });
+        let sent = timeout_at(with.first_event, sent).await;
         let why = match sent {
             Ok(Ok(())) => None,
             Ok(Err(Unanswered::Http(error))) => Some(NoAnswer::Http(error)),
