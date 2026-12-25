@@ -8,16 +8,21 @@ Usage, from the root of the repo:
 Linux maps a file in pieces of 64 KiB around each page a program touches. With the functions in the
 compiler's order an empty thread held 4.7 of the 7 MiB of code, of which it ran 0.6.
 
-`record` traces the shipped binary in sessions with a fake model, and the test suite, which covers
-the other routes, MCP servers, Auto mode, compaction, errors and the commands. A name leaves out
-what changes without the function: the crate hashes, which `*` stands for, and LLVM's numbers. So a
-list that is too old still builds, and costs memory only for the functions it does not know.
+`record` traces the shipped binary in sessions of real use with a fake model, and the test suite,
+which covers the Claude route, Auto mode, errors and the commands. It needs valgrind, Claude Code and
+user namespaces, and every test has to pass, because the list would miss what does not run. A name
+leaves out what changes without the function: the crate hashes, which `*` stands for, and LLVM's
+numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
 The functions of the sessions are in the order of their first call, because the ones that run
 together are then close to each other. The others are in the order of their names.
 
 Of 1.1 MiB of constants a turn reads 60 KiB. Most have no name in the code. The compiler names them
-after a hash of their crate and a number, so only another version of the crate or the compiler
-changes those of the dependencies. cielR's own change all the time and are not listed.
+after a hash of their crate and a number, so another version, feature or profile of a dependency and
+another compiler rename them. cielR's own unnamed ones get new names with every change and are not
+listed.
+
+The list starts with what a thread of the sessions held when it was new. That is what `check` goes by
+for the constants.
 """
 
 import json
@@ -48,6 +53,10 @@ PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
 # What `check` allows, in percent. 30 pull requests later it was 21 and 7, and a thread held 0.5 MiB
 # more than with a new list.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
+# How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
+GROWTH_MAX = 0.15
+# The first line of the list, and the title of a module's group.
+TOTAL, TESTS = "# {} names.", "# Tests of {}."
 # The constants that `build.rs` orders, by the name of their section.
 CONSTANT = re.compile(r"(\.(?:rodata|data\.rel\.ro)\.(?:unlikely\.)?)(_R.*|\.Lanon\..*|\.Lswitch\.table\..*)")
 
@@ -148,9 +157,9 @@ def steady(ran, before):
     """The names in the order of their first use. Threads take turns in another order each time, so a
     name of the list before keeps its place, and a new one goes behind the one that ran before it."""
     order, last = [name for name in before if name in ran], None
-    listed = {*order}
+    known = {*order}
     for name in ran:
-        if name not in listed:
+        if name not in known:
             order.insert(order.index(last) + 1 if last else 0, name)
         last = name
     return order
@@ -158,19 +167,40 @@ def steady(ran, before):
 
 def tests(program):
     """The names of the tests by module. Those of the Claude route are a module of their own."""
-    listed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
+    printed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
     modules = {}
-    for line in listed.stdout.splitlines():
+    for line in printed.stdout.splitlines():
         name = line.removesuffix(": test")
         module = "claude" if "::claude::" in name else name.split("::")[0]
         modules.setdefault(module, []).append(name)
     return modules
 
 
+def listed():
+    return [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
+
+
+def gaps():
+    """What the list has lost since `record` wrote it, and the modules whose tests it never saw."""
+    lines, found = ORDER.read_text().splitlines(), []
+    if lines[0] != TOTAL.format(len(listed())):
+        found.append(f"it has {len(listed())} names, and its first line is `{lines[0]}`")
+    for path in sorted((ROOT / "src").iterdir()):
+        files = path.rglob("*.rs") if path.is_dir() else [path]
+        if TESTS.format(path.stem) not in lines and any(re.search(r"#\[(tokio::)?test\b", file.read_text()) for file in files):
+            found.append(f"it has no group for the tests of {path.stem}")
+    if TESTS.format("claude") not in lines:
+        found.append("it has no group for the tests of the Claude route")
+    return found
+
+
 def record():
     if not shutil.which("valgrind"):
         raise SystemExit("Install valgrind first.")
-    before = [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
+    claude = Path(os.environ.get("CIELR_CLAUDE_PATH", Path.home() / ".local/bin/claude"))
+    if not claude.exists() or "CIELR_SKIP_CLAUDE_TESTS" in os.environ:
+        raise SystemExit(f"The tests of the Claude route have to run, with Claude Code at {claude}.")
+    before = listed()
     program, places = shipped()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
@@ -185,46 +215,67 @@ def record():
     features = {}
     for module, chosen in sorted(tests(suite).items()):
         ran, code = trace(suite, [suite.path, "--exact", *chosen], cwd=ROOT, log=FOLDER / f"{module}.log")
-        print(f"tests of {module}: {len(ran)} functions" + (f", and some failed: {FOLDER / module}.log" if code else ""), flush=True)
+        if code:
+            raise SystemExit(f"Tests of {module} failed: {FOLDER / module}.log")
+        print(f"tests of {module}: {len(ran)} functions", flush=True)
         features[module] = names(suite, ran)
     often = Counter(name for ran in features.values() for name in ran)
     groups["Small functions of the tests."] = sorted(small & often.keys())
     groups["Tests of many modules."] = sorted(name for name, count in often.items() if count >= MANY)
-    groups |= {f"Tests of {module}." : sorted(ran) for module, ran in features.items()}
+    groups |= {TESTS.format(module).removeprefix("# "): sorted(ran) for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
         lines += [f"# {title}", *(name for name in ran if name in known and name not in placed)]
         placed.update(ran)
     used = reads(program, places, "open") | reads(program, places, "turns")
     lines += ["# Constants the sessions read.", *steady(used, before)]
+    lines.insert(0, TOTAL.format(sum(not line.startswith("#") for line in lines)))
+    ORDER.write_text("\n".join(lines) + "\n")
+    program, places = shipped()
+    lines[1:1] = [f"# {state}: {size} MiB of the binary in memory" for state, size in held(program).items()]
     ORDER.write_text("\n".join(lines) + "\n")
     report(program, places)
 
 
+def held(program):
+    """The MiB of the binary in memory in each state the sessions show. Not traced, because the
+    breakpoints make the pages the process's own."""
+    printed = [subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, what], check=True, stdout=subprocess.PIPE, text=True).stdout
+               for what in ("open", "turns")]
+    return sizes("".join(printed))
+
+
+def sizes(text):
+    return {state: float(size) for state, size in re.findall(r"^(?:# )?(.+): ([\d.]+) MiB of the binary in memory$", text, re.M)}
+
+
 def report(program, places):
     """Prints how well the list fits the binary, and returns whether that is good enough."""
-    listed = {line for line in ORDER.read_text().splitlines() if not line.startswith("#")}
-    constant = {name for name in listed if name.startswith(".")}
-    function = listed - constant
+    names_of_all = {*listed()}
+    constant = {name for name in names_of_all if name.startswith(".")}
+    function = names_of_all - constant
     ran = [address for what in ("open", "turns") for address in session(program, what)]
     good = True
     for all_of_them, bad, what, limit in [
         (function, function - names(program, program.functions), "listed functions are not in this binary", UNKNOWN_MAX),
-        (constant, constant - {name for _, _, name in places}, "listed constants are not in this binary. A new compiler or dependency renames them", UNKNOWN_MAX),
         (ran, [address for address in ran if not names(program, [address]) & function], "functions the sessions ran are not listed", UNLISTED_MAX),
     ]:
         share = 100 * len(bad) / len(all_of_them)
         good &= share <= limit
         print(f"{len(bad)} of {len(all_of_them)} ({share:.1f}%, at most {limit}%) {what}.")
-    # Not traced, because the breakpoints make the pages the process's own.
-    for what in "open", "turns":
-        subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, what], check=True)
+    print(f"{len(constant - {name for _, _, name in places})} of {len(constant)} listed constants are not in this binary.")
+    new = sizes(ORDER.read_text())
+    for state, size in held(program).items():
+        good &= size <= new.get(state, 0) + GROWTH_MAX
+        print(f"{state}: {size:.2f} MiB of the binary in memory, {new.get(state, 0):.2f} with a new list (at most {GROWTH_MAX} more).")
     return good
 
 
 def check():
-    if not report(*shipped()):
-        raise SystemExit("The list is too old. Write it again: agent-build python3 -B scripts/layout/layout.py record")
+    lost = gaps()
+    print(*(f"The list is not whole: {gap}." for gap in lost), sep="\n")
+    if not report(*shipped()) or lost:
+        raise SystemExit("The list does not fit. Write it again: agent-build python3 -B scripts/layout/layout.py record")
 
 
 if __name__ == "__main__":

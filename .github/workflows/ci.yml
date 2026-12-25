@@ -31,9 +31,10 @@ jobs:
             run: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features fake-endpoint -- -D warnings && python3 -B scripts/judge/test_judge.py
           - name: test
             run: cargo test
-          # Whether the list of functions build.rs orders the binary by still fits the code.
+          # Whether the list of functions and constants build.rs orders the binary by still fits.
+          # Ubuntu lets no program make a user namespace, which the sessions need.
           - name: layout
-            run: python3 -B scripts/layout/layout.py check
+            run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 && python3 -B scripts/layout/layout.py check
           - name: release for Linux
             run: cargo build --release --target x86_64-unknown-linux-musl
             binary: cielr
