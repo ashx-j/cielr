@@ -1,4 +1,5 @@
-use std::alloc::{GlobalAlloc, Layout};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::RefCell;
 use std::process::{Command, ExitStatus};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -7,8 +8,8 @@ use std::time::Duration;
 use std::{env, fs, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, FIRST, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT,
-    MOST_KEPT, MOST_WAITS, PAGE, PAGES, PART, PARTS, State, WAITS, chunk_of, here, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
+    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -144,29 +145,27 @@ fn churn(heap: &Heap, seed: u64) {
 }
 
 /// The chunks of a heap, after a check of its counts.
-fn chunks(state: &State) -> usize {
-    let (mut chunks, mut kept) = (0, 0);
+fn chunks(state: &Part) -> usize {
+    let (mut chunks, mut kept, mut empty) = (0, 0, 0);
     let mut chunk = state.chunks;
     while !chunk.is_null() {
         let head = unsafe { &*chunk };
         assert_eq!(head.free.count(0, PAGES), head.free_pages);
         kept += head.kept.count(0, PAGES);
+        empty += usize::from(head.free_pages == PAGES - HEAD);
         chunks += 1;
         chunk = head.next;
     }
-    assert_eq!(kept, state.kept);
-    // Under Miri no page goes back.
-    assert!(cfg!(miri) || state.unneeded <= kept && kept <= MOST_KEPT);
+    assert_eq!((kept, empty), (state.kept, state.empty));
+    assert!(state.unneeded <= kept && (state.locked || kept <= MOST_KEPT));
     chunks
 }
 
 /// Checks that no block is left, and that a look at the parts gives all memory back.
 fn check_empty(heap: &Heap) {
     let mut state = heap.lock(0);
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept, true);
-    }
+    let kept = state.kept;
+    state.give_back(kept, 1);
     assert_eq!(chunks(&state), 1);
     assert_eq!(unsafe { (*state.chunks).free_pages }, PAGES - HEAD);
     drop(state);
@@ -174,10 +173,8 @@ fn check_empty(heap: &Heap) {
         chunks(&heap.lock(part));
         assert!(heap.lock(part).slabs.iter().all(|slab| slab.is_null()));
     }
-    unsafe {
-        heap.look();
-        heap.look();
-    }
+    heap.look();
+    heap.look();
     for part in 1..PARTS {
         assert_eq!(chunks(&heap.lock(part)), 0);
     }
@@ -220,7 +217,7 @@ fn threads_free_each_others_blocks() {
                     }
                     block.free(heap);
                     if step % 64 == 0 {
-                        unsafe { heap.look() };
+                        heap.look();
                     }
                 }
             });
@@ -231,8 +228,6 @@ fn threads_free_each_others_blocks() {
 
 #[test]
 fn a_thread_that_waits_often_moves_until_it_rests() {
-    // No thread of this process is the first then, not even this one.
-    FIRST.store(1, Relaxed);
     let heap = Heap::new();
     let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
     let (part, block) = thread::scope(|scope| {
@@ -249,10 +244,10 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
     assert_ne!(part, 0);
     block.free(&heap);
     // The block was taken since the last look, so its pages stay.
-    unsafe { heap.look() };
+    heap.look();
     assert_eq!(heap.lock(part).kept, 5);
     assert_eq!(chunks(&heap.lock(part)), 1);
-    unsafe { heap.look() };
+    heap.look();
     assert_eq!(chunks(&heap.lock(part)), 0);
     // Its thread is back with the others now, and can move there again.
     PART.set(part);
@@ -270,21 +265,26 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
 
 #[cfg_attr(miri, ignore = "it starts a process")]
 #[test]
-fn the_first_thread_never_moves() {
-    if env::var(CASE).is_err() {
-        assert!(alone("the_first_thread_never_moves", "").success());
-        return;
-    }
+fn the_main_thread_never_moves() {
     let heap = Heap::new();
-    let layout = Layout::from_size_align(40, 8).unwrap();
-    Block::new(&heap, layout, false, 1).free(&heap);
-    // The tests may run in another thread than the one that started the process.
-    assert_ne!(FIRST.swap(here(), Relaxed), 0);
-    WAITS.set(0);
-    for _ in 0..MOST_WAITS {
-        drop(heap.wait_or_move(0));
+    let wait = || {
+        PART.set(0);
+        WAITS.set(0);
+        for _ in 0..2 * MOST_WAITS {
+            drop(heap.wait_or_move(0));
+        }
+        PART.get()
+    };
+    assert_ne!(wait(), 0);
+    // A test has a thread of its own. In a process it forks, that one is the main thread.
+    let mut status = -1;
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(wait() as i32),
+            child => assert_eq!(libc::waitpid(child, &mut status, 0), child),
+        }
     }
-    assert_eq!((WAITS.get(), PART.get()), (MOST_WAITS, 0));
+    assert_eq!(status, 0);
 }
 
 fn errno() -> *mut i32 {
@@ -407,7 +407,7 @@ fn a_run_grows_and_shrinks_in_place() {
 }
 
 /// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
-fn piece(state: &mut State) -> usize {
+fn piece(state: &mut Part) -> usize {
     let mut fresh = 0;
     let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
         let (start, zero) = state.pages(count);
@@ -472,7 +472,7 @@ fn what_goes_back_is_what_was_asked_for() {
     blocks.into_iter().for_each(|block| block.free(&heap));
     let mut state = heap.lock(0);
     assert_eq!(state.kept, KEPT_LEFT);
-    unsafe { state.give_back(10, true) };
+    state.give_back(10, 1);
     assert_eq!(state.kept, KEPT_LEFT - 10);
     chunks(&state);
 }
@@ -484,10 +484,8 @@ fn pages_that_linux_does_not_take_back_are_cleared_before_use() {
     Block::new(&heap, layout, false, 255).free(&heap);
     system::LOCKED.set(true);
     let mut state = heap.lock(0);
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept, true);
-    }
+    let kept = state.kept;
+    state.give_back(kept, 1);
     drop(state);
     system::LOCKED.set(false);
     Block::new(&heap, layout, true, 1).free(&heap);
@@ -501,14 +499,65 @@ fn locked_memory_is_asked_back_once_and_goes_with_its_chunk() {
     let blocks: Vec<Block> = (0..6)
         .map(|at| Block::new(&heap, layout, false, at + 1))
         .collect();
-    let kept = blocks.into_iter().map(|block| {
-        system::LOCKED.set(true);
+    let kept = blocks.into_iter().enumerate().map(|(at, block)| {
+        // The 2nd free is the first with too many kept pages. Later Linux would take them.
+        system::LOCKED.set(at == 1);
         block.free(&heap);
-        // From the first refusal on, no page goes back although Linux would take it.
         system::LOCKED.set(false);
         heap.lock(0).kept / LARGEST_RUN
     });
     assert_eq!(kept.collect::<Vec<_>>(), [1, 2, 3, 4, 5, 3]);
+}
+
+/// A run of 5 pages in each of 2 chunks that are else full, first the one in the older chunk.
+fn a_run_in_each_of_2_chunks(heap: &Heap) -> (Vec<Block>, [Block; 2]) {
+    let new = |pages| {
+        let layout = Layout::from_size_align(pages * PAGE, 8).unwrap();
+        Block::new(heap, layout, false, 1)
+    };
+    let mut others = Vec::new();
+    let runs = [(); 2].map(|()| {
+        let run = new(5);
+        others.extend([new(LARGEST_RUN), new(LARGEST_RUN), new(LARGEST_RUN)]);
+        others.push(new(PAGES - HEAD - 5 - 3 * LARGEST_RUN));
+        run
+    });
+    assert_eq!(chunks(&heap.lock(0)), 2);
+    (others, runs)
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn kept_pages_of_an_old_chunk_serve_before_new_ones() {
+    let heap = Heap::new();
+    let (others, [old, young]) = a_run_in_each_of_2_chunks(&heap);
+    let (layout, start) = (old.layout, old.start);
+    young.free(&heap);
+    heap.lock(0).give_back(5, 1);
+    old.free(&heap);
+    let again = Block::new(&heap, layout, false, 2);
+    assert_eq!(again.start, start);
+    again.free(&heap);
+    others.into_iter().for_each(|block| block.free(&heap));
+    check_empty(&heap);
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn an_empty_chunk_goes_although_it_holds_no_pages() {
+    let heap = Heap::new();
+    let (mut others, [old, young]) = a_run_in_each_of_2_chunks(&heap);
+    let of_young = others.split_off(others.len() / 2);
+    let empty = |run: Block, others: Vec<Block>| {
+        run.free(&heap);
+        others.into_iter().for_each(|block| block.free(&heap));
+        let mut state = heap.lock(0);
+        let kept = state.kept;
+        state.give_back(kept, 1);
+        chunks(&state)
+    };
+    assert_eq!(empty(old, others), 2);
+    assert_eq!(empty(young, of_young), 1);
 }
 
 /// The variable that names the case for `alone`.
@@ -641,6 +690,56 @@ fn a_mapping_that_linux_does_not_resize_moves_to_a_new_one() {
     block.resize(&heap, 2 * CHUNK);
     system::FIXED.set(false);
     block.free(&heap);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn a_mapping_that_linux_does_not_unmap_holds_no_memory() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(3 * CHUNK, 8).unwrap();
+    let block = Block::new(&heap, layout, false, 3);
+    let start = block.start.cast();
+    let held = || {
+        let mut pages = [0; 3 * PAGES];
+        assert_eq!(
+            unsafe { libc::mincore(start, 3 * CHUNK, pages.as_mut_ptr()) },
+            0
+        );
+        pages.iter().filter(|page| **page & 1 == 1).count()
+    };
+    assert_eq!(held(), 3 * PAGES);
+    system::STUCK.set(true);
+    block.free(&heap);
+    system::STUCK.set(false);
+    assert_eq!(held(), 0);
+    unsafe { system::unmap(start.cast(), 3 * CHUNK, PAGE) };
+}
+
+/// Miri stops at arithmetic with a pointer to memory that is gone. It knows no unmapping of a part, so
+/// here all of it goes with the first one.
+#[test]
+fn a_mapping_is_not_touched_after_a_part_of_it_went() {
+    let (size, align) = (2 * PAGE, 4 * PAGE);
+    let all = Layout::from_size_align(8 * PAGE, align).unwrap();
+    for skipped in 0..4 {
+        let base = unsafe { System.alloc(all) };
+        let gone = RefCell::new(Vec::new());
+        let place = unsafe {
+            let start = base.add(skipped * PAGE);
+            system::trim(start, size, align - PAGE, align, |start, size| {
+                if gone.borrow().is_empty() {
+                    System.dealloc(base, all);
+                }
+                gone.borrow_mut()
+                    .push(((start.addr() - base.addr()) / PAGE, size / PAGE));
+            })
+        };
+        let first = if skipped == 0 { 0 } else { 4 };
+        assert_eq!(place.addr() - base.addr(), first * PAGE);
+        let mut expected = vec![(skipped, first - skipped), (first + 2, skipped + 3 - first)];
+        expected.retain(|(_, pages)| *pages > 0);
+        assert_eq!(gone.into_inner(), expected);
+    }
 }
 
 #[test]
