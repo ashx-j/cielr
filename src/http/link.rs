@@ -33,6 +33,15 @@ pub struct Tls {
     session: ClientConnection,
 }
 
+/// Makes the keys and the first message of a TLS connection to `host`. `Link::secured` sends it.
+pub fn tls_session(config: &Arc<ClientConfig>, host: &str) -> io::Result<ClientConnection> {
+    let name = ServerName::try_from(bare(host).to_owned()).map_err(io::Error::other)?;
+    let mut session = ClientConnection::new(config.clone(), name).map_err(io::Error::other)?;
+    // The writer of a request bounds what it queues.
+    session.set_buffer_limit(None);
+    Ok(session)
+}
+
 impl Link {
     pub fn tcp(stream: TcpStream) -> Link {
         Link::Tcp(Tcp {
@@ -42,13 +51,9 @@ impl Link {
         })
     }
 
-    /// Does the TLS handshake with `host` over this link. The last flight of it may still be
+    /// Does the TLS handshake of `session` over this link. The last flight of it may still be
     /// queued afterwards, and goes out with the first bytes sent.
-    pub async fn secured(self, config: Arc<ClientConfig>, host: &str) -> io::Result<Link> {
-        let name = ServerName::try_from(bare(host).to_owned()).map_err(io::Error::other)?;
-        let mut session = ClientConnection::new(config, name).map_err(io::Error::other)?;
-        // The writer of a request bounds what it queues.
-        session.set_buffer_limit(None);
+    pub async fn secured(self, session: ClientConnection) -> io::Result<Link> {
         let mut tls = Tls {
             under: self,
             session,

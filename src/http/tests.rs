@@ -958,18 +958,24 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         (&*long, "tunnel error: proxy response headers too long"),
     ] {
         let answer = answer.to_owned();
-        let (port, _server) = serve(move |listener| {
+        let (port, server) = serve(move |listener| {
             let mut stream = accept(&listener);
             read_head(&mut stream);
+            let limit = stream.read_timeout().unwrap();
+            (stream.set_read_timeout(Some(Duration::from_millis(50)))).unwrap();
+            assert!(stream.read(&mut [0]).is_err(), "TLS started too early");
+            stream.set_read_timeout(limit).unwrap();
             stream.write_all(answer.as_bytes()).unwrap();
             let _ = stream.shutdown(Shutdown::Write);
-            let _ = stream.read(&mut [0]);
+            let more = stream.read(&mut [0]);
+            assert!(!matches!(more, Ok(1)), "TLS started without a tunnel");
         });
         let request = Request::new("GET", url("https://model.test/"));
         let client = through(Scheme::Http, port);
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
         assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
         assert_eq!(failed.cause(), why);
+        server.join().unwrap();
     }
 }
 
