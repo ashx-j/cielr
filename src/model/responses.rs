@@ -96,9 +96,9 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
-/// Bytes of request body handed to the connection at a time, but a long text goes over whole on route
-/// `anthropic`. With the 8 bytes that frame a chunk they fill 4 TLS records, which go out in 1 write. The
-/// connection does not look for an early answer between the writes of a longer piece.
+/// Bytes of request body handed to the connection at a time. With the 8 bytes that frame a chunk they
+/// fill 4 TLS records, which go out in 1 write. A longer piece needs a second write, and the
+/// connection does not look for an early answer between the two.
 const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
 /// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
@@ -349,7 +349,7 @@ enum Piece {
 
 /// The bytes of a piece, which say when the connection dropped them.
 struct Written {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     _written: oneshot::Sender<()>,
 }
 
@@ -359,7 +359,7 @@ impl AsRef<[u8]> for Written {
     }
 }
 
-/// Writes a request body into a channel the HTTP body reads from, in pieces of about
+/// Writes a request body into a channel the HTTP body reads from, in pieces of at most
 /// `BODY_PIECE` bytes, so the body is never whole in memory.
 pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
@@ -371,7 +371,7 @@ pub(super) struct BodyWriter {
 impl BodyWriter {
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
-            let take = (BODY_PIECE - self.buf.len().min(BODY_PIECE)).min(bytes.len());
+            let take = (BODY_PIECE - self.buf.len()).min(bytes.len());
             self.buf.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.buf.len() >= BODY_PIECE {
@@ -386,9 +386,15 @@ impl BodyWriter {
         value: &T,
     ) -> Result<(), Stop> {
         serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
-        if self.buf.len() >= BODY_PIECE {
-            self.flush().await?;
+        if self.buf.len() < BODY_PIECE {
+            return Ok(());
         }
+        let mut whole = Bytes::from(std::mem::take(&mut self.buf));
+        while whole.len() >= BODY_PIECE {
+            self.send(whole.split_to(BODY_PIECE)).await?;
+        }
+        self.buf.reserve_exact(BODY_PIECE);
+        self.buf.extend_from_slice(&whole);
         Ok(())
     }
 
@@ -397,13 +403,13 @@ impl BodyWriter {
             return Ok(());
         }
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        self.send(piece).await
+        self.send(piece.into()).await
     }
 
     /// Has the connection write a piece. The next one is made only after that. hyper drops an
     /// answer it has read when it then fails to write a piece it still holds, as it does when a
     /// provider refuses the request and closes the connection.
-    async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Stop> {
+    async fn send(&mut self, bytes: Bytes) -> Result<(), Stop> {
         let written = self.hand_over(bytes).await?;
         let _ = written.await;
         Ok(())
@@ -412,7 +418,7 @@ impl BodyWriter {
     /// Hands the connection a piece, and returns what ends when the connection wrote it. The
     /// runtime looks at the socket right before, except for the first piece: the provider cannot
     /// refuse what it has no part of, and the look would send the request's head on its own.
-    async fn hand_over(&mut self, bytes: Vec<u8>) -> Result<oneshot::Receiver<()>, Stop> {
+    async fn hand_over(&mut self, bytes: Bytes) -> Result<oneshot::Receiver<()>, Stop> {
         if std::mem::replace(&mut self.begun, true) {
             // tokio looks at the sockets in the first one. It then polls this before the connection's
             // task, which reads the answer in the second one.
@@ -434,7 +440,7 @@ impl BodyWriter {
         let rest = std::mem::take(&mut self.buf);
         let written = match rest.is_empty() {
             true => None,
-            false => Some(self.hand_over(rest).await?),
+            false => Some(self.hand_over(rest.into()).await?),
         };
         self.tx.send(Piece::End).await.map_err(|_| Stop::Closed)?;
         if let Some(written) = written {
@@ -490,7 +496,7 @@ impl BodyWriter {
             let (rest, encoded, last) = read.await.map_err(fail)?;
             file = rest;
             if !encoded.is_empty() {
-                self.send(encoded.into_bytes()).await?;
+                self.send(encoded.into()).await?;
             }
             if last {
                 return Ok(());
@@ -1517,7 +1523,6 @@ impl<C: Credentials> Client<C> {
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
         // timer of theirs fires while the stream runs.
         let mut upload;
-        let mut cut = false;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
@@ -1549,10 +1554,7 @@ impl<C: Credentials> Client<C> {
                         Poll::Ready(Err(Stop::Io(path, error))) => {
                             return Poll::Ready(Err(NoAnswer::Body(path, error)));
                         }
-                        Poll::Ready(ended) => {
-                            cut = ended.is_err();
-                            upload = None;
-                        }
+                        Poll::Ready(_) => upload = None,
                         Poll::Pending => {}
                     }
                 }
@@ -1574,8 +1576,10 @@ impl<C: Credentials> Client<C> {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        // Without the whole request the provider did no work, so sending it again costs nothing.
-        let whole = upload.is_none() && !cut && polled.load(Ordering::Relaxed);
+        // Without the whole request the provider did no work, so sending it again costs nothing. A
+        // connection that broke during the body does not say how much of it the provider had.
+        let broke = matches!(answer, Err(NoAnswer::Http(_)));
+        let whole = (upload.is_none() || broke) && polled.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
             let mut failure = Stream::default().broken(lead, detail);
             if !whole {
@@ -1804,6 +1808,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_goes_over_in_pieces() {
+        run(LIMIT, async {
+            let text = "a \"line\"\n".repeat(50_000);
+            let (tx, mut rx) = mpsc::channel(1);
+            let write = async {
+                let mut writer = BodyWriter {
+                    tx,
+                    buf: Vec::new(),
+                    begun: false,
+                };
+                writer.write(b"[").await?;
+                writer.write_json(&*text).await?;
+                writer.write(b"]").await?;
+                writer.end().await
+            };
+            let read = async {
+                let mut body = Vec::new();
+                while let Some(Piece::Data(piece)) = rx.recv().await {
+                    assert!(piece.len() <= BODY_PIECE, "{} bytes", piece.len());
+                    body.extend_from_slice(&piece);
+                }
+                body
+            };
+            let (written, body) = join2(write, read).await;
+            assert!(written.is_ok(), "the body was written");
+            assert_eq!(
+                serde_json::from_slice::<[String; 1]>(&body).unwrap(),
+                [text]
+            );
+        });
+    }
+
+    #[test]
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
@@ -1871,7 +1908,7 @@ mod tests {
                 begun: false,
             };
             let first = poll_fn(|cx| {
-                let first = pin!(writer.hand_over(b"a piece".to_vec()));
+                let first = pin!(writer.hand_over(Bytes::from_static(b"a piece")));
                 Poll::Ready(first.poll(cx).is_ready())
             });
             assert!(first.await, "the first piece waits for nothing");
@@ -2292,11 +2329,12 @@ mod tests {
         });
     }
 
-    /// A provider that never got the whole request did no work on it.
     #[test]
-    fn a_key_has_all_retries_for_a_request_that_broke_off_in_its_body() {
+    fn a_key_resends_once_after_a_connection_that_broke_in_the_body_or_after_it() {
         run(LIMIT, async {
-            for (whole, expected) in [(false, 4), (true, 2)] {
+            let (key, plan) = ((Api::OpenAi, 2), (Api::ChatGpt, 4));
+            for ((api, expected), whole) in [(key, false), (key, true), (plan, false), (plan, true)]
+            {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
                 let requests = Cell::new(0);
@@ -2315,7 +2353,7 @@ mod tests {
                         }
                     }
                 };
-                let client = client(url, fast()).on(Api::OpenAi);
+                let client = client(url, fast()).on(api);
                 // More than the connection takes in before the server reads.
                 let items: Vec<InputItem> = (0..800).map(|_| user(&"a".repeat(10_000))).collect();
                 let sent = tokio::select! {
@@ -2323,7 +2361,7 @@ mod tests {
                     () = serve => unreachable!("the server goes on"),
                 };
                 assert!(sent.is_err());
-                assert_eq!(requests.get(), expected, "whole: {whole}");
+                assert_eq!(requests.get(), expected, "{api:?}, whole: {whole}");
             }
         });
     }
