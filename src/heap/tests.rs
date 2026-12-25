@@ -335,12 +335,13 @@ fn waiting_for_another_thread_leaves_errno_alone() {
         let first = heap.lock(0);
         thread::scope(|scope| {
             scope.spawn(move || unsafe {
-                sender.send(libc::pthread_self()).unwrap();
+                sender.send(libc::pthread_self() as usize).unwrap();
                 *errno() = libc::EACCES;
                 call();
                 assert_eq!(*errno(), libc::EACCES);
             });
-            let waiting = receiver.recv().unwrap();
+            // A number for glibc, a pointer for musl.
+            let waiting = receiver.recv().unwrap() as libc::pthread_t;
             for _ in 0..50 {
                 thread::sleep(Duration::from_millis(1));
                 assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) }, 0);

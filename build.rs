@@ -32,9 +32,9 @@ fn main() {
     // runs ring's, so all of it is in front of the listed functions.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
-    // A thread writes to less than 1 page of `.data` and `.bss` together. So the large things it
-    // leaves alone, or rarely needs, are at their ends. The constants before them end with a page,
-    // because Linux would take a private one to clear the rest of it.
+    // After a turn a thread has written to 3 pages of `.data` and `.bss`, 2 of them the state of zig's
+    // malloc. The large things it leaves alone, or rarely needs, are at their ends. The constants
+    // before them end with a page, because Linux would take a private one to clear the rest of it.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
