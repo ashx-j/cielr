@@ -12,6 +12,8 @@
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
 //!   a part of its own. A block always goes back to the part its chunk is in.
 //! - A panic would take memory while a lock is held, so the heap aborts instead.
+//! - Every call leaves `errno` as it is, as the `free` of musl does. Rust frees a path before it reads
+//!   why the call with it failed.
 
 mod system;
 
@@ -40,12 +42,10 @@ const LEAST_KEPT: usize = 8;
 /// The allocations and the frees between 2 checks for kept pages that nothing needs. A piece of a
 /// request takes and drops about 17 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
-/// The checks of the first part between 2 looks at the others.
-const LOOK_EVERY: usize = 4;
 /// The first part, and 1 for each thread of tokio's pool (`limits::BLOCKING_THREADS`).
 const PARTS: usize = 5;
-/// How often a thread waits for another before it moves. A few searches at once stay below it, so
-/// their threads share the first part and its free memory.
+/// How often a thread waits for others before it moves. An ordinary turn stays below it, so its
+/// threads share the first part and its free memory.
 const MOST_WAITS: usize = if cfg!(miri) { 2 } else { 64 };
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
@@ -200,7 +200,6 @@ struct State {
     looked: usize,
     /// Since the last check.
     frees: usize,
-    checks: usize,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
@@ -258,9 +257,19 @@ impl Heap {
         Heap(parts)
     }
 
-    /// std's lock takes no memory on Linux, as of Rust 1.99.
     fn lock(&self, part: usize) -> MutexGuard<'_, State> {
-        self.0[part].lock().unwrap_or_else(PoisonError::into_inner)
+        match self.0[part].try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => self.wait(part),
+        }
+    }
+
+    /// std's lock takes no memory on Linux, as of Rust 1.99.
+    #[cold]
+    #[inline(never)]
+    fn wait(&self, part: usize) -> MutexGuard<'_, State> {
+        system::keep_errno(|| self.0[part].lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The part this thread takes blocks from.
@@ -269,20 +278,20 @@ impl Heap {
         match self.0[part].try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => self.wait(part),
+            Err(TryLockError::WouldBlock) => self.wait_or_move(part),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn wait(&self, mut part: usize) -> MutexGuard<'_, State> {
+    fn wait_or_move(&self, part: usize) -> MutexGuard<'_, State> {
         WAITS.set(WAITS.get() + 1);
-        if WAITS.get() >= MOST_WAITS && FIRST.load(Relaxed) != here() {
-            WAITS.set(0);
-            part = 1 + MOVED.fetch_add(1, Relaxed) % (PARTS - 1);
-            PART.set(part);
+        if WAITS.get() < MOST_WAITS || FIRST.load(Relaxed) == here() {
+            return self.wait(part);
         }
-        self.lock(part)
+        WAITS.set(0);
+        PART.set(1 + MOVED.fetch_add(1, Relaxed) % (PARTS - 1));
+        self.lock(PART.get())
     }
 
     /// Looks at the parts for which a thread moved.
@@ -314,7 +323,6 @@ impl State {
             checked: 0,
             looked: 0,
             frees: 0,
-            checks: 0,
             slabs: [null_mut(); CLASSES.len()],
         }
     }
@@ -505,8 +513,7 @@ impl State {
         self.unneeded = self.kept;
         self.checked = self.allocations;
         self.frees = 0;
-        self.checks += 1;
-        self.part == 0 && self.checks.is_multiple_of(LOOK_EVERY)
+        self.part == 0
     }
 
     /// Gives all free memory back when no thread took a block since the last look.

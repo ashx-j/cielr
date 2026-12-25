@@ -1,12 +1,12 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
-use std::time::Duration;
 use std::{env, fs, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
-    MOST_WAITS, PAGE, PAGES, PART, PARTS, State, WAITS, chunk_of, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, FIRST, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT,
+    MOST_KEPT, MOST_WAITS, PAGE, PAGES, PART, PARTS, State, WAITS, chunk_of, here, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -226,17 +226,16 @@ fn threads_free_each_others_blocks() {
 fn a_thread_that_waits_often_moves_until_it_rests() {
     let heap = Heap::new();
     let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
-    // Holds the first part, so the thread below can only end when it moves.
-    let first = heap.lock(0);
     let (part, block) = thread::scope(|scope| {
         let thread = scope.spawn(|| {
-            WAITS.set(MOST_WAITS - 1);
-            let block = Block::new(&heap, layout, false, 1);
-            (PART.get(), block)
+            for _ in 0..MOST_WAITS {
+                assert_eq!(PART.get(), 0);
+                drop(heap.wait_or_move(0));
+            }
+            (PART.get(), Block::new(&heap, layout, false, 1))
         });
         thread.join().unwrap()
     });
-    drop(first);
     assert_ne!(part, 0);
     block.free(&heap);
     // The block was taken since the last look, so its pages stay.
@@ -257,18 +256,56 @@ fn the_first_thread_never_moves() {
     let heap = Heap::new();
     let layout = Layout::from_size_align(40, 8).unwrap();
     Block::new(&heap, layout, false, 1).free(&heap);
-    let (sender, receiver) = mpsc::channel();
+    // The tests may run in another thread than the one that started the process.
+    assert_ne!(FIRST.swap(here(), Relaxed), 0);
+    for _ in 0..MOST_WAITS {
+        drop(heap.wait_or_move(0));
+    }
+    assert_eq!((WAITS.get(), PART.get()), (MOST_WAITS, 0));
+}
+
+fn errno() -> *mut i32 {
+    unsafe { libc::__errno_location() }
+}
+
+#[test]
+fn calls_that_linux_refuses_leave_errno_alone() {
+    unsafe {
+        *errno() = libc::EACCES;
+        let odd = std::ptr::without_provenance_mut(PAGE + 1);
+        assert!(system::map(1 << 60, 16).is_null());
+        if cfg!(not(miri)) {
+            assert!(!system::empty(odd, PAGE));
+            assert!(system::remap(odd, PAGE, 2 * PAGE).is_null());
+            system::unmap(odd, PAGE, PAGE);
+        }
+        assert_eq!(*errno(), libc::EACCES);
+        system::keep_errno(|| *errno() = libc::EAGAIN);
+        assert_eq!(*errno(), libc::EACCES);
+    }
+}
+
+/// Rust frees a path of more than 384 bytes between a failed call and its look at `errno`.
+#[test]
+fn waiting_for_other_threads_leaves_errno_alone() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(400, 1).unwrap();
     thread::scope(|scope| {
-        scope.spawn(|| {
-            let _first = heap.lock(0);
-            sender.send(()).unwrap();
-            thread::sleep(Duration::from_millis(100));
-        });
-        receiver.recv().unwrap();
-        WAITS.set(MOST_WAITS);
-        Block::new(&heap, layout, false, 1).free(&heap);
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..5 * STEPS {
+                    unsafe {
+                        PART.set(0);
+                        *errno() = libc::EACCES;
+                        let block = heap.alloc(layout);
+                        let block = heap.realloc(block, layout, 900);
+                        heap.dealloc(block, Layout::from_size_align(900, 1).unwrap());
+                        assert_eq!(*errno(), libc::EACCES);
+                    }
+                }
+            });
+        }
     });
-    assert!(WAITS.get() > MOST_WAITS && PART.get() == 0);
 }
 
 #[test]
