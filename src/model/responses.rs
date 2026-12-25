@@ -1199,6 +1199,11 @@ impl<C: Credentials> Client<C> {
         self
     }
 
+    /// Whether a request could go out now, with no refresh of the sign-in before it.
+    pub async fn is_ready(&self) -> bool {
+        self.credentials.is_ready().await
+    }
+
     /// Sends one model request and streams its answer. `on_event` hears each output event as
     /// it arrives. Returns the finished items and the usage, or the contract's error class.
     ///

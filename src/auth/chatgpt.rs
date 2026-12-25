@@ -853,6 +853,13 @@ impl Credentials for HeaderCredentials {
         }
     }
 
+    async fn is_ready(&self) -> bool {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.is_ready().await,
+            HeaderCredentials::Unreadable(_) => false,
+        }
+    }
+
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
@@ -876,8 +883,9 @@ pub struct ThreadCredentials {
     remedy: String,
 }
 
-impl Credentials for ThreadCredentials {
-    async fn token(&self) -> Result<String, ModelError> {
+impl ThreadCredentials {
+    /// The stored token, and whether it is fresh enough to send.
+    async fn stored(&self) -> Result<(String, bool), ModelError> {
         let file = self.chatgpt.read().await?;
         let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
         let registration = route
@@ -888,11 +896,21 @@ impl Credentials for ThreadCredentials {
             return Err(plan_use_off(registration));
         }
         let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
-        if tokens.expires_at > now() + margin {
-            return Ok(tokens.access_token.expose().to_owned());
+        let fresh = tokens.expires_at > now() + margin;
+        Ok((tokens.access_token.expose().to_owned(), fresh))
+    }
+}
+
+impl Credentials for ThreadCredentials {
+    async fn token(&self) -> Result<String, ModelError> {
+        match self.stored().await? {
+            (token, true) => Ok(token),
+            (seen, false) => self.chatgpt.refresh(self.registration, &seen, false).await,
         }
-        let seen = tokens.access_token.expose().to_owned();
-        self.chatgpt.refresh(self.registration, &seen, false).await
+    }
+
+    async fn is_ready(&self) -> bool {
+        matches!(self.stored().await, Ok((_, true)))
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
