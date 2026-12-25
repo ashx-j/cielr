@@ -200,9 +200,12 @@ fn threads_free_each_others_blocks() {
         for (seed, sender) in senders.into_iter().enumerate() {
             let (heap, receiver) = (&heap, receivers.remove(0));
             scope.spawn(move || {
-                PART.set(seed);
                 let mut random = Random(seed as u64 + 1);
                 for step in 0..STEPS / 4 {
+                    if step % 16 == 0 {
+                        PART.set(seed);
+                        heap.lock(seed).rests = false;
+                    }
                     let layout = Layout::from_size_align(random.size(), 8).unwrap();
                     sender
                         .send(Block::new(heap, layout, false, step as u8))
@@ -244,6 +247,16 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
     assert_eq!(chunks(&heap.lock(part)), 1);
     unsafe { heap.look() };
     assert_eq!(chunks(&heap.lock(part)), 0);
+    // Its thread is back with the others now, and can move there again.
+    PART.set(part);
+    Block::new(&heap, layout, false, 1).free(&heap);
+    assert_eq!((PART.get(), chunks(&heap.lock(part))), (0, 0));
+    for _ in 1..PARTS {
+        WAITS.set(MOST_WAITS);
+        assert!(!heap.wait_or_move(0).rests);
+        Block::new(&heap, layout, false, 1).free(&heap);
+        assert_ne!(PART.get(), 0);
+    }
 }
 
 #[cfg_attr(miri, ignore = "it starts a process")]
@@ -268,17 +281,16 @@ fn errno() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+#[cfg_attr(miri, ignore = "the calls of the stand-in do not fail")]
 #[test]
 fn calls_that_linux_refuses_leave_errno_alone() {
     unsafe {
         *errno() = libc::EACCES;
         let odd = std::ptr::without_provenance_mut(PAGE + 1);
         assert!(system::map(1 << 60, 16).is_null());
-        if cfg!(not(miri)) {
-            assert!(!system::empty(odd, PAGE));
-            assert!(system::remap(odd, PAGE, 2 * PAGE).is_null());
-            system::unmap(odd, PAGE, PAGE);
-        }
+        assert!(!system::empty(odd, PAGE));
+        assert!(system::remap(odd, PAGE, 2 * PAGE).is_null());
+        system::unmap(odd, PAGE, PAGE);
         assert_eq!(*errno(), libc::EACCES);
         system::keep_errno(|| *errno() = libc::EAGAIN);
         assert_eq!(*errno(), libc::EACCES);

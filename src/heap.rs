@@ -10,7 +10,7 @@
 //!   its last block. Linux gets back what no allocation needed for a while, and never on a timer.
 //! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
-//!   a part of its own. A block always goes back to the part its chunk is in.
+//!   a part of its own until that part rests. A block always goes back to the part its chunk is in.
 //! - A panic would take memory while a lock is held, so the heap aborts instead.
 //! - Every call leaves `errno` as it is, as the `free` of musl does. Rust frees a path before it reads
 //!   why the call with it failed.
@@ -200,6 +200,8 @@ struct State {
     looked: usize,
     /// Since the last check.
     frees: usize,
+    /// Whether a look found it unused. Its threads go back to the first part.
+    rests: bool,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
@@ -275,11 +277,17 @@ impl Heap {
     /// The part this thread takes blocks from.
     fn own(&self) -> MutexGuard<'_, State> {
         let part = PART.get();
-        match self.0[part].try_lock() {
+        let state = match self.0[part].try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => self.wait_or_move(part),
+        };
+        if state.rests {
+            drop(state);
+            PART.set(0);
+            return self.lock(0);
         }
+        state
     }
 
     #[cold]
@@ -291,7 +299,9 @@ impl Heap {
         }
         WAITS.set(0);
         PART.set(1 + MOVED.fetch_add(1, Relaxed) % (PARTS - 1));
-        self.lock(PART.get())
+        let mut state = self.lock(PART.get());
+        state.rests = false;
+        state
     }
 
     /// Looks at the parts for which a thread moved.
@@ -323,6 +333,7 @@ impl State {
             checked: 0,
             looked: 0,
             frees: 0,
+            rests: false,
             slabs: [null_mut(); CLASSES.len()],
         }
     }
@@ -516,12 +527,14 @@ impl State {
         self.part == 0
     }
 
-    /// Gives all free memory back when no thread took a block since the last look.
+    /// Lets the part rest, and gives all its free memory back, when no thread took a block since the
+    /// last look.
     unsafe fn look(&mut self) {
-        if self.looked == self.allocations && !self.chunks.is_null() {
+        self.rests = self.looked == self.allocations;
+        self.looked = self.allocations;
+        if self.rests && !self.chunks.is_null() {
             unsafe { self.give_back(self.kept, false) };
         }
-        self.looked = self.allocations;
     }
 
     /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and
