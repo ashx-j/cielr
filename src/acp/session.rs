@@ -454,10 +454,14 @@ impl<T: Thread + 'static> Session<T> {
         let id = self.next_prompt.get();
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
-        let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
+        let is_quick = prompt::is_quick(&content);
+        let build = move || prompt::build(id, content, sent, latest, &catalog);
+        let built = match is_quick {
+            true => build(),
+            false => tokio::task::spawn_blocking(build)
                 .await
-                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic())),
+        };
         if self.cancels.get() != cancels {
             return self.answer(request, Ok(Stop::Cancelled), Tokens::default(), false, None);
         }
