@@ -109,8 +109,17 @@ def certs():
     openssl("x509", "-req", "-in", "s.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "s.pem", "-days", "30", "-extfile", "ext")
     subprocess.run(["certutil", "-addstore", "-f", "Root", str(CERTS / "ca.pem")], check=True, capture_output=True)
 
+DIRECT = False  # No proxy: cielR looks the provider's name up and connects to it.
+def be_the_provider():
+    hosts = Path(os.environ["SystemRoot"]) / "System32/drivers/etc/hosts"; names = "api.openai.com", "auth.openai.com", "chatgpt.com"
+    hosts.write_text(hosts.read_text() + "".join(f"\n127.0.0.1 {n}" for n in names) + "\n"); subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+    for n in names: assert socket.gethostbyname(n) == "127.0.0.1", f"{n} is not this machine"
+
 class Model(lab.Model):
     """lab.py's model. Its script may hold a function that makes an answer from the end of the request. `keep` gets every request."""
+    def __init__(self, *a):
+        super().__init__(*a)
+        if DIRECT: self.sock.close(); self.sock = socket.create_server(("127.0.0.1", 443)); self.port = 443; threading.Thread(target=self.accept, daemon=True).start()
     keep, hold = None, None  # `hold` is (n, event): the next answer stops after n deltas until the event is set.
     def answer(self, c, items):
         if not self.hold: return super().answer(c, items)
@@ -126,12 +135,12 @@ class Model(lab.Model):
         try: self.serve_all(c)
         except (OSError, ValueError, ssl.SSLError): pass
     def serve_all(self, c):
-        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); head = b""
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); head = b"\r\n\r\n" if DIRECT else b""
         while b"\r\n\r\n" not in head:
             d = c.recv(4096)
             if not d: return
             head += d
-        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        if not DIRECT: c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         try: c = self.ctx.wrap_socket(c, server_side=True)
         except OSError as e: self.failed = repr(e); return
         self.joined(c); f = c.makefile("rb", 1 << 16)
@@ -175,7 +184,7 @@ class Lab(lab.Lab):
         keep = {k: os.environ[k] for k in ("SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramData", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE") if k in os.environ}
         user = self.dir / "user"; root = os.environ["SystemRoot"]
         return keep | {"USERPROFILE": str(user), "HOME": str(user), "APPDATA": str(user), "LOCALAPPDATA": str(user), "TEMP": str(user / "tmp"), "TMP": str(user / "tmp"), "CIELR_HOME": str(self.dir / "home"),
-                       "CIELR_BASH_PATH": str(BASH), "PATH": f"{GIT}\\usr\\bin;{GIT}\\cmd;{root}\\System32;{root}", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}"}
+                       "CIELR_BASH_PATH": str(BASH), "PATH": f"{GIT}\\usr\\bin;{GIT}\\cmd;{root}\\System32;{root}"} | ({} if DIRECT else {"HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}"})
     def start(self, args=("acp", "--route", "chatgpt")): return Acp(self, [str(self.bin), *args], self.env())
     def open(self): x = self.start(); x.new(); return x
     def close(self): self.model.sock.close(); clear(self.dir)
@@ -432,12 +441,13 @@ def slow(l):
 PARTS = {"start": start, "turn": turn, "long": long, "stream": stream, "delay": delay, "peak": peak, "exit": leave, "idle": idle, "cold": cold, "paced": paced, "fleet": fleet, "cancel": cancels, "slow": slow}
 
 def main():
-    global RATE
+    global RATE, DIRECT
     p = argparse.ArgumentParser(); p.add_argument("folder"); p.add_argument("--serve", action="store_true"); p.add_argument("--out", default="results.jsonl"); p.add_argument("--rounds", type=int, default=5)
-    p.add_argument("--seed", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--nopin", action="store_true"); p.add_argument("--minutes", type=float, default=300)
+    p.add_argument("--seed", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--nopin", action="store_true"); p.add_argument("--direct", action="store_true", help="no proxy, not for delay"); p.add_argument("--minutes", type=float, default=300)
     a = p.parse_args()
     if a.serve: return serve(a.folder)
-    begun = time.monotonic()
+    begun = time.monotonic(); DIRECT = a.direct
+    if DIRECT: be_the_provider()
     lab.certs = certs; sys.setswitchinterval(0.0002); threading.excepthook = lambda e: None if issubclass(e.exc_type, (OSError, ValueError, IndexError)) else threading.__excepthook__(e)
     if not a.nopin: ok(k32.SetProcessAffinityMask(k32.GetCurrentProcess(), OTHER_CPUS))
     RATE = cycles_per_ms(); print("cycles per ms", RATE, flush=True)

@@ -35,6 +35,7 @@
 # `told` counts the tool calls whose end the client hears only after the model, over pipes and sockets, on 1 and on all processors,
 #   with and without a tracer. The modes are those of told.py. 300 calls of 3 binaries take about 20 minutes in all 8.
 # `win` measures cielr.exe on 2 Windows runners: climb/win/winlab.py `rounds` (10) times, or some of its parts, such as start,turn,long,stream,fleet.
+#   `direct10` in place of `10` plays without a proxy.
 #   `tools` and `files` play climb/win/winplay.py there, `differ` those cases of differ.py that Windows can play, with climb/win/windiffer.py.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
