@@ -325,48 +325,15 @@ impl<B: Body> History<B> {
                     (entries, unreadable_record) = (Vec::new(), None);
                 }
             }
-            let scanned = match reader.scanned() {
-                None if !reader.read_line()? => break,
-                // The line may be whole only now.
-                None => B::scanned(reader.line(), reader.start.offset).map(|(entry, _)| entry),
-                scanned => scanned,
+            let Some((peek, record)) = reader.next_record()? else {
+                break;
             };
-            if let Some(entry) = scanned {
-                if entry.seq > reader.next.last_seq {
-                    reader.next.last_seq = entry.seq;
-                    entries.push(entry);
-                }
-                continue;
+            if peek.kind == Kind::Compaction {
+                (look, unreadable_record) = (true, None);
             }
-            let line = &reader.buffer[reader.line.clone()];
-            let at = reader.start.offset;
-            if start_kind(line).is_none() {
-                // `Entry` reads a kind with escapes, which `Peek` refuses.
-                reader.peek()?;
-            }
-            let entry = serde_json::from_slice::<Entry<&RawValue>>(line).ok();
-            let (seq, compacts) = match &entry {
-                Some(entry) => (entry.seq, matches!(entry.record, Record::Compaction(_))),
-                None => {
-                    let peek = reader.peek()?;
-                    (peek.seq, peek.kind == Kind::Compaction)
-                }
-            };
-            if seq <= reader.next.last_seq {
-                continue;
-            }
-            reader.next.last_seq = seq;
-            if compacts {
-                look = true;
-                unreadable_record = None;
-            }
-            match entry {
-                Some(entry) => add(&mut entries, seq, entry.record, |record| {
-                    B::loaded(record, line, at)
-                }),
-                None => {
-                    unreadable_record.get_or_insert(reader.bad_line());
-                }
+            match record {
+                Some(record) => add(&mut entries, peek.seq, record),
+                None => drop(unreadable_record.get_or_insert(reader.bad_line())),
             }
         }
         if let Some(error) = unreadable_record {
@@ -415,9 +382,7 @@ impl<B: Body> History<B> {
         for record in records {
             let seq = self.next_seq;
             self.next_seq += 1;
-            add(entries, seq, record, |record| {
-                B::appended(record, &mut lines)
-            });
+            add(entries, seq, B::appended(record, &mut lines));
         }
     }
 
@@ -528,17 +493,17 @@ impl<B: Body> History<B> {
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
         let read = LogReader::open(&self.paths)
             .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
-        match read {
-            Ok(history) if history.next_seq < self.next_seq && self.is_whole(&writer)? => {
-                return Ok(writer);
-            }
-            Ok(history) => *self = history,
-            Err(_) if self.is_unchanged() => return Ok(writer),
-            Err(error) => {
-                (self.log, self.seen) = (None, None);
-                return Err(error);
-            }
+        let stays = match &read {
+            Ok(history) => history.next_seq < self.next_seq && self.is_whole(&writer)?,
+            Err(_) => self.is_unchanged(),
+        };
+        if stays {
+            return Ok(writer);
         }
+        if read.is_err() {
+            (self.log, self.seen) = (None, None);
+        }
+        *self = read?;
         self.open(writer.lock)
     }
 
@@ -701,14 +666,9 @@ fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
     lines
 }
 
-/// Adds a record to a history, as `keep` makes it. A compaction clears the history first, and the
-/// records of its `start` follow it as entries of their own.
-fn add<B, C>(
-    entries: &mut Vec<Entry<C>>,
-    seq: u64,
-    mut record: Record<B>,
-    mut keep: impl FnMut(Record<B>) -> Record<C>,
-) {
+/// Adds a record to a history. A compaction clears the history first, and the records of its `start`
+/// follow it as entries of their own.
+fn add<B>(entries: &mut Vec<Entry<B>>, seq: u64, mut record: Record<B>) {
     let start = match &mut record {
         Record::Compaction(compaction) => {
             *entries = Vec::with_capacity(1 + compaction.start.len());
@@ -716,12 +676,8 @@ fn add<B, C>(
         }
         _ => Vec::new(),
     };
-    for record in [record].into_iter().chain(start) {
-        entries.push(Entry {
-            seq,
-            record: keep(record),
-        });
-    }
+    let records = [record].into_iter().chain(start);
+    entries.extend(records.map(|record| Entry { seq, record }));
 }
 
 /// Drops each run of reasoning items that no message or tool call follows, as a crash in the
@@ -946,6 +902,9 @@ pub(super) struct LogReader {
     limit: u64,
 }
 
+/// A line and its record, `None` when this version cannot read that.
+type Found<B> = (Peek, Option<Record<B>>);
+
 impl LogReader {
     /// Opens the log and reads its header.
     pub(super) fn open(paths: &Paths) -> Result<(LogReader, Header), Error> {
@@ -972,10 +931,8 @@ impl LogReader {
             next: Position::default(),
             limit: u64::MAX,
         };
-        let header = match reader.read_line()? {
-            true => serde_json::from_slice::<Header>(reader.line()).ok(),
-            false => None,
-        };
+        let line = reader.next_line::<()>(|_, _| None)?;
+        let header = line.and_then(|_| serde_json::from_slice::<Header>(reader.line()).ok());
         let Some(header) = header else {
             return Err(bad(&reader.path, "has no valid header"));
         };
@@ -994,16 +951,45 @@ impl LogReader {
     /// does not read.
     pub(super) fn next(&mut self) -> Result<Option<Peek>, Error> {
         loop {
-            let peek = match self.peeked() {
-                None if !self.read_line()? => return Ok(None),
-                None => self.peek()?,
-                Some(peek) => peek,
+            let peek = match self.next_line(|log, _| Peek::scanned(log))? {
+                None => return Ok(None),
+                Some(Some(peek)) => peek,
+                Some(None) => self.peek()?,
             };
-            if peek.seq > self.next.last_seq {
-                self.next.last_seq = peek.seq;
+            if self.is_new(peek.seq) {
                 return Ok(Some(peek));
             }
         }
+    }
+
+    /// `next` with the line's record.
+    fn next_record<B: Body>(&mut self) -> Result<Option<Found<B>>, Error> {
+        loop {
+            let (peek, record) = match self.next_line(B::scanned)? {
+                None => return Ok(None),
+                Some(Some(Entry { seq, record })) => {
+                    // `scanned` leaves the other kinds to serde.
+                    let kind = Kind::Other;
+                    (Peek { seq, kind }, Some(record))
+                }
+                Some(None) => {
+                    let (line, at) = (self.line(), self.start.offset);
+                    let entry = serde_json::from_slice::<Entry<&RawValue>>(line).ok();
+                    let record = entry.map(|entry| B::loaded(entry.record, line, at));
+                    (self.peek()?, record)
+                }
+            };
+            if self.is_new(peek.seq) {
+                return Ok(Some((peek, record)));
+            }
+        }
+    }
+
+    /// Whether the current line, with the number `seq`, counts.
+    fn is_new(&mut self, seq: u64) -> bool {
+        let new = seq > self.next.last_seq;
+        self.next.last_seq = self.next.last_seq.max(seq);
+        new
     }
 
     /// Goes on at the last compaction after here, so loading holds the current history and not every
@@ -1114,10 +1100,15 @@ impl LogReader {
         Ok(())
     }
 
-    /// Reads one whole line into `line`. `false` at the end of the file and at a partial last line.
-    fn read_line(&mut self) -> Result<bool, Error> {
+    /// Goes to the next line, and returns what `scan` reads from it, if it can. `scan` gets the whole
+    /// lines in `buffer` and where they are in the log, and returns the line's length too, which saves
+    /// looking for its end. `None` at the end of the file and at a partial last line.
+    fn next_line<T>(
+        &mut self,
+        scan: impl FnOnce(&[u8], u64) -> Option<(T, usize)>,
+    ) -> Result<Option<Option<T>>, Error> {
         if self.next.offset >= self.limit {
-            return Ok(false);
+            return Ok(None);
         }
         self.line.start = self.line.end;
         while self.line.end >= self.whole {
@@ -1125,41 +1116,25 @@ impl LogReader {
             let read = self.fill();
             if read.map_err(|error| unreadable(&self.path, &error))? == 0 {
                 self.limit = self.next.offset;
-                return Ok(false);
+                return Ok(None);
             }
         }
-        let mut unread = &self.buffer[self.line.end..self.whole];
-        self.line.end += unread.skip_until(b'\n').expect("memory reads");
-        self.took_line();
-        Ok(true)
-    }
-
-    /// `read_line` for a line that is in `buffer` whole and that `Body::scanned` reads.
-    fn scanned<B: Body>(&mut self) -> Option<Entry<B>> {
-        let unread = self.buffer.get(self.line.end..self.whole)?;
-        let (entry, len) = B::scanned(unread, self.next.offset)?;
-        self.line = self.line.end..self.line.end + len;
-        self.took_line();
-        Some(entry)
-    }
-
-    /// `read_line` and `peek` for a line that is in `buffer` whole and that `Peek::scanned` reads.
-    fn peeked(&mut self) -> Option<Peek> {
-        let unread = self.buffer.get(self.line.end..self.whole)?;
-        let (peek, len) = Peek::scanned(unread)?;
-        self.line = self.line.end..self.line.end + len;
-        self.took_line();
-        Some(peek)
-    }
-
-    /// `line` is a new one.
-    fn took_line(&mut self) {
-        self.start = self.next;
-        self.next = Position {
-            offset: self.next.offset + self.line.len() as u64,
-            lines: self.next.lines + 1,
-            last_seq: self.next.last_seq,
+        let lines = &self.buffer[..self.whole];
+        let read = match scan(&lines[self.line.start..], self.next.offset) {
+            Some((read, len)) => {
+                self.line.end = self.line.start + len;
+                Some(read)
+            }
+            None => {
+                let mut unread = &lines[self.line.end..];
+                self.line.end += unread.skip_until(b'\n').expect("memory reads");
+                None
+            }
         };
+        self.start = self.next;
+        self.next.offset += self.line.len() as u64;
+        self.next.lines += 1;
+        Ok(Some(read))
     }
 
     /// Reads on in the file, behind the start of a line in `line`, which it moves to the front of
