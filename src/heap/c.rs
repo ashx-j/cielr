@@ -3,28 +3,31 @@
 //!
 //! zig's `strdup` uses zig's `malloc` whatever else is linked, so it is here too. So do `strndup`,
 //! `aligned_alloc` and others that no library here calls. `scripts/one-malloc.ld` has the linker
-//! refuse a program that does. It cannot see `malloc_usable_size`, so that one is here.
+//! refuse a program that does. It cannot see `malloc_usable_size`, so that one is here. Rust's own
+//! library calls `posix_memalign`, in code that only the release build leaves out.
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 
 use super::ALIGN;
 use crate::HEAP;
 
-/// A block with room for its size in front of what C gets, which has C's largest alignment.
-fn layout(size: usize) -> Option<Layout> {
-    Layout::from_size_align(size.checked_add(ALIGN)?, ALIGN).ok()
+/// A block with room for its layout in front of what C gets. `align` is `ALIGN` or more.
+fn layout(size: usize, align: usize) -> Option<Layout> {
+    const { assert!(size_of::<Layout>() <= ALIGN) };
+    Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
-/// Keeps `layout`'s size in the block. C gets what follows, or null and the reason.
+/// Keeps `layout` in the block. C gets what follows, or null and the reason.
 unsafe fn hand_out(block: *mut u8, layout: Layout) -> *mut c_void {
     if block.is_null() {
         return no_memory();
     }
     unsafe {
-        block.cast::<usize>().write(layout.size());
-        block.add(ALIGN).cast()
+        let memory = block.add(layout.align());
+        memory.cast::<Layout>().sub(1).write(layout);
+        memory.cast()
     }
 }
 
@@ -37,15 +40,14 @@ fn no_memory() -> *mut c_void {
 /// The block that `hand_out` made `memory` of.
 unsafe fn block_of(memory: *mut c_void) -> (*mut u8, Layout) {
     unsafe {
-        let block = memory.cast::<u8>().sub(ALIGN);
-        let size = block.cast::<usize>().read();
-        (block, Layout::from_size_align_unchecked(size, ALIGN))
+        let layout = memory.cast::<Layout>().sub(1).read();
+        (memory.cast::<u8>().sub(layout.align()), layout)
     }
 }
 
 #[cfg_attr(target_env = "musl", unsafe(no_mangle))]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    let Some(layout) = layout(size) else {
+    let Some(layout) = layout(size, ALIGN) else {
         return no_memory();
     };
     unsafe { hand_out(HEAP.alloc(layout), layout) }
@@ -53,7 +55,7 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 
 #[cfg_attr(target_env = "musl", unsafe(no_mangle))]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-    let Some(layout) = count.checked_mul(size).and_then(layout) else {
+    let Some(layout) = count.checked_mul(size).and_then(|size| layout(size, ALIGN)) else {
         return no_memory();
     };
     unsafe { hand_out(HEAP.alloc_zeroed(layout), layout) }
@@ -64,11 +66,11 @@ pub unsafe extern "C" fn realloc(memory: *mut c_void, size: usize) -> *mut c_voi
     if memory.is_null() {
         return unsafe { malloc(size) };
     }
-    let Some(new) = layout(size) else {
-        return no_memory();
-    };
     unsafe {
         let (block, old) = block_of(memory);
+        let Some(new) = layout(size, old.align()) else {
+            return no_memory();
+        };
         hand_out(HEAP.realloc(block, old, new.size()), new)
     }
 }
@@ -100,5 +102,28 @@ pub unsafe extern "C" fn malloc_usable_size(memory: *mut c_void) -> usize {
     if memory.is_null() {
         return 0;
     }
-    unsafe { block_of(memory).1.size() - ALIGN }
+    let (_, layout) = unsafe { block_of(memory) };
+    layout.size() - layout.align()
+}
+
+#[cfg_attr(target_env = "musl", unsafe(no_mangle))]
+pub unsafe extern "C" fn posix_memalign(
+    memory: *mut *mut c_void,
+    align: usize,
+    size: usize,
+) -> c_int {
+    if !align.is_power_of_two() {
+        return libc::EINVAL;
+    }
+    let Some(layout) = layout(size, align.max(ALIGN)) else {
+        return libc::ENOMEM;
+    };
+    unsafe {
+        let new = hand_out(HEAP.alloc(layout), layout);
+        if new.is_null() {
+            return libc::ENOMEM;
+        }
+        memory.write(new);
+    }
+    0
 }
