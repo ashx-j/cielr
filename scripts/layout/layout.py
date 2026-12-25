@@ -22,7 +22,7 @@ of their names.
 Of 1.1 MiB of constants a turn reads 60 KiB. Most have no name in the code. The compiler names them
 after a hash of their crate and a number, so another version, feature or profile of a dependency and
 another compiler rename them. cielR's own unnamed ones get new names with every change and are not
-listed.
+listed. The others are in the order of the functions, the simplest session first.
 
 The list starts with what a thread of the sessions held when it was new. That is what `check` goes by
 for the constants.
@@ -51,6 +51,8 @@ TARGET = "x86_64-unknown-linux-musl"
 FOLDER = ROOT / "target/layout"
 # A function that the tests of so many modules run belongs to no feature.
 MANY = 4
+# In such pieces Linux maps a file.
+PIECE = 1 << 16
 # Whether a small function runs often depends on timing, and 1 that runs among code that does not
 # costs as much as a large one. So all small ones the tests run are next to each other.
 SMALL_BYTES = 256
@@ -73,7 +75,9 @@ GROWTH_MAX = 0.15
 TIMES = 7
 # The first line of the list, and the titles of the groups that the sessions fill.
 TOTAL = "# {} names."
-START, TURNS, READ = "# Every thread, from its start on.", "# Turns.", "# Constants the sessions read."
+START, TURNS = "# Every thread, from its start on.", "# Turns."
+# `build.rs` puts ring's tables between these 2.
+COMMON, READ = "# Constants every turn reads.", "# Constants the sessions read."
 # How to see the linker's map, for an error that needs it.
 MAP = f"cargo rustc --bin cielr --release --target {TARGET} -- -C link-arg=-Wl,--print-map -W linker-messages"
 # The constants that `build.rs` orders, by the name of their section.
@@ -267,18 +271,30 @@ def listed(*titles):
     return found
 
 
+def constant_groups(used, places, before):
+    """The titles and the names of the constants that each session uses, those of the simplest first."""
+    # Neighbours of a constant that fills whole pieces of 64 KiB gain nothing from it, and it pushes them apart.
+    small = {name for _, size, name in places if size < PIECE}
+    order = sorted(steady(dict.fromkeys(name for names in used.values() for name in names if name in small), before),
+                   key=lambda name: [name not in used[play] for play in [*STARTS, "answered", "returned", "everyday", "claude"]])
+    common = {name for play in [*STARTS, "answered"] for name in used[play]}
+    return [COMMON, *(name for name in order if name in common), READ, *(name for name in order if name not in common)]
+
+
 def record():
     if not shutil.which("valgrind"):
         raise SystemExit("Install valgrind first.")
     if not CLAUDE.exists() or os.environ.get("CIELR_SKIP_CLAUDE_TESTS") == "1":
         raise SystemExit(f"The Claude route has to run, with Claude Code at {CLAUDE}.")
-    old, before = ORDER.read_text(), listed(START, TURNS, READ)
+    old, before = ORDER.read_text(), listed(START, TURNS, COMMON, READ)
     program, places = traceable()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
     ran = {play: called(program, play) for play in [*PLAYS, *TOOLS]}
+    # The table that a `match` jumps with has the function's name. A session of another user may take the branch that reads it.
+    tables = {play: {name: None for _, _, name in places if CONSTANT.fullmatch(name)[2] in ran[play]} for play in PLAYS}
     starts = [ran.pop(play) for play in STARTS]
     turns = [ran.pop(play) for play in SIMPLE]
     first, plays = dict.fromkeys(name for names in starts for name in names), Counter(name for names in [*turns, *ran.values()] for name in names)
@@ -306,8 +322,7 @@ def record():
     for title, ran in groups.items():
         lines += [title, *(name for name in dict.fromkeys(ran) if name in known and name not in placed)]
         placed.update(ran)
-    used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
-    lines += [READ, *steady(used, before)]
+    lines += constant_groups({play: reads(program, places, play) | tables[play] for play in PLAYS}, places, before)
     lines.insert(0, TOTAL.format(sum(not line.startswith("#") for line in lines)))
     try:
         # The builds need the names, and the sizes need the builds.
