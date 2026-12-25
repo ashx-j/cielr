@@ -126,6 +126,11 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | The form about a project's MCP server | 2,000 characters | The server is left out with a warning. |
 | Answers to an HTTP MCP server's own requests at once | 8 | Further requests get no answer. |
 | Warm Claude Code processes per machine | 2 | A further one stops 5 s after its turn. |
+| The head of an HTTP answer | 408 KiB and 100 header lines, 8 KiB from a proxy | The request fails. |
+| What an HTTP server writes around the chunks of 1 answer | 16 KiB | The request fails. |
+| An HTTP answer that comes while cielR still sends the request | 256 KiB | cielR leaves the rest of the request unsent. |
+| A provider's error answer | 64 KiB, or 128 KiB of it when they are here already | The rest is ignored. |
+| Reads at once from an HTTP connection between 2 requests | 8 | cielR closes the connection. |
 | Session data on disk | 30 days since last use | Pruned, see "Session log". |
 
 ## Architecture
