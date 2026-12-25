@@ -511,10 +511,26 @@ impl<B: Body> History<B> {
         self.open(lock)
     }
 
-    /// Reads the log again under the lock that `writer` holds.
+    /// Reads the log again under the lock that `writer` holds. When something else wrote what is no
+    /// record, but left alone what the history has, both stay as they are and `writer` writes over it.
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
-        self.seen = None;
+        let read = LogReader::open(&self.paths)
+            .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
+        match read {
+            Ok(history) => *self = history,
+            Err(_) if self.is_unchanged() => return Ok(writer),
+            Err(error) => {
+                (self.log, self.seen) = (None, None);
+                return Err(error);
+            }
+        }
         self.open(writer.lock)
+    }
+
+    /// Whether the log still has every item of the history.
+    fn is_unchanged(&self) -> bool {
+        let mut items = self.entries.iter().filter_map(|entry| entry.record.item());
+        items.all(|item| self.read(item).is_ok())
     }
 
     fn open(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {

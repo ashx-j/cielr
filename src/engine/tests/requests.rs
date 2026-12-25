@@ -171,6 +171,29 @@ fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn
     }
 }
 
+/// As in the release, which never read the log of an open thread again.
+#[test]
+fn an_open_thread_goes_on_after_a_resume_when_something_added_a_broken_line_to_its_log() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Yes."].map(|text| answer(&[message(text)]));
+        let server = FakeServer::start(replies.into()).await;
+        let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let log = log_path(&scratch, thread.id());
+        let whole = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, format!("{whole}no record\n")).unwrap();
+
+        thread.resumed();
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(sent.contains("Hi."), "{sent}");
+        let after = std::fs::read_to_string(&log).unwrap();
+        assert!(after.starts_with(&whole) && !after.contains("no record"));
+    });
+}
+
 fn text(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
