@@ -24,8 +24,9 @@ fn main() {
         } else if name.starts_with(".data.rel.ro.") {
             pointers += &format!("*({name})\n");
         } else if !name.starts_with('#') {
-            // Code that LLVM thinks rarely runs is in a section with a prefix.
-            functions += &format!("*(.text.{name} .text.unlikely.{name})\n");
+            // Code that LLVM thinks rarely runs is in a section with a prefix, and zig's own C library
+            // in one with another prefix once the binary is stripped.
+            functions += &format!("*(.text.{name} .text.unlikely.{name} .text..L{name})\n");
         }
     }
     // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
