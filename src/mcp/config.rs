@@ -19,7 +19,6 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use reqwest::Url;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,6 +29,7 @@ use super::toolbox::{CIEL, SEARCH, namespace};
 use super::warn;
 use crate::auth::store::rename_retrying;
 use crate::engine::new_id;
+use crate::http::Url;
 use crate::identity::{HOME_DIR, NAME};
 use crate::limits::{
     MCP_CONFIG_MAX_BYTES, MCP_LIST_MAX_BYTES, MCP_QUESTION_MAX_CHARS, MCP_SERVERS_MAX,
@@ -318,13 +318,12 @@ fn entry(
             let written = Url::parse(url).ok();
             let url = variables.expand(url)?;
             let address = Url::parse(&url).map_err(|_| "its url is no address".to_owned())?;
-            if project && (!address.username().is_empty() || address.password().is_some()) {
+            if project && address.credentials().is_some() {
                 return Err(
                     "its address has a name before the host, which looks like one".to_owned(),
                 );
             }
-            let host = (written.as_ref().and_then(Url::host_str))
-                .filter(|host| address.host_str() == Some(host));
+            let host = (written.as_ref().map(Url::host)).filter(|host| address.host() == *host);
             (gives, to) = ("sends", host.unwrap_or("this address").to_owned());
             Target::Http {
                 url,
