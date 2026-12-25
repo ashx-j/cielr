@@ -78,14 +78,6 @@ impl Input {
         })
     }
 
-    /// Whether the call reads files and does nothing else.
-    pub fn only_reads(&self) -> bool {
-        matches!(
-            self,
-            Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)
-        )
-    }
-
     /// Whether the call is a `bash` call that starts a background command.
     pub fn is_background(&self) -> bool {
         matches!(self, Input::Bash(args) if args.background == Some(true))
