@@ -37,7 +37,7 @@ use crate::proc;
 /// as lunR does since pi#5303.
 pub const PIPE_GRACE: Duration = Duration::from_millis(200);
 
-/// Bytes read from a command at once, all that a full pipe holds on Linux.
+/// Bytes read from a command at once, what a pipe on Linux holds unless someone changed its size.
 const READ_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

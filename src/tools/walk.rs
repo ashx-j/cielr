@@ -1,9 +1,11 @@
 //! The walk of `grep`, `find` and `ls`: what a folder holds, sorted by name, without what
 //! `.gitignore`, `.ignore` and git's excludes skip.
 //!
-//! It gives what a walk of the `ignore` crate gives, whose rules it uses and a test compares it
-//! with. That walk looks for 5 files in every folder. This one takes from the folder's listing
-//! which of them exist, and reads git's rules only inside a repository, where alone they apply.
+//! It uses the rules of the `ignore` crate and gives what a walk of that crate gives, which a test
+//! compares on random folders. That walk looks for 5 files in every folder. This one takes from the
+//! folder's listing which of them exist, so it misses one that appears after the listing. It reads
+//! git's rules only inside a repository, where alone they apply. It leaves out those of a worktree
+//! whose `commondir` starts with an empty line.
 
 use std::cell::OnceCell;
 use std::ffi::OsString;
