@@ -34,7 +34,7 @@ case $part in
     for kind in mixed grep find read usual; do soak wide --kind $kind --turns 60; soak wide --kind $kind --turns 60 --serial; done
     for n in 1 2 3 4; do soak wide --kind "$n greps" --turns 60; done
     soak wide --kind mixed --turns 20 --strace; soak wide --kind usual --turns 20 --strace ;;
-  cost) sudo apt-get install -y strace >/dev/null; soak cost --turns 60 ;;
+  cost*) grep -m1 "model name" /proc/cpuinfo; soak cost --turns 100 --seed "$part" ;; # cost[-<seed>]
   why-cost) # where small turns spend their time and their page faults, in builds with symbols
     eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' <(curl -fsSL https://raw.githubusercontent.com/ashx-j/cielr/main/.github/workflows/ci.yml))"
     curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
