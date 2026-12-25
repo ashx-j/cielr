@@ -1,0 +1,29 @@
+name: windows lab
+on: { push: { branches: ["climb/windows-lab"] } }
+permissions: { contents: read, actions: read }
+env: { GH_TOKEN: "${{ github.token }}", PYTHONUTF8: 1, PYTHONUNBUFFERED: 1 }
+jobs:
+  play:
+    runs-on: windows-2025
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - { n: 1, binaries: "main history-new history-in-log stack", run: "powershell -File climb/win/defender.ps1 && python climb/win/winplay.py bin files 2>&1 | tee out-files.txt" }
+          - { n: 2, binaries: "main main2 history-new resume-new own-http-new edit-cost-new", run: "python climb/win/winlab.py bin --out out5.jsonl --rounds 14 --seed 700 --only start,turn,long,stream,peak,exit" }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          bash climb/win/fetch.sh ${{ matrix.binaries }}
+          python --version; nproc
+          powershell -c 'Get-MpComputerStatus | select RealTimeProtectionEnabled,AntivirusEnabled,AMRunningMode | fl; Get-CimInstance Win32_Processor | select Name,NumberOfCores,NumberOfLogicalProcessors | fl; (Get-CimInstance Win32_OperatingSystem).Version'
+      - run: |
+          set -o pipefail
+          ${{ matrix.run }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "out${{ matrix.n }}", path: "out*", retention-days: 7 }
