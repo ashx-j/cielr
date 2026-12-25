@@ -1,4 +1,5 @@
-"""Notes which functions of a program run, with a breakpoint at the start of each.
+"""Notes which functions of a program run, with a breakpoint at the start of each. A function's split
+part, `<function>.cold`, has one at every instruction, because the function jumps into the middle.
 
 Every function keeps its breakpoint until it first runs, so a traced program is almost as fast as
 an untraced one. Linux on x86-64 only.
@@ -32,10 +33,12 @@ class Program:
         self.functions, self.sizes = {}, {}
         for line in self.readelf("-s"):
             field = line.split()
-            if len(field) > 7 and field[3] == "FUNC" and field[6].isdigit():
+            if len(field) > 7 and (field[3] == "FUNC" or field[7].endswith(".cold")) and field[6].isdigit():
                 address = int(field[1], 16)
                 self.functions.setdefault(address, []).append(field[7])
                 self.sizes[address] = max(int(field[2], 0), self.sizes.get(address, 0))
+        for address, part in self.split():
+            self.functions.setdefault(address, []).append(part)
         # Of each code section: its address, its bytes, and those with the breakpoints.
         self.code = []
         for line in self.readelf("-S"):
@@ -50,8 +53,20 @@ class Program:
         if not self.functions:
             raise SystemExit(f"{path} has no symbols")
 
+    def lines(self, *command):
+        return subprocess.run([*command, self.path], check=True, capture_output=True, text=True).stdout.splitlines()
+
     def readelf(self, what):
-        return subprocess.run(["readelf", "-W", what, self.path], check=True, capture_output=True, text=True).stdout.splitlines()
+        return self.lines("readelf", "-W", what)
+
+    def split(self):
+        """The address of each instruction of the split parts, with the name of its part."""
+        part = None
+        for line in self.lines("objdump", "-dw", "--no-show-raw-insn"):
+            if header := re.match(r"[0-9a-f]+ <(.+)>:$", line):
+                part = header[1] if header[1].endswith(".cold") else None
+            elif part and (found := re.match(r"\s*([0-9a-f]+):\t", line)):
+                yield int(found[1], 16), part
 
     def runs_in(self, pid):
         try:

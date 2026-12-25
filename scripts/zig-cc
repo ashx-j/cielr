@@ -26,6 +26,9 @@ for arg in "$@"; do
     # zig ships LLVM's libunwind in place of libgcc's unwinder, and links the rest on its own.
     -lgcc_s | -lgcc_eh) args+=(-lunwind) ;;
     -lgcc | -l:libpthread.a | -lwindows | -lmsvcrt | -lmingwex | -lmingw32) ;;
+    # How rustc links the build that records the profile. zig drops a bare `-u`.
+    -u) ;;
+    __llvm_profile_runtime) args+=(-Wl,-u,__llvm_profile_runtime) ;;
     # Linker options zig's lld does not accept.
     -Wl,-O1 | -Wl,--disable-auto-image-base | -Wl,--dynamicbase | -Wl,--large-address-aware | -Wl,--high-entropy-va) ;;
     *) args+=("$arg") ;;

@@ -1,13 +1,28 @@
 #!/usr/bin/env bash
-# rustc wrapper set in .cargo/config.toml. For x86_64-pc-windows-gnu it adds
-# `-C dlltool=<this folder>/zig-dlltool` with an absolute path: a relative one in rustflags
-# breaks, because cargo runs rustc for registry crates from their own folder.
+# rustc wrapper set in .cargo/config.toml. It makes paths in rustflags absolute, because cargo runs
+# rustc for registry crates from their own folder.
+# For x86_64-pc-windows-gnu it adds `-C dlltool=<this folder>/zig-dlltool`.
+# With a profile, for x86_64-unknown-linux-musl, it completes the path of that and names each crate by
+# its package and version. cargo's name for it also depends on the features and on the versions of all
+# crates below it, and with another name the profile no longer fits its functions.
 # Every other call passes through unchanged. A RUSTC_WRAPPER in the environment (sccache, for
-# example) replaces this file, and the Windows build then fails on raw-dylib crates.
+# example) replaces this file, and both builds then fail.
 set -euo pipefail
 rustc="$1"
 shift
-if [[ " $* " == *" --target x86_64-pc-windows-gnu "* ]]; then
-  exec "$rustc" "$@" -C "dlltool=$(dirname "$(realpath "$0")")/zig-dlltool"
-fi
+scripts="$(dirname "$(realpath "$0")")"
+case " $* " in
+  *" --target x86_64-pc-windows-gnu "*) set -- "$@" -C "dlltool=$scripts/zig-dlltool" ;;
+  *" --target x86_64-unknown-linux-musl "*" profile-"*)
+    args=()
+    for arg in "$@"; do
+      case "$arg" in
+        profile-use=scripts/*) arg="profile-use=$scripts/${arg#profile-use=scripts/}" ;;
+        metadata=*) arg="metadata=$CARGO_PKG_NAME-$CARGO_PKG_VERSION" ;;
+      esac
+      args+=("$arg")
+    done
+    set -- "${args[@]}"
+    ;;
+esac
 exec "$rustc" "$@"

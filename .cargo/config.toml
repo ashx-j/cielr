@@ -11,7 +11,20 @@ linker = "scripts/zig-cc"
 # Static by default. zig links its own musl crt and libc, so rustc leaves out its copies.
 [target.x86_64-unknown-linux-musl]
 linker = "scripts/zig-cc"
-rustflags = ["-C", "link-arg=--target=x86_64-unknown-linux-musl", "-C", "link-self-contained=no"]
+# What ships is built with a profile, and what never runs is moved out of the functions. The options
+# leave the compiler only the direction of each branch, and nothing is hot or cold, so an old profile
+# costs no speed.
+# scripts/layout/layout.py writes the profile, and scripts/rustc-wrapper makes its path absolute.
+rustflags = [
+  "-C", "link-arg=--target=x86_64-unknown-linux-musl",
+  "-C", "link-self-contained=no",
+  "-C", "profile-use=scripts/layout/00000000.profdata",
+  "-C", "llvm-args=-no-pgo-warn-mismatch -disable-vp -disable-preinline",
+  "-C", "llvm-args=-split-machine-functions -enable-split-machine-functions -mfs-psi-cutoff=0 -mfs-count-threshold=1",
+  "-C", "llvm-args=-profile-summary-hot-count=1000000000000000000 -profile-summary-cold-count=0",
+  "-C", "llvm-args=-loop-vectorize-with-block-frequency=false -flat-loop-tripcount-threshold=0 -unroll-allow-peeling=false",
+  "-C", "llvm-args=-pgso=false -inline-cold-callsite-threshold=1000",
+]
 
 [target.x86_64-pc-windows-gnu]
 linker = "scripts/zig-cc"

@@ -22,13 +22,16 @@ fn main() {
             constants += &format!("*({name})\n");
         } else if name.starts_with(".data.rel.ro.") {
             pointers += &format!("*({name})\n");
+        } else if let Some(name) = name.strip_suffix(".cold") {
+            functions += &format!("*(.text.split.{name})\n");
         } else if !name.starts_with('#') {
-            // Code that LLVM thinks rarely runs is in a section with a prefix.
-            functions += &format!("*(.text.{name} .text.unlikely.{name})\n");
+            // Code that LLVM thinks often or rarely runs is in a section with a prefix.
+            functions += &format!("*(.text.{name} .text.hot.{name} .text.unlikely.{name})\n");
         }
     }
     // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
     // runs ring's, so all of it is in front of the listed functions.
+    // `.text.split` has the parts of functions that never ran when the profile was recorded.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
     // A thread writes to less than 1 page of `.data` and `.bss` together. So the large things it
@@ -36,6 +39,7 @@ fn main() {
     // because Linux would take a private one to clear the rest of it.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
+SECTIONS {{ .text.split : {{ *(.text.split.*) }} }} INSERT AFTER .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
 .rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
