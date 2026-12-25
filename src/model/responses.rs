@@ -96,8 +96,8 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// socket in 1 write.
 const BODY_PIECE: usize = PIECES_AT_ONCE * PIECE;
 
-/// The same for a run of the log, and once an image needed the blocking pool, since each such read
-/// costs a trip to another thread.
+/// The same once the body needed a file read on the blocking pool, since each such read costs a
+/// trip to another thread.
 const POOLED_PIECE: usize = 4 * BODY_PIECE;
 
 /// A log read into less free space than this waits for the next piece.
@@ -373,7 +373,8 @@ struct Wanted<'l> {
 }
 
 /// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
-/// the end of a `POOLED_PIECE`. Returns how many bytes.
+/// the end of a `piece`. Returns how many bytes. What the page cache holds is read right here, and
+/// the rest on the blocking pool, where `piece` grows.
 ///
 /// `loaded` is where Linux last got to load what is ahead, all of it the first time. A request then
 /// waits about once for a slow disk each time the log leaves the page cache, and not once per piece.
@@ -382,6 +383,7 @@ struct Wanted<'l> {
 async fn read_log(
     wanted: Wanted<'_>,
     buffer: &mut Buffer,
+    piece: &mut usize,
     loaded: &mut Option<u64>,
     reading: &Reading,
 ) -> Result<usize, Stop> {
@@ -391,7 +393,14 @@ async fn read_log(
         need,
         ahead,
     } = wanted;
-    let len = (POOLED_PIECE - buffer.filled).min(ahead).max(need);
+    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
+    let len = most(*piece, buffer.filled);
+    let cached = log.read_cached(buffer.free(len), at);
+    if cached >= need {
+        return Ok(cached);
+    }
+    *piece = POOLED_PIECE;
+    let len = most(*piece, buffer.filled);
     let first = loaded.is_none();
     let load = loaded.map_or(ahead, |last| {
         (2 * at.saturating_sub(last) as usize).clamp(len, ahead)
@@ -423,6 +432,7 @@ pub(super) struct LogWindow<'r> {
     /// How many bytes of `buffer` are the log's from `start` on.
     len: usize,
     buffer: Buffer,
+    piece: usize,
     loaded: Option<u64>,
     /// Where the request's last item ends. Nothing past it is read ahead.
     end: u64,
@@ -439,6 +449,7 @@ impl<'r> LogWindow<'r> {
             start: 0,
             len: 0,
             buffer: Buffer::default(),
+            piece: BODY_PIECE,
             loaded: None,
             end: ends.max().unwrap_or(0),
             reading,
@@ -462,7 +473,8 @@ impl<'r> LogWindow<'r> {
                 need: slice.len,
                 ahead: (self.end - slice.at) as usize,
             };
-            let read = read_log(wanted, &mut self.buffer, &mut self.loaded, self.reading);
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut self.loaded, self.reading);
             self.len = read.await?;
             self.start = slice.at;
         }
@@ -635,7 +647,6 @@ impl BodyWriter<'_, '_> {
         // The item to write next, how many of its bytes are written, and their sum.
         let (mut index, mut written, mut sum) = (0, 0, Sum::default());
         let mut loaded = None;
-        self.piece = POOLED_PIECE;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
@@ -651,7 +662,8 @@ impl BodyWriter<'_, '_> {
                 need: 1,
                 ahead,
             };
-            let read = read_log(wanted, &mut self.buffer, &mut loaded, self.reading).await?;
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut loaded, self.reading).await?;
 
             let Buffer { bytes, filled } = &mut self.buffer;
             let (start, end) = (*filled, *filled + read);
@@ -679,8 +691,7 @@ impl BodyWriter<'_, '_> {
             }
             self.flush_full().await?;
         }
-        self.piece = BODY_PIECE;
-        self.flush_full().await
+        Ok(())
     }
 
     /// Writes `,` and an item for each of `items`.
