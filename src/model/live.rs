@@ -34,7 +34,7 @@ pub fn sends(bytes: usize) {
     SENT.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Counts 1 more request before its first byte goes out, or says why it must not.
+/// Counts 1 more request or handshake before its first byte goes out, or says why it must not.
 pub fn count() -> io::Result<()> {
     let Some(folder) = &*FOLDER else {
         return Ok(());
@@ -59,13 +59,13 @@ pub fn count() -> io::Result<()> {
     file.sync_all()
 }
 
-/// Notes how a request ended.
+/// Notes how a request ended, or the handshake of a socket, whose answer has nothing `finished`.
 pub fn note(
     way: &str,
     whole: bool,
     first: Option<Duration>,
     all: Duration,
-    ended: Result<&Finished, &ModelError>,
+    ended: Result<Option<&Finished>, &ModelError>,
 ) {
     let Some(folder) = &*FOLDER else {
         return;
@@ -74,7 +74,8 @@ pub fn note(
     let mut line = json!({"way": way, "whole": whole, "sent": SENT.load(Ordering::Relaxed),
         "first_ms": first.map(ms), "ms": ms(all)});
     match ended {
-        Ok(finished) => {
+        Ok(None) => {}
+        Ok(Some(finished)) => {
             let usage = finished.usage;
             line["input"] = (usage.uncached_input + usage.cached_input).into();
             line["cached"] = usage.cached_input.into();

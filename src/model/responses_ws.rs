@@ -221,7 +221,15 @@ impl<C: Credentials> Client<C> {
             let was_open = held.is_some();
             let (mut socket, last) = match held.take() {
                 Some(held) => held,
-                None => (self.open_socket(way, with, stream).await?, None),
+                None => {
+                    stream.count()?;
+                    let began = Instant::now();
+                    let opened = self.open_socket(way, with, stream).await;
+                    let ended = opened.as_ref().map(|_| None);
+                    let ended = ended.map_err(|failure| &failure.error);
+                    live::note("handshake", true, None, began.elapsed(), ended);
+                    (opened?, None)
+                }
             };
             let last = last.filter(|last| last.goes_on_in(request));
             let went_on = last.is_some();
@@ -229,7 +237,10 @@ impl<C: Credentials> Client<C> {
             let answered = self.answer_on(&mut socket, last, request, with, on_event, stream);
             let answered = answered.await;
             let first = stream.first_output.map(|at| at - began);
-            let ended = answered.as_ref().map_err(|failure| &failure.error);
+            let ended = answered
+                .as_ref()
+                .map(Some)
+                .map_err(|failure| &failure.error);
             live::note("socket", !went_on, first, began.elapsed(), ended);
             let mut failure = match answered {
                 Ok(finished) => {
@@ -290,7 +301,10 @@ impl<C: Credentials> Client<C> {
         let began = Instant::now();
         let answered = self.exchange(way, request, with, on_event, stream).await;
         let first = stream.first_output.map(|at| at - began);
-        let ended = answered.as_ref().map_err(|failure| &failure.error);
+        let ended = answered
+            .as_ref()
+            .map(Some)
+            .map_err(|failure| &failure.error);
         live::note(name, true, first, began.elapsed(), ended);
         answered
     }

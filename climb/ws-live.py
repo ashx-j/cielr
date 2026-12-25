@@ -9,7 +9,7 @@ signed in.
   ws-live.py used               how many requests are used
 
 The binary counts a request in $CIELR_HOME/ws-live/count before its first byte goes out, its own retries too, and sends none past the
-limit: 160 in all, over every start. The first answer that says that the plan's limit is reached stops this script, also at later starts,
+limit: 160 in all, over every start. Opening a socket counts as a request. The first answer that says that the plan's limit is reached stops this script, also at later starts,
 until `--after-reset`. It reads no sign-in file and prints numbers only, and the provider's words when it refuses something. cielR keeps
 the threads in its own session folder, as always. Their texts are made up here."""
 import argparse, fcntl, json, os, queue, random, statistics, struct, subprocess, sys, tempfile, threading, time, zlib
@@ -120,7 +120,7 @@ def step1(a, state):
     print(judge(tokens(lines))); return bool(pieces) and left(text) and word in text and word in again and not any(tokens(lines))
 
 def step2(a, state):
-    need = ROUNDS * (2 * RUNS + COMPARED)
+    need = ROUNDS * (2 * RUNS + COMPARED) + RUNS
     if ALL - state.used() < need: sys.exit(f"step 2 takes about {need} requests, and only {ALL - state.used()} of {ALL} are left")
     state.allow(STEP2); rows, differences = [], []; rng = random.Random(7)
     for run in range(2 * RUNS):
