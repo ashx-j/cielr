@@ -447,7 +447,7 @@ pub(super) struct LogWindow<'r> {
 impl<'r> LogWindow<'r> {
     fn over(items: &[InputItem], reading: &'r Reading) -> LogWindow<'r> {
         let ends = items.iter().filter_map(|item| match item {
-            InputItem::Logged { slice, .. } => Some(slice.at + slice.len as u64),
+            InputItem::Logged { slice, .. } => Some(slice.end()),
             _ => None,
         });
         LogWindow {
@@ -472,7 +472,7 @@ impl<'r> LogWindow<'r> {
             InputItem::Logged { slice, .. } => slice,
             InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
         };
-        if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
+        if slice.at < self.start || slice.end() > self.start + self.len as u64 {
             let (log, buffer) = (&slice.log, &mut self.buffer);
             let read = self.reads.read(log, slice.at, slice.len, buffer);
             self.len = read.await?;
@@ -647,52 +647,42 @@ impl BodyWriter<'_, '_> {
 
     /// Writes `,` and an item for each of `slices`, which are in the order of the log. A read fills
     /// the rest of the buffer with the log as it is, and the items then move together over what the
-    /// log has between them.
-    async fn write_logged(&mut self, slices: &[&LogSlice]) -> Result<(), Stop> {
-        let Some(end) = slices.last().map(|last| last.at + last.len as u64) else {
-            return Ok(());
-        };
-        // The item to write next, how many of its bytes are written, and their sum.
-        let (mut index, mut written, mut sum) = (0, 0, Sum::default());
+    /// log has between them. The byte before an item, which is a `:` in the log, becomes its `,`. An
+    /// item is checked at its end, when the reads before may be out already.
+    async fn write_logged(&mut self, mut slices: &[&LogSlice]) -> Result<(), Stop> {
         let mut reads = LogReads {
-            end,
+            end: slices.last().map_or(0, |last| last.end()),
             loaded: None,
             reading: self.reading,
         };
-        while let Some(slice) = slices.get(index) {
-            if written == 0 {
-                self.write(b",").await?;
-            }
-            let at = slice.at + written as u64;
-            if self.buffer.room() < LOG_READ_MIN.min((end - at) as usize) {
+        let (mut at, mut sum) = (0, Sum::default());
+        while let Some(slice) = slices.first() {
+            at = at.max(slice.at - 1);
+            if self.buffer.room() < LOG_READ_MIN.min((reads.end - at) as usize) {
                 self.flush().await?;
             }
             let read = reads.read(&slice.log, at, 1, &mut self.buffer).await?;
 
             let Buffer { bytes, filled, .. } = &mut self.buffer;
-            let (start, end) = (*filled, *filled + read);
-            while let Some(slice) = slices.get(index) {
-                let place = slice.at + written as u64;
-                if place >= at + read as u64 {
-                    break;
-                }
-                let from = start + (place - at) as usize;
-                let len = (slice.len - written).min(end - from);
-                sum.add(&bytes[from..from + len]);
-                if from > start {
-                    // The log has more than this 1 byte between two items.
+            let (start, end) = (*filled, at + read as u64);
+            while let Some((slice, later)) = slices.split_first().filter(|(next, _)| next.at <= end)
+            {
+                if slice.at > at {
                     bytes[*filled] = b',';
                     *filled += 1;
                 }
-                bytes.copy_within(from..from + len, *filled);
-                *filled += len;
-                written += len;
-                if written < slice.len {
+                let part = [slice.at.max(at), slice.end().min(end)];
+                let [from, to] = part.map(|place| start + (place - at) as usize);
+                sum.add(&bytes[from..to]);
+                bytes.copy_within(from..to, *filled);
+                *filled += to - from;
+                if slice.end() > end {
                     break;
                 }
                 check(slice, std::mem::take(&mut sum).finish())?;
-                (index, written) = (index + 1, 0);
+                slices = later;
             }
+            at = end;
             self.flush_full().await?;
         }
         Ok(())

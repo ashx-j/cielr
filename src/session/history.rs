@@ -214,6 +214,10 @@ impl LogSlice {
         }
     }
 
+    pub fn end(&self) -> u64 {
+        self.at + self.len as u64
+    }
+
     pub fn read(&self) -> io::Result<Box<RawValue>> {
         let mut bytes = vec![0; self.len];
         self.log.read_exact_at(&mut bytes, self.at)?;
