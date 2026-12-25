@@ -275,6 +275,7 @@ mod unix {
     use tokio::io::unix::AsyncFd;
 
     use super::{Stderr, Stdin, Stdout};
+    use crate::limits::THREAD_STACK;
 
     /// What `tokio::process::Child` is, without the handling of every signal that comes with it.
     pub struct Process {
@@ -368,7 +369,9 @@ mod unix {
                 {
                 }
             };
-            thread::Builder::new().spawn(wait)?;
+            thread::Builder::new()
+                .stack_size(THREAD_STACK)
+                .spawn(wait)?;
             exit.into()
         };
         // SAFETY: `exit` owns its file descriptor and never changes it.
