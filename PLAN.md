@@ -202,7 +202,7 @@ src/
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
 - `tokio`, current-thread runtime, with only the features in use. Shell, DNS and lock work stays off the reactor, on at most 4 blocking threads, and so does file work, except for a request's reads of what the page cache of Linux holds.
-- HTTP/1.1 by hand in `src/http`, over tokio's `TcpStream` and `rustls` with `ring`. An HTTP crate brings a megabyte of code for what cielR never asks of it. `httparse` reads the heads of answers, `idna` the host names that are not ASCII, and `socket2` sets the keepalive options. One client per process, kept, without an idle timer.
+- HTTP/1.1 by hand in `src/http`, over tokio's `TcpStream` and `rustls` with `ring`. An HTTP crate brings a megabyte of code for what cielR never asks of it. `httparse` reads the heads of answers, `url` the addresses, and `socket2` sets the keepalive options. One client per process, kept, without an idle timer.
 - `rustls-platform-verifier` trusts what the system trusts. On Linux `src/roots.rs` reads those certificates faster, at the paths that `openssl-probe` finds.
 - `serde_json` with `raw_value`.
 - ACP: write the JSON-RPC line reader and the message types by hand with serde, against `reference/wire/`. The `agent-client-protocol` crate is the reference for field names. Its `stdio` feature brings a second thread pool, and Ciel's `initialize` request is a hybrid of 2 protocol versions that a strict parser may refuse.
