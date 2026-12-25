@@ -89,7 +89,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
-use crate::http::{self, Url};
+use crate::http::{self, Ahead, Url};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -736,6 +736,17 @@ impl<C: Credentials> NativeThread<C> {
         (prompt, text)
     }
 
+    /// Opens the connection of a turn's first request, if there is none yet and `prewarm` opens
+    /// none. A sign-in that needs a refresh gets none, since the refresh may end the turn.
+    fn open_ahead(&self) -> Option<Ahead> {
+        let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
+        let url = Url::parse(&self.shared.config.url).ok()?;
+        if warming || self.shared.http.is_connected(&url) {
+            return None;
+        }
+        self.shared.http.open_ahead(url, self.client.ready_check())
+    }
+
     /// The MCP tool a call names, if the thread is offered it.
     fn found(&self, call: &Call) -> Option<Found> {
         self.mcp.find(call.namespace.as_deref()?, &call.name)
@@ -1233,6 +1244,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
         thread.lock_log().await?;
+        let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
         // The user stopped the command this wake was for after the wake was due.

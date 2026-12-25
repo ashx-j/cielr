@@ -307,6 +307,103 @@ fn an_idle_connection_closes_when_its_server_does() {
     server.join().unwrap();
 }
 
+#[test]
+fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
+    let (port, server) = serve(|listener| {
+        let mut unused = accept(&listener);
+        assert_eq!(unused.read(&mut [0]).unwrap(), 0);
+        let mut stream = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let ahead = client.open_ahead(get(port).url, || true);
+        while !client.0.opening()[0].is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(ahead);
+        assert!(client.0.opening().is_empty());
+
+        let ahead = client.open_ahead(get(port).url, || true);
+        hello(&client, port, 1).await;
+        drop(ahead);
+        assert!(client.is_connected(&get(port).url));
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_request_connects_again_after_a_connection_opened_ahead_failed() {
+    // Nobody listens on the port any more.
+    let (port, server) = serve(drop);
+    server.join().unwrap();
+    run(LIMIT, async {
+        let client = plain();
+        let _ahead = client.open_ahead(get(port).url, || true);
+        while !client.0.opening()[0].is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        });
+        hello(&client, port, 1).await;
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
+    let (port, server) = serve(|listener| {
+        let mut silent = accept(&listener);
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+        // The client closes it without an answer to its hello.
+        assert!(silent.read_to_end(&mut Vec::new()).unwrap() > 0);
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        let _ahead = client.open_ahead(url.clone(), || true);
+        let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn one_connection_is_opened_ahead_at_a_time() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let (release, held) = std::sync::mpsc::channel();
+        let ahead = client.open_ahead(get(port).url, move || held.recv().unwrap());
+        drop(ahead.unwrap());
+        assert!(client.open_ahead(get(port).url, || true).is_none());
+        hello(&client, port, 1).await;
+        release.send(false).unwrap();
+        while client.open_ahead(get(port).url, || false).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
 /// tokio shows a task nothing new once it did much work without a pause.
 #[test]
 fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
@@ -314,7 +411,7 @@ fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
         read_head(&mut accept(&listener));
     });
     run(LIMIT, async {
-        let mut open = connect::open(&get(port).url, None, None).await.unwrap();
+        let mut open = plain().link(&get(port).url).await.unwrap();
         open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
             .unwrap();
         poll_fn(|cx| open.poll_flush(cx)).await.unwrap();
@@ -635,7 +732,7 @@ fn an_early_good_answer_that_breaks_off_says_why() {
     fn read_on(stream: &mut TcpStream) {
         stream.read_exact(&mut vec![0; 20_000_000]).unwrap();
     }
-    let body = Parts(vec![Part::Bytes(numbers(40_000_000))]);
+    let body = Parts(vec![numbers(40_000_000)]);
     let failed = |client: Client, url: Url| {
         run(LIMIT, async {
             let connected = client.connect(Request::new("POST", url)).await.unwrap();
@@ -684,8 +781,9 @@ fn a_server_that_says_much_between_2_requests_loses_the_connection() {
             stream.sock
         });
         run(LIMIT, async {
-            let (url, tls) = (url(format!("https://localhost:{port}/")), trusting().into());
-            let mut link = connect::open(&url, None, Some(&tls)).await.unwrap();
+            let url = url(format!("https://localhost:{port}/"));
+            let client = Client::with(Some(trusting()), Proxies::default());
+            let mut link = client.link(&url).await.unwrap();
             poll_fn(|cx| link.poll_flush(cx)).await.unwrap();
             let mut connection = Connection::new(link);
             let _open = server.join().unwrap();
@@ -1101,18 +1199,24 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         (&*long, "tunnel error: proxy response headers too long"),
     ] {
         let answer = answer.to_owned();
-        let (port, _server) = serve(move |listener| {
+        let (port, server) = serve(move |listener| {
             let mut stream = accept(&listener);
             read_head(&mut stream);
+            let limit = stream.read_timeout().unwrap();
+            (stream.set_read_timeout(Some(Duration::from_millis(50)))).unwrap();
+            assert!(stream.read(&mut [0]).is_err(), "TLS started too early");
+            stream.set_read_timeout(limit).unwrap();
             stream.write_all(answer.as_bytes()).unwrap();
             let _ = stream.shutdown(Shutdown::Write);
-            let _ = stream.read(&mut [0]);
+            let more = stream.read(&mut [0]);
+            assert!(!matches!(more, Ok(1)), "TLS started without a tunnel");
         });
         let request = Request::new("GET", url("https://model.test/"));
         let client = through(Scheme::Http, port);
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
         assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
         assert_eq!(failed.cause(), why);
+        server.join().unwrap();
     }
 }
 

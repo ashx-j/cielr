@@ -34,7 +34,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, ReadyCheck, Stored, Usage};
 use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
 use crate::image::{self, ImageFile};
 use crate::limits::{
@@ -1572,6 +1572,11 @@ impl<C: Credentials> Client<C> {
     pub fn for_session(mut self, id: &str) -> Self {
         self.session = Some(id.to_owned());
         self
+    }
+
+    /// Tells whether a request could go out now, with no refresh of the sign-in before it.
+    pub fn ready_check(&self) -> ReadyCheck {
+        self.credentials.ready_check()
     }
 
     /// Sends one model request and streams its answer. `on_event` hears each output event as
