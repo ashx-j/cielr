@@ -12,14 +12,15 @@ jobs:
         with: { persist-credentials: false }
       - name: Let the runner's user trace page counts, use cgroups and trace system calls
         run: |
-          sudo chmod o+x /sys/kernel/tracing
           sudo mkdir -p /sys/kernel/tracing/instances/climb /sys/fs/cgroup/climb
+          sudo chmod o+x /sys/kernel/tracing /sys/kernel/tracing/instances
           echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/climb/cgroup.subtree_control
           sudo chown -R "$USER" /sys/kernel/tracing/instances/climb /sys/fs/cgroup/climb
           # A process may move between 2 cgroups only when its user may write to the one above both.
           sudo chmod o+w /sys/fs/cgroup/cgroup.procs
           command -v strace || sudo apt-get install -yq strace
           uname -r; lscpu -e
+          cd climb; python3 -c "import limits; assert limits.Peak.traced and limits.Peak.grouped, 'the peaks would not be exact'"
       - run: |
           bash climb/ci/fetch.sh "@BINARIES@"
           rounds="@ONE@"; rounds=${rounds:-6}
