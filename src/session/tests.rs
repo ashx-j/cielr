@@ -1,7 +1,7 @@
 //! The session log tests of `PLAN.md` phases 1 and 2. Each runs under its own time limit.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -419,7 +419,7 @@ fn a_missing_piece_loads_all_that_a_request_goes_on_to_read() {
     let is_cached = |at: usize| cached::read_now(&file, &mut [0], at as u64);
 
     evict();
-    if !is_cached(0).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+    if !is_cached(0).is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
         // A file system that cannot tell, or one that keeps its files in memory.
         return;
     }
