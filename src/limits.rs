@@ -130,8 +130,9 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const BLOCKING_THREADS: usize = 4;
 
 /// The stack of each thread that `cielr acp` starts. A mapping of 2 MiB, the usual size, can get a huge
-/// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own.
-pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
+/// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own. Linux
+/// joins a stack with a large block of the heap right above it, so it is smaller by more than a page.
+pub const THREAD_STACK: usize = 1536 * KIB;
 
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
 /// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
