@@ -110,12 +110,13 @@ class Client(Agent):
         error = r.get("error", {}); out = {"got": r["result"]["stopReason"] if "result" in r else f"error: {error.get('message', '')[:230]}", "s": r["at"] - t, "requests": len(log), "opened": m.connections - was}
         if whole: out["request_ms"] = (whole[0] - t) * 1e3
         if (n := [str(s[3])[:160] for s in self.seen[seen:] if s[1] == "notice"]): out["notices"] = n
-        return {**out, **(extra or {})}
+        return {**out, "kb": max((q["size"] for q in log), default=0) // 1000, **(extra or {})}
 soak.Agent = Client
 threading.excepthook = lambda a, usual=threading.excepthook: None if a.thread and "(accept)" in a.thread.name else usual(a)  # A server that was closed.
 
 class Place(World):
-    def __init__(self, label, binary, a, root=None): super().__init__(label, binary, a, root or ROOT)
+    def __init__(self, label, binary, a, root=None):
+        super().__init__(label, binary, a, root or ROOT); p = self.home / "auth.json"; j = json.loads(p.read_text()); j["chatgpt"]["registrations"][0]["tokens"]["refresh_token"] = "r1"; p.write_text(json.dumps(j))
     def logs(self): return sorted((self.home / "sessions").glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
     def sums(self, since=0): return hashlib.sha1("".join(q["sum"] for q in self.model.log[since:] if "sum" in q).encode()).hexdigest()[:10]
 
@@ -245,6 +246,9 @@ def build(a, sizes):
         x.new()
         while (p := w.home / f"sessions/{x.sid}.jsonl").stat().st_size < mb * 1e6: x.turn([[soak.big(w)] * 6, [soak.big(w)] * 6, [{"text": w.text(400)}]])
         for i in range(random.Random(mb).randrange(1, 4)): x.turn([[soak.big(w)] * 5, [{"text": w.text(300)}]], more=[w.image(900_000)] if i == 1 else ())
+        for i in range(30):  # a context as large as they get before a compaction
+            if w.model.log[-1]["size"] > 700_000: break
+            x.turn([[soak.big(w)] * 2, [{"text": w.text(300)}]])
         made.append(x.sid); x.close(x.sid)
     x.end(); return w, made
 def cold(a):
@@ -281,8 +285,8 @@ def cold(a):
                         notes["requests over 2"] += max(0, got["requests"] - 2)
                         with lock: free.append(x)
                     except (Ended, OSError) as e: dead.append(str(e)[:200])
-            ts = [threading.Thread(target=work, args=(n,)) for n in range(6)]; [t.start() for t in ts]; [t.join() for t in ts]; ms = sorted(r["request_ms"] for r in rows if "request_ms" in r); took = time.monotonic() - t0
-            stat = (group / "memory.stat").read_text(); out = {"resume_ms": statistics.median(resumed) if resumed else 0, "resume_worst": max(resumed, default=0), "turns": len(rows), "request_ms": statistics.median(ms), "p95": ms[len(ms) * 95 // 100], "worst": ms[-1], "turn_s": statistics.median(r["s"] for r in rows), "took_s": took, "read_mb_per_turn": (io() - before) / 1e6 / max(1, len(rows)), "extra_requests": notes["requests over 2"], "oom": int(re.search(r"^oom_kill (\d+)", (group / "memory.events").read_text(), re.M)[1]), "bad": len(dead), "why": dead[:3], "anon": int(re.search(r"^anon (\d+)", stat, re.M)[1]) / MIB}
+            ts = [threading.Thread(target=work, args=(n,)) for n in range(6 if limit else 1)]  # alone for exact times, 6 to press the cache; [t.start() for t in ts]; [t.join() for t in ts]; ms = sorted(r["request_ms"] for r in rows if "request_ms" in r); took = time.monotonic() - t0
+            stat = (group / "memory.stat").read_text(); out = {"resume_ms": statistics.median(resumed) if resumed else 0, "resume_worst": max(resumed, default=0), "turns": len(rows), "request_ms": statistics.median(ms), "p95": ms[len(ms) * 95 // 100], "worst": ms[-1], "kb": statistics.median(r["kb"] for r in rows), "turn_s": statistics.median(r["s"] for r in rows), "took_s": took, "read_mb_per_turn": (io() - before) / 1e6 / max(1, len(rows)), "extra_requests": notes["requests over 2"], "oom": int(re.search(r"^oom_kill (\d+)", (group / "memory.events").read_text(), re.M)[1]), "bad": len(dead), "why": dead[:3], "anon": int(re.search(r"^anon (\d+)", stat, re.M)[1]) / MIB}
             say(at=name, label=label, **out)
             # What else waits while a request reads a cold log.
             waits = collections.defaultdict(list)
@@ -627,7 +631,7 @@ def main():
     global ROOT
     if sys.argv[1] == "table": return table(sys.argv[2:])
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out"); p.add_argument("--root")
-    p.add_argument("--only", type=lambda t: t.split(";"), default=["*"]); p.add_argument("--jobs", type=int, default=4); p.add_argument("--turns", type=int, default=120)
+    p.add_argument("--only", type=lambda t: t.split(";"), default=["*"]); p.add_argument("--jobs", type=int, default=4); p.add_argument("--turns", type=int, default=200)
     p.add_argument("--sizes", type=lambda t: [float(x) for x in t.split(",")], default=[5, 5, 8, 8, 10, 10, 10, 15, 15, 15, 20, 20, 20, 20, 25, 25, 25, 30, 30, 30])
     a = p.parse_args(); a.strace = False; soak.out = open(a.out, "a") if a.out else sys.stdout; ROOT = a.root
     {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers}[a.scenario](a)
