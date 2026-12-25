@@ -22,7 +22,7 @@ use serde_json::Value;
 use super::jwt::{self, Expected, IdClaims};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::acp::ErrorClass;
-use crate::http::{self, Request, Url};
+use crate::http::{self, BadUrl, Request, Url};
 use crate::identity;
 use crate::limits;
 use crate::model::{Credentials, ModelError};
@@ -627,6 +627,7 @@ impl ChatGpt {
     ) -> Result<(u16, Value), String> {
         let unreachable = |what| format!("OpenAI's sign-in server could not be reached: {what}");
         let failed = |error: http::Error| unreachable(error.what());
+        let mut stalled = "error sending request";
         let exchange = async {
             let url = Url::parse(url).map_err(|error| failed(error.into()))?;
             let mut request = Request::new(method, url);
@@ -635,6 +636,7 @@ impl ChatGpt {
             }
             let request = request.header("accept", "application/json");
             let mut answer = (self.http.send(request, body.as_bytes()).await).map_err(failed)?;
+            stalled = "error decoding response body";
             let mut body = Vec::new();
             while let Some(chunk) = answer.chunk().await.map_err(failed)? {
                 body.extend_from_slice(chunk);
@@ -646,9 +648,8 @@ impl ChatGpt {
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             Ok((answer.status(), json))
         };
-        tokio::time::timeout(limits::OAUTH_REQUEST_TIMEOUT, exchange)
-            .await
-            .unwrap_or_else(|_| Err(unreachable("error sending request")))
+        let done = tokio::time::timeout(limits::OAUTH_REQUEST_TIMEOUT, exchange).await;
+        done.unwrap_or_else(|_| Err(unreachable(stalled)))
     }
 }
 
@@ -719,16 +720,18 @@ impl SignIn {
     /// callback may leave out the client id but must not change it. A new sign-in's must
     /// carry the id OpenAI issued.
     pub fn callback(&self, address: &str) -> Result<Callback, CallbackError> {
-        let url = Url::parse(address.trim())
-            .map_err(|_| CallbackError::NotOurs("That is not a web address"))?;
+        const OTHER: CallbackError =
+            CallbackError::NotOurs("That is not the address of this sign-in's callback");
+        let url = Url::parse(address.trim()).map_err(|error| match error {
+            BadUrl::Scheme => OTHER,
+            _ => CallbackError::NotOurs("That is not a web address"),
+        })?;
         let ours = !url.https
             && url.host() == "127.0.0.1"
             && url.port() == self.port
             && url.path() == CALLBACK_PATH;
         if !ours {
-            return Err(CallbackError::NotOurs(
-                "That is not the address of this sign-in's callback",
-            ));
+            return Err(OTHER);
         }
         let param = |name: &str| {
             url.query_pairs()

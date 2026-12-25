@@ -573,6 +573,9 @@ fn a_pasted_redirect_is_checked_for_origin_path_and_state() {
                 "{wrong}"
             );
         }
+        let without_scheme = sign_in.callback(&format!("localhost:1455/auth/callback?{tail}"));
+        let why = "That is not the address of this sign-in's callback";
+        assert_eq!(without_scheme.unwrap_err(), CallbackError::NotOurs(why));
         let declined =
             format!("http://127.0.0.1:1455/auth/callback?error=access_denied&state={state}");
         assert!(matches!(
