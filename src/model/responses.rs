@@ -353,14 +353,18 @@ pub(super) enum Stop {
 struct Reading(Arc<Mutex<()>>);
 
 impl Reading {
-    /// Runs `work` on the file at `path` on the blocking pool.
-    async fn pooled<T: Send + 'static>(
+    /// Runs `work`, which reads the file at `path` into `buffer`, on the blocking pool.
+    async fn fill<T: Send + 'static>(
         &self,
         path: &Path,
-        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+        buffer: &mut Buffer,
+        work: impl FnOnce(&mut Buffer) -> io::Result<T> + Send + 'static,
     ) -> Result<T, Stop> {
-        let done = self.run(work).await;
-        done.map_err(|error| Stop::Io(path.to_owned(), error))
+        let mut taken = std::mem::take(buffer);
+        let read = self.run(move || work(&mut taken).map(|done| (taken, done)));
+        let done;
+        (*buffer, done) = (read.await).map_err(|error| Stop::Io(path.to_owned(), error))?;
+        Ok(done)
     }
 
     async fn run<T: Send + 'static>(
@@ -377,59 +381,50 @@ impl Reading {
     }
 }
 
-/// A part of the session log that a request goes on with.
-struct Wanted<'l> {
-    log: &'l Arc<LogFile>,
-    at: u64,
-    need: usize,
-    /// How many bytes the request takes from the log before anything else, `need` included.
-    ahead: usize,
+/// Reads the session log for a request.
+struct LogReads<'r> {
+    /// Where the last item that the request takes from the log ends. Nothing past it is read.
+    end: u64,
+    /// Where Linux last got to load what is ahead, all of it the first time. A request then waits
+    /// about once for a slow disk each time the log leaves the page cache, and not once per piece.
+    /// Later it loads twice as much as the request took since, so that a log which the page cache
+    /// cannot keep is not loaded over and over.
+    loaded: Option<u64>,
+    reading: &'r Reading,
 }
 
-/// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
-/// the end of a `piece`. Returns how many bytes. What the page cache holds is read right here, and
-/// the rest on the blocking pool, where `piece` grows.
-///
-/// `loaded` is where Linux last got to load what is ahead, all of it the first time. A request then
-/// waits about once for a slow disk each time the log leaves the page cache, and not once per piece.
-/// Later it loads twice as much as the request took since, so that a log which the page cache cannot
-/// keep is not loaded over and over.
-async fn read_log(
-    wanted: Wanted<'_>,
-    buffer: &mut Buffer,
-    piece: &mut usize,
-    loaded: &mut Option<u64>,
-    reading: &Reading,
-) -> Result<usize, Stop> {
-    let Wanted {
-        log,
-        at,
-        need,
-        ahead,
-    } = wanted;
-    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
-    let len = most(*piece, buffer.filled);
-    let cached = log.read_cached(buffer.free(len), at);
-    if cached >= need {
-        return Ok(cached);
+impl LogReads<'_> {
+    /// Reads from `at` on into the free part of `buffer`: at least the `need` bytes, and what is ahead
+    /// as far as there is room. Returns how many bytes. What the page cache holds is read right here,
+    /// and the rest on the blocking pool.
+    async fn read(
+        &mut self,
+        log: &Arc<LogFile>,
+        at: u64,
+        need: usize,
+        buffer: &mut Buffer,
+    ) -> Result<usize, Stop> {
+        let ahead = (self.end - at) as usize;
+        let len = buffer.room().min(ahead).max(need);
+        let cached = log.read_cached(buffer.free(len), at);
+        if cached >= need {
+            return Ok(cached);
+        }
+        buffer.pooled = true;
+        let len = buffer.room().min(ahead).max(need);
+        let first = self.loaded.is_none();
+        let load = self.loaded.map_or(ahead, |last| {
+            (2 * at.saturating_sub(last) as usize).clamp(len, ahead)
+        });
+        let from = log.clone();
+        let read = self.reading.fill(log.path(), buffer, move |buffer| {
+            from.read_ahead(buffer.free(len), at, load, first)
+        });
+        if read.await? {
+            self.loaded = Some(at);
+        }
+        Ok(len)
     }
-    *piece = POOLED_PIECE;
-    let len = most(*piece, buffer.filled);
-    let first = loaded.is_none();
-    let load = loaded.map_or(ahead, |last| {
-        (2 * at.saturating_sub(last) as usize).clamp(len, ahead)
-    });
-    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
-    let read = reading.pooled(log.path(), move || {
-        let missing = from.read_ahead(taken.free(len), at, load, first)?;
-        Ok((taken, missing))
-    });
-    let missing;
-    (*buffer, missing) = read.await?;
-    if missing {
-        *loaded = Some(at);
-    }
-    Ok(len)
 }
 
 /// Fails unless `sum`, of the bytes that came from the log, is the item's. A log that something else
@@ -446,11 +441,7 @@ pub(super) struct LogWindow<'r> {
     /// How many bytes of `buffer` are the log's from `start` on.
     len: usize,
     buffer: Buffer,
-    piece: usize,
-    loaded: Option<u64>,
-    /// Where the request's last item ends. Nothing past it is read ahead.
-    end: u64,
-    reading: &'r Reading,
+    reads: LogReads<'r>,
 }
 
 impl<'r> LogWindow<'r> {
@@ -463,10 +454,11 @@ impl<'r> LogWindow<'r> {
             start: 0,
             len: 0,
             buffer: Buffer::default(),
-            piece: BODY_PIECE,
-            loaded: None,
-            end: ends.max().unwrap_or(0),
-            reading,
+            reads: LogReads {
+                end: ends.max().unwrap_or(0),
+                loaded: None,
+                reading,
+            },
         }
     }
 
@@ -481,14 +473,8 @@ impl<'r> LogWindow<'r> {
             InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
         };
         if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
-            let wanted = Wanted {
-                log: &slice.log,
-                at: slice.at,
-                need: slice.len,
-                ahead: (self.end - slice.at) as usize,
-            };
-            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut self.loaded, self.reading);
+            let (log, buffer) = (&slice.log, &mut self.buffer);
+            let read = self.reads.read(log, slice.at, slice.len, buffer);
             self.len = read.await?;
             self.start = slice.at;
         }
@@ -511,9 +497,25 @@ impl From<Halted> for Stop {
 struct Buffer {
     bytes: Vec<u8>,
     filled: usize,
+    /// Whether the body needed a file read on the blocking pool.
+    pooled: bool,
 }
 
 impl Buffer {
+    /// How much more it takes before its chunks go out.
+    fn room(&self) -> usize {
+        let piece = match self.pooled {
+            true => POOLED_PIECE,
+            false => BODY_PIECE,
+        };
+        piece.saturating_sub(self.filled)
+    }
+
+    /// The `room` for whole groups of base64, which are 4 characters for 3 bytes.
+    fn base64_room(&mut self) -> &mut [u8] {
+        self.free(self.room() / 4 * 4)
+    }
+
     /// The next `len` free bytes.
     fn free(&mut self, len: usize) -> &mut [u8] {
         let end = self.filled + len;
@@ -541,15 +543,13 @@ impl Write for Buffer {
 pub(super) struct BodyWriter<'a, 'b> {
     upload: &'a mut Upload<'b>,
     buffer: Buffer,
-    /// How much `buffer` takes before its chunks go out.
-    piece: usize,
     reading: &'a Reading,
 }
 
 impl BodyWriter<'_, '_> {
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
-            let (now, later) = bytes.split_at(bytes.len().min(self.piece - self.buffer.filled));
+            let (now, later) = bytes.split_at(bytes.len().min(self.buffer.room()));
             self.buffer.write_all(now).expect("memory takes it");
             bytes = later;
             self.flush_full().await?;
@@ -566,7 +566,7 @@ impl BodyWriter<'_, '_> {
     }
 
     async fn flush_full(&mut self) -> Result<(), Stop> {
-        match self.buffer.filled >= self.piece {
+        match self.buffer.room() == 0 {
             true => self.flush().await,
             false => Ok(()),
         }
@@ -574,7 +574,7 @@ impl BodyWriter<'_, '_> {
 
     /// Hands on the whole chunks that the buffer holds, and keeps the rest.
     async fn flush(&mut self) -> Result<(), Stop> {
-        let Buffer { bytes, filled } = &mut self.buffer;
+        let Buffer { bytes, filled, .. } = &mut self.buffer;
         let whole = *filled - *filled % PIECE;
         self.upload.write(&bytes[..whole]).await?;
         bytes.copy_within(whole..*filled, 0);
@@ -617,32 +617,29 @@ impl BodyWriter<'_, '_> {
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         let mut open: Option<ImageFile> = None;
         while !open.as_ref().is_some_and(ImageFile::ended) {
-            // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
-            if self.piece - self.buffer.filled < 4 {
+            if self.buffer.room() < 4 {
                 self.flush().await?;
             }
-            let mut room = (self.piece - self.buffer.filled) / 4 * 4;
-            let free = self.buffer.free(room);
-            let len = match open.as_mut().and_then(|image| image.read_cached(free)) {
+            let cached =
+                (open.as_mut()).and_then(|image| image.read_cached(self.buffer.base64_room()));
+            let len = match cached {
                 Some(len) => len,
                 None => {
                     if open.is_some() {
-                        self.piece = POOLED_PIECE;
-                        room = (self.piece - self.buffer.filled) / 4 * 4;
+                        self.buffer.pooled = true;
                     }
                     let (from, image) = (path.to_owned(), open.take());
-                    let mut taken = std::mem::take(&mut self.buffer);
-                    let read = self.reading.pooled(path, move || {
+                    let read = self.reading.fill(path, &mut self.buffer, move |buffer| {
                         let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
-                        let len = image.read(taken.free(room))?;
-                        Ok((image, taken, len))
+                        let len = image.read(buffer.base64_room())?;
+                        Ok((image, len))
                     });
-                    let (image, buffer, len) = read.await?;
-                    (open, self.buffer) = (Some(image), buffer);
+                    let (image, len) = read.await?;
+                    open = Some(image);
                     len
                 }
             };
-            self.buffer.filled += image::encode(self.buffer.free(room), len);
+            self.buffer.filled += image::encode(self.buffer.base64_room(), len);
             self.flush_full().await?;
         }
         Ok(())
@@ -657,26 +654,22 @@ impl BodyWriter<'_, '_> {
         };
         // The item to write next, how many of its bytes are written, and their sum.
         let (mut index, mut written, mut sum) = (0, 0, Sum::default());
-        let mut loaded = None;
+        let mut reads = LogReads {
+            end,
+            loaded: None,
+            reading: self.reading,
+        };
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
             }
             let at = slice.at + written as u64;
-            let ahead = (end - at) as usize;
-            if self.piece - self.buffer.filled < LOG_READ_MIN.min(ahead) {
+            if self.buffer.room() < LOG_READ_MIN.min((end - at) as usize) {
                 self.flush().await?;
             }
-            let wanted = Wanted {
-                log: &slice.log,
-                at,
-                need: 1,
-                ahead,
-            };
-            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut loaded, self.reading).await?;
+            let read = reads.read(&slice.log, at, 1, &mut self.buffer).await?;
 
-            let Buffer { bytes, filled } = &mut self.buffer;
+            let Buffer { bytes, filled, .. } = &mut self.buffer;
             let (start, end) = (*filled, *filled + read);
             while let Some(slice) = slices.get(index) {
                 let place = slice.at + written as u64;
@@ -804,9 +797,8 @@ impl http::Body for RequestBody<'_> {
             upload,
             buffer: Buffer {
                 bytes: Vec::with_capacity(BODY_PIECE),
-                filled: 0,
+                ..Buffer::default()
             },
-            piece: BODY_PIECE,
             reading: self.reading,
         };
         let Request { prefix, items } = self.request;
@@ -818,7 +810,7 @@ impl http::Body for RequestBody<'_> {
             writer.write_items(items).await?;
         }
         writer.write(b"]}").await?;
-        let Buffer { bytes, filled } = &writer.buffer;
+        let Buffer { bytes, filled, .. } = &writer.buffer;
         writer.upload.write_last(&bytes[..*filled]).await?;
         self.whole.store(true, Ordering::Relaxed);
         Ok(())
