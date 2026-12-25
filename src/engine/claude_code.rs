@@ -129,7 +129,7 @@ impl Timing {
 }
 
 /// The Claude engine of one cielR process. Its threads run tasks of their own, so it needs a
-/// `LocalSet`, on the main thread (`proc::spawn`).
+/// `LocalRuntime` or a `LocalSet`, on the main thread (`proc::spawn`).
 pub struct ClaudeCode {
     shared: Rc<Shared>,
 }
