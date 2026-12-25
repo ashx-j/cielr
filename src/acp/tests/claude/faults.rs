@@ -441,7 +441,7 @@ fn a_finished_call_reaches_the_model_after_its_turn_failed_and_the_next_one_died
         let scratch = Scratch::new();
         let server = FakeServer::start(vec![
             say("Hi."),
-            bash("echo $((4000 + 711))"),
+            bash("echo sum $((4000 + 711))"),
             refuse(429, "rate_limit_error", "Slow down.", &[]),
             Reply::Hang,
             say("Done."),
@@ -462,7 +462,7 @@ fn a_finished_call_reaches_the_model_after_its_turn_failed_and_the_next_one_died
         cielr.acp.next_where(answers(4)).await;
         cielr.turn(5, &session, "And now?").await;
         let last = requests(&server).pop().unwrap();
-        for once in ["Hello.", "Deploy it.", "4000 + 711", "4711"] {
+        for once in ["Hello.", "Deploy it.", "4000 + 711", "sum 4711"] {
             assert_eq!(count(&last, once), 1, "{once}");
         }
         assert_eq!(count(&last, "internal error"), 0);
