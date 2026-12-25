@@ -252,11 +252,15 @@ def peak(l, long):
     big = "src/huge.rs"; l.files[big] = l.code(4_000_000); (l.dir / "work" / big).write_text(l.files[big])
     old = l.files[big].splitlines(True)[45_000]
     edit_huge = {"call": "edit", "args": {"path": big, "edits": [{"oldText": old, "newText": l.code(120)}]}}
+    # Several edits in 1 answer end sooner than the client reads their lines, each of which holds the file twice.
+    many = "src/many.rs"; l.files[many] = l.code(1_000_000); (l.dir / "work" / many).write_text(l.files[many])
+    edits = [{"call": "edit", "args": {"path": many, "edits": [{"oldText": line, "newText": l.code(120)}]}} for line in l.files[many].splitlines(True)[2000:18000:2000]]
     phases = {
         "start": None,
         "coding": lambda x: (x.turn(coding(l)), x.turn(every_tool(l))),
         "output": lambda x: x.turn([[l.bash("seq 1 2500000")], [{"text": "ok"}]]),
         "file": lambda x: x.turn([[{"call": "read", "args": {"path": big, "offset": 9000, "limit": 900}}], [edit_huge], [{"text": "ok"}]]),
+        "edits": lambda x: x.turn([edits, [{"text": "ok"}]]),
         "images": lambda x: x.turn(small(l), images=3),
         "resume": lambda x: (x.resume(long), x.turn(small(l))),
         "compact": lambda x: x.turn([[{"text": l.text(3000)}]], text="/compact"),
@@ -275,7 +279,7 @@ def peak(l, long):
         out |= {f"peak.{name}.{k}": v for k, v in p.end(x).items()}
     # The parts after this one need the long thread as it was.
     shutil.rmtree(home); whole.rename(home)
-    l.files.pop(big); (l.dir / "work" / big).unlink()
+    for file in big, many: l.files.pop(file); (l.dir / "work" / file).unlink()
     return out
 
 
