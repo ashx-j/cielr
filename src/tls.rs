@@ -7,7 +7,10 @@ use rustls_platform_verifier::Verifier;
 
 /// TLS 1.2 and 1.3 for HTTP/1.1, trusting the roots the system trusts.
 pub fn client_config() -> Result<ClientConfig, rustls::Error> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if let Some(config) = crate::roots::client_config() {
         return Ok(config);
     }

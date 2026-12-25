@@ -1,9 +1,10 @@
 //! The certificates cielR trusts, which are the system's. `client_config` reads every file that
 //! `rustls-native-certs` would read, at the same moment, and decodes them faster.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
+use std::hash::BuildHasher;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,15 +24,11 @@ const LINE: usize = 64;
 /// How much of a file is read at once, a few certificates.
 const TEXT: usize = 32 * 1024;
 
-/// TLS 1.2 and 1.3 for HTTP/1.1. `None` when the system has no certificates, which the platform
-/// verifier finds out again and reports.
+/// TLS 1.2 and 1.3 for HTTP/1.1. `None` when the platform verifier has to read the roots: the
+/// system has none, or 2 of the same name, whose order can matter.
 pub fn client_config() -> Option<ClientConfig> {
-    let roots = system_roots();
-    if roots.is_empty() {
-        return None;
-    }
     let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(system_roots()?)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Some(config)
@@ -39,21 +36,21 @@ pub fn client_config() -> Option<ClientConfig> {
 
 /// The certificates of the file and the folders that `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or
 /// of those where Linux distributions keep them.
-fn system_roots() -> RootCertStore {
+fn system_roots() -> Option<RootCertStore> {
     let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
     let dirs = env::var_os("SSL_CERT_DIR").unwrap_or_default();
     let dirs: Vec<PathBuf> = env::split_paths(&dirs)
         .filter(|dir| !dir.as_os_str().is_empty())
         .collect();
     if file.is_some() || !dirs.is_empty() {
-        return read(file.as_deref(), &dirs);
+        return read(file.as_deref(), &dirs).into_store();
     }
     let found = openssl_probe::probe();
-    read(found.cert_file.as_deref(), &found.cert_dir)
+    read(found.cert_file.as_deref(), &found.cert_dir).into_store()
 }
 
 /// Skips what cannot be read or parsed.
-fn read(file: Option<&Path>, dirs: &[PathBuf]) -> RootCertStore {
+fn read(file: Option<&Path>, dirs: &[PathBuf]) -> Roots {
     let mut roots = Roots::default();
     // The device and the inode of each file. Most entries of a folder are a second link to one.
     let mut seen = HashSet::new();
@@ -72,11 +69,15 @@ fn read(file: Option<&Path>, dirs: &[PathBuf]) -> RootCertStore {
             roots.add_file(&path);
         }
     }
-    roots.store
+    roots
 }
 
 struct Roots {
     store: RootCertStore,
+    /// The place in `store` of the first root with a name, by the name's hash.
+    named: HashMap<u64, usize>,
+    /// 2 different roots have the same name.
+    share_a_name: bool,
     decoder: Simd,
     /// What was read of a file and not decoded yet.
     text: Vec<u8>,
@@ -86,6 +87,8 @@ impl Default for Roots {
     fn default() -> Roots {
         Roots {
             store: RootCertStore::empty(),
+            named: HashMap::new(),
+            share_a_name: false,
             decoder: Simd::standard(PAD),
             text: vec![0; TEXT],
         }
@@ -93,6 +96,11 @@ impl Default for Roots {
 }
 
 impl Roots {
+    /// `None` as for `client_config`.
+    fn into_store(self) -> Option<RootCertStore> {
+        (!self.share_a_name && !self.store.is_empty()).then_some(self.store)
+    }
+
     fn add_file(&mut self, path: &Path) {
         let Ok(mut file) = File::open(path) else {
             return;
@@ -155,12 +163,19 @@ impl Roots {
 
     fn add(&mut self, der: &[u8]) {
         let (added, _) = (self.store).add_parsable_certificates([CertificateDer::from(der)]);
-        // A folder holds the certificates of the file again.
-        if added > 0
-            && let Some((new, others)) = self.store.roots.split_last()
-            && others.contains(new)
-        {
-            self.store.roots.pop();
+        if added == 0 {
+            return;
+        }
+        let Some((new, others)) = self.store.roots.split_last() else {
+            return;
+        };
+        let name = self.named.hasher().hash_one(&new.subject);
+        let first = *self.named.entry(name).or_insert(others.len());
+        match others.get(first) {
+            // A folder holds the certificates of the file again.
+            Some(first) if first == new => drop(self.store.roots.pop()),
+            Some(_) => self.share_a_name = true,
+            None => {}
         }
     }
 }
@@ -204,14 +219,14 @@ mod tests {
 
     fn assert_reads_as_the_library(file: Option<&Path>, dir: Option<&Path>) -> usize {
         let dirs: Vec<PathBuf> = dir.map(Path::to_owned).into_iter().collect();
-        let ours = read(file, &dirs);
+        let ours = read(file, &dirs).store;
         assert_same(&ours, load_certs_from_paths(file, dir).certs);
         ours.len()
     }
 
     #[test]
     fn the_roots_of_this_machine_are_those_of_rustls_native_certs() {
-        assert_same(&system_roots(), load_native_certs().certs);
+        assert_same(&system_roots().unwrap(), load_native_certs().certs);
     }
 
     #[test]
@@ -264,14 +279,32 @@ mod tests {
     }
 
     #[test]
+    fn roots_that_share_a_name_are_left_to_the_platform_verifier() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("bundle.pem");
+        for (names, ours) in [
+            (&["root-a", "root-v1", "root-a"][..], true),
+            (&["root-a", "root-v1", "root-a2"], false),
+            (&[], false),
+        ] {
+            fs::write(
+                &path,
+                names.iter().map(|name| pem(name)).collect::<String>(),
+            )
+            .unwrap();
+            let store = read(Some(&path), &[]).into_store();
+            assert_eq!(store.is_some(), ours, "{names:?}");
+        }
+    }
+
+    #[test]
     fn a_certificate_can_be_cut_by_the_buffer_anywhere() {
-        let mut roots = Roots::default();
         let text = CERTIFICATES.as_bytes();
         for end in 0..=text.len() {
+            let mut roots = Roots::default();
             let done = roots.add_plain(&text[..end]);
             roots.add_plain(&text[done..]);
             assert_eq!(roots.store.len(), 5, "cut at {end}");
-            roots.store.roots.clear();
         }
     }
 
