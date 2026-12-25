@@ -692,10 +692,11 @@ fn an_early_good_answer_that_breaks_off_says_why() {
     server.join().unwrap();
 }
 
-/// A read of them all would hold up everything else.
+/// A read of them all would hold up everything else. rustls itself refuses more than 64 KiB of
+/// tickets in 1 flight, and 600 are 48 KiB.
 #[test]
 fn a_server_that_says_much_between_2_requests_loses_the_connection() {
-    for (tickets, is_idle) in [(2, true), (1000, false)] {
+    for (tickets, is_idle) in [(2, true), (600, false)] {
         let (port, server) = serve(move |listener| {
             let mut config = server_config();
             config.send_tls13_tickets = tickets;
