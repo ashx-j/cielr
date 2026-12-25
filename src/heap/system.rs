@@ -10,6 +10,9 @@ thread_local! {
     pub static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether Linux refuses to resize a mapping for this thread.
     pub static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether Linux refuses to unmap anything for this thread.
+    #[cfg(not(miri))]
+    pub static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn full() -> bool {
@@ -22,6 +25,14 @@ fn full() -> bool {
 fn fixed() -> bool {
     #[cfg(test)]
     return FIXED.get();
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(not(miri))]
+fn stuck() -> bool {
+    #[cfg(test)]
+    return STUCK.get();
     #[cfg(not(test))]
     false
 }
@@ -70,7 +81,7 @@ mod calls {
     use std::ptr::null_mut;
 
     use super::super::{CHUNK, PAGE};
-    use super::{fixed, full, keep_errno, trim};
+    use super::{fixed, full, keep_errno, stuck, trim};
 
     /// Maps zeroed memory at a multiple of `align`, or returns null.
     pub fn map(size: usize, align: usize) -> *mut u8 {
@@ -114,8 +125,15 @@ mod calls {
 
     /// Unmaps what `map` gave out for this size and alignment. Nothing may use it any more.
     pub unsafe fn unmap(start: *mut u8, size: usize, _align: usize) {
+        let (start, size) = (start.cast(), size.next_multiple_of(PAGE));
+        // Linux refuses to split a mapping of a process that has the most it may have. Then the pages
+        // stay mapped, but their memory goes back.
         // SAFETY: the caller's mapping is no longer in use.
-        keep_errno(|| unsafe { libc::munmap(start.cast(), size.next_multiple_of(PAGE)) });
+        keep_errno(|| unsafe {
+            if stuck() || libc::munmap(start, size) != 0 {
+                libc::madvise(start, size, libc::MADV_DONTNEED);
+            }
+        });
     }
 
     /// Resizes a mapping of `map`, which may move, or returns null and leaves it as it is.
