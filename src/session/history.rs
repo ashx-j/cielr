@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use serde_json::value::RawValue;
 
@@ -125,7 +127,8 @@ impl LogFile {
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
 
-    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
+    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before. On Windows
+    /// it waits while another program, such as a backup, has the bytes locked.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
         let read = self.fill(buffer, at);
         read.map_err(|error| match error.kind() {
@@ -139,6 +142,9 @@ impl LogFile {
         return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
         #[cfg(windows)]
         {
+            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
+            const LOCKED: i32 = 33;
+            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
             let (mut buffer, mut at) = (buffer, at);
             while !buffer.is_empty() {
                 match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
@@ -150,6 +156,12 @@ impl LogFile {
                         at += read as u64;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
+                        if Instant::now() >= give_up {
+                            return Err(io::Error::other("another program keeps it locked"));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     Err(error) => return Err(error),
                 }
             }
