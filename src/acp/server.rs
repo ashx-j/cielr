@@ -166,6 +166,10 @@ impl<E: Engine + 'static> Agent<E> {
                 if prune::is_due(&self.home, now) {
                     let home = self.home.clone();
                     tokio::task::spawn_blocking(move || prune::prune_if_due(&home, now));
+                } else {
+                    // Starts the thread that the first session needs, while the client has the
+                    // answer. It does nothing before that.
+                    tokio::task::spawn_blocking(|| ());
                 }
             }
             ClientRequest::NewSession(new) => {
