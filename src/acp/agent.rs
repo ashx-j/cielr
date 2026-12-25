@@ -453,6 +453,23 @@ pub enum ToolCallContent<'a> {
     },
 }
 
+impl SessionUpdate<'_> {
+    /// The length of the texts of its diffs.
+    pub fn long_texts(&self) -> usize {
+        let Self::ToolCallUpdate(ToolCallUpdate { content, .. }) = self else {
+            return 0;
+        };
+        (content.iter().flatten())
+            .map(|content| match content {
+                ToolCallContent::Diff {
+                    old_text, new_text, ..
+                } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
+                ToolCallContent::Content { .. } => 0,
+            })
+            .sum()
+    }
+}
+
 impl<'a> ToolCallContent<'a> {
     /// The change a `write` or `edit` made to the file at `path`.
     pub fn diff(path: &'a Path, old_text: Option<&'a str>, new_text: &'a str) -> Self {

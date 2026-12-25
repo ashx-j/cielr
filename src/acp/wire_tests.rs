@@ -184,7 +184,7 @@ fn params<'a>(envelope: &Envelope<'a>, method: &str) -> Check<&'a RawValue> {
 
 /// Reads `json` as `T` and writes it back.
 fn rewrite<T: DeserializeOwned + Serialize>(json: &str) -> Check<Value> {
-    let written = json::to_vec(&serde_json::from_str::<T>(json)?);
+    let written = json::to_vec(&serde_json::from_str::<T>(json)?, 0);
     Ok(serde_json::from_slice(&written)?)
 }
 
