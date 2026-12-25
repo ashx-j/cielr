@@ -130,8 +130,9 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const BLOCKING_THREADS: usize = 4;
 
 /// The stack of a thread. A mapping of 2 MiB, the usual size, can get a huge page, and then the
-/// first byte of the stack takes 2 MiB of memory where Linux uses huge pages on its own.
-pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
+/// first byte of the stack takes 2 MiB of memory where Linux uses huge pages on its own. Linux joins
+/// a stack with a large block of the heap right above it, so it is smaller by more than a page.
+pub const THREAD_STACK: usize = 1536 * KIB;
 
 /// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
 /// size in memory, and the system holds further events for the next poll.
