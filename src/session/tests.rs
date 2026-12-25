@@ -835,25 +835,32 @@ fn a_log_of_another_format_version_fails_session_missing() {
 
 #[test]
 fn a_stale_resume_never_cuts_lines_another_process_wrote() {
-    within(LIMIT, || {
+    // The second line ends far behind the first read that looks for its end.
+    for theirs in ["from C".to_owned(), "C".repeat(3000)] {
+        a_stale_resume_keeps(theirs);
+    }
+}
+
+fn a_stale_resume_keeps(theirs: String) {
+    within(LIMIT, move || {
         let home = TempHome::new();
         drop(session(&home, "s1", vec![user("one")]));
         // A partial line exactly as long as the line the other process writes next.
-        let next = Line::encode(2, &mut user("from C"));
+        let next = Line::encode(2, &mut user(&theirs));
         let log = Paths::new(&home, "s1").unwrap().log();
         append_raw(&log, &vec![b'x'; next.0.len()]);
         let mut stale = load(&home, "s1").unwrap();
 
         let mut other = load(&home, "s1").unwrap();
         let mut writer = other.lock().unwrap();
-        writer.append(&mut other, user("from C")).unwrap();
+        writer.append(&mut other, user(&theirs)).unwrap();
         drop(writer);
 
         let mut writer = stale.lock().unwrap();
         writer.append(&mut stale, user("from B")).unwrap();
         drop(writer);
         let history = load(&home, "s1").unwrap();
-        assert_eq!(summary(&history), ["one", "from C", "from B"]);
+        assert_eq!(summary(&history), ["one", theirs.as_str(), "from B"]);
     });
 }
 

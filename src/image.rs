@@ -16,6 +16,9 @@ pub static BASE64: LazyLock<Simd> = LazyLock::new(|| Simd::standard(PAD));
 
 /// Decodes `text` in its own memory, so an image is never held as text and as bytes at once.
 /// `None` when it is not valid base64.
+///
+/// Inlined, `piece` would lie on the stack of every prompt, and a thread keeps the pages of its stack.
+#[inline(never)]
 pub fn decode(text: String) -> Option<Vec<u8>> {
     const TEXT: usize = 16 * 1024;
     const BYTES: usize = TEXT / 4 * 3;

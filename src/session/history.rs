@@ -728,12 +728,14 @@ fn drop_cut_reasoning<B>(entries: &mut Vec<Entry<B>>) {
 /// Whether another process wrote whole lines past `whole_len` since the log was read. A whole
 /// line ends in a newline and a partial one has none. A length alone cannot tell: a cut
 /// partial line and a new whole line can have the same length.
+///
+/// The buffer is small because there is nearly always nothing, and a thread keeps the pages of its stack.
 fn appended_since(file: &mut File, whole_len: u64) -> io::Result<bool> {
     if file.metadata()?.len() < whole_len {
         return Ok(true);
     }
     file.seek(SeekFrom::Start(whole_len))?;
-    let mut buffer = [0; 8192];
+    let mut buffer = [0; 512];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
