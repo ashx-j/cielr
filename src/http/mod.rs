@@ -32,15 +32,18 @@ mod url;
 use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
 use rustls::client::Resumption;
+use tokio::net::lookup_host;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
 
+pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
@@ -65,6 +68,8 @@ struct Shared {
     waiting: Mutex<Vec<Waiting>>,
     /// Taken by the next request to their origin.
     opening: Mutex<Vec<Opening>>,
+    /// 1 permit, for the thread that `open_ahead` starts.
+    looking: Arc<Semaphore>,
 }
 
 /// An open connection without a request.
@@ -142,6 +147,7 @@ impl Client {
             idle: Mutex::default(),
             waiting: Mutex::default(),
             opening: Mutex::default(),
+            looking: Arc::new(Semaphore::new(1)),
         }))
     }
 
@@ -194,8 +200,22 @@ impl Client {
     }
 
     async fn link(&self, url: &Url) -> io::Result<Link> {
-        let proxy = self.0.proxies.of(url.https, url.host());
-        connect::open(url, proxy, self.0.tls.as_ref()).await
+        let hop = connect::first_hop(url, self.proxy(url))?;
+        let addresses = async { Ok(lookup_host(hop).await?.collect()) };
+        self.link_to(url, addresses).await
+    }
+
+    /// `addresses` are those of `connect::first_hop`.
+    async fn link_to(
+        &self,
+        url: &Url,
+        addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+    ) -> io::Result<Link> {
+        connect::open(url, self.proxy(url), self.0.tls.as_ref(), addresses).await
+    }
+
+    fn proxy(&self, url: &Url) -> Option<&Proxy> {
+        self.0.proxies.of(url.https, url.host())
     }
 
     fn idle(&self, origin: &Origin) -> Option<Connection> {

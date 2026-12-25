@@ -91,7 +91,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
-use crate::http::{self, Url};
+use crate::http::{self, Ahead, Url};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -102,7 +102,7 @@ use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
-use crate::model::{Api, Credentials, ReadyCheck, Stored};
+use crate::model::{Api, Credentials, Stored};
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
@@ -667,32 +667,23 @@ impl<C: Credentials> NativeThread<C> {
     /// blocks, rejections and offered tools again, because the lock reloads a log another process
     /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
-        self.lock_log_and(|| ()).await
-    }
-
-    /// `lock_log`, and `then` in the same trip to the blocking pool once the lock is held.
-    async fn lock_log_and<R: Send + 'static>(
-        &self,
-        then: impl FnOnce() -> R + Send + 'static,
-    ) -> Result<R, Failure> {
         let want = self.settings();
         let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let ((logged, latest, offers, rejections, last), then) = self
+        let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again();
                 }
                 log.lock()?;
                 let history = &log.history;
-                let read = (
+                Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
                     logged_offers(history)?,
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api),
-                );
-                Ok::<_, session::Error>((read, then()))
+                ))
             })
             .await?;
         self.mcp.restore(offers);
@@ -703,7 +694,7 @@ impl<C: Credentials> NativeThread<C> {
         if last.at > state.used_seq {
             (state.used, state.used_seq) = (last.used, last.used_seq);
         }
-        Ok(then)
+        Ok(())
     }
 
     /// Starts to read the system prompt, whose files a thread offered no tools does without, and
@@ -731,14 +722,15 @@ impl<C: Credentials> NativeThread<C> {
         (prompt, text)
     }
 
-    /// Where a turn's first request goes, if there is no connection to it yet and `prewarm` opens
-    /// none. The turn can open one when the check says that the sign-in needs no refresh, which may
-    /// end the turn.
-    fn ahead(&self) -> Option<(Url, ReadyCheck)> {
+    /// Opens the connection of a turn's first request, if there is none yet and `prewarm` opens
+    /// none. A sign-in that needs a refresh gets none, since the refresh may end the turn.
+    fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
         let url = Url::parse(&self.shared.config.url).ok()?;
-        let open = warming || self.shared.http.is_connected(&url);
-        (!open).then(|| (url, self.client.ready_check()))
+        if warming || self.shared.http.is_connected(&url) {
+            return None;
+        }
+        self.shared.http.open_ahead(url, self.client.ready_check())
     }
 
     /// The MCP tool a call names, if the thread is offered it.
@@ -1237,15 +1229,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
-        let (url, check) = prompt.as_ref().and_then(|_| thread.ahead()).unzip();
-        let is_ready = move || check.is_some_and(|check| check());
-        let is_ready = thread.lock_log_and(is_ready).await?;
-        let url = url.filter(|_| is_ready);
-        let ahead = url.map(|url| thread.shared.http.open_ahead(url));
-        if ahead.is_some() {
-            // It asks for the connection now, and the turn goes on while the server answers.
-            tokio::task::yield_now().await;
-        }
+        thread.lock_log().await?;
+        let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
         // The user stopped the command this wake was for after the wake was due.
