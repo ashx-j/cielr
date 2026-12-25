@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::toolbox::{offered, output_text};
 use super::*;
 use crate::approvals::Owner;
+use crate::http;
 use crate::limits::{MCP_ANSWERS_AT_ONCE, MCP_QUESTION_MAX_CHARS, MCP_SERVERS_MAX};
 use crate::mcp::config::{Entry, Target, read};
 use crate::mcp::testkit::{GIVEN_ENV, SIGNED_OUT_ENV, starts, stdio_entry};
@@ -659,8 +660,7 @@ fn the_users_own_server_starts_outside_the_project_and_can_ask_for_it() {
         let output = call(&toolbox, "out", "roots").await;
         let answer: Value = serde_json::from_str(output_text(&output)).unwrap();
         let uri = answer["result"]["roots"][0]["uri"].as_str().unwrap();
-        let root = reqwest::Url::parse(uri).unwrap().to_file_path().unwrap();
-        assert_eq!(root, place.project());
+        assert_eq!(Some(uri), http::file_url(&place.project()).as_deref());
         toolbox.close().await;
     });
 }
