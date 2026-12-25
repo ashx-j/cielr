@@ -28,15 +28,14 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf, is_separator};
 
+pub use super::file_hash::FileHash;
 use super::{Verdict, clip, json_string, path_text};
-use ring::digest::{Context, SHA256};
 
 use crate::limits::{
     REVIEW_FILE_CONTEXT_LINE_MAX_CHARS, REVIEW_FILE_CONTEXT_LINES, REVIEW_FILE_MAX_BYTES,
     REVIEW_FILE_PART_MIN_CHARS, REVIEW_FILES_LISTED, REVIEW_FILES_MAX_CHARS,
     REVIEW_OTHER_ACTION_MAX_CHARS,
 };
-use crate::prompt::repeats::{hash, hex};
 use crate::session::record::{ChangeState, Changed, Entry, Lines, Record};
 use crate::tools::{self, Input, Private};
 
@@ -61,22 +60,22 @@ pub fn latest<B>(entries: &[Entry<B>]) -> Vec<&Changed> {
 
 /// What the file at `path` holds now: its lines unless it is too long or no text, and its hash
 /// unless it cannot be read.
-pub fn content(path: &Path, private: &Private) -> (Option<Lines>, Option<String>) {
+pub fn content(path: &Path, private: &Private) -> (Option<Lines>, Option<FileHash>) {
     match text(path, private) {
-        Ok(text) => (Some(Lines::of(&text)), Some(hash(&text))),
+        Ok(text) => (Some(Lines::of(&text)), Some(FileHash::of(&text))),
         Err(unread) => (None, unread.hash),
     }
 }
 
 /// The hash that `content` gives.
-pub fn content_hash(path: &Path, private: &Private) -> Option<String> {
-    text(path, private).map_or_else(|unread| unread.hash, |text| Some(hash(&text)))
+pub fn content_hash(path: &Path, private: &Private) -> Option<FileHash> {
+    text(path, private).map_or_else(|unread| unread.hash, |text| Some(FileHash::of(&text)))
 }
 
 /// Why a file cannot be shown, with the hash of its content if that could be read.
 struct Unread {
     why: &'static str,
-    hash: Option<String>,
+    hash: Option<FileHash>,
 }
 
 /// Reads a changed file. A command may have put something else in its place meanwhile, so it
@@ -110,16 +109,10 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
             Err(error) => bytes = error.into_bytes(),
         }
     }
-    let mut digest = Context::new(&SHA256);
-    while !bytes.is_empty() {
-        digest.update(&bytes);
-        bytes.clear();
-        let mut next = file.by_ref().take(REVIEW_FILE_MAX_BYTES);
-        next.read_to_end(&mut bytes).map_err(|_| unread())?;
-    }
+    let hash = FileHash::read(bytes.chain(file)).map_err(|_| unread())?;
     Err(Unread {
         why: if long { TOO_LONG } else { UNREADABLE },
-        hash: Some(hex(digest.finish())),
+        hash: Some(hash),
     })
 }
 
@@ -156,8 +149,8 @@ pub struct Content {
     pub path: PathBuf,
     /// From `shown_path`.
     pub name: String,
-    /// The SHA-256 of the content, `None` when it was not read.
-    pub hash: Option<String>,
+    /// `None` when it was not read.
+    pub hash: Option<FileHash>,
 }
 
 impl Content {
@@ -310,7 +303,7 @@ impl ChangedFiles {
                         let Some((shown, line)) = fit(&text, &changed.state, !unnamed, room) else {
                             continue;
                         };
-                        (shown, line, Some(hash(&text)))
+                        (shown, line, Some(FileHash::of(&text)))
                     }
                 }
             };
@@ -402,7 +395,7 @@ pub struct Pending {
     /// `file` is what a `write` replaces and cielR cannot show, and not what it would leave.
     replaced: bool,
     /// The hash of what the file holds before the call, `None` when it cannot be read.
-    now: Option<String>,
+    now: Option<FileHash>,
 }
 
 impl Pending {
@@ -420,7 +413,7 @@ impl Pending {
         let name = shown_path(path, workspace);
         let read = text(path, private);
         let now_hash = match &read {
-            Ok(now) => Some(hash(now)),
+            Ok(now) => Some(FileHash::of(now)),
             Err(unread) => unread.hash.clone(),
         };
         let pending = |shown, text, hash| {
@@ -479,7 +472,7 @@ impl Pending {
                 ));
             }
         }
-        pending(shown, line, Some(hash(&after)))
+        pending(shown, line, Some(FileHash::of(&after)))
     }
 
     /// What the reviewer reads about the file under the pending action.
@@ -505,7 +498,7 @@ impl Pending {
     }
 
     /// The hash of the content when it was shown completely and `safe` names the file.
-    pub fn judged_safe(&self, safe: &[String]) -> Option<String> {
+    pub fn judged_safe(&self, safe: &[String]) -> Option<FileHash> {
         let File { content, shown, .. } = &self.file;
         let judged = matches!(shown, Shown::Whole | Shown::Changes)
             && safe.iter().any(|path| content.is_at(path));

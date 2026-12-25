@@ -23,6 +23,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, ToolCallId, TurnId};
+use super::json::LongText;
 
 /// JSON cielR passes on untouched, such as a tool call's `rawInput`, which is the model's own
 /// input. Borrowed when cielR writes it.
@@ -459,8 +460,8 @@ pub enum ToolCallContent<'a> {
     /// The file's full old and new text. `old_text` is null for a new file.
     Diff {
         path: Cow<'a, str>,
-        old_text: Option<Cow<'a, str>>,
-        new_text: Cow<'a, str>,
+        old_text: Option<LongText<'a>>,
+        new_text: LongText<'a>,
     },
 }
 
@@ -475,7 +476,7 @@ impl ToolCallUpdate<'_> {
             },
             ToolCallContent::Diff {
                 old_text, new_text, ..
-            } => old_text.as_deref().map_or(0, str::len) + new_text.len(),
+            } => old_text.as_ref().map_or(0, |text| text.0.len()) + new_text.0.len(),
         };
         self.content.iter().flatten().map(shown).sum()
     }
@@ -486,8 +487,8 @@ impl<'a> ToolCallContent<'a> {
     pub fn diff(path: &'a Path, old_text: Option<&'a str>, new_text: &'a str) -> Self {
         Self::Diff {
             path: path.to_string_lossy(),
-            old_text: old_text.map(Cow::Borrowed),
-            new_text: Cow::Borrowed(new_text),
+            old_text: old_text.map(|text| LongText(text.into())),
+            new_text: LongText(new_text.into()),
         }
     }
 }
