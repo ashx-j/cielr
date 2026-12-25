@@ -1,7 +1,9 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::Ordering::Relaxed;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use std::sync::mpsc;
+use std::time::Duration;
 use std::{env, fs, slice, thread};
 
 use super::{
@@ -227,10 +229,13 @@ fn threads_free_each_others_blocks() {
 
 #[test]
 fn a_thread_that_waits_often_moves_until_it_rests() {
+    // No thread of this process is the first then, not even this one.
+    FIRST.store(1, Relaxed);
     let heap = Heap::new();
     let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
     let (part, block) = thread::scope(|scope| {
         let thread = scope.spawn(|| {
+            WAITS.set(0);
             for _ in 0..MOST_WAITS {
                 assert_eq!(PART.get(), 0);
                 drop(heap.wait_or_move(0));
@@ -254,8 +259,10 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
     for _ in 1..PARTS {
         WAITS.set(MOST_WAITS);
         assert!(!heap.wait_or_move(0).rests);
-        Block::new(&heap, layout, false, 1).free(&heap);
+        let block = Block::new(&heap, layout, false, 1);
+        // The check of a block takes memory from the process's own heap, which shares `PART`.
         assert_ne!(PART.get(), 0);
+        block.free(&heap);
     }
 }
 
@@ -271,6 +278,7 @@ fn the_first_thread_never_moves() {
     Block::new(&heap, layout, false, 1).free(&heap);
     // The tests may run in another thread than the one that started the process.
     assert_ne!(FIRST.swap(here(), Relaxed), 0);
+    WAITS.set(0);
     for _ in 0..MOST_WAITS {
         drop(heap.wait_or_move(0));
     }
@@ -298,26 +306,48 @@ fn calls_that_linux_refuses_leave_errno_alone() {
 }
 
 /// Rust frees a path of more than 384 bytes between a failed call and its look at `errno`.
+#[cfg_attr(miri, ignore = "Miri has no signals")]
 #[test]
-fn waiting_for_other_threads_leaves_errno_alone() {
+fn waiting_for_another_thread_leaves_errno_alone() {
+    extern "C" fn nothing(_signal: i32) {}
+    // Without `SA_RESTART`, a signal ends the wait with EINTR.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as extern "C" fn(i32) as usize;
+        assert_eq!(libc::sigaction(libc::SIGUSR1, &action, null_mut()), 0);
+    }
     let heap = Heap::new();
     let layout = Layout::from_size_align(400, 1).unwrap();
-    thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for _ in 0..5 * STEPS {
-                    unsafe {
-                        PART.set(0);
-                        *errno() = libc::EACCES;
-                        let block = heap.alloc(layout);
-                        let block = heap.realloc(block, layout, 900);
-                        heap.dealloc(block, Layout::from_size_align(900, 1).unwrap());
-                        assert_eq!(*errno(), libc::EACCES);
-                    }
-                }
+    let larger = Layout::from_size_align(900, 1).unwrap();
+    let block = AtomicPtr::new(null_mut());
+    let calls: [&(dyn Fn() + Sync); 3] = [
+        &|| block.store(unsafe { heap.alloc(layout) }, Relaxed),
+        &|| {
+            block.store(
+                unsafe { heap.realloc(block.load(Relaxed), layout, 900) },
+                Relaxed,
+            )
+        },
+        &|| unsafe { heap.dealloc(block.load(Relaxed), larger) },
+    ];
+    for call in calls {
+        let (sender, receiver) = mpsc::channel();
+        let first = heap.lock(0);
+        thread::scope(|scope| {
+            scope.spawn(move || unsafe {
+                sender.send(libc::pthread_self()).unwrap();
+                *errno() = libc::EACCES;
+                call();
+                assert_eq!(*errno(), libc::EACCES);
             });
-        }
-    });
+            let waiting = receiver.recv().unwrap();
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(1));
+                assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) }, 0);
+            }
+            drop(first);
+        });
+    }
 }
 
 #[test]
