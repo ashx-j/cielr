@@ -4,14 +4,20 @@
 mod acp;
 mod approvals;
 mod auth;
+#[cfg(all(target_env = "musl", not(test)))]
+mod code;
 mod endpoints;
 mod engine;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod heap;
 mod identity;
 mod limits;
 mod mcp;
 mod model;
 mod proc;
 mod prompt;
+#[cfg(target_os = "linux")]
+mod roots;
 mod run;
 mod session;
 mod status;
@@ -21,12 +27,19 @@ use std::process::ExitCode;
 
 use identity::NAME;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap::new();
+
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
 const SUBCOMMANDS: [&str; 7] = [
     "acp", "run", "login", "logout", "status", "skills", "sessions",
 ];
 
 fn main() -> ExitCode {
+    #[cfg(all(target_env = "musl", not(test)))]
+    code::read_ahead();
+
     // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
     // build. rustls then has no crypto provider until this installs ring as the default, and
     // building the first HTTP client would panic without it.
