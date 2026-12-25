@@ -66,6 +66,13 @@ impl Answer {
         }
     }
 
+    /// See `Link::expect_small_pieces`.
+    pub fn expect_small_pieces(&self, expected: bool) {
+        if let Some(connection) = &self.connection {
+            connection.link.expect_small_pieces(expected);
+        }
+    }
+
     /// The next bytes of the body, `None` after the last ones.
     pub async fn chunk(&mut self) -> Result<Option<&[u8]>, Error> {
         let next = poll_fn(|cx| self.poll_next(cx)).await;
