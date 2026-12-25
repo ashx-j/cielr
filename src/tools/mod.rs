@@ -334,7 +334,8 @@ fn is_windows_device(path: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    crate::lab::name(crate::lab::of(&work));
+    crate::lab::pool(work)
         .await
         .map_err(|e| format!("Tool task failed: {e}"))?
 }

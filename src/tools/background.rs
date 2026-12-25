@@ -123,7 +123,7 @@ impl Written {
     /// The last `max` bytes, read on the blocking pool.
     async fn last(self, path: PathBuf, max: usize) -> Vec<u8> {
         let read = move || last_bytes(&path, self.saved, &Vec::from(self.unsaved), max);
-        tokio::task::spawn_blocking(read).await.unwrap_or_default()
+        crate::lab::pool(read).await.unwrap_or_default()
     }
 }
 

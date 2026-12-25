@@ -359,7 +359,7 @@ impl Reading {
     ) -> Result<T, Stop> {
         let (running, ended) = oneshot::channel::<()>();
         self.0.set(Some((path.to_owned(), ended)));
-        let done = tokio::task::spawn_blocking(move || {
+        let done = crate::lab::pool(move || {
             let _running = running;
             work()
         });
@@ -1984,7 +1984,7 @@ mod tests {
             let other = async {
                 let _connection = server.accept().await.unwrap();
                 sleep(Duration::from_millis(500)).await;
-                let work = tokio::task::spawn_blocking(|| ());
+                let work = crate::lab::pool(|| ());
                 timeout(Duration::from_secs(1), work).await
             };
             tokio::select! {

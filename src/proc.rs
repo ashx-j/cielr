@@ -572,7 +572,7 @@ mod tests {
             }
             // Lets every reader start its read.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            crate::lab::pool(|| ()).await.unwrap();
             // Past what the pipe holds, so the write needs more than one round.
             let line = "a".repeat(200 * 1024);
             for (mut child, output) in children {
@@ -603,7 +603,7 @@ mod tests {
             }
             // Lets every write fill its pipe.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let free = tokio::task::spawn_blocking(|| ());
+            let free = crate::lab::pool(|| ());
             let free = tokio::time::timeout(Duration::from_secs(5), free).await;
             // Also ends a thread that a write still holds, which the runtime would wait for.
             children.clear();

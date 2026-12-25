@@ -235,7 +235,9 @@ impl Out {
             && self.queued.load(Ordering::Acquire) == 0
         {
             // The thread writes the rest, or meets the error again and ends.
+            crate::lab::hit(b'W', line.len(), 0);
             let written = stdout.write(&line).unwrap_or(0);
+            crate::lab::hit(b'w', written, 0);
             if written == line.len() {
                 return;
             }

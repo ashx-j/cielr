@@ -84,11 +84,13 @@ pub(super) async fn ordered<B: Send + 'static, R: Send + 'static>(
 ) -> R {
     let order = order.clone().lock_owned().await;
     let log = log.clone();
+    let name = crate::lab::of(&work);
     let work = move || {
         let _order = order;
         work(&mut lock(&log))
     };
-    match tokio::task::spawn_blocking(work).await {
+    crate::lab::name(name);
+    match crate::lab::pool(work).await {
         Ok(result) => result,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
@@ -138,7 +140,7 @@ pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<Raw
         return Ok(cached);
     }
     let read = move || slices.iter().map(LogSlice::read).collect();
-    match tokio::task::spawn_blocking(read).await {
+    match crate::lab::pool(read).await {
         Ok(result) => result,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
@@ -148,7 +150,8 @@ pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<Raw
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, session::Error> + Send + 'static,
 ) -> Result<T, Failure> {
-    match tokio::task::spawn_blocking(work).await {
+    crate::lab::name(crate::lab::of(&work));
+    match crate::lab::pool(work).await {
         Ok(result) => result.map_err(Failure::from),
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }

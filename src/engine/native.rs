@@ -688,7 +688,7 @@ impl<C: Credentials> NativeThread<C> {
     ) {
         let (cwd, homes) = (self.context.cwd.clone(), self.shared.config.homes.clone());
         let (sender, prompt) = oneshot::channel();
-        let text = tokio::task::spawn_blocking(move || {
+        let text = crate::lab::pool(move || {
             let _ = sender.send(match tools {
                 ToolSet::None => SystemPrompt::plain(),
                 ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),

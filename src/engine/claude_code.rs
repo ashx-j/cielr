@@ -558,7 +558,7 @@ impl Inner {
     /// Runs `note` on the route's status cache in the background.
     fn learn(&self, note: impl FnOnce(&Path, &ClaudeEnv) + Send + 'static) {
         if let Some(home) = self.shared.config.status.clone() {
-            tokio::task::spawn_blocking(move || note(&home, &ClaudeEnv::from_process()));
+            crate::lab::pool(move || note(&home, &ClaudeEnv::from_process()));
         }
     }
 

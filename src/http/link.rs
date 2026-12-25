@@ -209,6 +209,7 @@ impl Tls {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
             read => read?,
         };
+        crate::lab::hit(b'r', read, 0);
         let processed = self.session.process_new_packets();
         if self.session.wants_write() && !self.session.is_handshaking() || processed.is_err() {
             // The answer to a key update, or the alert that says why the connection ends. It goes

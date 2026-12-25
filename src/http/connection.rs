@@ -78,6 +78,7 @@ impl Connection {
         let mut free = ReadBuf::new(&mut self.buffer[self.unread.end..]);
         if let Poll::Ready(read) = self.link.poll_read(cx, &mut free) {
             let read = read?;
+            crate::lab::hit(b'R', read, 0);
             self.unread.end += read;
             return Poll::Ready(Ok(read));
         }

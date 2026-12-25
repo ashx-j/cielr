@@ -663,7 +663,7 @@ async fn series(seed: u64, coverage: &mut Coverage) {
             drop(thread);
             threads = [None, None];
             // A write that was running when the turn was dropped ends first.
-            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            crate::lab::pool(|| {}).await.unwrap();
             if !sent.is_empty() {
                 cut_log(&log, logged, &mut random);
             }

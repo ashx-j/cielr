@@ -189,14 +189,14 @@ mod tests {
     async fn save_key(home: &TempHome, sources: &status::Sources) -> Result<String, String> {
         let (home, sources) = (home.0.clone(), sources.clone());
         let save = move || save(KeyRoute::OpenAi, Secret::new(KEY), &home, &sources);
-        tokio::task::spawn_blocking(save).await.unwrap()
+        crate::lab::pool(save).await.unwrap()
     }
 
     async fn state(home: &TempHome, sources: &status::Sources) -> (State, String) {
         let (home, sources) = (home.0.clone(), sources.clone());
         let refresh =
             move || status::refresh(&home, Route::OpenAi, &ClaudeEnv::default(), &sources);
-        let cache = tokio::task::spawn_blocking(refresh).await.unwrap().unwrap();
+        let cache = crate::lab::pool(refresh).await.unwrap().unwrap();
         (cache.state, cache.detail)
     }
 

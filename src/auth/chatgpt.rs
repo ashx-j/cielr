@@ -1105,7 +1105,7 @@ pub(super) async fn blocking<T: Send + 'static>(
             format!("cielR could not use its sign-in file: {detail}"),
         )
     };
-    tokio::task::spawn_blocking(work)
+    crate::lab::pool(work)
         .await
         .map_err(|error| failed(error.to_string()))?
         .map_err(|error| failed(error.to_string()))

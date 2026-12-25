@@ -36,7 +36,7 @@ impl OutputFile {
             let mut options = session::private_file();
             options.write(true).create(true).truncate(true).open(path)
         };
-        let file = tokio::task::spawn_blocking(open)
+        let file = crate::lab::pool(open)
             .await
             .map_err(|e| fail(e.into()))?
             .map_err(fail)?;

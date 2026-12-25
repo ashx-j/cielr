@@ -455,7 +455,7 @@ impl<T: Thread + 'static> Session<T> {
         self.next_prompt.set(id + 1);
         let (latest, catalog) = (self.thread.latest(), self.catalog.clone());
         let built =
-            tokio::task::spawn_blocking(move || prompt::build(id, content, sent, latest, &catalog))
+            crate::lab::pool(move || prompt::build(id, content, sent, latest, &catalog))
                 .await
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         if self.cancels.get() != cancels {

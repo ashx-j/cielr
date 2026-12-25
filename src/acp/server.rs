@@ -182,7 +182,7 @@ impl<E: Engine + 'static> Agent<E> {
                 let now = SystemTime::now();
                 if prune::is_due(&self.home, now) {
                     let home = self.home.clone();
-                    tokio::task::spawn_blocking(move || prune::prune_if_due(&home, now));
+                    crate::lab::pool(move || prune::prune_if_due(&home, now));
                 }
             }
             ClientRequest::NewSession(new) => {
@@ -554,7 +554,7 @@ fn spawn(task: impl Future<Output = ()> + 'static) {
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    match tokio::task::spawn_blocking(work).await {
+    match crate::lab::pool(work).await {
         Ok(value) => value,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }

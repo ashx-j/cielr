@@ -11,6 +11,7 @@ mod heap;
 mod http;
 mod identity;
 mod image;
+mod lab;
 mod limits;
 mod mcp;
 mod model;
@@ -53,7 +54,12 @@ fn main() -> ExitCode {
             println!("{NAME} {}", identity::VERSION);
             ExitCode::SUCCESS
         }
-        ["acp", rest @ ..] => acp::main(rest),
+        ["acp", rest @ ..] => {
+            lab::start();
+            let code = acp::main(rest);
+            lab::stop();
+            code
+        }
         ["login", rest @ ..] => auth::login::main(rest),
         ["logout", rest @ ..] => auth::login::logout(rest),
         ["run", rest @ ..] => run::main(rest),

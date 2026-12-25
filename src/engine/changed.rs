@@ -159,7 +159,7 @@ pub(super) trait Changes<B: Body = Box<RawValue>> {
             let workspace = tools::real(&context.cwd).unwrap_or(context.cwd.clone());
             read(&changed, &command, &workspace, &Private::of(&context))
         };
-        match tokio::task::spawn_blocking(work).await {
+        match crate::lab::pool(work).await {
             Ok(result) => Some(result),
             Err(error) => std::panic::resume_unwind(error.into_panic()),
         }
