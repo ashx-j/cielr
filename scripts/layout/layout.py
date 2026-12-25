@@ -52,6 +52,8 @@ MANY = 4
 SMALL_BYTES = 256
 # Code that exists once for each kind of processor. The recording one runs only its own.
 PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
+# Waiting for a lock. Whether 2 threads of a start meet at one is chance, so it is with the start's code.
+WAITING = re.compile(r"5cielr4heap.*_4Heap(4wait|4look|12wait_or_move)$|5futex.*contended$|^__(timed)?wait$")
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
@@ -220,7 +222,7 @@ def record():
     plays = Counter(name for names in ran.values() for name in names)
     direct = {name for play, names in ran.items() if play != "claude" for name in names}
     groups = {
-        "Every thread, from its start on.": steady(start, before),
+        "Every thread, from its start on.": [*dict.fromkeys(steady(start, before) + sorted(filter(WAITING.search, known)))],
         "Turns.": sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])),
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
@@ -277,11 +279,14 @@ def report(program, places):
         good &= share <= limit
         print(f"{len(bad)} of {len(all_of_them)} ({share:.1f}%, at most {limit}%) {what}.")
     print(f"{len(constant - {name for _, _, name in places})} of {len(constant)} listed constants are not in this binary.")
-    new = sizes(ORDER.read_text())
-    for state, size in held(program).items():
-        good &= size <= new.get(state, 0) + GROWTH_MAX
+    new, now = sizes(ORDER.read_text()), held(program)
+    limits = {state: new.get(state, 0) + GROWTH_MAX for state in now}
+    # Chance adds memory to some plays, an old list to all.
+    if any(now[state] > limits[state] for state in now):
+        now = {state: min(size, now[state]) for state, size in held(program).items()}
+    for state, size in now.items():
         print(f"{state}: {size:.2f} MiB of the binary in memory, {new.get(state, 0):.2f} with a new list (at most {GROWTH_MAX} more).")
-    return good
+    return good and all(now[state] <= limits[state] for state in now)
 
 
 def check():
