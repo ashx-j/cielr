@@ -548,8 +548,8 @@ fn a_chunked_body_arrives_as_written() {
         body.len(),
         expected.len()
     );
-    let (last, full) = sizes.split_last().unwrap();
-    assert!(full.iter().all(|size| *size == upload::PIECE) && *last <= upload::PIECE);
+    let chunks = parts.0.iter().flat_map(|part| part.chunks(upload::PIECE));
+    assert!(sizes.iter().copied().eq(chunks.map(<[u8]>::len)));
     assert_eq!(bodies[1].0, [upload::PIECE]);
     assert_eq!(bodies[2], (Vec::new(), Vec::new()));
 }
