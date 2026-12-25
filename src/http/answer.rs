@@ -1,12 +1,13 @@
 //! An answer whose body arrives while the caller reads it.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::ops::Range;
+use std::pin::pin;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::sleep;
 
 use super::body::{Framing, Step};
 use super::connection::Connection;
@@ -23,6 +24,14 @@ pub struct Answer {
     connection: Option<Connection>,
     /// Where the connection goes after the body, unless it has to close.
     home: Option<Home>,
+    napped_in_vain: bool,
+}
+
+/// How cielR sleeps while an answer arrives. The end of the connection wakes it at once.
+pub struct Nap {
+    /// The caller has no use for less than this many bytes more of the body.
+    pub bytes: usize,
+    pub at_most: Duration,
 }
 
 impl Answer {
@@ -40,6 +49,7 @@ impl Answer {
             connection: Some(connection),
             home: home.filter(|_| head.keeps_the_connection()),
             head,
+            napped_in_vain: false,
         })
     }
 
@@ -70,49 +80,64 @@ impl Answer {
 
     /// The next bytes of the body, `None` after the last ones.
     pub async fn chunk(&mut self) -> Result<Option<&[u8]>, Error> {
-        self.wake_after(1);
-        let next = poll_fn(|cx| self.poll_next(cx)).await;
-        self.taken(next)
+        self.chunk_after(|| None).await
     }
 
-    /// As `chunk`, for a caller that has no use for less than `bytes` more of the body. cielR sleeps
-    /// while they arrive in small pieces, for up to `nap`. After that it takes what is there.
+    /// As `chunk`. When nothing is here, `plan` says whether cielR sleeps while small pieces arrive.
     pub async fn chunk_after(
         &mut self,
-        bytes: usize,
-        nap: Duration,
+        plan: impl FnOnce() -> Option<Nap>,
     ) -> Result<Option<&[u8]>, Error> {
-        let arrived = poll_fn(|cx| {
-            let next = self.poll_next(cx);
-            if next.is_pending() {
-                self.wake_after(bytes);
-            }
-            next
-        });
-        let next = match timeout(nap, arrived).await {
-            Ok(next) => next,
-            Err(_) => {
+        let mut plan = Some(plan);
+        let mut wanted = 1;
+        let mut timer = pin!(None);
+        let next = poll_fn(|cx| {
+            loop {
+                let next = self.poll_next(cx);
+                if next.is_ready() {
+                    return next;
+                }
+                if let Some(plan) = plan.take() {
+                    self.napped_in_vain = false;
+                    if let Some(nap) = plan() {
+                        wanted = nap.bytes;
+                        timer.set(Some(sleep(nap.at_most)));
+                    }
+                }
+                if self.wake_after(wanted) {
+                    continue;
+                }
+                match timer.as_mut().as_pin_mut().map(|nap| nap.poll(cx)) {
+                    Some(Poll::Ready(())) => timer.set(None),
+                    _ => return Poll::Pending,
+                }
+                // What came is less than `wanted`, so the system did not report it.
                 if let Some(connection) = &mut self.connection {
                     connection.link.look();
                 }
-                poll_fn(|cx| match self.poll_next(cx) {
-                    Poll::Pending => {
-                        self.wake_after(1);
-                        self.poll_next(cx)
-                    }
-                    next => next,
-                })
-                .await
+                let next = self.poll_next(cx);
+                if next.is_ready() {
+                    return next;
+                }
+                self.napped_in_vain = true;
+                wanted = 1;
             }
-        };
+        })
+        .await;
         self.taken(next)
     }
 
-    fn wake_after(&mut self, bytes: usize) {
-        if let Some(connection) = &mut self.connection {
+    /// Whether nothing at all came during the last nap.
+    pub fn napped_in_vain(&self) -> bool {
+        self.napped_in_vain
+    }
+
+    /// Whether the system may now have something to read that it did not report.
+    fn wake_after(&mut self, bytes: usize) -> bool {
+        self.connection.as_mut().is_some_and(|connection| {
             let more = bytes.saturating_sub(connection.unread().len());
-            connection.link.wake_after(more);
-        }
+            connection.link.wake_after(more)
+        })
     }
 
     fn taken(&self, next: io::Result<Option<Range<usize>>>) -> Result<Option<&[u8]>, Error> {

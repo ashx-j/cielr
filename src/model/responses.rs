@@ -35,13 +35,15 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
-use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
+use crate::http::{
+    self, Answer, Halted, Headers, Nap, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url,
+};
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_ARGUMENTS_NAP, MODEL_BACKOFF,
-    MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_NAP_EVENTS_MIN,
-    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, MODEL_STEADY_FOR, MODEL_STEADY_GAP_MAX,
-    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_NAP_BYTES_MIN,
+    MODEL_NAP_EVENTS_MIN, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, MODEL_STEADY_FOR,
+    MODEL_STEADY_GAP_MAX, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1052,31 +1054,40 @@ struct Stream {
     arguments: usize,
     /// Since when events come so close together that naps are worth it.
     steady_since: Option<Instant>,
+    /// Whether the last wait was a nap, and the events that came since.
+    napped: bool,
+    gathered: usize,
 }
 
 impl Stream {
-    /// How many bytes come at least before cielR can do something. It has no use for the pieces of a
-    /// tool call's arguments, because the end of the call repeats them all.
-    fn useless_bytes(&self) -> usize {
-        let is_steady = |since: Instant| since.elapsed() >= MODEL_STEADY_FOR;
-        match self.steady_since.is_some_and(is_steady) && cfg!(target_os = "linux") {
-            true => self.arguments,
-            false => 0,
-        }
-    }
-
-    /// Notes that `events` events came. A nap that gathered too few cost more than it saved, so the
-    /// next one waits until the events have been steady again.
-    fn heard(&mut self, events: usize, napped: bool) {
+    /// Whether cielR sleeps now that all events so far are handled, `held` being the bytes of one that is
+    /// not whole. It has no use for the pieces of a tool call's arguments, because the end of the call
+    /// repeats them all.
+    fn nap(&mut self, held: usize) -> Option<Nap> {
         let now = Instant::now();
-        let gap = self.last_event.replace(now).map(|last| now - last);
-        let is_steady = match napped {
-            true => events >= MODEL_NAP_EVENTS_MIN,
-            false => gap.is_some_and(|gap| gap <= MODEL_STEADY_GAP_MAX),
-        };
-        if !is_steady || self.steady_since.is_none() {
+        if self.napped && self.gathered < MODEL_NAP_EVENTS_MIN {
             self.steady_since = Some(now);
         }
+        self.gathered = 0;
+        let is_steady = |since| now - since >= MODEL_STEADY_FOR;
+        self.napped = cfg!(target_os = "linux")
+            && self.arguments >= MODEL_NAP_BYTES_MIN
+            && self.steady_since.is_some_and(is_steady);
+        self.napped.then(|| Nap {
+            bytes: self.arguments.saturating_sub(held),
+            at_most: MODEL_ARGUMENTS_NAP,
+        })
+    }
+
+    /// Notes that `events` events came, `in_vain` when the nap before them had brought none.
+    fn heard(&mut self, events: usize, in_vain: bool) {
+        let now = Instant::now();
+        let last = self.last_event.replace(now);
+        let is_late = |last| now - last > MODEL_STEADY_GAP_MAX;
+        if in_vain || !self.napped && last.is_none_or(is_late) {
+            self.steady_since = Some(now);
+        }
+        self.gathered += events;
     }
 
     /// Handles one event's data. Returns the finished response at a terminal event.
@@ -1818,13 +1829,7 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let useless = stream.useless_bytes().saturating_sub(decoder.held());
-            let next = async {
-                match useless {
-                    0 => response.chunk().await,
-                    bytes => response.chunk_after(bytes, MODEL_ARGUMENTS_NAP).await,
-                }
-            };
+            let next = response.chunk_after(|| stream.nap(decoder.held()));
             let chunk = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
@@ -1852,7 +1857,7 @@ impl<C: Credentials> Client<C> {
                 }
             }
             if events > 0 {
-                stream.heard(events, useless > 0);
+                stream.heard(events, response.napped_in_vain());
             } else if Instant::now() >= deadline {
                 // `timeout_at` never looks at its timer while comments come without a pause.
                 return Err(stream.silent());
@@ -3405,7 +3410,7 @@ mod tests {
     /// Pieces of a call's arguments at a model's pace, so cielR sleeps through some.
     fn paced_arguments(pieces: usize, pause: u64) -> Vec<Part> {
         let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"bash","arguments":""}}"#;
-        let piece = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"sleep "}"#;
+        let piece = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"sleep for a while "}"#;
         let mut parts = vec![Part::Bytes(sse_body(&[CREATED, added]))];
         for _ in 0..pieces {
             parts.push(Part::Delay(Duration::from_millis(pause)));

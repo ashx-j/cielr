@@ -107,7 +107,9 @@ impl Link {
 
     /// Has the system wake nobody for the socket before `bytes` more arrived, what this link holds of
     /// them included. The end of the connection still wakes at once. Only Linux can do it.
-    pub fn wake_after(&mut self, bytes: usize) {
+    ///
+    /// Whether it now takes less than before, so that something unreported may be here.
+    pub fn wake_after(&mut self, bytes: usize) -> bool {
         match self {
             Link::Tcp(tcp) => tcp.set_wake_after(bytes.clamp(1, HTTP_NAP_MAX_BYTES)),
             Link::Tls(tls) => tls.under.wake_after(bytes.saturating_sub(tls.records.held)),
@@ -222,10 +224,10 @@ impl Link {
 }
 
 impl Tcp {
-    fn set_wake_after(&mut self, bytes: usize) {
+    fn set_wake_after(&mut self, bytes: usize) -> bool {
         // A mark that is too low only wakes sooner, so it need not follow each small step up.
         if bytes >= self.wake_after && bytes < 2 * self.wake_after {
-            return;
+            return false;
         }
         #[cfg(target_os = "linux")]
         {
@@ -242,12 +244,14 @@ impl Tcp {
                 )
             };
             if set != 0 {
-                return;
+                return false;
             }
         }
         // Linux before 4.17 does not report what is already here.
-        self.is_unreported |= bytes < self.wake_after;
+        let is_less = bytes < self.wake_after;
+        self.is_unreported |= is_less;
         self.wake_after = bytes;
+        is_less
     }
 
     /// Reads past tokio, which only reads a socket that the system reported. `None` when nothing is here.

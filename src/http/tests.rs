@@ -582,8 +582,13 @@ fn a_nap_gathers_small_pieces_and_holds_nothing_back_for_long() {
             let started = Instant::now();
             loop {
                 let before = Instant::now();
-                let nap = Duration::from_millis(40);
-                let Some(chunk) = answer.chunk_after(1 << 20, nap).await.unwrap() else {
+                let nap = || {
+                    Some(Nap {
+                        bytes: 1 << 20,
+                        at_most: Duration::from_millis(40),
+                    })
+                };
+                let Some(chunk) = answer.chunk_after(nap).await.unwrap() else {
                     break;
                 };
                 waits += usize::from(before.elapsed() > Duration::from_millis(1));
@@ -598,6 +603,50 @@ fn a_nap_gathers_small_pieces_and_holds_nothing_back_for_long() {
     }
     tcp_server.join().unwrap();
     tls_server.join().unwrap();
+}
+
+/// The last TLS record of the body comes in 2 parts, the first one together with the record before it.
+/// So TLS holds that part, and the system has fewer bytes to count than the nap waits for.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_last_byte_a_nap_waits_for_wakes_at_once_also_when_tls_holds_some() {
+    let (port, server) = serve(|listener| {
+        let mut tls = secured(accept(&listener));
+        read_head(&mut tls);
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1001\r\n\r\n.";
+        let mut records = Vec::new();
+        for text in [head.as_slice(), &[b'x'; 1000]] {
+            tls.conn.writer().write_all(text).unwrap();
+            while tls.conn.wants_write() {
+                tls.conn.write_tls(&mut records).unwrap();
+            }
+        }
+        let (first, last) = records.split_at(records.len() - 300);
+        tls.sock.write_all(first).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let sent = Instant::now();
+        tls.sock.write_all(last).unwrap();
+        let _ = tls.read(&mut [0]);
+        sent
+    });
+    let came = run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let to = url(format!("https://localhost:{port}/"));
+        let mut answer = client.send(Request::new("GET", to), b"").await.unwrap();
+        let mut left = 1001;
+        while left > 0 {
+            let nap = || {
+                Some(Nap {
+                    bytes: left,
+                    at_most: LIMIT,
+                })
+            };
+            left -= answer.chunk_after(nap).await.unwrap().unwrap().len();
+        }
+        Instant::now()
+    });
+    let sent = server.join().unwrap();
+    assert!(came - sent < Duration::from_secs(1), "{:?}", came - sent);
 }
 
 #[test]

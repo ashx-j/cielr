@@ -43,7 +43,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time::{Instant, timeout};
 
 pub use ahead::Ahead;
-pub use answer::Answer;
+pub use answer::{Answer, Nap};
 pub use head::{BadHeader, Headers, reason};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
 pub use url::{BadUrl, Url, file_url};
