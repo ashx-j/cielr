@@ -31,13 +31,22 @@ fn main() {
     // runs ring's, so all of it is in front of the listed functions.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
+    // A thread writes to less than 1 page of `.data` and `.bss` together. So the large things it
+    // leaves alone, or rarely needs, are at their ends. The constants before them end with a page,
+    // because Linux would take a private one to clear the rest of it.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
 .rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
 }} INSERT BEFORE .gcc_except_table;
-SECTIONS {{ .data.rel.ro : {{\n{pointers}*(.data.rel.ro..Lanon.*) }} }} INSERT AFTER .got;\n"
+SECTIONS {{ .data.rel.ro : {{
+{pointers}*(.data.rel.ro..Lanon.*)
+*(.data.rel.ro .data.rel.ro.*)
+. = ALIGN(4096);
+}} }} INSERT AFTER .got;
+SECTIONS {{ .data.large : {{ *(.data.*MAPPINGS_CACHE) . = ALIGN(4096); }} }} INSERT BEFORE .data;
+SECTIONS {{ .bss.large : {{ *(.bss.__pthread_tsd_main) *(.bss._ZN*) }} }} INSERT AFTER .bss;\n"
     );
     let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
     fs::write(&path, script).expect("the linker script is writable");
