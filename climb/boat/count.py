@@ -3,7 +3,7 @@
 Counts cielR with its commands, user and kernel apart. The change is against the first binary, with a 90% bootstrap range.
 Cycles say what the instructions cost. Runs lab.py from the same checkout.
 """
-import collections, math, os, random, statistics as st, subprocess, sys, tempfile
+import collections, math, os, random, shutil, statistics as st, subprocess, sys, tempfile
 from pathlib import Path
 
 LAB = Path(__file__).resolve().parent.parent / "lab.py"
@@ -11,11 +11,12 @@ LAB = Path(__file__).resolve().parent.parent / "lab.py"
 SETS = [["instructions:u", "instructions:k", "cycles:u", "cycles:k", "page-faults", "context-switches"],
         ["iTLB-load-misses:u", "iTLB-load-misses:k", "L1-icache-load-misses:u", "L1-icache-load-misses:k"]]
 EVENTS = sum(SETS, [])
+PERF = shutil.which("perf")  # lab.py gives cielR a PATH that leads to Ubuntu's wrapper instead.
 
 def play(binary, scenario, options, events):
     with tempfile.TemporaryDirectory() as d:
         wrapper, out = Path(d, "cielr"), Path(d, "count")
-        wrapper.write_text(f"#!/bin/sh\nexec perf stat -x, --append -o {out} -e {','.join(events)} -- {binary} \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec {PERF} stat -x, --append -o {out} -e {','.join(events)} -- {binary} \"$@\"\n")
         wrapper.chmod(0o755)
         p = subprocess.run([sys.executable, LAB, wrapper, scenario, *(f"--{o}" for o in options)], capture_output=True, text=True)
         if p.returncode: sys.exit(p.stderr[-1500:])
