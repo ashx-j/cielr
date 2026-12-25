@@ -115,6 +115,7 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | Images in one request of a thread, as base64 | 20 MiB | The oldest images become a line of text, down to 10 MiB, which costs one request without a cache hit. Images the model has not seen yet and those of the running turn's prompts stay. |
 | One tool result in the history | 50 KB | Cut, with the file path of the full output. |
 | One command's output file | 50 MiB | cielR keeps reading the command's output and drops it, so the command can finish. |
+| Lines to the client that are unread when a `write` or `edit` starts | 256 KiB | The call waits until fewer are unread, up to 1 s. After a wait that ran out there is no other until the client reads a line. |
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |
 | Background commands per thread | 8 | The 9th call fails with a tool error. |
 | Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
@@ -137,6 +138,10 @@ src/
   identity.rs        the name, in one place
   limits.rs          every limit above
   heap.rs            cielR's own heap on Linux
+  cached.rs          reads of a file that never wait for a disk
+  image.rs           an image file as base64, piece by piece
+  roots.rs           the root certificates of a Linux system
+  unread.rs          the lines that wait until the client reads them
   acp/               ACP agent on stdio
   session/           one thread: state, log, turn control, steering queue, lock
   engine/
@@ -182,14 +187,14 @@ src/
 - **The lock** is `~/.cielr/sessions/<session id>.lock`, taken with `File::try_lock` at a thread's first prompt and held until the session closes. If another process holds it, cielR waits up to 3 s, then fails the prompt with class `session_busy`.
 - **A fork reads its source without the lock.** It copies the source's lines up to the `turn end` it forks from, or up to the last `turn end` when none is named, so a half-written turn of a running source never enters the fork. Images are hard-linked into the fork's folder. On the Claude route the `config` lines after that point stay out, and a compaction after it fails the fork.
 - On native routes the log is the model's history. An item is kept as the provider's finished JSON, bytes as they came, where a replay needs it (reasoning items, call ids, namespaces, thinking signatures).
-- Memory does not hold the history. A native thread keeps of each item since the last compaction where it is in the log, how long it is, a checksum, and the names of its images. A request reads the items from the log in pieces while it is written to the connection, on Linux from the page cache without another thread, and otherwise on the blocking pool. The Claude route keeps its own short records in memory. A read that fails, ends early or finds an item with another checksum breaks the request off and fails the turn, so half a request never counts as one.
+- Memory does not hold the history. A native thread keeps of each item since the last compaction where it is in the log, how long it is, a checksum, and the names of its images. A request reads the items from the log in pieces while it is written to the connection, from Linux 6.5 on from the page cache without another thread, and otherwise on the blocking pool. The Claude route keeps its own short records in memory. A read that fails, ends early or finds an item with another checksum breaks the request off and fails the turn, so half a request never counts as one.
 - **Pruning.** At most once a day, when an `cielr acp` process starts, cielR deletes the log, images and output of every session not opened for 30 days, taking each session's lock first and skipping the ones it cannot take. `cielr sessions delete <id>` deletes one now. Claude Code's own transcripts are Claude Code's to clean up. A thread whose data is gone fails its resume with `session_missing`, and Ciel carries on with its own handoff.
 
 **Instructions are read at thread start and again at each compaction**, on every route. Claude Code freezes its system prompt the same way.
 
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
-- `tokio`, current-thread runtime, with only the features in use. Shell, file, DNS and lock work stays off the reactor, on at most 4 blocking threads.
+- `tokio`, current-thread runtime, with only the features in use. Shell, DNS and lock work stays off the reactor, on at most 4 blocking threads, and so does file work, except for a request's reads of what the page cache of Linux holds.
 - `reqwest` with `default-features = false` and `rustls-no-provider`, no `http2`. `rustls` with `ring`, installed as the provider at startup. Without this, reqwest pulls in aws-lc, which needs cmake. One client per process, kept, with `pool_idle_timeout(None)`.
 - `tokio-tungstenite` on the same `rustls`, for WebSocket turns.
 - `serde_json` with `raw_value`.
