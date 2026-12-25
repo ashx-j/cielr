@@ -32,7 +32,7 @@ fn main() {
     // What the list leaves out is cold, apart from cielR's own unnamed constants. Those get new
     // names with every change, and come first among the `.Lanon`. A connection reads ring's. The
     // assembly has 1 section for each file, `.text`.
-    let script = format!(
+    let order = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
@@ -40,8 +40,9 @@ SECTIONS {{
 }} INSERT BEFORE .gcc_except_table;
 SECTIONS {{ .data.rel.ro : {{\n{pointers}*(.data.rel.ro..Lanon.*) }} }} INSERT AFTER .got;\n"
     );
-    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
-    fs::write(&path, script).expect("the linker script is writable");
+    // zig reads only the last script it gets, so both are in 1 file.
+    let one_malloc = fs::read_to_string(ONE_MALLOC).expect("the script is readable");
+    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("bin.ld");
+    fs::write(&path, one_malloc + &order).expect("the linker script is writable");
     println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
-    println!("cargo::rustc-link-arg-bins=-Wl,-T,{ONE_MALLOC}");
 }
