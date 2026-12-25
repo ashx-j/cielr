@@ -129,6 +129,10 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// `PLAN.md`). The runtime is built with this as its `max_blocking_threads`.
 pub const BLOCKING_THREADS: usize = 4;
 
+/// The stack of a thread. A mapping of 2 MiB, the usual size, can get a huge page, and then the
+/// first byte of the stack takes 2 MiB of memory where Linux uses huge pages on its own.
+pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
+
 /// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
 /// size in memory, and the system holds further events for the next poll.
 pub const IO_EVENTS: usize = 64;

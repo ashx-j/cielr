@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+use crate::limits::THREAD_STACK;
+
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line {
@@ -30,6 +32,7 @@ pub fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
     let (sender, receiver) = unbounded_channel();
     thread::Builder::new()
         .name("stdin".into())
+        .stack_size(THREAD_STACK)
         .spawn(move || {
             let stdin = io::stdin();
             let mut reader = Lines::new(stdin.lock(), max);
@@ -120,6 +123,7 @@ impl Out {
         let (finished, done) = mpsc::channel();
         thread::Builder::new()
             .name("stdout".into())
+            .stack_size(THREAD_STACK)
             .spawn(move || {
                 let stdout = io::stdout();
                 let mut stdout = stdout.lock();
