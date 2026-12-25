@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use memchr::memchr2;
+
 use crate::limits::SSE_EVENT_MAX_BYTES;
 
 /// Decodes a `text/event-stream` body into the `data` of each event. A client feeds it each
@@ -84,9 +86,7 @@ impl SseDecoder {
                 }
             }
             self.scanned = self.scanned.max(self.start);
-            let found = self.buf[self.scanned..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r');
+            let found = memchr2(b'\n', b'\r', &self.buf[self.scanned..]);
             let Some(offset) = found else {
                 self.scanned = self.buf.len();
                 return None;

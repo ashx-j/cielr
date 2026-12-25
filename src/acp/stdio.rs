@@ -21,6 +21,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use memchr::memchr;
 #[cfg(target_os = "linux")]
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -131,7 +132,7 @@ impl<R: BufRead> Lines<R> {
         }
         let mut lines = Vec::new();
         let mut rest = buffer;
-        while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        while let Some(end) = memchr(b'\n', rest) {
             let (line, after) = (&rest[..end], &rest[end + 1..]);
             if !self.skipping && self.partial.len() + line.len() <= self.max {
                 let mut whole = std::mem::take(&mut self.partial);

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use memchr::memchr2;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -546,7 +547,7 @@ impl Record {
 }
 
 fn one_line(body: &mut Box<RawValue>) {
-    if body.get().contains(['\n', '\r']) {
+    if memchr2(b'\n', b'\r', body.get().as_bytes()).is_some() {
         let text = body.get().replace(['\n', '\r'], " ");
         *body = RawValue::from_string(text).expect("whitespace between tokens stays valid JSON");
     }
