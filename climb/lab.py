@@ -1,6 +1,6 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
-Usage: lab.py <binary> <scenario> [--pace] [--prof PATH] [--strace PATH] [--keep]
+Usage: lab.py <binary> <scenario> [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
 Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
 """
 import argparse, base64, json, os, random, re, shutil, socket, ssl, statistics, subprocess, sys, tempfile, threading, time, uuid
@@ -137,7 +137,9 @@ class Acp:
     def __init__(self, lab, cmd, env):
         self.lab, self.id, self.ups, self.lines = lab, 0, [], []
         self.t0 = time.monotonic()
-        self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
+        ours, theirs = zip(socket.socketpair(), socket.socketpair()) if getattr(lab.a, "socket", False) else ((), (subprocess.PIPE,) * 2)
+        self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=theirs[0], stdout=theirs[1], stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
+        if ours: self.p.stdin, self.p.stdout = ours[0].makefile("wb"), ours[1].makefile("rb"); [s.close() for s in ours + theirs]
         self.pid = self.p.pid
         self.ready = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
     def send(self, m, params):
@@ -184,7 +186,7 @@ def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
     a = p.parse_args(); l = Lab(a); out = {}
     try:
         if a.scenario == "start":
