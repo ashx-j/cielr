@@ -62,6 +62,8 @@ pub enum Reply {
     /// 200 with an event stream of these JSON texts, one per event. With `cut` the connection
     /// closes after them, before the stream's end.
     Sse { events: Vec<String>, cut: bool },
+    /// 200 with an event stream of comments, without a pause until the client goes away.
+    Endless,
     /// 202 with no body, the answer to a notification.
     Accepted,
     /// Close the connection without answering.
@@ -216,6 +218,20 @@ async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
         let bytes = match reply {
             Reply::Held(..) => unreachable!("a held answer holds a plain one"),
             Reply::Close => return,
+            Reply::Endless => {
+                let stream = read.into_inner().reunite(write).unwrap();
+                let mut stream = stream.into_std().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                // On a thread of its own, or the client would find pauses.
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+                    let comments = ": ping\n\n".repeat(10_000);
+                    let _ = stream.write_all(head.as_bytes());
+                    while stream.write_all(comments.as_bytes()).is_ok() {}
+                });
+                return;
+            }
             Reply::Hang => std::future::pending().await,
             Reply::Accepted => b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_vec(),
             Reply::Json {

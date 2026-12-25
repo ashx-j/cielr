@@ -808,6 +808,15 @@ impl Stream {
         failure
     }
 
+    /// No event came before the deadline.
+    fn silent(&self) -> Failure {
+        let lead = match self.last_event {
+            Some(_) => "The provider went silent mid-stream",
+            None => "The provider sent no event in time",
+        };
+        self.broken(lead, None)
+    }
+
     /// The connection broke off or went silent after the provider had the request. Retried only
     /// before any output.
     fn broken(&self, lead: &str, detail: Option<String>) -> Failure {
@@ -1346,10 +1355,7 @@ impl<C: Credentials> Client<C> {
                 Ok(Err(error)) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
-                Err(_) if stream.last_event.is_some() => {
-                    return Err(stream.broken("The provider went silent mid-stream", None));
-                }
-                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
+                Err(_) => return Err(stream.silent()),
             };
             if decoder.push(chunk).is_err() {
                 let lead = "The provider sent an event past the size limit";
@@ -1368,6 +1374,9 @@ impl<C: Credentials> Client<C> {
             }
             if got_event {
                 stream.last_event = Some(Instant::now());
+            } else if Instant::now() >= deadline {
+                // `timeout_at` never looks at its timer while comments come without a pause.
+                return Err(stream.silent());
             }
         }
     }
@@ -2014,6 +2023,37 @@ mod tests {
             // Were the pings events, the stream would last 1.5 s plus 0.4 s.
             assert!(within(elapsed, 400, 1200), "{elapsed:?}");
         });
+    }
+
+    #[test]
+    fn keep_alives_without_a_pause_do_not_hold_the_deadline_up() {
+        for (start, says) in [("", "no event in time"), (CREATED, "mid-stream")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 5000]);
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+                write!(socket, "{head}data: {start}\n\n").unwrap();
+                let pings = ": ping\n\n".repeat(10_000);
+                while socket.write_all(pings.as_bytes()).is_ok() {}
+            });
+            run(LIMIT, async {
+                let timing = Timing {
+                    first_event: Duration::from_millis(300),
+                    between_events: Duration::from_millis(300),
+                    max_retries: 0,
+                    ..fast()
+                };
+                let started = Instant::now();
+                let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
+                let error = sent.expect_err("no event comes");
+                assert!(error.message.contains(says), "{}", error.message);
+                assert!(within(started.elapsed(), 300, 2000));
+            });
+            server.join().unwrap();
+        }
     }
 
     #[test]

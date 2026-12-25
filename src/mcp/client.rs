@@ -983,6 +983,10 @@ impl Http {
                     Incoming::Answer(..) | Incoming::Other => {}
                 }
             }
+            // `timeout_at` never looks at its timer while other events come without a pause.
+            if Instant::now() >= deadline {
+                return Err(late());
+            }
         }
         Err(Failure::Unknown(
             "the event stream ended before the answer".to_owned(),
@@ -1065,10 +1069,12 @@ async fn next_chunk(response: &mut Answer, deadline: Instant) -> Result<Option<&
             "the connection dropped during the answer: {}",
             error.cause()
         ))),
-        Err(_) => Err(Failure::Unknown(
-            "the answer did not end in time".to_owned(),
-        )),
+        Err(_) => Err(late()),
     }
+}
+
+fn late() -> Failure {
+    Failure::Unknown("the answer did not end in time".to_owned())
 }
 
 /// One JSON-RPC message from the server, as `incoming` reads it.
