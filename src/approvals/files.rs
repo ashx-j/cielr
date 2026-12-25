@@ -29,6 +29,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf, is_separator};
 
 pub use super::file_hash::FileHash;
+use super::file_hash::PIECE_BYTES;
 use super::{Verdict, clip, json_string, path_text};
 
 use crate::limits::{
@@ -38,6 +39,8 @@ use crate::limits::{
 };
 use crate::session::record::{ChangeState, Changed, Entry, Lines, Record};
 use crate::tools::{self, Input, Private};
+
+const _: () = assert!(REVIEW_FILE_MAX_BYTES.is_multiple_of(PIECE_BYTES as u64));
 
 const NO_ROOM: &str = "[not shown: there is no room left for it]";
 const TOO_LONG: &str = "[not shown: it is too long]";
@@ -109,7 +112,16 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
             Err(error) => bytes = error.into_bytes(),
         }
     }
-    let hash = FileHash::read(bytes.chain(file)).map_err(|_| unread())?;
+    let mut hash = FileHash::default();
+    while !bytes.is_empty() {
+        let part = bytes.len().min(REVIEW_FILE_MAX_BYTES as usize);
+        hash.add(&bytes[..part]);
+        bytes.drain(..part);
+        let mut next = file
+            .by_ref()
+            .take(REVIEW_FILE_MAX_BYTES - bytes.len() as u64);
+        next.read_to_end(&mut bytes).map_err(|_| unread())?;
+    }
     Err(Unread {
         why: if long { TOO_LONG } else { UNREADABLE },
         hash: Some(hash),
@@ -1107,6 +1119,22 @@ mod tests {
             let cited = files.cited(&block);
             let names: Vec<&str> = cited.iter().map(|content| content.name.as_str()).collect();
             assert_eq!(names, [r#""src/B.sh""#], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_file_too_long_to_show_has_the_hash_of_all_its_text() {
+        let scratch = Scratch::new();
+        let path = tools::real(&scratch.0).unwrap().join("a.txt");
+        let private = Private::of(&scratch.context());
+        let limit = REVIEW_FILE_MAX_BYTES as usize;
+        for length in [limit, limit + 1, 2 * limit, 2 * limit + 1, 3 * limit + 7] {
+            let text = "0123456789a".repeat(length / 11 + 1);
+            fs::write(&path, &text[..length]).unwrap();
+            let hash = Some(FileHash::of(&text[..length]));
+            assert_eq!(content_hash(&path, &private), hash, "{length}");
+            fs::write(&path, format!("{}!", &text[..length - 1])).unwrap();
+            assert_ne!(content_hash(&path, &private), hash, "{length}");
         }
     }
 
