@@ -99,6 +99,10 @@ impl Credentials for Account {
         })
     }
 
+    async fn is_ready(&self) -> bool {
+        self.accounts.borrow().contains_key(&self.registration)
+    }
+
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         self.token().await
     }

@@ -39,6 +39,9 @@ pub trait Credentials {
     /// 60 s. Fails with class `auth` when the route or the thread's registration is signed out.
     async fn token(&self) -> Result<String, ModelError>;
 
+    /// Whether `token` would give one now without asking the provider.
+    async fn is_ready(&self) -> bool;
+
     /// A token to retry with after `failed` got a 401. If the stored token is no longer
     /// `failed`, another process refreshed, and the stored one is returned without a refresh.
     /// Fails with class `auth` when no new token can be had (a key route, a revoked sign-in).

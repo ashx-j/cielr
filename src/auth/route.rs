@@ -69,6 +69,13 @@ impl Credentials for RouteCredentials {
         }
     }
 
+    async fn is_ready(&self) -> bool {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.is_ready().await,
+            RouteCredentials::Key(key) => key.is_ready().await,
+        }
+    }
+
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             RouteCredentials::ChatGpt(credentials) => credentials.refresh(failed).await,
