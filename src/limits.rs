@@ -299,6 +299,10 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
+/// Text events that came together go to the client in 1 piece, and in more than 1 past this. It keeps
+/// the first of them from waiting for the last.
+pub const MODEL_TEXT_PIECE_BYTES: usize = 256;
+
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
 
