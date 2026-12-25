@@ -1,8 +1,8 @@
 //! `grep`: lines matching a regex, with optional context, over files `.gitignore` does not skip.
 //!
-//! A file with a NUL byte counts as binary and is skipped, as ripgrep does; the first 64 KiB are
-//! checked before any line is searched. Each match prints its own block of context lines, as lunR
-//! does.
+//! A file with a NUL byte counts as binary and is skipped, as ripgrep does. What the first read
+//! gives, at most 64 KiB, is checked before any line is searched, and the rest as far as the search
+//! gets. Each match prints its own block of context lines, as lunR does.
 //!
 //! A line matches when the pattern matches it alone, without its ending. Files are read in pieces
 //! of whole lines, and where that misses none (`SpansLines`), 1 search goes over many lines, since

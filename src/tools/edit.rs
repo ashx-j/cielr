@@ -7,6 +7,9 @@
 //! text changes: `newText` gets the file's first line ending, and every byte outside the
 //! replaced text, BOM included, stays as it was. lunR's fuzzy matching is left out (`PLAN.md`
 //! phase 1).
+//!
+//! Memory holds the file as it was and as it becomes, and for a while a third copy when the file has
+//! a CR or a BOM.
 
 use std::borrow::Cow;
 
