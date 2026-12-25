@@ -12,6 +12,7 @@
 # A binary is <label>=<CI run id>[/<artifact>[/<file>]], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
 #   `turn+real` plays a scenario as Ciel starts it: with MCP servers, no proxy, a name to resolve and the real chain's keys.
+#   `start+real+far` puts the provider and Ciel's MCP server a round trip of 20 ms away, `+far=60` one of 60 ms. Measure starts and resumes so too.
 # `differ` plays differ.py's cases, or those named like `steer,mcp*`, with other seeds on each of 3 runners.
 # It takes several new binaries, and plays each against the first one. 10 seeds on each runner take 5 minutes for each.
 # `limits` plays limits.py `rounds` (6) times on each of 3 runners and names the numbers that are worse than main's: memory peaks,

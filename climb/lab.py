@@ -1,14 +1,17 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
-Usage: lab.py <binary> <scenario> [--real] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
+Usage: lab.py <binary> <scenario> [--real] [--far [MS]] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
 Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
 a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
+--far puts the model and Ciel's MCP server a round trip of 20 ms away, or of MS: every byte takes half of that, and those of a new
+connection also wait for the round trip of TCP. Measure starts and resumes with and without it, because work that waits for a server
+costs nothing next to one on the same machine. In ab.py it is `start+real+far` or `start+real+far=60`. A name lookup stays near.
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
 shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
-import argparse, base64, ctypes, http.server, json, os, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, ctypes, http.server, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
@@ -47,7 +50,7 @@ def real_certs():
     (REAL / "resolv.conf").write_text("nameserver 127.0.0.1\n")
     (REAL / "bundle.pem").write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (REAL / "root.pem").read_text())
 
-def real_network():
+def real_network(far):
     """Moves this process, which has 1 thread yet, into a network of its own, where every name is this machine."""
     import fcntl  # Windows, where soak.py also runs, has none.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -64,7 +67,7 @@ def real_network():
             q, who = dns.recvfrom(512); end = q.index(b"\0", 12) + 5; a = q[end - 3] == 1
             dns.sendto(q[:2] + b"\x81\x80\0\1\0" + bytes([a]) + b"\0\0\0\0" + q[12:end] + (b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\x7f\0\0\1" if a else b""), who)
     threading.Thread(target=names, daemon=True).start()
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", 8931), Tools); s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start()
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0 if far else 8931), Tools); s.daemon_threads = True; far and away(8931, s.server_port, far); threading.Thread(target=s.serve_forever, daemon=True).start()
 
 def tool(name): return {"name": name, "description": f"The tool {name}. " + "It says when to call it and what it returns. " * 12, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": f"The {k} of the call."} for k in ("query", "thread", "reason")}, "required": ["query"]}}
 SAYS = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "lab", "version": "1"}}
@@ -88,12 +91,36 @@ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\\n' "$i" "$r"; done"""
 CIEL = {"type": "http", "name": "ciel", "url": "http://127.0.0.1:8931/mcp", "headers": [{"name": "Authorization", "value": "Bearer lab"}, {"name": "t3-tool-exposure", "value": "deferred"}]}
 CLIENT = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, "session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}
 
+def away(port, near, trip):
+    """Listens on `port` for the server on the port `near`, which is a round trip of `trip` seconds away. Returns the port."""
+    front = socket.create_server(("127.0.0.1", port))
+    def carry(a, b, due):
+        late = queue.SimpleQueue()
+        def arrive():
+            while True:
+                at, d = late.get(); time.sleep(max(0, at - time.monotonic()))
+                try: b.sendall(d) if d else b.shutdown(socket.SHUT_WR)
+                except OSError: d = b""
+                if not d: return
+        threading.Thread(target=arrive, daemon=True).start(); d = b"."
+        while d:
+            try: d = a.recv(1 << 16)
+            except OSError: d = b""
+            due = max(due, time.monotonic() + trip / 2); late.put((due, d))
+    def listen():
+        while True:
+            c, _ = front.accept(); at = time.monotonic(); s = socket.create_connection(("127.0.0.1", near))
+            for x in (c, s): x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for way in (c, s, at + trip * 1.5), (s, c, 0): threading.Thread(target=carry, args=way, daemon=True).start()
+    threading.Thread(target=listen, daemon=True).start(); return front.getsockname()[1]
+
 class Model:
-    def __init__(self, think=0.0, piece=0.0, real=False):
+    def __init__(self, think=0.0, piece=0.0, real=False, far=0):
         self.real = real
         self.think, self.piece, self.script, self.reqs, self.opened, self.conns = think, piece, [], [], 0, []
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(*((REAL / "chain.pem", REAL / "leaf.key") if real else (CERTS / "s.pem", CERTS / "s.key"))); self.ctx.set_alpn_protocols(["http/1.1"])
-        self.sock = socket.create_server(("127.0.0.1", 443 if real else 0)); self.port = self.sock.getsockname()[1]
+        self.sock = socket.create_server(("127.0.0.1", 443 if real and not far else 0)); self.port = self.sock.getsockname()[1]
+        if far: self.port = away(443 if real else 0, self.port, far)
         threading.Thread(target=self.accept, daemon=True).start()
     def accept(self):
         while True:
@@ -170,12 +197,12 @@ def disk():
 class Lab:
     real = False
     def __init__(self, a):
-        certs(); self.a = a; self.real = getattr(a, "real", False)
-        if self.real: real_certs(); real_network()
+        certs(); self.a = a; self.real = getattr(a, "real", False); far = getattr(a, "far", 0) / 1e3
+        if self.real: real_certs(); real_network(far)
         self.dir = Path(tempfile.mkdtemp(prefix="climb-", dir="/dev/shm")); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
         self.bin = self.dir / "cielr"; shutil.copy(a.binary, self.bin)
         if not a.nopin: os.sched_setaffinity(0, others(CPU))  # Before the model's threads start, which inherit it.
-        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real)
+        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real, far)
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
         home = self.dir / "home"; self.disk = getattr(a, "disk", False) and disk()
         if self.disk: home.symlink_to(self.disk); home = self.disk
@@ -277,7 +304,7 @@ def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--far", type=float, nargs="?", const=20, default=0, metavar="MS", help="the servers a round trip away"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
     a = p.parse_args(); l = Lab(a); out = {}
     try:
         if a.scenario == "start":
