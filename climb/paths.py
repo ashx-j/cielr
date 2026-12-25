@@ -1,7 +1,7 @@
 """Random folder trees with symlinks and odd names, and many tool calls on them. Run like differ.py."""
 import sys, os, random, json, re
 import differ as d
-from differ import WORK, OTHER, USER, HOME
+from differ import ROOT, WORK, OTHER, USER, HOME
 NAMES = ["a", "b", "c", ".d", "e e", "café", "日本", "-x", "...", "n\nl", "\\", "x.rs", "y.txt", "z.log", "auth.json", ".credentials.json", "environ", "cmdline", "L" * 255, ".codex", "\udcff\udcfe", "‮q", "A", " s "]
 SPECIAL = lambda: [str(HOME), f"{HOME}/auth.json", str(USER), f"{USER}/.codex/auth.json", f"{USER}/.claude", f"{USER}/.claude/.credentials.json", "/proc/self/environ", "/proc/self/cwd", "/proc/self/root", "/proc/self/fd/0", "/proc/1/cmdline", str(OTHER), str(WORK), "/", ".", "..", "../..", f"{OTHER}/far.txt", "/etc/ssl/certs", "/dev/null", "/dev/stdin", "/proc/self/task/x"]
 
@@ -47,7 +47,15 @@ def path(w):
     elif r < .25: p += "/" + rng.choice([*NAMES[:20], "auth.json", ".credentials.json", "new", "new/f", "../auth.json"])
     elif r < .27: p = p + "/." * ((rng.randrange(4085, 4100) - len(os.fsencode(p))) // 2)
     if p.startswith(str(WORK) + "/") and rng.random() < .5: p = p[len(str(WORK)) + 1:].lstrip("/") or "."
-    return p.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    p = p.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return f"{OTHER}/far.txt" if own(p) else p
+
+def own(p):
+    """Whether `p` leads to the binary under test, which is another one in every build."""
+    full = os.path.join(WORK, os.path.expanduser(p)); folder, name = os.path.split(os.path.normpath(full))
+    try: ends = {os.path.realpath(full), os.path.normpath(full), os.path.join(os.path.realpath(folder), name)}
+    except (OSError, ValueError): return False
+    return any(end == str(ROOT / "cielr") or re.fullmatch(r"/proc/.*/exe", end) for end in ends)
 
 def small(p):
     """`p`, or a small folder where a search would go through much of the machine."""
