@@ -254,9 +254,8 @@ pub enum Block {
 
 /// An item's texts and images.
 enum Parts<'a> {
-    /// The texts of a stored item, each still a JSON string. cielR wrote them all, so they go out as
-    /// they are.
-    Stored(Vec<&'a RawValue>),
+    /// The texts of a stored item, each a JSON string as serde_json writes it.
+    Stored(Vec<Cow<'a, RawValue>>),
     Lent(&'a [Content]),
 }
 
@@ -279,7 +278,7 @@ struct FoundTool<'a> {
 }
 
 impl<'a> Item<'a> {
-    async fn read(from: &'a InputItem, log: &mut LogWindow) -> Result<Item<'a>, Stop> {
+    async fn read(from: &'a InputItem, log: &mut LogWindow<'_>) -> Result<Item<'a>, Stop> {
         #[derive(Deserialize)]
         struct Fields<'a> {
             #[serde(rename = "type", borrow)]
@@ -334,7 +333,7 @@ impl<'a> Item<'a> {
 
 impl<'a> Parts<'a> {
     /// The texts of a stored message or tool result. One with images arrives as `Content`.
-    async fn read(item: &'a InputItem, log: &'a mut LogWindow) -> Result<Parts<'a>, Stop> {
+    async fn read(item: &'a InputItem, log: &'a mut LogWindow<'_>) -> Result<Parts<'a>, Stop> {
         #[derive(Deserialize)]
         struct Fields<'a> {
             #[serde(default, borrow, alias = "output")]
@@ -356,13 +355,25 @@ impl<'a> Parts<'a> {
         let fields: Fields = serde_json::from_slice(json).map_err(malformed)?;
         Ok(match fields.content {
             None => Parts::Lent(&[]),
-            Some(text) if text.get().starts_with('"') => Parts::Stored(vec![text]),
+            Some(text) if text.get().starts_with('"') => Parts::Stored(vec![as_written(text)?]),
             Some(parts) => {
                 let parts: Vec<Part> = serde_json::from_str(parts.get()).map_err(malformed)?;
-                Parts::Stored(parts.into_iter().filter_map(|part| part.text).collect())
+                let texts = parts.into_iter().filter_map(|part| part.text);
+                Parts::Stored(texts.map(as_written).collect::<Result<_, Stop>>()?)
             }
         })
     }
+}
+
+/// `text`, a JSON string, as serde_json writes it. cielR stored it that way, so only one with an
+/// escape that serde_json writes seldom or never gets decoded.
+fn as_written(text: &RawValue) -> Result<Cow<'_, RawValue>, Stop> {
+    let json = text.get();
+    if json.starts_with('"') && !json.contains("\\u") && !json.contains("\\/") {
+        return Ok(Cow::Borrowed(text));
+    }
+    let text: String = serde_json::from_str(json).map_err(malformed)?;
+    Ok(Cow::Owned(raw(&text)))
 }
 
 fn malformed(error: serde_json::Error) -> Stop {
@@ -399,8 +410,8 @@ impl Parts<'_> {
 
 /// Writes the messages of `items` after `prefix`, the bytes `encode_prefix` made.
 pub(super) async fn write_messages(
-    writer: &mut BodyWriter,
-    log: &mut LogWindow,
+    writer: &mut BodyWriter<'_>,
+    log: &mut LogWindow<'_>,
     prefix: &[u8],
     from: &[InputItem],
 ) -> Result<(), Stop> {
@@ -480,8 +491,8 @@ pub(super) async fn write_messages(
 
 /// The `user` message of `results` and the input in `between`, unless it has nothing.
 async fn write_user<'a>(
-    writer: &mut BodyWriter,
-    log: &mut LogWindow,
+    writer: &mut BodyWriter<'_>,
+    log: &mut LogWindow<'_>,
     messages: &mut Separated,
     results: impl Iterator<Item = (&'a str, &'a InputItem)>,
     between: &[Item<'_>],
@@ -528,7 +539,7 @@ async fn write_user<'a>(
 
 /// Writes the parts that are not blank as text and image blocks.
 async fn write_parts(
-    writer: &mut BodyWriter,
+    writer: &mut BodyWriter<'_>,
     content: &mut Separated,
     parts: &Parts<'_>,
 ) -> Result<(), Stop> {
@@ -571,8 +582,8 @@ async fn write_parts(
 /// The `system` message with the tools and the last thinking level in `between`, if any. Right
 /// after a user message, the level counts from its answer on.
 async fn write_system(
-    writer: &mut BodyWriter,
-    log: &mut LogWindow,
+    writer: &mut BodyWriter<'_>,
+    log: &mut LogWindow<'_>,
     messages: &mut Separated,
     between: &[Item<'_>],
     defer_loading: bool,
@@ -651,7 +662,7 @@ impl Separated {
         !self.began
     }
 
-    async fn next(&mut self, writer: &mut BodyWriter) -> Result<(), Stop> {
+    async fn next(&mut self, writer: &mut BodyWriter<'_>) -> Result<(), Stop> {
         match std::mem::replace(&mut self.began, true) {
             true => writer.write(b",").await,
             false => Ok(()),

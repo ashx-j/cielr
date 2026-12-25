@@ -376,7 +376,8 @@ fn escaped(backslashes: u64, escaping: &mut bool) -> u64 {
 mod tests {
     use serde_json::value::RawValue;
 
-    use crate::session::record::{Body, Entry, LogItem};
+    use super::peek;
+    use crate::session::record::{Body, Entry, LogItem, Peek};
 
     /// Where the lines are in their log.
     const AT: u64 = 7;
@@ -409,9 +410,12 @@ mod tests {
             r#"{"role":"developer","content":[{"text":"\u003cenvironment>"},{"text":"a <environment>"}]}"#,
             r#"{"role":"user","content":[{"text":"<environment>"},{"text":"\"blob\":"}]}"#,
             r#"{"output":[{"blob":"1.png"},{"text":"a","blob":"2.png"}]}"#,
-            r#"{"type":"server_tool_use","blob":1}"#,
-            r#"{"a":{"type":"tool_search_tool_result"}}"#,
-            r#"{"text":"a \"server_tool_use"}"#,
+            r#"{"role":"user","content":[{"text":"\"developer\" blob"}],"blob" : 1}"#,
+            r#"{"type":"message","role":"user"}"#,
+            r#"{"type":"thinking","thinking":""}"#,
+            r#"{"type":"tool_use","id":"c","input":{}}"#,
+            r#"{"type":"function_call_output","call_id":"c","output":"a"}"#,
+            r#"{ "type":"function_call_output","call_id":"c","output":"a"}"#,
         ];
         let items = blocks.chain(others.map(str::to_owned));
         let line = |item: String| {
@@ -438,6 +442,8 @@ mod tests {
             assert_eq!(scanned(line.as_bytes()), read, "{line}");
             let log = line.repeat(2);
             assert_eq!(scanned(log.as_bytes()), read, "{line}");
+            let read = serde_json::from_str::<Peek>(&line).unwrap();
+            assert_eq!(peek(log.as_bytes()), Some((read, line.len())), "{line}");
         }
     }
 
@@ -453,14 +459,19 @@ mod tests {
     #[test]
     fn a_changed_line_reads_as_with_serde_or_not_at_all() {
         let check = |log: &[u8]| {
+            let line = log.split_inclusive(|byte| *byte == b'\n').next();
+            let line = line.unwrap_or_default();
+            let text = String::from_utf8_lossy(log);
             if let Some((read, len)) = scanned(log) {
-                let line = log.split_inclusive(|byte| *byte == b'\n').next().unwrap();
-                let text = String::from_utf8_lossy(log);
                 assert_eq!((Some(read), len), (with_serde(line), line.len()), "{text}");
+            }
+            if let Some((read, len)) = peek(log) {
+                let serde = serde_json::from_slice::<Peek>(line).ok();
+                assert_eq!((Some(read), len), (serde, line.len()), "{text}");
             }
         };
         let lines = lines();
-        for line in lines.iter().step_by(97).chain(&lines[lines.len() - 60..]) {
+        for line in lines.iter().step_by(97).chain(&lines[lines.len() - 78..]) {
             let line = line.as_bytes();
             for at in 0..line.len() {
                 check(&line[..at]);

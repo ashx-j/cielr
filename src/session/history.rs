@@ -6,6 +6,7 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use std::{iter, mem};
 
@@ -35,12 +36,33 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 pub struct LogFile {
     path: PathBuf,
     file: File,
+    /// Whether `read_cached` may read it.
+    #[cfg(target_os = "linux")]
+    never_waits: bool,
+    /// A read found that something else changed or cut the file.
+    changed: AtomicBool,
 }
 
 impl LogFile {
-    fn open(path: PathBuf) -> io::Result<LogFile> {
+    pub(super) fn open(path: PathBuf) -> io::Result<LogFile> {
         let file = File::open(&path)?;
-        Ok(LogFile { path, file })
+        Ok(LogFile::new(path, file))
+    }
+
+    /// A read that writes the file's access time waits for the disk, up to 585 ms on a busy ext4,
+    /// also with `RWF_NOWAIT`. Linux leaves that write out only for the owner of the file.
+    fn new(path: PathBuf, file: File) -> LogFile {
+        LogFile {
+            path,
+            #[cfg(target_os = "linux")]
+            never_waits: {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the call takes no pointer.
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 }
+            },
+            file,
+            changed: AtomicBool::new(false),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -48,11 +70,15 @@ impl LogFile {
     }
 
     /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
-    /// bytes, 0 when there are none or the system or the file system has no such read.
+    /// bytes, 0 when there are none, when the system or the file system has no such read, and when
+    /// the read would write the access time.
     pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            if !self.never_waits {
+                return 0;
+            }
             let part = libc::iovec {
                 iov_base: buffer.as_mut_ptr().cast(),
                 iov_len: buffer.len(),
@@ -67,6 +93,27 @@ impl LogFile {
             let _ = (buffer, at);
             0
         }
+    }
+
+    /// Asks Linux to load `len` bytes from `at` on into the page cache, all at once. For the
+    /// blocking pool: the call may wait until the disk took the orders.
+    pub fn load_ahead(&self, at: u64, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // 1 call loads no more than the read-ahead of the disk, which is 128 KiB by default.
+            const PART: usize = 128 * 1024;
+            for part in (0..len).step_by(PART) {
+                let (file, at) = (self.file.as_raw_fd(), at + part as u64);
+                let len = PART.min(len - part) as libc::off_t;
+                // SAFETY: the call takes no pointer. A failure only means that nothing is loaded.
+                unsafe {
+                    libc::posix_fadvise(file, at as libc::off_t, len, libc::POSIX_FADV_WILLNEED)
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (at, len);
     }
 
     /// Writes `bytes` from `at` on.
@@ -101,8 +148,30 @@ impl LogFile {
         Ok(stamp(&self.file)? != stamp(file)?)
     }
 
+    /// Fails unless `sum`, of an item as it came from the file, is the `known` one.
+    pub fn check(&self, sum: u64, known: u64) -> io::Result<()> {
+        match sum == known {
+            true => Ok(()),
+            false => Err(self.has_changed()),
+        }
+    }
+
+    fn has_changed(&self) -> io::Error {
+        self.changed.store(true, Ordering::Relaxed);
+        let what = "something else changed it, resume the thread to read it again";
+        io::Error::new(io::ErrorKind::InvalidData, what)
+    }
+
     /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
+        let read = self.fill(buffer, at);
+        read.map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => self.has_changed(),
+            _ => error,
+        })
+    }
+
+    fn fill(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
         #[cfg(windows)]
@@ -111,8 +180,7 @@ impl LogFile {
             while !buffer.is_empty() {
                 match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
                     Ok(0) => {
-                        let short = "failed to fill whole buffer";
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, short));
+                        return Err(io::ErrorKind::UnexpectedEof.into());
                     }
                     Ok(read) => {
                         buffer = &mut buffer[read..];
@@ -151,28 +219,18 @@ impl LogSlice {
     pub fn read(&self) -> io::Result<Box<RawValue>> {
         let mut bytes = vec![0; self.len];
         self.log.read_exact_at(&mut bytes, self.at)?;
-        checked(bytes, self.sum)
+        self.log.check(Sum::of(&bytes), self.sum)?;
+        json(bytes)
     }
 
     /// The item when the page cache holds all of it.
     pub fn cached(&self) -> Option<Box<RawValue>> {
         let mut bytes = vec![0; self.len];
         let whole = self.log.read_cached(&mut bytes, self.at) == self.len;
-        whole.then(|| checked(bytes, self.sum).ok()).flatten()
+        (whole && Sum::of(&bytes) == self.sum)
+            .then(|| json(bytes).ok())
+            .flatten()
     }
-}
-
-/// The item in `bytes`, unless something changed it since cielR made `sum`.
-fn checked(bytes: Vec<u8>, sum: u64) -> io::Result<Box<RawValue>> {
-    match Sum::of(&bytes) == sum {
-        true => json(bytes),
-        false => Err(changed()),
-    }
-}
-
-/// The error of an item in the log with another checksum than the one cielR knows.
-pub fn changed() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "it was changed")
 }
 
 fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
@@ -193,6 +251,8 @@ pub struct History<B = Box<RawValue>> {
     unwritten: Vec<u8>,
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
+    /// The next `lock` reads the log again.
+    stale: bool,
     interrupted: InterruptedResult,
     parent_outputs: Vec<PathBuf>,
 }
@@ -216,6 +276,7 @@ impl<B: Body> History<B> {
             next_seq: 1,
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
+            stale: false,
             interrupted,
             parent_outputs: Vec::new(),
         })
@@ -314,10 +375,8 @@ impl<B: Body> History<B> {
             next_seq: reader.next.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.next.offset,
-            log: Arc::new(LogFile {
-                path: paths.log(),
-                file: reader.file,
-            }),
+            stale: false,
+            log: Arc::new(LogFile::new(paths.log(), reader.file)),
             paths,
             interrupted,
         };
@@ -345,6 +404,16 @@ impl<B: Body> History<B> {
                 B::appended(record, &mut lines)
             });
         }
+    }
+
+    /// Whether a read found that something else changed or cut the log.
+    pub fn found_changed(&self) -> bool {
+        self.log.changed.load(Ordering::Relaxed)
+    }
+
+    /// Makes the next `lock` read the log again.
+    pub fn read_again(&mut self) {
+        self.stale = true;
     }
 
     pub fn has_open_calls(&self) -> bool {
@@ -444,12 +513,13 @@ impl<B: Body> History<B> {
             other => other?,
         };
         let path = self.paths.log();
-        if self.log.was_replaced(&file)? || appended_since(&mut file, self.whole_len)? {
+        if self.stale || self.log.was_replaced(&file)? || appended_since(&mut file, self.whole_len)?
+        {
             file.rewind()?;
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
         } else {
-            self.log = Arc::new(LogFile { path, file });
+            self.log = Arc::new(LogFile::new(path, file));
         }
         let log = self.log.clone();
         let mut changed = false;
@@ -523,7 +593,9 @@ impl Ahead<'_> {
             self.at = item.at;
         }
         let from = (item.at - self.at) as usize;
-        checked(self.bytes[from..][..len].to_vec(), item.sum)
+        let item_bytes = &self.bytes[from..][..len];
+        self.log.check(Sum::of(item_bytes), item.sum)?;
+        json(item_bytes.to_vec())
     }
 
     /// A record with the JSON of its request item.
@@ -779,7 +851,7 @@ fn last_blob_number(dir: &Path) -> io::Result<u64> {
 }
 
 /// The history of a native thread that may take memory in vain, for a compaction that follows.
-const MANY_ENTRIES: usize = 4096;
+pub(super) const MANY_ENTRIES: usize = 4096;
 
 /// More than the start of a line that `start_kind` needs to tell a compaction.
 const KIND_MAX: usize = 64;
@@ -905,7 +977,7 @@ impl LogReader {
 
     /// Where the last compaction line that starts at `first` or later does. Reads the end of the log
     /// first. Checks neither the line nor its number. Leaves the reader to `rewind`.
-    fn last_compaction(&mut self, first: u64) -> io::Result<Option<u64>> {
+    pub(super) fn last_compaction(&mut self, first: u64) -> io::Result<Option<u64>> {
         let mut end = self.file.metadata()?.len();
         let mut size = LOG_READ as u64;
         while end > first {

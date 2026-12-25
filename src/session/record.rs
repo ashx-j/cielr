@@ -557,33 +557,37 @@ pub struct LogItem {
     pub(super) sum: u64,
     /// The message is an environment item (`prompt::environment`).
     pub environment: bool,
-    /// Part of the model's answer that has to do with a tool search of the Anthropic API.
-    pub search: bool,
+    /// Its record says what it is on route `anthropic` (`is_known`).
+    pub known: bool,
+    /// It has an `IMAGE_KEY`, so a request takes it apart.
+    pub image_key: bool,
     /// The image files a message or a tool result names, in order.
     pub images: Box<[String]>,
 }
 
 impl LogItem {
-    fn new(of: Of, item: &str, at: u64) -> LogItem {
+    fn new(of: Of<'_>, item: &str, at: u64) -> LogItem {
+        let image_key = matches!(of, Of::Message | Of::Result(_)) && item.contains(IMAGE_KEY);
         LogItem {
             environment: of == Of::Message && is_environment(item),
-            search: of == Of::Answer && is_search(item),
-            images: match of {
-                Of::Message | Of::Result => image_names(item).into(),
-                Of::Answer | Of::Other => Box::default(),
+            image_key,
+            images: match image_key {
+                true => image_names(item).into(),
+                false => Box::default(),
             },
-            ..LogItem::plain(item.as_bytes(), at)
+            ..LogItem::plain(of, item.as_bytes(), at)
         }
     }
 
     /// An item none of whose strings `is_telling`.
-    fn plain(item: &[u8], at: u64) -> LogItem {
+    fn plain(of: Of<'_>, item: &[u8], at: u64) -> LogItem {
         LogItem {
             at,
             len: item.len().try_into().expect("an item is under 4 GiB"),
             sum: Sum::of(item),
             environment: false,
-            search: false,
+            known: is_known(of, item),
+            image_key: false,
             images: Box::default(),
         }
     }
@@ -611,7 +615,7 @@ impl Body for LogItem {
             let at = at + offset(json, log);
             match str::from_utf8(json) {
                 Ok(item) if telling => LogItem::new(of, item, at),
-                _ => LogItem::plain(json, at),
+                _ => LogItem::plain(of, json, at),
             }
         });
         Some((Entry { seq, record }, len))
@@ -662,12 +666,14 @@ impl<'l> NewLines<'l> {
 
 /// What a request item is part of.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Of {
+pub enum Of<'r> {
     Message,
-    /// Text of the model, or a part of its answer that cielR does not act on.
+    /// Text or thinking of the model, or a part of its answer that cielR does not act on.
     Answer,
-    Result,
-    Other,
+    /// With the id its record has.
+    Call(&'r str),
+    Result(&'r str),
+    Offer,
 }
 
 /// In the JSON of a message or a tool result, these quotes unescaped can only be the key of an
@@ -691,25 +697,15 @@ struct StoredPart<'a> {
     blob: Option<String>,
 }
 
-/// Whether a string in an item, as it is in the JSON, may be what `is_environment`, `is_search` or
-/// `image_names` looks for. Without such a string they find nothing.
+/// Whether a string in an item, as it is in the JSON, may be what `is_environment` or an `IMAGE_KEY`
+/// needs. No item without such a string has one.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn is_telling(string: &[u8]) -> bool {
-    let ends_as = |name: &[u8]| string.ends_with(name);
-    match string {
-        [b'<' | b'\\', ..] => true,
-        [.., b'b'] => ends_as(b"blob"),
-        [.., b'e'] => ends_as(b"server_tool_use"),
-        [.., b't'] => ends_as(b"tool_search_tool_result"),
-        _ => false,
-    }
+    string.ends_with(b"blob") || string.ends_with(b"developer")
 }
 
 /// The image files a message or a tool result names, in order.
 pub fn image_names(item: &str) -> Vec<String> {
-    if !item.contains(IMAGE_KEY) {
-        return Vec::new();
-    }
     let stored = serde_json::from_str::<Stored>(item);
     let parts = stored.map(|stored| stored.content).unwrap_or_default();
     parts.into_iter().filter_map(|part| part.blob).collect()
@@ -718,19 +714,36 @@ pub fn image_names(item: &str) -> Vec<String> {
 /// Whether a message is an environment item (`prompt::environment`).
 fn is_environment(message: &str) -> bool {
     const START: &str = "<environment>";
-    message.contains(START)
+    // These quotes unescaped cannot be inside a text.
+    message.contains("\"developer\"")
         && serde_json::from_str::<Stored>(message).is_ok_and(|message| {
             let first = message.content.first();
             message.role == "developer" && first.is_some_and(|part| part.text.starts_with(START))
         })
 }
 
-/// Whether an answer's item is a search for tools that the Anthropic API ran, or what it found. In
-/// JSON these quotes unescaped cannot be inside a text.
-fn is_search(answer: &str) -> bool {
-    ["\"server_tool_use\"", "\"tool_search_tool_result\""]
-        .into_iter()
-        .any(|kind| answer.contains(kind))
+/// Whether an item starts as cielR and the Anthropic API write it, with the type and the id its
+/// record stands for. Any other one, such as a tool search or one that something changed, has to be
+/// read to know what it is.
+fn is_known(of: Of<'_>, item: &[u8]) -> bool {
+    let has_id = |start: &str, id: &str| {
+        let rest = item.strip_prefix(start.as_bytes());
+        let rest = rest.and_then(|rest| rest.strip_prefix(id.as_bytes()));
+        rest.is_some_and(|rest| rest.starts_with(b"\""))
+    };
+    match of {
+        Of::Message => item.starts_with(br#"{"type":"message","#),
+        Of::Answer => [
+            r#"{"type":"text","#,
+            r#"{"type":"thinking","#,
+            r#"{"type":"redacted_thinking","#,
+        ]
+        .iter()
+        .any(|start| item.starts_with(start.as_bytes())),
+        Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
+        Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
+        Of::Offer => item.starts_with(br#"{"type":"additional_tools","#),
+    }
 }
 
 impl<B> Record<B> {
@@ -759,31 +772,31 @@ impl<B> Record<B> {
     }
 
     /// The record with each of its request items changed, in the order the log has them.
-    pub(super) fn map<C>(self, mut change: impl FnMut(Of, B) -> C) -> Record<C> {
+    pub(super) fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
         let Ok(record) = self.try_map(&mut |of, item| Ok::<_, Infallible>(change(of, item)));
         record
     }
 
     pub(super) fn try_map<C, E>(
         self,
-        change: &mut impl FnMut(Of, B) -> Result<C, E>,
+        change: &mut impl FnMut(Of<'_>, B) -> Result<C, E>,
     ) -> Result<Record<C>, E> {
         Ok(match self {
             Record::User(item) => Record::User(change(Of::Message, item)?),
             Record::Assistant(item) => Record::Assistant(change(Of::Answer, item)?),
-            Record::Thinking(item) => Record::Thinking(change(Of::Other, item)?),
+            Record::Thinking(item) => Record::Thinking(change(Of::Answer, item)?),
             Record::ToolCall(call) => Record::ToolCall(ToolCall {
+                item: change(Of::Call(&call.call_id), call.item)?,
                 call_id: call.call_id,
                 name: call.name,
-                item: change(Of::Other, call.item)?,
             }),
             Record::ToolResult(result) => Record::ToolResult(ToolResult {
+                item: change(Of::Result(&result.call_id), result.item)?,
                 call_id: result.call_id,
-                item: change(Of::Result, result.item)?,
                 interrupted: result.interrupted,
             }),
             Record::ToolsOffered(offered) => Record::ToolsOffered(ToolsOffered {
-                item: change(Of::Other, offered.item)?,
+                item: change(Of::Offer, offered.item)?,
                 read_only: offered.read_only,
             }),
             Record::Compaction(compaction) => Record::Compaction(Compaction {
@@ -878,7 +891,7 @@ fn one_line(body: &mut Box<RawValue>) {
 
 /// What a log line is, read without its body: `{"seq":<n>,"<kind>":...}`. Loading and forking
 /// read every line this way and read a whole `Entry` only from the lines they keep.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Peek {
     pub seq: u64,
     pub kind: Kind,
