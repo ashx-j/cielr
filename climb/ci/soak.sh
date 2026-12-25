@@ -47,9 +47,11 @@ case $part in
     done ;;
   pages-*) huge "${part#pages-}"; soak pages
     for n in 1 2 3 4; do soak wide --kind "$n greps" --turns 60; done ;;
+  many-*) huge "${part#many-}"; soak many ;;
   crowd*) [ "$part" = crowd ] || huge "${part#crowd-}"
     for seed in 1 2; do sudo python3 climb/soak.py crowd "${all[@]}" --out "$out" --seed $seed --turns 300 --root "$RUNNER_TEMP" --limits 400,200,150,120,100,80,65,50,40,30 || echo "FAILED: crowd" | tee -a "failed-$part.txt"; done ;;
-  claude) curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
+  claude*) [ "$part" = claude ] || huge "${part#claude-}"
+    curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
     CLAUDE=$(readlink -f ~/.local/bin/claude); export CLAUDE; for seed in 1 2 3; do soak claude --turns 100 --seed $seed; done ;;
 esac
 python3 climb/soak.py table "$out" | tee "out-$part.txt"

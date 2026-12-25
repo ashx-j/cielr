@@ -11,6 +11,7 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
           `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
   pages   memory in huge pages, and the mappings it is in.
+  many    what each of 1, 5 and 20 open threads costs, with shared pages counted once.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
   claude  the Claude route with the real Claude Code of CLAUDE, which reaches nothing but a fake Anthropic through a proxy.
   win     start, turns and a large turn on Windows, where the user's root store has to hold the lab's CA.
@@ -413,6 +414,21 @@ def pages(a):
                 say(at=at, label=label, huge=sum(h[1] for h in huge), where=[f"{h[0]} {h[1]} MiB" for h in huge], **x.mem())
             x.end(); w.end()
 
+def stacks(x):
+    """Each thread's name and stack pointer."""
+    return [(t.joinpath("comm").read_text().strip(), int(f[-2], 16)) for t in Path(f"/proc/{x.pid}/task").iterdir() if len(f := t.joinpath("syscall").read_text().split()) > 2]
+def many(a):
+    for count in (1, 5, 20):
+        for label, binary in a.binaries:
+            ws = [World(label, binary, a) for _ in range(count)]; xs = [w.start() for w in ws]; [x.new() for x in xs]
+            for at, turns in [("empty", 0), ("1 turn", 1), ("10 turns", 9), ("40 turns", 30)]:
+                [x.turn(small(x.w)) for x in xs for _ in range(turns)]; time.sleep(1); texts = [Path(f"/proc/{x.pid}/smaps").read_text() for x in xs]; pick = lambda k: sum(int(n) for t in texts for n in re.findall(rf"^{k}: +(\d+) kB", t, re.M)) / 1024 / count
+                held = []
+                for x, t in zip(xs[:1], texts):
+                    for m in re.finditer(r"^([0-9a-f]+)-([0-9a-f]+) .*\n(?:(?!AnonHugePages)\w+: .*\n)*AnonHugePages: +([1-9]\d*) kB", t, re.M): held.append([f"{int(m[3]) // 1024} MiB", *(n for n, sp in stacks(x) if int(m[1], 16) <= sp < int(m[2], 16))])
+                say(at=f"{count} threads, {at}", label=label, pss=pick("Pss"), anon=pick("Anonymous"), huge=pick("AnonHugePages"), stacks_in=held)
+            for x in xs: x.end(); x.w.end()
+
 def crowd(a):
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
     if "memory" not in root.read_text(): root.write_text("+memory")
@@ -504,5 +520,5 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
