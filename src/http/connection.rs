@@ -12,6 +12,7 @@ use tokio::task::{unconstrained, yield_now};
 use super::body::Arriving;
 use super::head::{self, Head};
 use super::link::Link;
+use super::upload::Halted;
 use crate::limits::{HTTP_EARLY_ANSWER_MAX_BYTES, HTTP_HEAD_MAX_BYTES, HTTP_IDLE_READS_MAX};
 
 /// What a connection reads at once. A longer head makes its buffer grow.
@@ -118,33 +119,36 @@ impl Connection {
         }
     }
 
-    /// Waits for more of `answer`, whose head came, and keeps it. `false` when the rest of the
-    /// request is no use: the answer is over, or the connection, or the server says more than cielR
-    /// keeps.
-    pub fn poll_more(&mut self, cx: &mut Context<'_>, answer: &mut Arriving) -> Poll<bool> {
+    /// Waits for more of `answer`, whose head came, and keeps it. `Halted` when the answer is over, or
+    /// the connection, or the server says more than cielR keeps.
+    pub fn poll_more(
+        &mut self,
+        cx: &mut Context<'_>,
+        answer: &mut Arriving,
+    ) -> Poll<Result<(), Halted>> {
         if answer.is_over(self.unread()) || self.unread.len() >= HTTP_EARLY_ANSWER_MAX_BYTES {
-            return Poll::Ready(false);
+            return Poll::Ready(Err(Halted));
         }
         let end = match ready!(self.poll_fill(cx)) {
-            Ok(1..) => return Poll::Ready(true),
+            Ok(1..) => return Poll::Ready(Ok(())),
             end => end,
         };
         self.broken = end.err();
-        Poll::Ready(false)
+        Poll::Ready(Err(Halted))
     }
 
-    /// Sends what is queued after the head of `answer` came, and keeps what arrives of it. `false`
-    /// as for `poll_more`.
-    pub fn poll_send_on(&mut self, cx: &mut Context<'_>, answer: &mut Arriving) -> Poll<bool> {
-        loop {
-            match self.poll_more(cx, answer) {
-                Poll::Ready(true) => {}
-                Poll::Ready(false) => return Poll::Ready(false),
-                Poll::Pending if self.link.is_flushed() && self.failed.is_none() => {
-                    return Poll::Ready(true);
-                }
-                Poll::Pending => return Poll::Pending,
-            }
+    /// Sends what is queued after the head of `answer` came, and keeps what arrives of it.
+    pub fn poll_send_on(
+        &mut self,
+        cx: &mut Context<'_>,
+        answer: &mut Arriving,
+    ) -> Poll<Result<(), Halted>> {
+        while let Poll::Ready(more) = self.poll_more(cx, answer) {
+            more?;
+        }
+        match self.link.is_flushed() && self.failed.is_none() {
+            true => Poll::Ready(Ok(())),
+            false => Poll::Pending,
         }
     }
 
