@@ -198,6 +198,8 @@ struct Part {
     chunks: *mut Chunk,
     /// Free pages that still hold memory, in all chunks.
     kept: usize,
+    /// Chunks without a block.
+    empty: usize,
     /// The least that `kept` was since the last check.
     unneeded: usize,
     /// How many of the kept pages nothing needed between the 2 checks before.
@@ -350,6 +352,7 @@ impl Part {
             number,
             chunks: null_mut(),
             kept: 0,
+            empty: 0,
             unneeded: 0,
             unneeded_before: 0,
             allocations: 0,
@@ -478,7 +481,10 @@ impl Part {
         unsafe {
             let mut found = None;
             let mut chunk = self.chunks;
-            while !chunk.is_null() {
+            // The kept pages from `chunk` on. With too few of them, the first place serves.
+            let mut kept = self.kept;
+            while !chunk.is_null() && (found.is_none() || kept >= count) {
+                kept -= (*chunk).kept.count(0, PAGES);
                 if (*chunk).free_pages >= count {
                     if let Some(first) = (*chunk).kept.fit(count) {
                         found = Some((chunk, first));
@@ -503,6 +509,7 @@ impl Part {
                     (*chunk).free_pages = PAGES - HEAD;
                     (*chunk).free.set(HEAD, PAGES - HEAD);
                     self.chunks = chunk;
+                    self.empty += 1;
                     (chunk, HEAD)
                 }
             };
@@ -515,6 +522,7 @@ impl Part {
     unsafe fn take_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) -> usize {
         // SAFETY: the caller's chunk is mapped, and only this part uses its head.
         let kept = unsafe {
+            self.empty -= usize::from((*chunk).free_pages == PAGES - HEAD);
             (*chunk).free.clear(first, count);
             (*chunk).free_pages -= count;
             let kept = (*chunk).kept.count(first, count);
@@ -536,11 +544,12 @@ impl Part {
             (*chunk).free.set(first, count);
             (*chunk).kept.set(first, count);
             (*chunk).free_pages += count;
-            self.kept += count;
-            // Of locked memory only an empty chunk goes back.
-            if self.kept > MOST_KEPT && (!self.locked || (*chunk).free_pages == PAGES - HEAD) {
-                self.give_back(self.kept - KEPT_LEFT, 1);
-            }
+            self.empty += usize::from((*chunk).free_pages == PAGES - HEAD);
+        }
+        self.kept += count;
+        // Of locked memory only empty chunks go back.
+        if self.kept > MOST_KEPT && (!self.locked || self.empty > 1) {
+            self.give_back(self.kept - KEPT_LEFT, 1);
         }
     }
 
@@ -576,22 +585,27 @@ impl Part {
 
     /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and all
     /// empty chunks but the first `spare`.
-    fn give_back(&mut self, count: usize, mut spare: usize) {
+    fn give_back(&mut self, count: usize, spare: usize) {
         let mut stay = self.kept - count;
+        // The kept pages from `link` on, and the empty chunks before it.
+        let (mut kept, mut passed) = (self.kept, 0);
         let mut link = &raw mut self.chunks;
         // SAFETY: the chunks in the list are mapped and only this part uses their heads. An empty one has
         // no block, and no block is in a kept page.
         unsafe {
-            while !(*link).is_null() {
+            while !(*link).is_null() && (kept > 0 && !self.locked || self.empty > spare) {
                 let chunk = *link;
+                let here = (*chunk).kept.count(0, PAGES);
+                kept -= here;
                 if (*chunk).free_pages == PAGES - HEAD {
-                    if spare == 0 {
-                        self.kept -= (*chunk).kept.count(0, PAGES);
+                    if passed == spare {
+                        self.kept -= here;
+                        self.empty -= 1;
                         *link = (*chunk).next;
                         system::unmap(chunk.cast(), CHUNK, CHUNK);
                         continue;
                     }
-                    spare -= 1;
+                    passed += 1;
                 }
                 let mut from = 0;
                 while !self.locked

@@ -146,16 +146,17 @@ fn churn(heap: &Heap, seed: u64) {
 
 /// The chunks of a heap, after a check of its counts.
 fn chunks(state: &Part) -> usize {
-    let (mut chunks, mut kept) = (0, 0);
+    let (mut chunks, mut kept, mut empty) = (0, 0, 0);
     let mut chunk = state.chunks;
     while !chunk.is_null() {
         let head = unsafe { &*chunk };
         assert_eq!(head.free.count(0, PAGES), head.free_pages);
         kept += head.kept.count(0, PAGES);
+        empty += usize::from(head.free_pages == PAGES - HEAD);
         chunks += 1;
         chunk = head.next;
     }
-    assert_eq!(kept, state.kept);
+    assert_eq!((kept, empty), (state.kept, state.empty));
     assert!(state.unneeded <= kept && (state.locked || kept <= MOST_KEPT));
     chunks
 }
@@ -506,6 +507,57 @@ fn locked_memory_is_asked_back_once_and_goes_with_its_chunk() {
         heap.lock(0).kept / LARGEST_RUN
     });
     assert_eq!(kept.collect::<Vec<_>>(), [1, 2, 3, 4, 5, 3]);
+}
+
+/// A run of 5 pages in each of 2 chunks that are else full, first the one in the older chunk.
+fn a_run_in_each_of_2_chunks(heap: &Heap) -> (Vec<Block>, [Block; 2]) {
+    let new = |pages| {
+        let layout = Layout::from_size_align(pages * PAGE, 8).unwrap();
+        Block::new(heap, layout, false, 1)
+    };
+    let mut others = Vec::new();
+    let runs = [(); 2].map(|()| {
+        let run = new(5);
+        others.extend([new(LARGEST_RUN), new(LARGEST_RUN), new(LARGEST_RUN)]);
+        others.push(new(PAGES - HEAD - 5 - 3 * LARGEST_RUN));
+        run
+    });
+    assert_eq!(chunks(&heap.lock(0)), 2);
+    (others, runs)
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn kept_pages_of_an_old_chunk_serve_before_new_ones() {
+    let heap = Heap::new();
+    let (others, [old, young]) = a_run_in_each_of_2_chunks(&heap);
+    let (layout, start) = (old.layout, old.start);
+    young.free(&heap);
+    heap.lock(0).give_back(5, 1);
+    old.free(&heap);
+    let again = Block::new(&heap, layout, false, 2);
+    assert_eq!(again.start, start);
+    again.free(&heap);
+    others.into_iter().for_each(|block| block.free(&heap));
+    check_empty(&heap);
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn an_empty_chunk_goes_although_it_holds_no_pages() {
+    let heap = Heap::new();
+    let (mut others, [old, young]) = a_run_in_each_of_2_chunks(&heap);
+    let of_young = others.split_off(others.len() / 2);
+    let empty = |run: Block, others: Vec<Block>| {
+        run.free(&heap);
+        others.into_iter().for_each(|block| block.free(&heap));
+        let mut state = heap.lock(0);
+        let kept = state.kept;
+        state.give_back(kept, 1);
+        chunks(&state)
+    };
+    assert_eq!(empty(old, others), 2);
+    assert_eq!(empty(young, of_young), 1);
 }
 
 /// The variable that names the case for `alone`.
