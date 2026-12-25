@@ -402,6 +402,12 @@ impl<B: Body> History<B> {
 
     /// Adds `records`, which `encode` made `lines` from. The lines start at `at` in the log.
     fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
+        // A long thread's vector is full after a resume. `push` would double it for the next record.
+        // A short one doubles, because every size on the way may take a page of the heap.
+        let spare = self.entries.len() / 8;
+        if spare >= 8 && self.entries.capacity() - self.entries.len() < records.len() {
+            self.entries.reserve_exact(records.len() + spare);
+        }
         let mut lines = NewLines::new(lines, at);
         for record in records {
             let seq = self.next_seq;
@@ -673,7 +679,7 @@ fn add<B, C>(
 ) {
     let start = match &mut record {
         Record::Compaction(compaction) => {
-            entries.clear();
+            *entries = Vec::with_capacity(1 + compaction.start.len());
             mem::take(&mut compaction.start)
         }
         _ => Vec::new(),
