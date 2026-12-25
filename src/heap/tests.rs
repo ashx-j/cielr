@@ -324,9 +324,9 @@ fn waiting_for_other_threads_leaves_errno_alone() {
 fn blocks_of_every_class_fill_their_slabs() {
     let heap = Heap::new();
     let mut last = 0;
-    for (size, pages) in CLASSES {
+    for size in CLASSES {
         let layout = |size| Layout::from_size_align(size, 8).unwrap();
-        let count = pages * PAGE / size;
+        let count = PAGE / size;
         assert!(count <= 256);
         let mut blocks: Vec<Block> = (0..count)
             .map(|at| {
@@ -344,7 +344,7 @@ fn blocks_of_every_class_fill_their_slabs() {
         blocks.push(Block::new(&heap, layout(size), false, 0));
         assert_eq!(blocks[count - 1].start, start, "a full slab of {size}");
         let taken = PAGES - HEAD - unsafe { (*heap.lock(0).chunks).free_pages };
-        assert_eq!(taken, pages, "a slab of {size}");
+        assert_eq!(taken, 1, "a slab of {size}");
         for block in blocks {
             block.free(&heap);
         }

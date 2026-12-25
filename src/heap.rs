@@ -1,8 +1,8 @@
 //! cielR's heap on Linux. It holds little memory in a process that is idle most of the time, since
 //! every open thread is a process of its own.
 //!
-//! - Blocks come from chunks of 1 MiB, cut into pages of 4 KiB. A small block shares a slab, 1 or
-//!   more pages, with blocks of its class. A larger one has whole pages to itself, and one above
+//! - Blocks come from chunks of 1 MiB, cut into pages of 4 KiB. A small block shares a slab,
+//!   which is 1 page, with blocks of its class. A larger one has whole pages to itself, and one above
 //!   `LARGEST_RUN` pages is a mapping of its own.
 //! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
 //!   and the heap never reads or writes free memory.
@@ -57,22 +57,19 @@ const HEAD: usize = size_of::<Chunk>().div_ceil(PAGE);
 /// Every class is a multiple of it, and so is where a block starts.
 const ALIGN: usize = 16;
 
-/// The size of a block and the pages of a slab, for each class.
-#[rustfmt::skip]
-const CLASSES: [(usize, usize); 26] = [
-    (16, 1), (32, 1), (48, 1), (64, 1), (80, 1), (96, 1), (112, 1), (128, 1),
-    (160, 1), (192, 1), (224, 1), (256, 1), (320, 1), (384, 1), (448, 1), (512, 1),
-    (640, 1), (768, 1), (896, 2), (1024, 1), (1280, 1), (1536, 3), (2048, 1), (2560, 5),
-    (3072, 3), (3584, 7),
+/// The size of a block in each class. A slab is 1 page. An open thread has few blocks of most sizes,
+/// so with more classes most of its slabs would be nearly empty.
+const CLASSES: [usize; 14] = [
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1360, 2048,
 ];
-const LARGEST_CLASS: usize = CLASSES[CLASSES.len() - 1].0;
+const LARGEST_CLASS: usize = CLASSES[CLASSES.len() - 1];
 
 /// The smallest class for each size, in steps of `ALIGN`.
 static CLASS_OF: [u8; LARGEST_CLASS / ALIGN + 1] = {
     let mut classes = [0; LARGEST_CLASS / ALIGN + 1];
     let (mut at, mut class) = (0, 0);
     while at < classes.len() {
-        if at * ALIGN > CLASSES[class].0 {
+        if at * ALIGN > CLASSES[class] {
             class += 1;
         }
         classes[at] = class as u8;
@@ -178,9 +175,7 @@ struct Chunk {
     free: Bits,
     /// Free pages that still hold memory.
     kept: Bits,
-    /// For each page of a slab, the slab's first page.
-    slab_of: [u8; PAGES],
-    /// For each first page of a slab.
+    /// For each page that is a slab.
     slabs: [Slab; PAGES],
     /// The part of the heap it belongs to, as long as it exists.
     part: u8,
@@ -241,7 +236,7 @@ fn class_of(size: usize, align: usize) -> Option<usize> {
     if align <= ALIGN {
         return Some(class);
     }
-    (class..CLASSES.len()).find(|class| CLASSES[*class].0.is_multiple_of(align))
+    (class..CLASSES.len()).find(|class| CLASSES[*class].is_multiple_of(align))
 }
 
 /// The pages of a block that is not in a slab, or `None` when it is a mapping of its own.
@@ -343,20 +338,18 @@ impl State {
     /// Takes a block of a class, or returns null when Linux has no memory.
     unsafe fn block(&mut self, class: usize) -> *mut u8 {
         self.allocations += 1;
-        let (size, pages) = CLASSES[class];
+        let size = CLASSES[class];
         unsafe {
             let mut slab = self.slabs[class];
             if slab.is_null() {
-                let (start, _) = self.pages(pages);
+                let (start, _) = self.pages(1);
                 if start.is_null() {
                     return start;
                 }
                 let (chunk, offset) = chunk_of(start);
-                let first = offset / PAGE;
-                (&mut (*chunk).slab_of)[first..first + pages].fill(first as u8);
-                slab = &raw mut (*chunk).slabs[first];
+                slab = &raw mut (*chunk).slabs[offset / PAGE];
                 slab.write(Slab {
-                    free: Bits::first(pages * PAGE / size),
+                    free: Bits::first(PAGE / size),
                     next: null_mut(),
                     previous: null_mut(),
                     used: 0,
@@ -371,21 +364,21 @@ impl State {
                 self.unlist(class, slab);
             }
             let (chunk, _) = chunk_of(slab.cast());
-            let first = slab.offset_from_unsigned((&raw const (*chunk).slabs).cast());
-            chunk.cast::<u8>().add(first * PAGE + at * size)
+            let page = slab.offset_from_unsigned((&raw const (*chunk).slabs).cast());
+            chunk.cast::<u8>().add(page * PAGE + at * size)
         }
     }
 
     unsafe fn free_block(&mut self, block: *mut u8, class: usize) {
-        let (size, pages) = CLASSES[class];
+        let size = CLASSES[class];
         unsafe {
             let (chunk, offset) = chunk_of(block);
-            let first = usize::from((*chunk).slab_of[offset / PAGE]);
-            let slab = &raw mut (*chunk).slabs[first];
+            let page = offset / PAGE;
+            let slab = &raw mut (*chunk).slabs[page];
             let was_full = (*slab).free.is_empty();
-            let at = (offset - first * PAGE) / size;
+            let at = offset % PAGE / size;
             // A wrong layout or a second free. A panic would hang, since its message takes the lock.
-            if at >= pages * PAGE / size || (*slab).used == 0 || (*slab).free.count(at, 1) != 0 {
+            if at >= PAGE / size || (*slab).used == 0 || (*slab).free.count(at, 1) != 0 {
                 abort();
             }
             (*slab).free.set(at, 1);
@@ -394,7 +387,7 @@ impl State {
                 if !was_full {
                     self.unlist(class, slab);
                 }
-                self.free_pages(chunk, first, pages);
+                self.free_pages(chunk, page, 1);
             } else if was_full {
                 self.list(class, slab);
             }
