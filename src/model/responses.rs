@@ -19,12 +19,11 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -35,7 +34,8 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
-use crate::http::{self, Answer, Halted, Headers, Unanswered, Upload, Url, PIECE};
+use crate::http::{self, Answer, Halted, Headers, PIECE, Unanswered, Upload, Url};
+use crate::image::ImageText;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
@@ -506,7 +506,9 @@ impl BodyWriter<'_, '_> {
 
     /// Hands on all the buffer holds.
     async fn flush(&mut self) -> Result<(), Stop> {
-        self.upload.write(&self.buffer.bytes[..self.buffer.filled]).await?;
+        self.upload
+            .write(&self.buffer.bytes[..self.buffer.filled])
+            .await?;
         self.buffer.filled = 0;
         Ok(())
     }
@@ -538,38 +540,20 @@ impl BodyWriter<'_, '_> {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
-    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool.
+    /// Writes an image file as base64, read in pieces, so a large image never sits in memory whole.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
-        self.piece = POOLED_PIECE;
-        let mut raw = Vec::new();
+        let mut image = ImageText::new(path.to_owned());
         loop {
-            let piece = self.piece;
-            // A multiple of 3 bytes, so each piece encodes to base64 on its own.
-            let len = (piece - self.buffer.filled) / 4 * 3;
-            let mut buffer = std::mem::take(&mut self.buffer);
-            let read = pooled(move || {
-                raw.clear();
-                raw.reserve_exact(len);
-                (&file).take(len as u64).read_to_end(&mut raw)?;
-                let encoded = raw.len().div_ceil(3) * 4;
-                base64::engine::general_purpose::STANDARD
-                    .encode_slice(&raw, buffer.free(encoded))
-                    .map_err(io::Error::other)?;
-                buffer.filled += encoded;
-                Ok((file, raw, buffer))
-            });
-            (file, raw, self.buffer) = read.await.map_err(fail)?;
-            if raw.len() < len {
-                return self.flush_full().await;
+            // Base64 comes in groups of 4 characters.
+            let room = (self.piece - self.buffer.filled).max(4);
+            self.buffer.bytes.truncate(self.buffer.filled);
+            let read = image.read(&mut self.buffer.bytes, room).await;
+            self.buffer.filled = self.buffer.bytes.len();
+            let more = read.map_err(|error| Stop::Io(path.to_owned(), error))?;
+            self.flush_full().await?;
+            if !more {
+                return Ok(());
             }
-            self.flush().await?;
         }
     }
 

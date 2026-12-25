@@ -16,6 +16,7 @@ use super::{
 };
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
+use crate::image::BASE64;
 use crate::mcp::client::{Annotations, Tool as McpTool};
 use crate::mcp::toolbox::{CIEL, Offers, SEARCH};
 use crate::model::Api;
@@ -416,9 +417,7 @@ pub(super) fn output_record(
         parts.push(match content {
             tools::Content::Text(text) => PartBody::text(text),
             tools::Content::Image { mime_type, data } => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(io::Error::other)?;
+                let bytes = BASE64.decode(data).map_err(io::Error::other)?;
                 PartBody::image(writer, &bytes, mime_type)?
             }
         });

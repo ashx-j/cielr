@@ -12,6 +12,7 @@ mod engine;
 mod heap;
 mod http;
 mod identity;
+mod image;
 mod limits;
 mod mcp;
 mod model;
