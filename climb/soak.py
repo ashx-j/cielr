@@ -12,6 +12,7 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
           `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
   pages   memory in huge pages, and the mappings it is in.
+  deep    how deep the stacks of its threads get with the most nested input that it takes.
   huge    what each process of 1, 5 and 20 holds, `--turns` times, and what its huge pages are in.
   many    what each of 1, 5 and 20 open threads costs, with shared pages counted once.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
@@ -430,6 +431,40 @@ def pages(a):
 def stacks(x):
     """Each thread's name and stack pointer."""
     return [(t.joinpath("comm").read_text().strip(), int(f[-2], 16)) for t in Path(f"/proc/{x.pid}/task").iterdir() if len(f := t.joinpath("syscall").read_text().split()) > 2]
+def depths(x):
+    """How deep each thread's stack ever was, in KiB, from its lowest page in memory. Without huge pages, and a bit too much
+    where another mapping lies right above a stack."""
+    out = collections.Counter(); names = stacks(x)
+    with open(f"/proc/{x.pid}/pagemap", "rb", 0) as g:
+        for m in MAPPING.finditer(Path(f"/proc/{x.pid}/smaps").read_text()):
+            lo, hi = int(m[1], 16), int(m[2], 16)
+            for name in {n for n, sp in names if lo <= sp < hi}:
+                g.seek(lo // 4096 * 8); pages = struct.unpack(f"{(hi - lo) // 4096}Q", g.read((hi - lo) // 512)); first = next((i for i, p in enumerate(pages) if p >> 63), len(pages))
+                out[name] = max(out[name], ((hi - lo) >> 10) - first * 4)
+    return out
+def deep(a):
+    """The most nested regexes, globs, JSON and folders that cielR takes, and how deep its stacks get with each."""
+    nest = lambda open, shut, n, inner="a": open * n + inner + shut * n
+    def call(name, **args): return {"call": name, "args": args}
+    def nested(n):
+        v = "x"
+        for i in range(n): v = [v] if i % 2 else {"k": v}
+        return v
+    for label, binary in a.binaries:
+        w = World(label, binary, a); work = w.dir / "work"; (work / ".gitignore").write_text("\n".join(nest("{x,", "}", 99, f"n{i}") for i in range(300)) + "\n"); here = os.open(work, os.O_RDONLY)
+        for i in range(1500): os.mkdir("d", dir_fd=here); on = os.open("d", os.O_RDONLY, dir_fd=here); os.close(here); here = on
+        os.close(here); x = w.start(); x.new(); most = collections.Counter()
+        turns = {
+            "usual": coding(w), "regex groups": [[call("grep", pattern=nest("(", ")", n), ignoreCase=i) for n in (120, 240, 249, 300) for i in (False, True)]], "regex repeats": [[call("grep", pattern=nest("(?:", "b?)*", n)) for n in (100, 240)] + [call("grep", pattern=nest("(a|", ")", 240))]],
+            "regex size": [[call("grep", pattern="|".join(w.rng.choice(W) + str(i) for i in range(20_000))), call("grep", pattern=r"\pL{200}\pN{200}"), call("grep", pattern=nest("[a&&", "]", 200, "[b]"))]], "globs": [[call(t, **{k: nest("{a,", "}", n, "*.rs")}, **({"pattern": "x"} if t == "grep" else {})) for t, k in (("find", "pattern"), ("grep", "glob")) for n in (50, 99, 100, 101, 5000)]],
+            "json": [[call("read", path="src/big.rs", extra=nested(n)) for n in (60, 110, 120, 126, 140)] + [{"call": "edit", "args": {"path": "none", "edits": nested(120)}}]], "folders": [[call("find", pattern="**/*.rs"), call("grep", pattern="fn"), call("ls", path=".")]], "edits": [[call("edit", path="src/none.rs", edits=[{"oldText": f"a{n}", "newText": f"b{n}"} for n in range(50_000)])]],
+            "bash": [[call("bash", command="echo " + nest("$(echo ", ")", 300)), call("bash", command="echo ok; " + "(" * 200 + "true" + ")" * 200)]], "images": [[call("read", path=f"shot{n}.png") for n in range(4)]], "large": [[loud(w, 400_000)] + [big(w)] * 6],
+        }
+        for name, script in turns.items():
+            got = x.turn(list(script) + [[{"text": "Done."}]]); d = depths(x); most |= d; say(at=name, label=label, got=got, **d)
+        for name, act in ("compact", lambda: x.turn([], "/compact")), ("fork", x.fork), ("resume", lambda: (x.close(x.sid), x.resume(x.sid))), ("turn after it", lambda: x.turn(coding(w))): act(); d = depths(x); most |= d; say(at=name, label=label, **d)
+        say(at="most", label=label, **most, code=x.end()); subprocess.run(["rm", "-rf", w.dir])
+
 def many(a):
     for count in (1, 5, 20):
         for label, binary in a.binaries:
@@ -555,5 +590,5 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "deep": deep, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
