@@ -362,6 +362,8 @@ impl AsRef<[u8]> for Written {
 pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
     buf: Vec<u8>,
+    /// Whether the connection got a piece.
+    begun: bool,
 }
 
 impl BodyWriter {
@@ -396,12 +398,22 @@ impl BodyWriter {
         self.send(piece).await
     }
 
-    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
-    /// piece is made only once the connection wrote this one. hyper drops an answer it has read when
-    /// it then fails to write a piece it still holds, as it does when a provider refuses the request
-    /// and closes the connection.
+    /// Has the connection write a piece. The next one is made only after that. hyper drops an
+    /// answer it has read when it then fails to write a piece it still holds, as it does when a
+    /// provider refuses the request and closes the connection.
     async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Stop> {
-        tokio::task::yield_now().await;
+        let written = self.hand_over(bytes).await?;
+        let _ = written.await;
+        Ok(())
+    }
+
+    /// Hands the connection a piece, and returns what ends when the connection wrote it. The
+    /// runtime looks at the socket right before, except for the first piece: the provider cannot
+    /// refuse what it has no part of, and the look would send the request's head on its own.
+    async fn hand_over(&mut self, bytes: Vec<u8>) -> Result<oneshot::Receiver<()>, Stop> {
+        if std::mem::replace(&mut self.begun, true) {
+            tokio::task::yield_now().await;
+        }
         let (written, done) = oneshot::channel();
         let piece = Bytes::from_owner(Written {
             bytes,
@@ -409,7 +421,20 @@ impl BodyWriter {
         });
         let sent = self.tx.send(Piece::Data(piece)).await;
         sent.map_err(|_| Stop::Closed)?;
-        let _ = done.await;
+        Ok(done)
+    }
+
+    /// Sends what is left together with the end, so both go out in 1 write.
+    async fn end(mut self) -> Result<(), Stop> {
+        let rest = std::mem::take(&mut self.buf);
+        let written = match rest.is_empty() {
+            true => None,
+            false => Some(self.hand_over(rest).await?),
+        };
+        self.tx.send(Piece::End).await.map_err(|_| Stop::Closed)?;
+        if let Some(written) = written {
+            let _ = written.await;
+        }
         Ok(())
     }
 
@@ -522,6 +547,7 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
     let mut writer = BodyWriter {
         tx,
         buf: Vec::with_capacity(BODY_PIECE),
+        begun: false,
     };
     writer.write(request.prefix).await?;
     if api == Api::Anthropic {
@@ -533,8 +559,7 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
         }
     }
     writer.write(b"]}").await?;
-    writer.flush().await?;
-    writer.tx.send(Piece::End).await.map_err(|_| Stop::Closed)
+    writer.end().await
 }
 
 /// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the
@@ -1489,7 +1514,7 @@ impl<C: Credentials> Client<C> {
         let mut upload;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(2);
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -1810,7 +1835,8 @@ mod tests {
         assert!(ran.is_ok(), "the image held the only blocking thread");
     }
 
-    /// Whatever arrived until a piece was made is read before the connection writes the piece.
+    /// Whatever arrived until a piece was made is read before the connection writes the piece. The
+    /// first one goes out at once, together with the request's head.
     #[cfg(unix)]
     #[test]
     fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
@@ -1833,6 +1859,7 @@ mod tests {
             let mut writer = BodyWriter {
                 tx,
                 buf: Vec::new(),
+                begun: false,
             };
             let write = async {
                 for _ in 0..20 {
@@ -1846,7 +1873,8 @@ mod tests {
                 let mut pieces = 0;
                 while rx.recv().await.is_some() {
                     pieces += 1;
-                    assert_eq!(seen.load(Ordering::Relaxed), pieces);
+                    let before = if pieces == 1 { 0 } else { pieces };
+                    assert_eq!(seen.load(Ordering::Relaxed), before);
                 }
                 pieces
             });
@@ -2247,6 +2275,42 @@ mod tests {
             let client = self::client(server.url(), fast()).on(Api::OpenAi);
             let (result, _) = send_text(&client, &[user("hi")]).await;
             result.expect("the last retry finished");
+        });
+    }
+
+    /// A provider that never got the whole request did no work on it.
+    #[test]
+    fn a_key_has_all_retries_for_a_request_that_broke_off_in_its_body() {
+        run(LIMIT, async {
+            for (whole, expected) in [(false, 4), (true, 2)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let requests = Cell::new(0);
+                let serve = async {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        requests.set(requests.get() + 1);
+                        let (mut read, mut last) = (vec![0; 1 << 16], Vec::new());
+                        while !last.ends_with(b"0\r\n\r\n") {
+                            let count = socket.read(&mut read).await.unwrap();
+                            last.drain(..last.len().saturating_sub(5));
+                            last.extend_from_slice(&read[..count]);
+                            if !whole {
+                                break;
+                            }
+                        }
+                    }
+                };
+                let client = client(url, fast()).on(Api::OpenAi);
+                // More than the connection takes in before the server reads.
+                let items: Vec<InputItem> = (0..800).map(|_| user(&"a".repeat(10_000))).collect();
+                let sent = tokio::select! {
+                    (sent, _) = send_text(&client, &items) => sent,
+                    () = serve => unreachable!("the server goes on"),
+                };
+                assert!(sent.is_err());
+                assert_eq!(requests.get(), expected, "whole: {whole}");
+            }
         });
     }
 
