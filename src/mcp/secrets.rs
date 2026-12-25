@@ -214,7 +214,7 @@ impl Secrets {
 }
 
 /// Prefers the longest match, so no part of a secret stays behind. The kind the crate would choose
-/// is faster at much text, and takes 16 KiB for the secrets of 1 server.
+/// takes 6 times the memory, and is no faster at the usual text, which has no secret.
 fn finder(mut secrets: Vec<String>) -> AhoCorasick {
     secrets.retain(|secret| secret.len() >= MIN_BYTES);
     (AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest))
