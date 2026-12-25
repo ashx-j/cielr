@@ -380,6 +380,9 @@ impl BodyWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
+        // The runtime looks at the socket first. A provider that refuses the request and closes the
+        // connection has its answer read before the next piece fails on it.
+        tokio::task::yield_now().await;
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
         let piece = Piece::Data(piece.into());
         self.tx.send(piece).await.map_err(|_| Stop::Closed)
@@ -1139,9 +1142,16 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
     // No route answers with a redirect. A followed one would take another host's words as the
     // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
-    http_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let builder = http_builder().redirect(reqwest::redirect::Policy::none());
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let builder = match crate::roots::client_config() {
+        Some(tls) => builder.tls_backend_preconfigured(tls),
+        None => builder,
+    };
+    builder.build()
 }
 
 /// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.
@@ -1398,7 +1408,7 @@ impl<C: Credentials> Client<C> {
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
-        let (mut response, mut stream) = self
+        let (mut response, mut upload, mut stream) = self
             .open(way, request, token, first_event)
             .await
             .map_err(|mut failure| {
@@ -1411,7 +1421,8 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
+            let chunk = next_chunk(&mut response, &mut upload);
+            let chunk = match timeout_at(deadline, chunk).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -1447,17 +1458,18 @@ impl<C: Credentials> Client<C> {
     }
 
     /// Sends the request and waits for a successful answer's head, which starts the stream.
-    /// Every failure here comes before the stream started.
+    /// Every failure here comes before the stream started. Also returns what still writes the
+    /// request, for `next_chunk`, when the answer came before its end.
     async fn open(
         &self,
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
-    ) -> Result<(reqwest::Response, Stream), Failure> {
-        // The body's writer and this attempt's connect and answer deadlines live only until the
-        // answer arrives, so no timer of theirs fires while the stream runs.
-        let mut produced = false;
+    ) -> Result<(reqwest::Response, Option<Pin<Box<impl Future>>>, Stream), Failure> {
+        // This attempt's connect and answer deadlines live only until the answer arrives, so no
+        // timer of theirs fires while the stream runs.
+        let mut upload;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
@@ -1475,16 +1487,16 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            let mut produce = pin!(write_body(tx, self.api, request));
+            upload = Some(Box::pin(write_body(tx, self.api, request)));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             poll_fn(|cx| {
-                if !produced {
-                    match produce.as_mut().poll(cx) {
+                if let Some(rest) = &mut upload {
+                    match rest.as_mut().poll(cx) {
                         Poll::Ready(Err(Stop::Io(path, error))) => {
                             return Poll::Ready(Err(NoAnswer::Body(path, error)));
                         }
-                        Poll::Ready(_) => produced = true,
+                        Poll::Ready(_) => upload = None,
                         Poll::Pending => {}
                     }
                 }
@@ -1507,7 +1519,7 @@ impl<C: Credentials> Client<C> {
             ..Stream::default()
         };
         // Without the whole request the provider did no work, so sending it again costs nothing.
-        let whole = produced && polled.load(Ordering::Relaxed);
+        let whole = upload.is_none() && polled.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
             let mut failure = Stream::default().broken(lead, detail);
             if !whole {
@@ -1545,7 +1557,7 @@ impl<C: Credentials> Client<C> {
             let mut body = Vec::new();
             let read = async {
                 while body.len() < ERROR_BODY_MAX_BYTES {
-                    match response.chunk().await {
+                    match next_chunk(&mut response, &mut upload).await {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                         _ => break,
                     }
@@ -1567,8 +1579,26 @@ impl<C: Credentials> Client<C> {
             }
             return Err(failure);
         }
-        Ok((response, stream))
+        Ok((response, upload, stream))
     }
+}
+
+/// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
+/// the whole request, and to stop there would close the connection before the answer is here.
+async fn next_chunk<U: Future>(
+    response: &mut reqwest::Response,
+    upload: &mut Option<Pin<Box<U>>>,
+) -> reqwest::Result<Option<Bytes>> {
+    let mut chunk = pin!(response.chunk());
+    poll_fn(|cx| {
+        if let Some(rest) = upload
+            && rest.as_mut().poll(cx).is_ready()
+        {
+            *upload = None;
+        }
+        chunk.as_mut().poll(cx)
+    })
+    .await
 }
 
 /// Reads what is left of a finished stream, so its connection goes back to the pool. It is
@@ -1591,6 +1621,8 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
 
@@ -1747,6 +1779,104 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    /// On Windows a byte on a local connection may not be readable at once.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_looks_at_its_sockets_before_each_piece_of_a_request() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut signal = std::net::TcpStream::connect(address).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let counted = seen.clone();
+            tokio::spawn(async move {
+                while let Ok(1..) = socket.read(&mut [0]).await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let (tx, mut rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let items: Vec<InputItem> =
+                    (0..20).map(|_| user(&"a".repeat(BODY_PIECE))).collect();
+                let request = Request {
+                    prefix: b"{",
+                    items: &items,
+                };
+                write_body(tx, Api::ChatGpt, &request).await
+            });
+            // 2 tasks that wake each other, as in a turn, so the runtime never runs out of work.
+            let read = tokio::spawn(async move {
+                let mut pieces = 0;
+                while let Some(Piece::Data(_)) = rx.recv().await {
+                    // 1 piece may wait in the channel, and the writer may be at another.
+                    let late = pieces - seen.load(Ordering::Relaxed);
+                    assert!(late <= 2, "{late} of {pieces} pieces without a look");
+                    signal.write_all(b"1").unwrap();
+                    pieces += 1;
+                }
+                pieces
+            });
+            assert!(read.await.unwrap() >= 20);
+        });
+    }
+
+    /// A provider may refuse a large request, or start its answer, before it has read the end, and
+    /// the words after the answer's head may come later.
+    #[test]
+    fn an_answer_before_the_end_of_the_request_is_read_whole() {
+        let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
+        let stream =
+            String::from_utf8(sse_body(&[CREATED, MESSAGE_ADDED, MESSAGE_DONE, COMPLETED]));
+        let answers = [("429 No", refusal.to_owned()), ("200 OK", stream.unwrap())];
+        run(LIMIT, async {
+            for (status, body) in &answers {
+                for (size, gap) in [(300_000, 1), (300_000, 40), (4_000_000, 1), (4_000_000, 40)] {
+                    let case = format!("{status}, {size} bytes, {gap} ms");
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}/", listener.local_addr().unwrap());
+                    let requests = Cell::new(0);
+                    let serve = async {
+                        loop {
+                            let (mut socket, _) = listener.accept().await.unwrap();
+                            requests.set(requests.get() + 1);
+                            let _ = socket.read(&mut [0; 5000]).await;
+                            let head = format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            sleep(Duration::from_millis(gap)).await;
+                            let _ = socket.write_all(body.as_bytes()).await;
+                            let mut rest = [0; 5000];
+                            while let Ok(1..) = socket.read(&mut rest).await {}
+                        }
+                    };
+                    let client = client(url, fast());
+                    let items: Vec<InputItem> = (0..size / 10_000)
+                        .map(|_| user(&"a".repeat(10_000)))
+                        .collect();
+                    let sent = tokio::select! {
+                        (sent, _) = send_text(&client, &items) => sent,
+                        () = serve => unreachable!("the server goes on"),
+                    };
+                    match sent {
+                        Ok(_) => assert_eq!(*status, "200 OK", "{case}"),
+                        Err(error) => {
+                            assert_eq!(*status, "429 No", "{case}: {}", error.message);
+                            assert_eq!(error.class, ErrorClass::UsageLimit, "{case}");
+                        }
+                    }
+                    assert_eq!(requests.get(), 1, "{case}");
+                }
+            }
+        });
     }
 
     #[test]

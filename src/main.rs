@@ -6,12 +6,20 @@ mod approvals;
 mod auth;
 mod endpoints;
 mod engine;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod heap;
 mod identity;
 mod limits;
 mod mcp;
 mod model;
 mod proc;
 mod prompt;
+// base64's decoder for wide registers exists on these.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod roots;
 mod run;
 mod session;
 mod status;
@@ -20,6 +28,10 @@ mod tools;
 use std::process::ExitCode;
 
 use identity::NAME;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap::new();
 
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
 const SUBCOMMANDS: [&str; 7] = [
