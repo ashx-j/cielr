@@ -20,6 +20,7 @@ use crate::http::Request;
 use crate::limits;
 use crate::status::Route;
 
+mod alarm;
 pub mod anthropic;
 pub mod catalog;
 pub mod responses;
