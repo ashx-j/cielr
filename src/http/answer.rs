@@ -89,7 +89,10 @@ impl Answer {
                 Ok(Step::More { skip }) => {
                     connection.take(skip, 0);
                     match ready!(connection.poll_fill(cx)) {
-                        Ok(0) => break self.framing.at_close().map_err(io::Error::other),
+                        Ok(0) => {
+                            let end = self.framing.at_close();
+                            break end.map_err(|why| connection.ended_early(why));
+                        }
                         Ok(_) => {}
                         Err(error) => break Err(error),
                     }

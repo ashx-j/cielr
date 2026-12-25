@@ -160,9 +160,18 @@ impl Connection {
                 return Poll::Ready(Err(io::Error::other(head::TOO_LARGE)));
             }
             if ready!(self.poll_fill(cx))? == 0 {
-                let error = "connection closed before message completed";
-                return Poll::Ready(Err(io::Error::other(error)));
+                let why = "connection closed before message completed";
+                return Poll::Ready(Err(self.ended_early(why)));
             }
+        }
+    }
+
+    /// The error for an end that came too early, `why` unless sending failed before. The system says
+    /// only once that the connection broke, and a read after that finds a plain end.
+    pub fn ended_early(&mut self, why: &'static str) -> io::Error {
+        match self.failed.take() {
+            Some(failed) => failed.error,
+            None => io::Error::other(why),
         }
     }
 
