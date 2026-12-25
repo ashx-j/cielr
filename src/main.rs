@@ -4,6 +4,7 @@
 mod acp;
 mod approvals;
 mod auth;
+mod cached;
 mod endpoints;
 mod engine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
