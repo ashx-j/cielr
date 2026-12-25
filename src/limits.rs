@@ -10,6 +10,13 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// Bytes of the lines to the client that may still be unread when a `write` or `edit` starts. Its
+/// own line holds the whole file twice, and without the wait those of several calls pile up.
+pub const UNREAD_MAX_BYTES: usize = 256 * KIB;
+
+/// How long a `write` or `edit` waits for that, in case the client stopped reading.
+pub const UNREAD_WAIT: Duration = Duration::from_secs(1);
+
 /// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to
 /// close, then for its last lines to be written, then for blocking work still running. A
 /// cancelled turn kills its commands at once, so the process is gone within 1 s.
@@ -163,12 +170,20 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a read of the session log waits on Windows while another program has the bytes locked.
+#[cfg(windows)]
+pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
+
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A ChatGPT token is refreshed when it expires within this long, but never before the
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// A request reads the sign-in file again when it was read longer ago than this, since another
+/// process may have changed it.
+pub const STORED_SIGN_IN_MAX_AGE: Duration = Duration::from_millis(10);
 
 /// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
 pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
@@ -283,14 +298,56 @@ pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
 /// costs a request. Past them the turn fails.
 pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 
+/// The head of an answer. A longer one fails the request.
+pub const HTTP_HEAD_MAX_BYTES: usize = 408 * KIB;
+
+/// What cielR keeps of an answer that comes while it still sends the request. More, and it leaves
+/// the rest of the request unsent.
+pub const HTTP_EARLY_ANSWER_MAX_BYTES: usize = 256 * KIB;
+
+/// Header lines of an answer, and lines after its last chunk. More fail the request.
+pub const HTTP_HEADERS_MAX: usize = 100;
+
+/// What a server may write around the chunks of 1 answer: their extensions, and as much again
+/// after the last one. More fails the request.
+pub const HTTP_CHUNK_EXTRA_MAX_BYTES: usize = 16 * KIB;
+
+/// The answer of a proxy to `CONNECT`. A longer one fails the request.
+pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
+
+/// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
+pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
+
+/// How long a turn waits at most for its new connection to greet the server, before it goes on
+/// beside it (`http::Ahead::greeted`).
+pub const HTTP_GREETING_WAIT: Duration = Duration::from_millis(10);
+
+/// The system asks a silent peer whether it is still there after this long, and again after the
+/// same time while it hears nothing. `HTTP_KEEPALIVE_PROBES` unanswered questions end the
+/// connection.
+pub const HTTP_KEEPALIVE: Duration = Duration::from_secs(15);
+#[cfg(not(windows))]
+pub const HTTP_KEEPALIVE_PROBES: u32 = 3;
+
+/// How long sent bytes may go unacknowledged before the system ends the connection.
+#[cfg(target_os = "linux")]
+pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
+
+/// Up to this much text of a prompt is prepared on the runtime's thread (`acp::prompt::is_quick`).
+pub const PROMPT_QUICK_MAX_BYTES: usize = 32 * KIB;
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
+/// How long a provider may be silent after it refused a request before that was whole. Then the
+/// status and what it said so far have to do, since it may wait for the rest, which never comes.
+pub const MODEL_REFUSAL_PAUSE: Duration = Duration::from_millis(500);
+
 /// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
-pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+pub const ERROR_BODY_MAX_BYTES: usize = 128 * KIB;
 
 /// Characters of a provider's or MCP server's own words kept in an error message. Longer words
 /// are cut.
@@ -532,6 +589,10 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// The fewest characters a summary request that overflows on one item shortens the item to. An
 /// overflow past that fails the compaction.
 pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
+
+/// The most bytes of the session log that a compaction reads at once. Between two reads it sees that
+/// the user stopped it.
+pub const LOG_READ_AHEAD_BYTES: u64 = 256 * KIB as u64;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.

@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde_json::value::RawValue;
+
 use super::Failure;
 use super::log::{Log, blocking, lock};
 use crate::approvals::Target;
-use crate::approvals::files::{self, Content, NamedChange};
-use crate::session::record::{ChangeState, Changed, Lines, Record};
+use crate::approvals::files::{self, Content, FileHash, NamedChange};
+use crate::session::record::{Body, ChangeState, Changed, Lines, Record};
 use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
@@ -29,7 +31,7 @@ pub(super) struct Granted {
     /// The reviewer said that the background command loads no project file after its start.
     pub loads_once: bool,
     /// The hash of the content a review judged safe for any command to run (`Pending::judged_safe`).
-    pub judged: Option<String>,
+    pub judged: Option<FileHash>,
     /// The result of an `edit` that does not fit its file, which must not run.
     pub unfit: Option<String>,
 }
@@ -74,8 +76,8 @@ impl Writes {
     }
 }
 
-pub(super) trait Changes {
-    fn log(&self) -> &Arc<Mutex<Log>>;
+pub(super) trait Changes<B: Body = Box<RawValue>> {
+    fn log(&self) -> &Arc<Mutex<Log<B>>>;
     fn context(&self) -> &ToolContext;
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;
@@ -181,10 +183,12 @@ pub(super) trait Changes {
     /// when an `allow_always` of the user covers it. Returns what `log_failed` needs when the call
     /// then fails.
     async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (now, hash) = self.content(path).await?;
-        let (before, state) = match self.change_state(path) {
-            Some(ChangeState::Unseen { before }) => (before, None),
-            state => (now, Some(state.unwrap_or(ChangeState::Unchanged))),
+        let (hash, before, state) = match self.change_state(path) {
+            Some(ChangeState::Unseen { before }) => (self.hash(path).await, before, None),
+            state => {
+                let (now, hash) = self.content(path).await?;
+                (hash, now, Some(state.unwrap_or(ChangeState::Unchanged)))
+            }
         };
         if state.is_some() || !self.changed_last(path) {
             self.log_change(path, ChangeState::Unseen { before })
@@ -201,7 +205,7 @@ pub(super) trait Changes {
     /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
     /// holds what it held.
     async fn log_failed(&self, path: &Path, earlier: Earlier) -> Result<(), Failure> {
-        let (_, hash) = self.content(path).await?;
+        let hash = self.hash(path).await;
         if hash.is_none() || hash != earlier.hash {
             return Ok(());
         }
@@ -212,14 +216,16 @@ pub(super) trait Changes {
         }
     }
 
-    async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<String>), Failure> {
+    async fn content(&self, path: &Path) -> Result<(Option<Lines>, Option<FileHash>), Failure> {
         let (path, context) = (path.to_owned(), self.context().clone());
         blocking(move || Ok(files::content(&path, &Private::of(&context)))).await
     }
 
     /// The hash of the file at `path`. `None` when it cannot be read.
-    async fn hash(&self, path: &Path) -> Option<String> {
-        self.content(path).await.ok().and_then(|(_, hash)| hash)
+    async fn hash(&self, path: &Path) -> Option<FileHash> {
+        let (path, context) = (path.to_owned(), self.context().clone());
+        let hash = blocking(move || Ok(files::content_hash(&path, &Private::of(&context)))).await;
+        hash.ok().flatten()
     }
 
     async fn log_change(&self, path: &Path, state: ChangeState) -> Result<(), Failure> {
@@ -261,7 +267,7 @@ pub(super) trait Changes {
 pub(super) struct Earlier {
     /// The state to go back to. `None` when the file had unseen changes already.
     state: Option<ChangeState>,
-    hash: Option<String>,
+    hash: Option<FileHash>,
     writes: LastWrites,
 }
 

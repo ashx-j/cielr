@@ -58,8 +58,6 @@ fn acp_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // What `main` does before it reads its arguments.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     println!("{STDOUT_MARK}");
     let code = super::main(&args);
     std::process::exit(if code == std::process::ExitCode::SUCCESS {
@@ -1292,19 +1290,31 @@ fn an_allow_then_a_cancel_and_2_prompts_in_one_batch_end_the_turn() {
 
 #[test]
 #[cfg(unix)]
-fn a_cancel_ends_a_turn_that_waits_for_a_file_of_the_environment() {
+fn a_cancel_ends_a_turn_that_waits_for_a_file_of_the_environment_and_keeps_the_settings() {
     let scratch = Scratch::new();
     scratch.fifo("work/.git/HEAD");
     run(LIMIT, async {
         let server = FakeServer::start(vec![]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let session = acp.new_session(&scratch).await;
+        for (id, option, value) in [(3, "model", "gpt-6-luna"), (4, "mode", "full")] {
+            acp.set_option(id, &session, option, value).await;
+        }
         acp.send(&[prompt_request(2, &session, "Go.")]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         acp.send(&[cancel(&session)]).await;
         let answer = acp.next_where(|line| line["id"] == 2).await;
         assert_eq!(answer["result"]["stopReason"], "cancelled");
         scratch.release("work/.git/HEAD").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(5, &session).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        for (option, value) in [("model", "gpt-6-luna"), ("mode", "full")] {
+            let current = options.iter().find(|entry| entry["id"] == option);
+            assert_eq!(current.unwrap()["currentValue"], value, "{resumed}");
+        }
         acp.end().await;
     });
 }

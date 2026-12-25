@@ -9,16 +9,15 @@
 //! `build` also gives what the user typed: what the client says in `_meta.cielr.request`, or without that
 //! field what `typed` finds in each block as Ciel sent it.
 //!
-//! `build` reads files and blocks: callers run it on the blocking pool.
-
-use base64::Engine as _;
+//! `build` may read files and block: callers run it on the blocking pool, unless `is_quick`.
 
 use super::client::{Request, Sender};
 use super::common::ContentBlock;
 use super::typed::{self, Words};
 use crate::approvals;
 use crate::engine::{Failure, Part, Prompt};
-use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES};
+use crate::image;
+use crate::limits::{ASKED_TYPED_MAX_CHARS, IMAGE_MAX_BYTES, PROMPT_QUICK_MAX_BYTES};
 use crate::prompt::catalog::{Catalog, Expanded};
 use crate::prompt::repeats::{self, Latest};
 
@@ -32,6 +31,20 @@ pub enum Built {
     Prompt(Prompt),
     /// `/compact`, with the user's instructions for the summary.
     Compact(Option<String>),
+}
+
+/// Whether `build` reads no file for `content` and is done with it soon: it is short text without
+/// a `/` or `$` where a command could start, which is at the start of a text or after a tag.
+pub fn is_quick(content: &[ContentBlock]) -> bool {
+    let mut bytes = 0;
+    content.iter().all(|block| {
+        let ContentBlock::Text { text } = block else {
+            return false;
+        };
+        bytes += text.len();
+        bytes <= PROMPT_QUICK_MAX_BYTES
+            && !(text.split('>')).any(|part| part.trim_start().starts_with(['/', '$']))
+    })
 }
 
 /// Builds prompt `id` from `content`. `sent` is who wrote the message and what they wrote, when
@@ -81,7 +94,9 @@ pub fn build(
                 }
                 parts.push(Part::Text(checked.text.into_owned()));
             }
-            ContentBlock::Image { data, mime_type } => parts.push(image(&data, &mime_type)?),
+            ContentBlock::Image { data, mime_type } => {
+                parts.push(image(data.into_owned(), &mime_type)?);
+            }
             ContentBlock::ResourceLink { uri, .. } => parts.push(Part::Text(uri.into_owned())),
         }
     }
@@ -163,7 +178,7 @@ fn command(text: &str) -> Option<(usize, &str)> {
 }
 
 /// An image content block as an engine part.
-fn image(data: &str, mime_type: &str) -> Result<Part, Failure> {
+fn image(mut data: String, mime_type: &str) -> Result<Part, Failure> {
     let Some(mime) = IMAGE_TYPES.into_iter().find(|known| *known == mime_type) else {
         return Err(Failure::internal(format!(
             "The prompt holds an image of type {mime_type}, and cielR reads only PNG, JPEG, GIF and WebP images."
@@ -173,9 +188,10 @@ fn image(data: &str, mime_type: &str) -> Result<Part, Failure> {
     if data.len() / 4 * 3 > IMAGE_MAX_BYTES + 3 {
         return Err(too_large());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
-        .map_err(|_| Failure::internal("The prompt holds an image that is not valid base64."))?;
+    data.truncate(data.trim_end().len());
+    data.drain(..data.len() - data.trim_start().len());
+    let bytes = image::decode(data)
+        .ok_or_else(|| Failure::internal("The prompt holds an image that is not valid base64."))?;
     if bytes.len() > IMAGE_MAX_BYTES {
         return Err(too_large());
     }
@@ -195,11 +211,11 @@ mod tests {
 
     use base64::Engine as _;
 
-    use super::{Built, build};
+    use super::{Built, build, is_quick};
     use crate::acp::client::PromptRequest;
     use crate::acp::common::ContentBlock;
     use crate::engine::Part;
-    use crate::limits::{IMAGE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES};
+    use crate::limits::{IMAGE_MAX_BYTES, PROMPT_QUICK_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES};
     use crate::prompt::catalog::Catalog;
     use crate::prompt::instructions::Homes;
     use crate::prompt::repeats::{Latest, drop_repeats};
@@ -267,6 +283,24 @@ mod tests {
         );
         assert!(texts[0].ends_with("</skill>\n\nthe parser"));
         assert_eq!(texts[1], "<runtime>r</runtime>");
+    }
+
+    #[test]
+    fn only_short_text_that_holds_no_command_is_quick() {
+        let mode = format!("<mode>{}</mode>", "x".repeat(REPEAT_BLOCK_MIN_BYTES));
+        for quick in ["read src/main.rs for $5", &format!("{mode}\n\n<r>hi</r>")] {
+            assert!(is_quick(&[text(quick)]), "{quick}");
+        }
+        for command in ["/fix it", " \n$review", &format!("{mode}\n<r>\n/fix\n</r>")] {
+            assert!(!is_quick(&[text("hi"), text(command)]), "{command}");
+        }
+        let half = "x".repeat(PROMPT_QUICK_MAX_BYTES / 2 + 1);
+        assert!(!is_quick(&[text(&half), text(&half)]));
+        let link = ContentBlock::ResourceLink {
+            uri: "file:///a".into(),
+            name: "a".into(),
+        };
+        assert!(!is_quick(&[link]));
     }
 
     #[test]

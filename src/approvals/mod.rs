@@ -70,6 +70,7 @@ use crate::tools::{self, Input, Tool, ToolId, same_path};
 mod access;
 #[cfg(test)]
 mod cases;
+mod file_hash;
 pub mod files;
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,7 @@ impl Subject {
 pub struct Rejections(Vec<Rejection>);
 
 impl Rejections {
-    pub fn read(entries: &[Entry]) -> Rejections {
+    pub fn read<B>(entries: &[Entry<B>]) -> Rejections {
         let mut rejections = Rejections::default();
         for entry in entries {
             if let Record::Rejection(rejection) = &entry.record {

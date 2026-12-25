@@ -70,8 +70,8 @@ impl SystemPrompt {
     /// files give the same bytes.
     pub fn read(cwd: &Path, homes: &Homes) -> SystemPrompt {
         let guard = Guard::new(cwd, homes);
-        let global = instructions::global(homes, &guard);
-        let mut project = instructions::project(cwd, &guard);
+        let global = instructions::global(&guard);
+        let mut project = instructions::project(&guard);
         // A repository in the home folder can hold the global file too. It goes in once.
         if let Some(global) = &global {
             project.retain(|file| file.path != global.path);
@@ -86,7 +86,7 @@ impl SystemPrompt {
             )
             .collect();
         instructions::cap_total(files.iter_mut().map(|(_, file)| file));
-        let text = render(&files, &catalog::skills(cwd, homes, &guard));
+        let text = render(&files, &catalog::skills(&guard));
         let not_loaded = guard.into_refused();
         for file in &not_loaded {
             warn(&format!("leaving out {file}. {WHY_NOT_LOADED}"));

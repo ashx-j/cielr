@@ -12,21 +12,20 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use reqwest::Url;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 
 use super::jwt::{self, Expected, IdClaims};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::acp::ErrorClass;
+use crate::http::{self, Request, Url};
 use crate::identity;
 use crate::limits;
-use crate::model::{Credentials, ModelError};
+use crate::model::{Credentials, ModelError, ReadStored, ReadyCheck, Stored};
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -82,7 +81,7 @@ fn remedy() -> String {
 #[derive(Clone)]
 pub struct ChatGpt {
     store: Store,
-    http: reqwest::Client,
+    http: http::Client,
     endpoints: Endpoints,
     /// Each running refresh holds a read guard, so `finish_refreshes` can wait for them all.
     refreshes: Arc<tokio::sync::RwLock<()>>,
@@ -93,7 +92,7 @@ pub struct ChatGpt {
 
 impl ChatGpt {
     /// `http` is the process's one client (`model::responses::http_client`).
-    pub fn new(store: Store, http: reqwest::Client, endpoints: Endpoints) -> Self {
+    pub fn new(store: Store, http: http::Client, endpoints: Endpoints) -> Self {
         Self {
             store,
             http,
@@ -298,39 +297,35 @@ impl ChatGpt {
             verifier.as_bytes(),
         ));
 
-        let mut url = Url::parse(&self.endpoints.authorize)
-            .map_err(|error| io::Error::other(format!("bad authorize endpoint: {error}")))?;
-        {
-            let mut query = url.query_pairs_mut();
-            match renewed {
-                Some(registration) => {
-                    query.append_pair("client_id", &registration.client_id);
-                    if let Some(id_token) = &registration.id_token {
-                        query.append_pair("id_token_hint", id_token.expose());
-                    }
-                    // An account that refused plan use before is asked again.
-                    if !registration.scopes.is_empty() && !has_plan_use(registration) {
-                        query.append_pair("prompt", "consent");
-                    }
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        match renewed {
+            Some(registration) => {
+                query.append_pair("client_id", &registration.client_id);
+                if let Some(id_token) = &registration.id_token {
+                    query.append_pair("id_token_hint", id_token.expose());
                 }
-                None => {
-                    query.append_pair("client_id", DYNAMIC_CLIENT);
-                    query.append_pair("agent_name_hint", identity::DISPLAY_NAME);
+                // An account that refused plan use before is asked again.
+                if !registration.scopes.is_empty() && !has_plan_use(registration) {
+                    query.append_pair("prompt", "consent");
                 }
             }
-            query
-                .append_pair("ext_agent_host_id", &route.host_id)
-                .append_pair("response_type", "code")
-                .append_pair("redirect_uri", &redirect_uri)
-                .append_pair("scope", SCOPES)
-                .append_pair("resource", RESOURCE)
-                .append_pair("state", &state)
-                .append_pair("nonce", &nonce)
-                .append_pair("code_challenge", &challenge)
-                .append_pair("code_challenge_method", "S256");
+            None => {
+                query.append_pair("client_id", DYNAMIC_CLIENT);
+                query.append_pair("agent_name_hint", identity::DISPLAY_NAME);
+            }
         }
+        query
+            .append_pair("ext_agent_host_id", &route.host_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", SCOPES)
+            .append_pair("resource", RESOURCE)
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
         Ok(SignIn {
-            url: url.into(),
+            url: format!("{}?{}", self.endpoints.authorize, query.finish()),
             port,
             redirect_uri,
             state,
@@ -604,47 +599,56 @@ impl ChatGpt {
 
     /// POSTs a form and returns the status and the JSON answer (`null` when the body is not
     /// JSON). The error names the failure, never the form.
-    async fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, Value), String> {
+    pub async fn post_form(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+    ) -> Result<(u16, Value), String> {
         let body = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form)
             .finish();
-        let request = self
-            .http
-            .post(url)
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body);
-        self.answer(request).await
+        let content_type = Some("application/x-www-form-urlencoded");
+        self.ask("POST", url, content_type, &body).await
     }
 
-    async fn get_json(&self, url: &str) -> Result<Value, String> {
-        match self.answer(self.http.get(url)).await? {
+    pub async fn get_json(&self, url: &str) -> Result<Value, String> {
+        match self.ask("GET", url, None, "").await? {
             (200, json) => Ok(json),
             (status, _) => Err(format!("OpenAI's sign-in server answered HTTP {status}.")),
         }
     }
 
-    async fn answer(&self, request: reqwest::RequestBuilder) -> Result<(u16, Value), String> {
-        let unreachable = |error: reqwest::Error| {
-            format!(
-                "OpenAI's sign-in server could not be reached: {}",
-                error.without_url()
-            )
-        };
-        let mut response = request
-            .header(ACCEPT, "application/json")
-            .timeout(limits::OAUTH_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(unreachable)?;
-        let status = response.status().as_u16();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
-            body.extend_from_slice(&chunk);
-            if body.len() > limits::OAUTH_ANSWER_MAX_BYTES {
-                return Err("OpenAI's sign-in server sent an answer past the size limit.".into());
+    async fn ask(
+        &self,
+        method: &'static str,
+        url: &str,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> Result<(u16, Value), String> {
+        let unreachable = |what| format!("OpenAI's sign-in server could not be reached: {what}");
+        let failed = |error: http::Error| unreachable(error.what());
+        let exchange = async {
+            let url = Url::parse(url).map_err(|error| failed(error.into()))?;
+            let mut request = Request::new(method, url);
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
             }
-        }
-        Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+            let request = request.header("accept", "application/json");
+            let mut answer = (self.http.send(request, body.as_bytes()).await).map_err(failed)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = answer.chunk().await.map_err(failed)? {
+                body.extend_from_slice(chunk);
+                if body.len() > limits::OAUTH_ANSWER_MAX_BYTES {
+                    let error = "OpenAI's sign-in server sent an answer past the size limit.";
+                    return Err(error.to_owned());
+                }
+            }
+            let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            Ok((answer.status(), json))
+        };
+        tokio::time::timeout(limits::OAUTH_REQUEST_TIMEOUT, exchange)
+            .await
+            .unwrap_or_else(|_| Err(unreachable("error sending request")))
     }
 }
 
@@ -717,9 +721,9 @@ impl SignIn {
     pub fn callback(&self, address: &str) -> Result<Callback, CallbackError> {
         let url = Url::parse(address.trim())
             .map_err(|_| CallbackError::NotOurs("That is not a web address"))?;
-        let ours = url.scheme() == "http"
-            && url.host_str() == Some("127.0.0.1")
-            && url.port() == Some(self.port)
+        let ours = !url.https
+            && url.host() == "127.0.0.1"
+            && url.port() == self.port
             && url.path() == CALLBACK_PATH;
         if !ours {
             return Err(CallbackError::NotOurs(
@@ -849,6 +853,27 @@ impl Credentials for HeaderCredentials {
         }
     }
 
+    fn stored(&self) -> Option<ReadStored> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.stored(),
+            HeaderCredentials::Unreadable(_) => None,
+        }
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.token_of(stored).await,
+            HeaderCredentials::Unreadable(_) => Err(HeaderCredentials::unreadable()),
+        }
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.ready_check(),
+            HeaderCredentials::Unreadable(_) => Box::new(|| false),
+        }
+    }
+
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
@@ -875,20 +900,28 @@ pub struct ThreadCredentials {
 impl Credentials for ThreadCredentials {
     async fn token(&self) -> Result<String, ModelError> {
         let file = self.chatgpt.read().await?;
-        let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
-        let registration = route
-            .registration(self.registration)
-            .ok_or_else(not_signed_in)?;
-        let tokens = signed_in(registration, route.current)?;
-        if !has_plan_use(registration) {
-            return Err(plan_use_off(registration));
+        self.token_of(stored_in(&file, self.registration)?).await
+    }
+
+    fn stored(&self) -> Option<ReadStored> {
+        let (store, id) = (self.chatgpt.store.clone(), self.registration);
+        Some(Box::new(move || stored_in(&store.read().ok()?, id).ok()))
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
+        if can_send(&stored) {
+            return Ok(stored.token);
         }
-        let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
-        if tokens.expires_at > now() + margin {
-            return Ok(tokens.access_token.expose().to_owned());
-        }
-        let seen = tokens.access_token.expose().to_owned();
-        self.chatgpt.refresh(self.registration, &seen, false).await
+        let seen = &stored.token;
+        self.chatgpt.refresh(self.registration, seen, false).await
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        let (store, id) = (self.chatgpt.store.clone(), self.registration);
+        Box::new(move || {
+            let file = store.read();
+            file.is_ok_and(|file| stored_in(&file, id).is_ok_and(|stored| can_send(&stored)))
+        })
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
@@ -898,6 +931,26 @@ impl Credentials for ThreadCredentials {
     fn remedy(&self) -> &str {
         &self.remedy
     }
+}
+
+/// The token `file` holds for registration `id`, if that account may send prompts.
+fn stored_in(file: &AuthFile, id: u32) -> Result<Stored, ModelError> {
+    let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
+    let registration = route.registration(id).ok_or_else(not_signed_in)?;
+    let tokens = signed_in(registration, route.current)?;
+    if !has_plan_use(registration) {
+        return Err(plan_use_off(registration));
+    }
+    Ok(Stored {
+        token: tokens.access_token.expose().to_owned(),
+        expires_at: tokens.expires_at,
+        read_at: Instant::now(),
+    })
+}
+
+/// Whether `stored` needs no refresh before a request.
+fn can_send(stored: &Stored) -> bool {
+    stored.expires_at > now() + limits::TOKEN_REFRESH_MARGIN.as_secs()
 }
 
 /// The fields cielR keeps from a token answer.

@@ -3,7 +3,8 @@
 use super::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
 use super::key::{ApiKey, KeyRoute};
 use super::store::Store;
-use crate::model::{Api, Credentials, ModelError};
+use crate::http;
+use crate::model::{Api, Credentials, ModelError, ReadStored, ReadyCheck, Stored};
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -13,7 +14,7 @@ pub enum SignIn {
 }
 
 impl SignIn {
-    pub fn of(api: Api, store: Store, http: reqwest::Client) -> SignIn {
+    pub fn of(api: Api, store: Store, http: http::Client) -> SignIn {
         let route = match api {
             Api::ChatGpt => {
                 return SignIn::ChatGpt(ChatGpt::new(store, http, Endpoints::of_build()));
@@ -33,6 +34,18 @@ impl SignIn {
                 Ok(Some(id.to_string()))
             }
             SignIn::Key(key) => key.token().await.map(|_| None),
+        }
+    }
+
+    /// `registration`, or `None` when that fails. A key route has none, so it reads no file there.
+    /// Else it reads 1 and blocks.
+    pub fn current(&self) -> Option<String> {
+        match self {
+            SignIn::ChatGpt(chatgpt) => {
+                let file = chatgpt.store().read().ok()?;
+                file.chatgpt?.current.map(|id| id.to_string())
+            }
+            SignIn::Key(_) => None,
         }
     }
 
@@ -65,6 +78,27 @@ impl Credentials for RouteCredentials {
         match self {
             RouteCredentials::ChatGpt(credentials) => credentials.token().await,
             RouteCredentials::Key(key) => key.token().await,
+        }
+    }
+
+    fn stored(&self) -> Option<ReadStored> {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.stored(),
+            RouteCredentials::Key(key) => key.stored(),
+        }
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.token_of(stored).await,
+            RouteCredentials::Key(key) => key.token_of(stored).await,
+        }
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.ready_check(),
+            RouteCredentials::Key(key) => key.ready_check(),
         }
     }
 

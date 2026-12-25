@@ -22,11 +22,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::Instant;
 
-use super::output::{Counts, OutputFile, push_tail};
+use super::output::{Counts, OutputFile, Pipes, push_tail};
 use super::saved::output_path;
 use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
@@ -37,6 +36,9 @@ use crate::proc;
 /// when a process it started in the background still holds the pipes. Each chunk restarts it,
 /// as lunR does since pi#5303.
 pub const PIPE_GRACE: Duration = Duration::from_millis(200);
+
+/// Bytes read from a command at once, all that a full pipe holds on Linux.
+const READ_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Args {
@@ -75,31 +77,20 @@ pub async fn run(
     };
     let mut child = proc::spawn(command).map_err(could_not_start)?;
     let group = child.id();
-    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
-    let (mut out_buffer, mut err_buffer) = (vec![0; 32 * 1024], vec![0; 32 * 1024]);
+    let mut pipes = Pipes::of(&mut child, READ_BYTES);
     let deadline = tokio::time::sleep(timeout);
     let grace = tokio::time::sleep(PIPE_GRACE);
     tokio::pin!(deadline, grace);
     let mut exited = None;
 
     let stop = loop {
-        if let (Some(_), None, None) = (exited, &stdout, &stderr) {
+        if exited.is_some() && pipes.are_closed() {
             break None;
         }
         tokio::select! {
-            n = read(&mut stdout, &mut out_buffer), if stdout.is_some() => match n {
-                0 => stdout = None,
-                n => {
-                    sink.push(&out_buffer[..n]).await;
-                    grace.as_mut().reset(Instant::now() + PIPE_GRACE);
-                }
-            },
-            n = read(&mut stderr, &mut err_buffer), if stderr.is_some() => match n {
-                0 => stderr = None,
-                n => {
-                    sink.push(&err_buffer[..n]).await;
-                    grace.as_mut().reset(Instant::now() + PIPE_GRACE);
-                }
+            bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
+                sink.push(bytes).await;
+                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
             },
             status = child.wait(), if exited.is_none() => {
                 let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
@@ -168,14 +159,6 @@ pub async fn command(
 
 pub fn could_not_start(error: std::io::Error) -> String {
     format!("Could not start bash: {error}")
-}
-
-/// Reads from a pipe that is still open; 0 at its end or on an error.
-async fn read(pipe: &mut Option<impl AsyncRead + Unpin>, buffer: &mut [u8]) -> usize {
-    match pipe {
-        Some(pipe) => pipe.read(buffer).await.unwrap_or(0),
-        None => 0,
-    }
 }
 
 /// Where a command's output goes: the output file, and the tail kept for the result.

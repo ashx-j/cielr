@@ -23,7 +23,7 @@ use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
-use crate::model::{Api, Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError, ReadyCheck};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
@@ -97,6 +97,11 @@ impl Credentials for Account {
             );
             ModelError::new(ErrorClass::Auth, false, message)
         })
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        let ready = self.accounts.borrow().contains_key(&self.registration);
+        Box::new(move || ready)
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
@@ -243,7 +248,6 @@ async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failu
 /// Runs `test` like `testkit::run`, on a runtime with 1 blocking thread, which `hold_files`
 /// can hold.
 fn run_on_one_blocking_thread<F: Future>(test: F) -> F::Output {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -366,7 +370,7 @@ fn open(body: &[u8]) -> &[u8] {
 
 /// The kind of each record of a thread's history, read from its log.
 fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
-    let history = History::load(&scratch.home(), thread, |call: &ToolCall| {
+    let history = <History>::load(&scratch.home(), thread, |call: &ToolCall| {
         panic!("call {} has no result", call.call_id)
     })
     .unwrap();
@@ -923,7 +927,7 @@ fn cut_off(items: &[String], reason: &str) -> Reply {
 /// The ids of the calls whose results are in the thread's log on disk now. Reads without the
 /// lock, as a fork does.
 fn results_on_disk(scratch: &Scratch, thread: &str) -> Vec<String> {
-    let history = History::load(&scratch.home(), thread, |_| {
+    let history = <History>::load(&scratch.home(), thread, |_| {
         RawValue::from_string("null".to_owned()).unwrap()
     })
     .unwrap();
@@ -1290,6 +1294,42 @@ fn a_result_that_cannot_be_logged_stops_the_round() {
     });
 }
 
+/// Unix only: on Windows a file link needs an administrator or Developer Mode.
+#[cfg(unix)]
+#[test]
+fn a_file_left_out_of_the_prompt_is_not_told_of_when_the_prompt_cannot_be_logged() {
+    let scratch = Scratch::new();
+    fs::create_dir_all(scratch.home()).unwrap();
+    fs::write(scratch.home().join("auth.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(scratch.home().join("auth.json"), scratch.file("AGENTS.md"))
+        .unwrap();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![text_answer("o", "k")]).await;
+        let engine = engine(&scratch, &server);
+        for broken in [true, false] {
+            let thread = new_thread(&engine, &scratch, None).await;
+            let notices = Cell::new(0);
+            let sink = Listen::new(|event| {
+                if let Event::Notice { .. } = event {
+                    notices.set(notices.get() + 1);
+                }
+            });
+            // The turn reads its files between taking the session lock and its first log line.
+            let break_log = async {
+                while !thread.has_session_lock() {
+                    tokio::task::yield_now().await;
+                }
+                if broken {
+                    thread.break_log();
+                }
+            };
+            let (ended, ()) = join2(thread.turn(prompt(1, "go"), &sink), break_log).await;
+            assert_eq!(ended.result.is_err(), broken);
+            assert_eq!(notices.get(), i32::from(!broken));
+        }
+    });
+}
+
 #[test]
 fn a_finished_write_is_logged_before_the_next_call_runs() {
     let scratch = Scratch::new();
@@ -1597,7 +1637,7 @@ fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order()
         });
         // The steering message arrived first and is logged last.
         thread.turn(waiting, &sink).await.result.unwrap();
-        let history = History::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
+        let history = <History>::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
         let mut asked: Vec<_> = (history.entries().iter())
             .filter_map(|entry| match &entry.record {
                 Record::Asked(asked) => Some((asked.order, asked.typed.as_deref().unwrap())),

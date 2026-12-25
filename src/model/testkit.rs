@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{Credentials, ErrorClass, ModelError};
+use super::{Credentials, ErrorClass, ModelError, ReadyCheck};
 
 /// What the server answers to one request.
 pub enum Reply {
@@ -452,6 +452,11 @@ impl Credentials for FakeCredentials {
         Ok(self.token.borrow().clone())
     }
 
+    fn ready_check(&self) -> ReadyCheck {
+        let ready = self.signed_out != SignedOut::Always;
+        Box::new(move || ready)
+    }
+
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if self.signed_out == SignedOut::AtRefresh {
@@ -471,10 +476,6 @@ impl Credentials for FakeCredentials {
 
 /// Runs a test on a current-thread runtime, as cielR runs, and fails it after `limit`.
 pub fn run<F: Future>(limit: Duration, test: F) -> F::Output {
-    static CRYPTO: Once = Once::new();
-    CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

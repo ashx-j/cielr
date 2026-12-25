@@ -4,22 +4,39 @@
 mod acp;
 mod approvals;
 mod auth;
+mod cached;
 mod endpoints;
 mod engine;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod heap;
+mod http;
 mod identity;
+mod image;
 mod limits;
 mod mcp;
 mod model;
 mod proc;
 mod prompt;
+// base64's decoder for wide registers exists on these.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod roots;
 mod run;
 mod session;
 mod status;
+mod tls;
 mod tools;
+mod unread;
 
 use std::process::ExitCode;
 
 use identity::NAME;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap::new();
 
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
 const SUBCOMMANDS: [&str; 7] = [
@@ -27,13 +44,6 @@ const SUBCOMMANDS: [&str; 7] = [
 ];
 
 fn main() -> ExitCode {
-    // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
-    // build. rustls then has no crypto provider until this installs ring as the default, and
-    // building the first HTTP client would panic without it.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("no crypto provider is installed before main");
-
     // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
     let args: Vec<String> = std::env::args_os()
         .skip(1)

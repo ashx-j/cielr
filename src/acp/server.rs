@@ -1,7 +1,7 @@
 //! `cielr acp --route <id>`: reads the client's lines, runs each request, and keeps the
 //! process's sessions.
 //!
-//! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
+//! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
 //! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
@@ -23,14 +23,15 @@ use super::agent::{
     NewSessionResponse, PromptCapabilities, SessionCapabilities, WireMark,
 };
 use super::client::{
-    ClientNotification, ClientRequest, ForkSessionRequest, HttpMcpServer, McpServer,
+    ClientNotification, ClientRequest, CutImage, ForkSessionRequest, HttpMcpServer, McpServer,
+    take_images, uncut,
 };
 use super::common::{CielrMeta, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
-use super::stdio::{Line, Out, read_lines};
+use super::stdio::{Input, Line, Out};
 use crate::approvals::Mode;
 use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
@@ -84,12 +85,12 @@ impl<E: Engine + 'static> Agent<E> {
 
     /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
-        let mut lines = read_lines(ACP_LINE_MAX_BYTES);
+        let mut lines = Input::start(ACP_LINE_MAX_BYTES);
         let terminated = terminated();
         tokio::pin!(terminated);
         loop {
             let batch = tokio::select! {
-                batch = lines.recv() => batch,
+                batch = lines.next() => batch,
                 () = &mut terminated => None,
             };
             let Some(batch) = batch else {
@@ -97,7 +98,7 @@ impl<E: Engine + 'static> Agent<E> {
             };
             for line in batch {
                 match line {
-                    Line::Text(line) => self.dispatch(&line),
+                    Line::Text(line) => self.dispatch(line),
                     Line::TooLong => self.peer.fail(
                         None,
                         RpcError::Failed(error_data(&Failure::internal(format!(
@@ -119,8 +120,14 @@ impl<E: Engine + 'static> Agent<E> {
         self.peer.finish(ACP_EXIT_WAIT);
     }
 
-    fn dispatch(self: &Rc<Self>, line: &[u8]) {
-        let Ok(envelope) = serde_json::from_slice::<Envelope>(line) else {
+    fn dispatch(self: &Rc<Self>, mut line: Vec<u8>) {
+        let images = take_images(&mut line);
+        self.handle(line, images);
+    }
+
+    /// Handles a line that `images` were cut out of.
+    fn handle(self: &Rc<Self>, mut line: Vec<u8>, images: Vec<CutImage>) {
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(&line) else {
             let error = RpcError::ParseError("The line is not a JSON-RPC message.".into());
             return self.peer.fail(None, error);
         };
@@ -128,11 +135,21 @@ impl<E: Engine + 'static> Agent<E> {
             (Some(id), Some(method)) => {
                 let params = envelope.params.unwrap_or(empty_params());
                 match ClientRequest::parse(method, params) {
-                    Ok(Some(request)) => self.request(id, request),
+                    Ok(Some(mut request)) => {
+                        if let ClientRequest::Prompt(prompt) = &mut request {
+                            prompt.put_images(images);
+                        }
+                        self.request(id, request);
+                    }
                     Ok(None) => self.peer.fail(
                         Some(id),
                         RpcError::MethodNotFound(format!("cielR has no method {method}.")),
                     ),
+                    // The error names a column, which has to be the one in the client's line.
+                    Err(_) if !images.is_empty() => {
+                        uncut(&mut line, images);
+                        self.handle(line, Vec::new());
+                    }
                     Err(error) => self.peer.fail(
                         Some(id),
                         RpcError::InvalidParams(format!("The params of {method}: {error}.")),
@@ -262,50 +279,47 @@ impl<E: Engine + 'static> Agent<E> {
         cwd: PathBuf,
         servers: Vec<HttpServer>,
     ) {
-        let (models, catalog) = self.read_route(cwd.clone()).await;
-        let Some(model) = models.default_model() else {
-            let failure = Failure::internal(format!(
-                "cielR knows no models of route {route} yet; run `{NAME} status --json --route {route} --refresh`.",
-                route = self.route.id()
-            ));
-            return self
-                .peer
-                .fail(Some(request), RpcError::Failed(error_data(&failure)));
+        let read_route = self.route_reader(cwd.clone());
+        let plan = move || {
+            let (models, catalog, registration) = read_route();
+            let thread = models.default_model().map(|model| NewThread {
+                id: new_id(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                registration,
+                settings: Settings {
+                    model: model.id.clone(),
+                    effort: models::first_effort(model).map(str::to_owned),
+                    tools: ToolSet::All,
+                    mode: Mode::default(),
+                },
+            });
+            (thread, (models, catalog))
         };
-        let settings = Settings {
-            model: model.id.clone(),
-            effort: models::first_effort(model).map(str::to_owned),
-            tools: ToolSet::All,
-            mode: Mode::default(),
-        };
-        let thread = NewThread {
-            id: new_id(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            registration: self.registration().await,
-            settings,
-        };
-        match self.engine.create(thread).await {
-            Ok(thread) => {
+        let failure = match self.engine.create_planned(plan).await {
+            Ok((Some(thread), (models, catalog))) => {
                 thread.set_mcp_servers(servers);
                 let session = self.open(thread, models, catalog);
                 *self.unprompted.borrow_mut() = Some(session.id().to_owned());
-                self.answer_new(request, &session);
+                return self.answer_new(request, &session);
             }
-            Err(failure) => self
-                .peer
-                .fail(Some(request), RpcError::Failed(error_data(&failure))),
-        }
+            Ok((None, _)) => Failure::internal(format!(
+                "cielR knows no models of route {route} yet; run `{NAME} status --json --route {route} --refresh`.",
+                route = self.route.id()
+            )),
+            Err(failure) => failure,
+        };
+        (self.peer).fail(Some(request), RpcError::Failed(error_data(&failure)));
     }
 
     /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
     /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let replaced = self.unprompted.borrow().clone();
-        let (models, catalog) = self.read_route(fork.cwd.clone()).await;
+        let (models, catalog, registration) = blocking(self.route_reader(fork.cwd.clone())).await;
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration: self.registration().await,
+            registration,
             settings: fallback_settings(&models),
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
@@ -362,6 +376,7 @@ impl<E: Engine + 'static> Agent<E> {
     ) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
             session.forget_allows();
+            session.thread.resumed();
             session.thread.set_mcp_servers(servers);
             let config_options = session.config_options();
             self.peer
@@ -406,20 +421,20 @@ impl<E: Engine + 'static> Agent<E> {
         self.peer.answer(request, Empty {});
     }
 
-    /// The registration a new thread uses. A thread made while the route is signed out has none
-    /// and fails its prompts with class `auth`.
-    async fn registration(&self) -> Option<String> {
-        self.sign_in.as_ref()?.registration().await.ok()?
-    }
-
-    /// The route's models and the catalog of a thread in `cwd`.
-    async fn read_route(&self, cwd: PathBuf) -> (Models, Arc<Catalog>) {
+    /// Reads the route's models, and the catalog and the registration of a new thread in `cwd`. It
+    /// blocks. A thread made while the route is signed out has no registration and fails its prompts
+    /// with class `auth`.
+    fn route_reader(
+        &self,
+        cwd: PathBuf,
+    ) -> impl FnOnce() -> (Models, Arc<Catalog>, Option<String>) + Send + 'static + use<E> {
         let (home, homes, route) = (self.home.clone(), self.homes.clone(), self.route);
-        blocking(move || {
+        let sign_in = self.sign_in.clone();
+        move || {
             let catalog = Catalog::read(&cwd, &homes);
-            (Models::read(&home, route), Arc::new(catalog))
-        })
-        .await
+            let registration = sign_in.and_then(|sign_in| sign_in.current());
+            (Models::read(&home, route), Arc::new(catalog), registration)
+        }
     }
 
     fn open(
