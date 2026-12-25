@@ -7,10 +7,10 @@
 //! - `upload` sends a request body while it is written.
 //! - `ahead` opens a connection before its request is ready.
 //!
-//! The client has no timer, and a request runs only while its caller waits for it, who sets the
-//! deadlines. An idle connection stays open until its next use or until the server closes it,
-//! which is all that a task waits for. The client never follows a redirect, and it sends
-//! a request once: what goes out twice is the caller's decision.
+//! A request runs only while its caller waits for it, who sets the deadlines. An idle connection
+//! stays open until its next use or until the server closes it, which is all that a task waits
+//! for. The client never follows a redirect, and it sends a request once: what goes out twice is
+//! the caller's decision.
 
 mod ahead;
 mod answer;
@@ -169,12 +169,7 @@ impl Client {
             None => {
                 let mut freed = self.0.wait_for(&origin);
                 // On the heap, since it is large and most requests find a connection.
-                let mut opened = Box::pin(async {
-                    match self.opened_ahead(&origin).await? {
-                        Some(connection) => Ok(connection),
-                        None => self.link(url).await.map(Connection::new),
-                    }
-                });
+                let mut opened = Box::pin(self.open(&origin, url));
                 tokio::select! {
                     biased;
                     Ok(connection) = &mut freed => connection,

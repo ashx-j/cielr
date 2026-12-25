@@ -319,7 +319,7 @@ fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
     run(LIMIT, async {
         let client = plain();
         let ahead = client.open_ahead(get(port).url);
-        while !client.0.opening()[0].is_open() {
+        while !client.0.opening()[0].is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         drop(ahead);
@@ -335,17 +335,46 @@ fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
 }
 
 #[test]
-fn a_request_fails_with_the_connection_opened_ahead() {
+fn a_request_connects_again_after_a_connection_opened_ahead_failed() {
     // Nobody listens on the port any more.
     let (port, server) = serve(drop);
     server.join().unwrap();
     run(LIMIT, async {
         let client = plain();
         let _ahead = client.open_ahead(get(port).url);
-        let failed = client.send(get(port), b"").await;
-        assert!(matches!(failed, Err(Error::Connect(..))));
-        assert!(client.0.opening().is_empty());
+        while !client.0.opening()[0].is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        });
+        hello(&client, port, 1).await;
+        server.join().unwrap();
     });
+}
+
+#[test]
+fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
+    let (port, server) = serve(|listener| {
+        let mut silent = accept(&listener);
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+        // The client closes it without an answer to its hello.
+        assert!(silent.read_to_end(&mut Vec::new()).unwrap() > 0);
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        let _ahead = client.open_ahead(url.clone());
+        let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
 }
 
 /// tokio shows a task nothing new once it did much work without a pause.
