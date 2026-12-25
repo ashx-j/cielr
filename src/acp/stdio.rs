@@ -1,19 +1,31 @@
-//! The 2 pipes of `cielr acp`. Each has a thread of its own, so a blocked read or write never
-//! holds the runtime or one of its blocking threads, and an idle process sleeps in 2 system
-//! calls.
+//! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a pipe or a
+//! socket itself, without ever waiting for the client. What stdout has no room for, every other
+//! kind of stream and Windows use a thread per stream, so a blocked read or write never holds
+//! the runtime or one of its blocking threads. An idle process sleeps in 1 system call per thread.
 //!
-//! - `read_lines` reads stdin and hands the runtime every complete line one read returned, as
-//!   one batch. A batch keeps lines the client wrote together together, so a `session/cancel`
-//!   written right after a prompt is handled before that prompt's work starts.
+//! - `Input` reads stdin and hands on every complete line one read returned, as one batch. A
+//!   batch keeps lines the client wrote together together, so a `session/cancel` written right
+//!   after a prompt is handled before that prompt's work starts.
 //! - `Out` writes lines to stdout in the order they were given.
 
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::io::BufReader;
 use std::io::{self, BufRead, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+#[cfg(target_os = "linux")]
+use super::nonblocking::NonBlocking;
 
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,17 +36,60 @@ pub enum Line {
     TooLong,
 }
 
+/// Stdin, as batches of the lines one read completed.
+pub enum Input {
+    #[cfg(target_os = "linux")]
+    Polled(AsyncFd<Lines<BufReader<NonBlocking>>>),
+    Thread(UnboundedReceiver<Vec<Line>>),
+}
+
+impl Input {
+    /// Reads stdin in lines of at most `max` bytes. Call it in the runtime.
+    pub fn start(max: usize) -> Input {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = Input::polled(io::stdin().as_fd(), max) {
+            return input;
+        }
+        Input::Thread(read_lines(max))
+    }
+
+    /// `None` when the runtime cannot wait for `fd`.
+    #[cfg(target_os = "linux")]
+    fn polled(fd: BorrowedFd<'_>, max: usize) -> Option<Input> {
+        let lines = Lines::new(BufReader::new(NonBlocking::read_end(fd)?), max);
+        // SAFETY: `lines` owns its descriptor and keeps the same one until it is dropped.
+        let polled = unsafe { AsyncFd::register_with_interest(lines, Interest::READABLE) };
+        polled.ok().map(Input::Polled)
+    }
+
+    /// The next batch, or `None` when stdin closed or failed. Dropping the future loses nothing.
+    pub async fn next(&mut self) -> Option<Vec<Line>> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Input::Polled(polled) => loop {
+                // 1 read at a time, so a client that writes without end does not hold the runtime.
+                let read = polled.async_io_mut(Interest::READABLE, Lines::read).await;
+                match read {
+                    Ok(Some(lines)) if lines.is_empty() => {}
+                    read => return read.ok().flatten(),
+                }
+            },
+            Input::Thread(lines) => lines.recv().await,
+        }
+    }
+}
+
 /// Starts the thread that reads stdin. Each message holds the lines one read completed. The
 /// receiver ends when stdin closes or fails.
-pub fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
+fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
     let (sender, receiver) = unbounded_channel();
     thread::Builder::new()
         .name("stdin".into())
         .spawn(move || {
             let stdin = io::stdin();
             let mut reader = Lines::new(stdin.lock(), max);
-            while let Ok(Some(lines)) = reader.next() {
-                if sender.send(lines).is_err() {
+            while let Ok(Some(lines)) = reader.read() {
+                if !lines.is_empty() && sender.send(lines).is_err() {
                     return;
                 }
             }
@@ -44,7 +99,7 @@ pub fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
 }
 
 /// Splits a byte stream into lines of at most `max` bytes.
-struct Lines<R> {
+pub struct Lines<R> {
     reader: R,
     max: usize,
     /// The start of a line whose end has not arrived yet.
@@ -63,81 +118,96 @@ impl<R: BufRead> Lines<R> {
         }
     }
 
-    /// The lines one read completed, or `None` at the end of the stream. A line cut off by
-    /// the end is dropped: a client that closes stdin sends nothing more.
-    fn next(&mut self) -> io::Result<Option<Vec<Line>>> {
-        loop {
-            let buffer = self.reader.fill_buf()?;
-            if buffer.is_empty() {
-                return Ok(None);
-            }
-            let mut lines = Vec::new();
-            let mut rest = buffer;
-            while let Some(end) = rest.iter().position(|b| *b == b'\n') {
-                let (line, after) = (&rest[..end], &rest[end + 1..]);
-                if !self.skipping && self.partial.len() + line.len() <= self.max {
-                    let mut whole = std::mem::take(&mut self.partial);
-                    whole.extend_from_slice(line);
-                    if whole.last() == Some(&b'\r') {
-                        whole.pop();
-                    }
-                    if !whole.iter().all(u8::is_ascii_whitespace) {
-                        lines.push(Line::Text(whole));
-                    }
-                } else {
-                    lines.push(Line::TooLong);
-                    self.partial.clear();
-                }
-                self.skipping = false;
-                rest = after;
-            }
-            if self.partial.len() + rest.len() > self.max {
-                self.partial.clear();
-                self.skipping = true;
-            } else if !self.skipping {
-                self.partial.extend_from_slice(rest);
-            }
-            let read = buffer.len();
-            self.reader.consume(read);
-            if !lines.is_empty() {
-                return Ok(Some(lines));
-            }
+    /// Reads once. Returns the lines that read completed, which may be none, or `None` at the
+    /// end of the stream. A line cut off by the end is dropped: a client that closes stdin sends
+    /// nothing more.
+    fn read(&mut self) -> io::Result<Option<Vec<Line>>> {
+        let buffer = self.reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(None);
         }
+        let mut lines = Vec::new();
+        let mut rest = buffer;
+        while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+            let (line, after) = (&rest[..end], &rest[end + 1..]);
+            if !self.skipping && self.partial.len() + line.len() <= self.max {
+                let mut whole = std::mem::take(&mut self.partial);
+                whole.extend_from_slice(line);
+                if whole.last() == Some(&b'\r') {
+                    whole.pop();
+                }
+                if !whole.iter().all(u8::is_ascii_whitespace) {
+                    lines.push(Line::Text(whole));
+                }
+            } else {
+                lines.push(Line::TooLong);
+                self.partial.clear();
+            }
+            self.skipping = false;
+            rest = after;
+        }
+        if self.partial.len() + rest.len() > self.max {
+            self.partial.clear();
+            self.skipping = true;
+        } else if !self.skipping {
+            self.partial.extend_from_slice(rest);
+        }
+        let read = buffer.len();
+        self.reader.consume(read);
+        Ok(Some(lines))
     }
 }
 
-/// Writes lines to stdout, in order, from a thread of its own.
+#[cfg(target_os = "linux")]
+impl AsRawFd for Lines<BufReader<NonBlocking>> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.reader.get_ref().as_raw_fd()
+    }
+}
+
+/// Writes lines to stdout, in order. A line that has no room, or whose stream cannot say so, goes
+/// to a thread of its own, and so does every line after it until that thread wrote them all.
 pub struct Out {
-    /// `None` once `finish` ran.
+    /// Stdout, where a write never waits. `None` when only the thread writes.
+    direct: RefCell<Option<Box<dyn Write>>>,
+    /// To the writer thread. `None` once `finish` ran.
     sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
-    /// Signalled when the writer thread ended.
+    /// Lines the writer thread was given and has not written.
+    queued: Arc<AtomicUsize>,
+    /// Disconnected once the writer thread ended.
     done: mpsc::Receiver<()>,
 }
 
 impl Out {
     pub fn start() -> Out {
-        let (sender, lines) = mpsc::channel::<Vec<u8>>();
-        let (finished, done) = mpsc::channel();
+        #[cfg(target_os = "linux")]
+        let direct = NonBlocking::write_end(io::stdout().as_fd())
+            .map(|stdout| Box::new(stdout) as Box<dyn Write>);
+        #[cfg(not(target_os = "linux"))]
+        let direct = None;
+        Out::new(direct, Box::new(io::stdout()))
+    }
+
+    /// Starts the writer thread now, since a process limit may allow no new thread later, in the
+    /// middle of a turn.
+    fn new(direct: Option<Box<dyn Write>>, waiting: Box<dyn Write + Send>) -> Out {
+        let (sender, lines) = mpsc::channel();
+        let (running, done) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let writer = Writer {
+            stdout: waiting,
+            lines,
+            queued: queued.clone(),
+            _running: running,
+        };
         thread::Builder::new()
             .name("stdout".into())
-            .spawn(move || {
-                let stdout = io::stdout();
-                let mut stdout = stdout.lock();
-                for line in lines {
-                    // A closed stdout is a client that left. Its lines are dropped.
-                    if stdout
-                        .write_all(&line)
-                        .and_then(|()| stdout.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                let _ = finished.send(());
-            })
+            .spawn(move || writer.run())
             .expect("a thread starts");
         Out {
+            direct: RefCell::new(direct),
             sender: RefCell::new(Some(sender)),
+            queued,
             done,
         }
     }
@@ -146,22 +216,60 @@ impl Out {
     #[cfg(test)]
     pub fn to(sender: mpsc::Sender<Vec<u8>>) -> Out {
         Out {
+            direct: RefCell::new(None),
             sender: RefCell::new(Some(sender)),
+            queued: Arc::default(),
             done: mpsc::channel().1,
         }
     }
 
-    /// Queues one line. `line` ends with its line break.
-    pub fn send(&self, line: Vec<u8>) {
-        if let Some(sender) = &*self.sender.borrow() {
-            let _ = sender.send(line);
+    /// Writes one line, or queues what stdout has no room for. `line` ends with its line break.
+    pub fn send(&self, mut line: Vec<u8>) {
+        let sender = self.sender.borrow();
+        let Some(sender) = &*sender else {
+            return;
+        };
+        if let Some(stdout) = &mut *self.direct.borrow_mut()
+            && self.queued.load(Ordering::Acquire) == 0
+        {
+            // The thread writes the rest, or meets the error again and ends.
+            let written = stdout.write(&line).unwrap_or(0);
+            if written == line.len() {
+                return;
+            }
+            line.drain(..written);
         }
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let _ = sender.send(line);
     }
 
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: Duration) {
         drop(self.sender.borrow_mut().take());
         let _ = self.done.recv_timeout(wait);
+    }
+}
+
+/// Writes queued lines on a thread of its own, and waits for the client where it must.
+struct Writer {
+    stdout: Box<dyn Write + Send>,
+    lines: mpsc::Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    /// Dropped with the writer, which `Out::done` notices.
+    _running: mpsc::Sender<()>,
+}
+
+impl Writer {
+    fn run(mut self) {
+        for line in &self.lines {
+            let written = self.stdout.write_all(&line);
+            // A closed stdout is a client that left. Its lines are dropped: `queued` stays above
+            // 0, so every later line comes here too.
+            if written.and_then(|()| self.stdout.flush()).is_err() {
+                return;
+            }
+            self.queued.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -174,9 +282,10 @@ mod tests {
     fn read_all(input: &[u8], max: usize, buffer: usize) -> Vec<Vec<Line>> {
         let mut lines = Lines::new(BufReader::with_capacity(buffer, input), max);
         let mut batches = Vec::new();
-        while let Some(batch) = lines.next().unwrap() {
+        while let Some(batch) = lines.read().unwrap() {
             batches.push(batch);
         }
+        batches.retain(|batch| !batch.is_empty());
         batches
     }
 
@@ -196,5 +305,246 @@ mod tests {
     fn lines_of_one_read_arrive_together() {
         let batches = read_all(b"{\"a\":1}\n{\"b\":2}\n", 64, 64);
         assert_eq!(batches, [vec![text("{\"a\":1}"), text("{\"b\":2}")]]);
+    }
+
+    /// On the 2 kinds of streams the runtime's thread writes and reads itself.
+    #[cfg(target_os = "linux")]
+    mod polled {
+        use std::fs::File;
+        use std::io::{self, Read, Write};
+        use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        use super::super::{Input, Line, NonBlocking, Out};
+        use super::text;
+
+        const LIMIT: Duration = Duration::from_secs(30);
+        const MIB: usize = 1 << 20;
+
+        /// The reading and the writing end of a pipe, and of a pair of sockets.
+        fn streams() -> [(OwnedFd, OwnedFd); 2] {
+            let pipe = io::pipe().unwrap();
+            let sockets = UnixStream::pair().unwrap();
+            [
+                (pipe.0.into(), pipe.1.into()),
+                (sockets.0.into(), sockets.1.into()),
+            ]
+        }
+
+        fn out(stdout: &OwnedFd) -> Out {
+            let direct = NonBlocking::write_end(stdout.as_fd()).unwrap();
+            let waiting = File::from(stdout.try_clone().unwrap());
+            Out::new(Some(Box::new(direct)), Box::new(waiting))
+        }
+
+        fn wait_until_written(out: &Out) {
+            let start = Instant::now();
+            while out.queued.load(Ordering::Acquire) > 0 {
+                assert!(start.elapsed() < LIMIT, "the queued lines are written");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Lines of up to 5 MiB, each unlike the others.
+        fn lines() -> Vec<Vec<u8>> {
+            let lengths = [10, 4096, 5 * MIB, 1, 70_000, 4097, 3 * MIB];
+            (0..300)
+                .map(|n| {
+                    let length = lengths.get(n).copied().unwrap_or(n * 7);
+                    let mut line = format!("{n}:").into_bytes();
+                    line.extend((0..length).map(|at| b'a' + ((at / 1000 + n) % 26) as u8));
+                    line.push(b'\n');
+                    line
+                })
+                .collect()
+        }
+
+        fn blocks(stream: &OwnedFd) -> bool {
+            // SAFETY: `F_GETFL` only reads the flags of an open descriptor.
+            let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+            flags & libc::O_NONBLOCK == 0
+        }
+
+        #[test]
+        fn a_line_with_room_is_written_at_once() {
+            for (reader, stdout) in streams() {
+                let out = out(&stdout);
+                out.send(b"{}\n".to_vec());
+                let mut read = [0; 8];
+                let mut reader = NonBlocking::read_end(reader.as_fd()).unwrap();
+                assert_eq!(reader.read(&mut read).unwrap(), 3);
+                assert_eq!(out.queued.load(Ordering::Acquire), 0);
+                assert!(blocks(&stdout), "the client's flags are untouched");
+            }
+        }
+
+        #[test]
+        fn a_client_that_does_not_read_blocks_nothing_and_gets_every_line_in_order() {
+            for (reader, stdout) in streams() {
+                let out = out(&stdout);
+                // No one reads yet, so this ends only if no line waits.
+                for line in lines() {
+                    out.send(line);
+                }
+                assert!(out.queued.load(Ordering::Acquire) > 0);
+                let mut reader = File::from(reader);
+                let expected = lines().concat();
+                let mut read = vec![0; expected.len()];
+                reader.read_exact(&mut read).unwrap();
+                assert!(read == expected);
+
+                // With room again, the runtime's thread writes itself.
+                wait_until_written(&out);
+                out.send(b"{}\n".to_vec());
+                assert_eq!(out.queued.load(Ordering::Acquire), 0);
+                let mut last = [0; 3];
+                reader.read_exact(&mut last).unwrap();
+                assert_eq!(&last, b"{}\n");
+            }
+        }
+
+        #[test]
+        #[ignore = "the test below runs it in a process of its own"]
+        fn stalled_client_without_new_threads() {
+            let [(reader, stdout), _] = streams();
+            let out = out(&stdout);
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `none` is a valid limit, and it holds for this process alone.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+            let refused = std::thread::Builder::new().spawn(|| ());
+            assert!(refused.is_err(), "the limit does not hold for root");
+            for line in lines() {
+                out.send(line);
+            }
+            let expected = lines().concat();
+            let mut read = vec![0; expected.len()];
+            File::from(reader).read_exact(&mut read).unwrap();
+            assert!(read == expected);
+        }
+
+        #[test]
+        fn a_client_that_does_not_read_costs_no_line_when_no_thread_can_start() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("acp::stdio::tests::polled::stalled_client_without_new_threads")
+                .args(["--exact", "--ignored", "--nocapture"])
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{shown}");
+            assert!(shown.contains("1 passed"), "{shown}");
+        }
+
+        #[test]
+        fn a_slow_client_gets_every_line_in_order_until_the_end() {
+            for (reader, stdout) in streams() {
+                let out = out(&stdout);
+                let client = std::thread::spawn(move || {
+                    let (mut reader, mut all) = (File::from(reader), Vec::new());
+                    let mut piece = vec![0; 50_000];
+                    loop {
+                        match reader.read(&mut piece).unwrap() {
+                            0 => return all,
+                            read => all.extend_from_slice(&piece[..read]),
+                        }
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                });
+                for line in lines() {
+                    out.send(line);
+                }
+                out.finish(LIMIT);
+                out.send(b"too late\n".to_vec());
+                drop((out, stdout));
+                assert!(client.join().unwrap() == lines().concat());
+            }
+        }
+
+        #[test]
+        fn a_client_that_left_costs_no_wait() {
+            for (reader, stdout) in streams() {
+                let out = out(&stdout);
+                drop(reader);
+                let start = Instant::now();
+                for line in lines() {
+                    out.send(line);
+                }
+                out.finish(LIMIT);
+                assert!(start.elapsed() < LIMIT);
+            }
+        }
+
+        #[test]
+        fn finish_gives_up_on_a_client_that_does_not_read() {
+            for (_reader, stdout) in streams() {
+                let out = out(&stdout);
+                out.send(vec![b'a'; MIB]);
+                let start = Instant::now();
+                out.finish(Duration::from_millis(50));
+                assert!(start.elapsed() < LIMIT);
+            }
+        }
+
+        #[test]
+        fn a_file_is_left_to_the_threads() {
+            let path = std::env::temp_dir().join(format!("cielr-stdio-{}", std::process::id()));
+            let file = File::create(&path).unwrap();
+            assert!(NonBlocking::write_end(file.as_fd()).is_none());
+            assert!(NonBlocking::read_end(file.as_fd()).is_none());
+            let out = Out::new(None, Box::new(file));
+            for line in lines() {
+                out.send(line);
+            }
+            out.finish(LIMIT);
+            let written = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(written == lines().concat());
+        }
+
+        #[tokio::test]
+        async fn stdin_arrives_in_batches_of_1_read_and_ends_with_the_client() {
+            for (stdin, client) in streams() {
+                let mut input = Input::polled(stdin.as_fd(), 4 * MIB).unwrap();
+                assert!(blocks(&stdin), "the client's flags are untouched");
+                let mut client = File::from(client);
+                client.write_all(b"{\"a\":1}\n{\"b\":2}\n{\"c\"").unwrap();
+                let batch = input.next().await;
+                assert_eq!(batch, Some(vec![text("{\"a\":1}"), text("{\"b\":2}")]));
+                let nothing = tokio::time::timeout(Duration::from_millis(20), input.next());
+                assert!(nothing.await.is_err(), "half a line is no batch");
+
+                let long = vec![b'x'; 3 * MIB];
+                let rest = [b":3}\n", &long[..], b"\n", &[b'y'; 5 * MIB], b"\ncut off"].concat();
+                let writes = std::thread::spawn(move || client.write_all(&rest).unwrap());
+                let mut lines = Vec::new();
+                while let Some(batch) = input.next().await {
+                    assert!(!batch.is_empty());
+                    lines.extend(batch);
+                }
+                writes.join().unwrap();
+                assert!(lines == [text("{\"c\":3}"), Line::Text(long), Line::TooLong]);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_client_that_writes_without_end_does_not_hold_the_runtime() {
+            for (stdin, client) in streams() {
+                let mut input = Input::polled(stdin.as_fd(), MIB).unwrap();
+                let writes = std::thread::spawn(move || {
+                    let mut client = File::from(client);
+                    while client.write_all(&[b'x'; 65_536]).is_ok() {}
+                });
+                let start = Instant::now();
+                let endless = tokio::time::timeout(Duration::from_millis(50), input.next());
+                assert!(endless.await.is_err());
+                assert!(start.elapsed() < LIMIT);
+                drop((input, stdin));
+                writes.join().unwrap();
+            }
+        }
     }
 }
