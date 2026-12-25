@@ -1,0 +1,186 @@
+"""Counts what the client hears only after the model: an update of a tool call that is written after the request with its result.
+
+Usage: told.py <binary>... [--calls 300] [--over pipes,sockets,pipes+free,sockets+free] [--seed 1] [--out told.jsonl]
+       told.py --table <told.jsonl>...
+
+cielR runs on 1 processor, or on all but that of this play with `+free`, as on a user's machine. A thread calls each of 7 tools alone, `calls` times, and 3 tools at once as often. The client and the provider are 1 thread, which
+asks the provider's sockets for the first byte of a request without a pause. Once that is there it takes what the client's pipe
+holds at that moment. What comes later is late, however soon it comes. So no scheduling of the client counts as cielR's delay, and
+an update that cielR writes within a few us after the byte still counts as in time.
+"""
+import argparse, collections, gc, json, math, os, random, select, socket, sys, threading, time
+from pathlib import Path
+import lab
+
+TOOLS = "bash", "edit", "find", "grep", "ls", "read", "write", "3 at once"
+STEPS = 40  # Calls in 1 turn. A new process begins after 2 turns, so no request gets much longer than in a real thread.
+AFTER = 0.003  # How long it waits for late lines before it answers.
+
+
+class Model(lab.Model):
+    """Only connects. `Client.play` reads the requests and answers them."""
+    def __init__(self): self.open, self.poll = {}, select.poll(); super().__init__()
+
+    def serve(self, c):
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); head = b""
+        while b"\r\n\r\n" not in head:
+            d = c.recv(4096)
+            if not d: return
+            head += d
+        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        try: s = self.ctx.wrap_socket(c, server_side=True)
+        except OSError: return
+        # OpenSSL reads record by record, so the next request waits in the socket, where a peek finds it.
+        raw = socket.socket(fileno=os.dup(s.fileno())); self.open[raw.fileno()] = s, raw, s.makefile("rb", 1 << 16); self.poll.register(raw, select.POLLIN)
+
+    def asked(self):
+        """The connection that a request begins to arrive on. 1 system call while there is none."""
+        for fd, _ in self.poll.poll(0): return self.open[fd]
+
+    def closed(self, c):
+        """Whether the client only closed the connection."""
+        try:
+            if c[1].recv(1, socket.MSG_PEEK): return False
+        except OSError: pass
+        self.poll.unregister(c[1]); del self.open[c[1].fileno()]; c[1].close(); return True
+
+    @staticmethod
+    def read(f):
+        """The body of a request, or None for one that has none."""
+        line = f.readline(); chunked = False
+        assert line.startswith((b"POST", b"HEAD")), line
+        while (h := f.readline().strip().lower()): chunked |= h == b"transfer-encoding: chunked"
+        if line.startswith(b"HEAD"): return None
+        assert chunked, "a request of the model has chunks"
+        parts = []
+        while (n := int(f.readline().split(b";")[0], 16)): parts.append(f.read(n)); f.readline()
+        f.readline(); return b"".join(parts)
+
+
+class Lab(lab.Lab):
+    def __init__(self, binary, seed, sockets, free):
+        super().__init__(argparse.Namespace(binary=binary, seed=f"told {seed}", pace=False, prof=None, strace=None, nopin=False, socket=sockets))
+        # The play never sleeps, so nothing of cielR may wait for its processor.
+        mine = max(lab.others(lab.CPU)); self.cpus = set(range(os.cpu_count())) - {mine} if free else {lab.CPU}
+        os.sched_setaffinity(0, {mine}); self.model = Model()
+
+    def before(self):
+        """Runs in the child before it becomes cielR."""
+        os.sched_setaffinity(0, self.cpus)
+
+    def steps(self, calls):
+        """Answers of the model with the name of what each calls, in a random order."""
+        alone = {"bash": lambda: self.bash("echo out"), "edit": self.edit, "find": lambda: {"call": "find", "args": {"pattern": "*.rs"}}, "grep": self.grep,
+                 "ls": lambda: {"call": "ls", "args": {"path": "src"}}, "read": self.read, "write": self.write}
+        names = [name for name in TOOLS for _ in range(calls)]; self.rng.shuffle(names)
+        for name in names:
+            items = [alone[name]()] if name in alone else [self.read(), self.grep(), alone["ls"]()]
+            yield name, [{"think": self.text(150)}] * self.rng.randrange(2) + items
+
+
+class Client(lab.Acp):
+    def __init__(self, *a): self.rest, self.got = b"", collections.deque(); super().__init__(*a)
+
+    def drain(self):
+        """Takes the lines that cielR wrote, without a wait."""
+        new = []
+        while True:
+            try: d = os.read(self.fd, 1 << 20)
+            except BlockingIOError: break
+            if not d: raise SystemExit("cielr ended: " + (self.lab.dir / "err").read_text()[-500:])
+            *lines, self.rest = (self.rest + d).split(b"\n"); new += lines
+        return [json.loads(l) for l in new]
+
+    def wait(self):
+        self.fd = self.p.stdout.fileno(); os.set_blocking(self.fd, False)
+        while True:
+            select.select([self.p.stdout], [], [])
+            for j in self.drain():
+                if j.get("id") == self.id:
+                    if "result" not in j: raise SystemExit(f"{j}")
+                    return time.monotonic(), j["result"]
+
+    def play(self, steps, late):
+        """1 turn. Adds to `late` which lines came after their request."""
+        m = self.lab.model; script = [*steps, (None, [{"text": self.lab.text(300)}])]; n, before, ended = 0, None, 0
+        self.send("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": self.lab.text(250)}]}); limit = time.monotonic() + 120; look = 0
+        def hear(lines):
+            nonlocal ended
+            for j in lines:
+                u = j.get("params", {}).get("update", {}); ended += u.get("sessionUpdate") == "tool_call_update" and u.get("status") in ("completed", "failed")
+                if j.get("id") == self.id: return j
+        while True:
+            c = m.asked()
+            # Another call here would hold up the look at the pipe that has to follow the first byte.
+            if not c and time.monotonic() < look: continue
+            lines = self.drain(); look = time.monotonic() + 0.0002
+            if c:
+                hear(lines); due = 3 if before == TOOLS[-1] else 1
+                if m.closed(c): continue
+                body = m.read(c[2])
+                if body is None: c[0].sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"); continue
+                then = time.monotonic() + AFTER; after = []
+                while time.monotonic() < then: after += self.drain()
+                hear(after)
+                while before and ended < due and time.monotonic() < limit: after += (more := self.drain()); hear(more)
+                if before:
+                    late[before, "calls"] += 1; late[before, "late"] += bool(after)
+                    for kind in {(u := j.get("params", {}).get("update", {})).get("sessionUpdate", "?") + " " + u.get("status", "") for j in after}: late[before, kind.strip()] += 1
+                    assert ended == due, f"{ended} calls ended before the request after {before}"
+                before, items = script[n]; n += 1; ended = 0; m.reqs.append(0)
+                c[0].sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" + b"".join(map(lab.frame, lab.events(items, len(m.reqs)))))
+            elif (end := hear(lines)):
+                assert end["result"]["stopReason"] == "end_turn" and n == len(script), end
+                return
+            assert time.monotonic() < limit, f"the turn hangs at step {n}"
+
+
+def play(binary, over, calls, seed):
+    l, late = Lab(binary, seed, "sockets" in over, "free" in over), collections.Counter(); x = None
+    l_start = l.start; lab.Acp, plain = Client, lab.Acp
+    try:
+        steps = list(l.steps(calls))
+        for i in range(0, len(steps), STEPS):
+            if i // STEPS % 2 == 0:
+                if x: x.end()
+                x = l_start(); x.new()
+            x.play(steps[i:i + STEPS], late)
+        x.end()
+    finally:
+        lab.Acp = plain; lab.shutil.rmtree(l.dir, ignore_errors=True)
+    return late
+
+
+def table(files):
+    sums, order = collections.defaultdict(collections.Counter), []
+    for f in files:
+        for line in open(f):
+            r = json.loads(line); key = r["over"], r["binary"]
+            if key not in order: order.append(key)
+            for name, kind, count in r["late"]: sums[key][name, kind] += count
+    for over in dict.fromkeys(o for o, _ in order):
+        print(f"\n== over {over}: requests that came before a line that belongs before them")
+        print(f"{'':14}" + "".join(f"{t:>12}" for t in TOOLS) + f"{'all':>16}{'of 1,000':>10}  what was late")
+        for _, name in (k for k in order if k[0] == over):
+            s = sums[over, name]; n = lambda kind: [s[t, kind] for t in TOOLS]
+            kinds = collections.Counter()
+            for (_, kind), v in s.items(): kinds[kind] += v * (kind not in ("calls", "late"))
+            late, calls = sum(n("late")), sum(n("calls"))
+            print(f"{name[:13]:14}" + "".join(f"{v:12}" for v in n("late")) + f"{f'{late} of {calls}':>16}{1000 * late / max(calls, 1):10.2f}  " + ", ".join(f"{k} {v}" for k, v in kinds.most_common() if v))
+
+
+def main():
+    gc.disable(); p = argparse.ArgumentParser(); p.add_argument("binaries", nargs="+"); p.add_argument("--calls", type=int, default=300); p.add_argument("--over", default="pipes,sockets,pipes+free,sockets+free"); p.add_argument("--seed", type=int, default=1); p.add_argument("--out", default="told.jsonl"); p.add_argument("--table", action="store_true"); a = p.parse_args()
+    if a.table: return table(a.binaries)
+    # In parts, with the binaries in turns, so that a slow minute of the machine hits all of them.
+    part = 50
+    for r in range(math.ceil(a.calls / part)):
+        for over in a.over.split(","):
+            for b in a.binaries[::-1 if r % 2 else 1]:
+                late = play(b, over, part, a.seed + r)
+                with open(a.out, "a") as f: f.write(json.dumps({"binary": Path(b).name, "over": over, "round": r, "late": [[*k, v] for k, v in late.items()]}) + "\n")
+        print(f"part {r + 1} of {math.ceil(a.calls / part)} played", file=sys.stderr, flush=True)
+    table([a.out])
+
+
+if __name__ == "__main__": main()
