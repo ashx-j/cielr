@@ -50,7 +50,7 @@ release's, also not by a little.
   runners: tests, clippy, `--all-targets`, release and LTO builds, measuring, fuzzing, Miri, callgrind and stress runs.
 - Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
   agent. Delete the ones you no longer need in your own worktree and scratchpad.
-- **A Boat sandbox builds fast and counts exactly.** `bx_skbenmcz` is a cloud machine with 4 cores that all agents share, reached
+- **2 Boat sandboxes build fast and count exactly.** `bx_skbenmcz` is a cloud machine with 4 cores that all agents share, reached
   with the `boat` command from both laptops (skill `boat`). A release build from nothing takes 2 minutes there. Use it for
   builds, tests and clippy while you work, and for hardware counters, which nothing else we have allows:
   ```
@@ -60,8 +60,10 @@ release's, also not by a little.
   boat exec $B --timeout 0 -- bash -lc 'cd ~/lab && git pull -q; agent-build python3 climb/boat/count.py 8 "turn+turns=5 long stream" main=/tmp/main new=$HOME/w/<attempt>/target/x86_64-unknown-linux-musl/release/cielr'
   ```
   `count.py` compares instructions, cycles, TLB and cache misses and page faults. Instructions repeat within 0.3%, so it shows
-  gains that the runners' times cannot. Everything heavy there goes through its own `agent-build`, 1 command at a time. Stay in
-  `~/w/<attempt>` and delete its `target` when you are done. The account is a trial with 25 hours in total: start no sandbox of
+  gains that the runners' times cannot. Everything heavy there goes through its own `agent-build`, which runs 2 commands at once.
+  **Measure on the second sandbox, `bx_dvcfsmx6`.** It builds nothing and runs 1 command at a time, so its cycles are quiet too. Copy
+  the finished binary there: `boat scp bx_skbenmcz:w/<attempt>/... ./new && boat scp ./new bx_dvcfsmx6:w/<attempt>/new`.
+  Keep a measurement under 10 minutes, because others wait. On both, stay in `~/w/<attempt>` and delete its `target` when you are done. The account is a trial with 25 hours in total: start no sandbox of
   your own, pass no secret or token into it, use no model from it, and never buy anything.
 - Open a **draft** pull request early (repo `ashx-j/cielr`, base `main`) and push. CI runs clippy and all tests and builds the
   release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
