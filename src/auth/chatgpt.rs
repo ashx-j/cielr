@@ -25,7 +25,7 @@ use crate::acp::ErrorClass;
 use crate::http::{self, Request, Url};
 use crate::identity;
 use crate::limits;
-use crate::model::{Credentials, ModelError, ReadStored, Stored};
+use crate::model::{Credentials, ModelError, ReadStored, ReadyCheck, Stored};
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -867,6 +867,13 @@ impl Credentials for HeaderCredentials {
         }
     }
 
+    fn ready_check(&self) -> ReadyCheck {
+        match self {
+            HeaderCredentials::Registered(credentials) => credentials.ready_check(),
+            HeaderCredentials::Unreadable(_) => Box::new(|| false),
+        }
+    }
+
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         match self {
             HeaderCredentials::Registered(credentials) => credentials.refresh(failed).await,
@@ -902,12 +909,19 @@ impl Credentials for ThreadCredentials {
     }
 
     async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
-        let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
-        if stored.expires_at > now() + margin {
+        if can_send(&stored) {
             return Ok(stored.token);
         }
         let seen = &stored.token;
         self.chatgpt.refresh(self.registration, seen, false).await
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        let (store, id) = (self.chatgpt.store.clone(), self.registration);
+        Box::new(move || {
+            let file = store.read();
+            file.is_ok_and(|file| stored_in(&file, id).is_ok_and(|stored| can_send(&stored)))
+        })
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
@@ -932,6 +946,11 @@ fn stored_in(file: &AuthFile, id: u32) -> Result<Stored, ModelError> {
         expires_at: tokens.expires_at,
         read_at: Instant::now(),
     })
+}
+
+/// Whether `stored` needs no refresh before a request.
+fn can_send(stored: &Stored) -> bool {
+    stored.expires_at > now() + limits::TOKEN_REFRESH_MARGIN.as_secs()
 }
 
 /// The fields cielR keeps from a token answer.
