@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use memchr::memmem;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -180,7 +181,7 @@ pub(super) fn has_images(record: &Record) -> bool {
         Record::ToolResult(result) => &result.item,
         _ => return false,
     };
-    body.get().contains("\"blob\":")
+    memmem::find(body.get().as_bytes(), b"\"blob\":").is_some()
 }
 
 /// A stored message or tool result with images, as a request item that reads each image from
