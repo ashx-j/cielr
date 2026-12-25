@@ -1767,13 +1767,13 @@ impl<C: Credentials> Client<C> {
         on_event: &mut impl FnMut(StreamEvent<'_>),
         stream: &mut Stream,
     ) -> Result<Finished, Failure> {
-        let mut response =
-            self.open(way, request, with, stream)
-                .await
-                .map_err(|mut failure| {
-                    failure.error.before_stream = true;
-                    failure
-                })?;
+        let mut response = self
+            .open(way, request, with, stream)
+            .await
+            .map_err(|mut failure| {
+                failure.error.before_stream = true;
+                failure
+            })?;
 
         let mut decoder = SseDecoder::default();
         loop {
@@ -1903,7 +1903,7 @@ impl<C: Credentials> Client<C> {
             while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
                 let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
                     Instant::now()
-                } else if response.is_request_cut() {
+                } else if body.is_empty() && response.is_request_cut() {
                     first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
                 } else {
                     first_event
@@ -2295,6 +2295,39 @@ mod tests {
             });
             server.join().unwrap();
         }
+    }
+
+    /// The limit of the plan ends the turn. Taken for a rate limit, it would be asked for 3 more times.
+    #[test]
+    fn an_early_refusal_may_pause_in_the_middle_of_its_words() {
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let requests = Cell::new(0);
+            let serve = async {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    requests.set(requests.get() + 1);
+                    let _ = socket.read(&mut [0; 5000]).await;
+                    let words = [r#"{"error":{"type":"usage_"#, r#"limit_reached"}}"#];
+                    let length = words.concat().len();
+                    let head = format!("HTTP/1.1 429 No\r\ncontent-length: {length}\r\n\r\n");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(words[0].as_bytes()).await.unwrap();
+                    sleep(MODEL_REFUSAL_PAUSE * 3 / 2).await;
+                    socket.write_all(words[1].as_bytes()).await.unwrap();
+                    while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                }
+            };
+            let client = client(url, fast());
+            let items: Vec<InputItem> = (0..400).map(|_| user(&"a".repeat(10_000))).collect();
+            let sent = tokio::select! {
+                (sent, _) = send_text(&client, &items) => sent,
+                () = serve => unreachable!("the server goes on"),
+            };
+            assert_eq!(sent.unwrap_err().class, ErrorClass::UsageLimit);
+            assert_eq!(requests.get(), 1);
+        });
     }
 
     #[test]
