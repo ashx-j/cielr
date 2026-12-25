@@ -159,7 +159,8 @@ impl History {
     }
 
     /// The entries, for the engine to lend their raw bodies to a model request. It puts every
-    /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
+    /// body back when the request ends. Until then it may append records, which leaves the
+    /// lent ones in their places, but no `Compaction`, which drops them.
     pub fn entries_mut(&mut self) -> &mut [Entry] {
         &mut self.entries
     }

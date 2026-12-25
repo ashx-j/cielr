@@ -17,7 +17,7 @@
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
 //!   is not kept. When a steering message waits, the prompt before it has to be answered, so
-//!   its lines are written, and synced, while the response still streams (`Turn::owes_answer`).
+//!   its lines are written while the response still streams (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -1672,15 +1672,30 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
                 }
             });
-            let mut send = pin!(send);
-            loop {
+            let writing = Cell::new(false);
+            let write = async {
+                self.answer_due(&output_began).await;
+                writing.set(true);
+                self.commit(Vec::new(), false).await
+            };
+            let (mut send, mut write) = (pin!(send), pin!(write));
+            let mut written = false;
+            let result = loop {
                 tokio::select! {
                     result = &mut send => break Some(result),
                     () = self.cancel.cancelled() => break None,
                     // A write that fails ends the turn, and its prompts are not kept.
-                    () = self.answer_due(&output_began) => self.commit(Vec::new(), true).await?,
+                    result = &mut write, if !written => {
+                        result?;
+                        written = true;
+                    }
                 }
+            };
+            // `commit` took the new input, so it has to end before the turn goes on.
+            if writing.get() && !written {
+                write.await?;
             }
+            result
         };
         // A request that failed or was interrupted before any output leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
