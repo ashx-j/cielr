@@ -1240,10 +1240,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let is_ready = move || check.is_some_and(|check| check());
         let is_ready = thread.lock_log_and(is_ready).await?;
         let url = url.filter(|_| is_ready);
-        let ahead = url.map(|url| thread.shared.http.open_ahead(url));
-        if ahead.is_some() {
-            // It asks for the connection now, and the turn goes on while the server answers.
-            tokio::task::yield_now().await;
+        let mut ahead = url.map(|url| thread.shared.http.open_ahead(url));
+        if let Some(ahead) = &mut ahead {
+            ahead.greeted().await;
         }
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
