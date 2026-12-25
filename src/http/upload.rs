@@ -4,10 +4,12 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice};
 
 use tokio::task::yield_now;
+use tokio::time::{Instant, timeout_at};
 
 use super::body::Arriving;
 use super::connection::Connection;
 use super::head::Head;
+use crate::limits::MODEL_REFUSAL_PAUSE;
 
 /// The body bytes in 1 chunk. With the chunk's size line and line ends they fill 1 TLS record.
 pub const PIECE: usize = 16 * 1024 - 8;
@@ -40,19 +42,29 @@ pub struct Upload<'a> {
     came: Option<io::Result<Head>>,
     /// The body of an early answer that the rest of the request may still matter for.
     answer: Option<Arriving>,
+    /// How much of a refusal's words was here before the last pause for more.
+    heard: Option<usize>,
+    /// When a refused request stops going out.
+    refused_until: Instant,
     /// Whether the source was told to stop.
     halted: bool,
 }
 
 impl<'a> Upload<'a> {
     /// `head` is the text of the request's head.
-    pub(super) fn new(connection: &'a mut Connection, head: Vec<u8>) -> Upload<'a> {
+    pub(super) fn new(
+        connection: &'a mut Connection,
+        head: Vec<u8>,
+        refused_until: Instant,
+    ) -> Upload<'a> {
         Upload {
             connection,
             front: head,
             queued: 0,
             came: None,
             answer: None,
+            heard: None,
+            refused_until,
             halted: false,
         }
     }
@@ -69,8 +81,8 @@ impl<'a> Upload<'a> {
     }
 
     /// Queues `piece` as 1 chunk. With enough of them it waits until the socket took all. A server
-    /// that starts a good answer may want the whole request before it goes on, so an early head
-    /// ends the body only when it says that the request failed. `false` when it is no use to go on.
+    /// that starts its answer may want the whole request before it goes on, so an early head does not
+    /// end the body. `false` when it is no use to go on.
     async fn goes_on(&mut self, piece: &[u8]) -> bool {
         let size = format!("{:X}\r\n", piece.len());
         self.front.extend_from_slice(size.as_bytes());
@@ -94,14 +106,30 @@ impl<'a> Upload<'a> {
             self.came = poll_fn(|cx| connection.poll_send(cx)).await;
             self.answer = match &self.came {
                 None => return true,
-                Some(Ok(head)) if head.is_success() => head.framing(false).ok().map(Arriving::new),
-                Some(_) => None,
+                Some(Ok(head)) => head.framing(false).ok().map(Arriving::new),
+                Some(Err(_)) => None,
             };
         }
-        match &mut self.answer {
-            Some(answer) => poll_fn(|cx| connection.poll_send_on(cx, answer)).await,
-            None => false,
+        let Some(answer) = &mut self.answer else {
+            return false;
+        };
+        if !is_refusal(&self.came) {
+            return poll_fn(|cx| connection.poll_send_on(cx, answer)).await;
         }
+        // Whoever refuses a request often closes the connection right after the words, and a write
+        // to a closed one would lose those that nobody read yet.
+        while self.heard != Some(connection.unread().len()) {
+            self.heard = Some(connection.unread().len());
+            let pause = self.refused_until.min(Instant::now() + MODEL_REFUSAL_PAUSE);
+            if let Ok(false) =
+                timeout_at(pause, poll_fn(|cx| connection.poll_more(cx, answer))).await
+            {
+                return false;
+            }
+        }
+        let sent = poll_fn(|cx| connection.poll_send_on(cx, answer));
+        let goes_on = timeout_at(self.refused_until, sent).await;
+        goes_on.unwrap_or(false) && Instant::now() < self.refused_until
     }
 
     #[cfg(test)]
@@ -109,10 +137,12 @@ impl<'a> Upload<'a> {
         self.connection.link.waiting_bytes()
     }
 
-    /// What made the source stop, `None` if it failed by itself. An answer counts only in the
-    /// first case, since a good one to a request that never gets whole would hide the failure.
+    /// The answer, or why the connection broke, for a source that stopped. `None` if it failed by
+    /// itself, unless the server refused the request before: a good answer to a request that never
+    /// gets whole would hide the failure.
     pub(super) fn halt(self) -> Option<io::Result<Head>> {
-        self.came.filter(|_| self.halted)
+        let counts = self.halted || is_refusal(&self.came);
+        self.came.filter(|_| counts)
     }
 
     /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the
@@ -122,4 +152,8 @@ impl<'a> Upload<'a> {
         self.connection.link.queue(&parts.map(IoSlice::new))?;
         self.came.transpose()
     }
+}
+
+fn is_refusal(came: &Option<io::Result<Head>>) -> bool {
+    matches!(came, Some(Ok(head)) if !head.is_success())
 }

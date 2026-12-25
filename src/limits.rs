@@ -366,8 +366,8 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
-/// How long a provider that refused a request before that was whole may take to begin with its
-/// reason. Then the status has to do, since it may wait for the rest, which never comes.
+/// How long a request's upload stops after each part of an early answer that refuses it. When no
+/// more comes meanwhile it goes on, for a provider that reads the whole request before it says why.
 pub const MODEL_REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
 /// Bytes of a provider's or MCP server's error answer that are waited for. The rest is ignored.

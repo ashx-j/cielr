@@ -1848,7 +1848,10 @@ impl<C: Credentials> Client<C> {
             let connected = (connected.await)
                 .map_err(|_| NoAnswer::Deadline("connect"))?
                 .map_err(NoAnswer::Http)?;
-            connected.stream(&body).await.map_err(|why| match why {
+            // The end of a refused upload leaves time to classify what the provider said so far.
+            let refused_until = first_event - MODEL_REFUSAL_PAUSE;
+            let answer = connected.stream(&body, refused_until).await;
+            answer.map_err(|why| match why {
                 Unanswered::Http(error) => NoAnswer::Http(error),
                 Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
                 Unanswered::Body(Stop::Closed) => unreachable!("only a broken upload is closed"),
@@ -1894,7 +1897,7 @@ impl<C: Credentials> Client<C> {
             while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
                 let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
                     Instant::now()
-                } else if body.is_empty() && response.is_request_cut() {
+                } else if response.is_request_cut() {
                     first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
                 } else {
                     first_event
@@ -2177,7 +2180,7 @@ mod tests {
     }
 
     /// A provider may refuse a large request, or start its answer, before it has read the end, and
-    /// the words after the answer's head may come later.
+    /// the words after the answer's head may come later, also only after the whole request.
     #[test]
     fn an_answer_before_the_end_of_the_request_is_read_whole() {
         let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
@@ -2193,10 +2196,6 @@ mod tests {
                     (4_000_000, 40, "close"),
                     (4_000_000, 0, "read first"),
                 ] {
-                    // The test below has the refusal that comes only after the whole request.
-                    if then == "read first" && *status != "200 OK" {
-                        continue;
-                    }
                     let case = format!("{status}, {size} bytes, {gap} ms, {then}");
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -2291,6 +2290,12 @@ mod tests {
     /// The limit of the plan ends the turn. Taken for a rate limit, it would be asked for 3 more times.
     #[test]
     fn an_early_refusal_may_pause_in_the_middle_of_its_words() {
+        for until_the_request_ends in [false, true] {
+            refuse_with_a_pause(until_the_request_ends);
+        }
+    }
+
+    fn refuse_with_a_pause(until_the_request_ends: bool) {
         run(LIMIT, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -2305,7 +2310,14 @@ mod tests {
                     let head = format!("HTTP/1.1 429 No\r\ncontent-length: {length}\r\n\r\n");
                     socket.write_all(head.as_bytes()).await.unwrap();
                     socket.write_all(words[0].as_bytes()).await.unwrap();
-                    sleep(MODEL_REFUSAL_PAUSE * 3 / 2).await;
+                    if until_the_request_ends {
+                        let mut got = Vec::new();
+                        while !got.ends_with(b"\r\n0\r\n\r\n") {
+                            assert_ne!(socket.read_buf(&mut got).await.unwrap(), 0);
+                        }
+                    } else {
+                        sleep(MODEL_REFUSAL_PAUSE * 3 / 2).await;
+                    }
                     socket.write_all(words[1].as_bytes()).await.unwrap();
                     while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
                 }
@@ -2322,21 +2334,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_that_waits_for_the_whole_request_counts_with_its_status() {
+    fn a_refusal_whose_words_never_end_counts_with_its_status() {
         run(LIMIT, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             let serve = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let _ = socket.read(&mut [0; 5000]).await;
-                let head = b"HTTP/1.1 429 No\r\ncontent-length: 50\r\n\r\n";
-                socket.write_all(head).await.unwrap();
-                // It reads on, and the end of the request never comes.
-                while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                let start = b"HTTP/1.1 429 No\r\ncontent-length: 50\r\n\r\n{\"error\":";
+                socket.write_all(start).await.unwrap();
+                // It keeps the connection and reads no more of the request.
                 std::future::pending::<()>().await;
             };
             let timing = Timing {
-                first_event: Duration::from_secs(8),
                 max_retries: 0,
                 ..fast()
             };
@@ -2349,7 +2359,7 @@ mod tests {
             };
             assert_eq!(sent.unwrap_err().class, ErrorClass::RateLimit);
             let elapsed = started.elapsed();
-            assert!(within(elapsed, 500, 3000), "{elapsed:?}");
+            assert!(within(elapsed, 1000, 3000), "{elapsed:?}");
         });
     }
 
