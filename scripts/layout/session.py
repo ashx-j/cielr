@@ -50,7 +50,8 @@ CHAINS = {
 }
 MODELS = {"chatgpt": "gpt-6-astra", "openai": "gpt-6-sol", "anthropic": "claude-opus-5-6", "claude": "claude-opus-5-6"}
 KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
-PICTURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+# As large as a screenshot. cielR cuts images out of a prompt only from 64 KB on.
+PICTURE = base64.b64encode(b"\x89PNG\r\n\x1a\n" + random.Random(1).randbytes(300_000)).decode()
 CLAUDE = Path(os.environ.get("CIELR_CLAUDE_PATH") or Path.home() / ".local/bin/claude").resolve()
 # Under valgrind an answer can take minutes.
 PATIENCE = 900
