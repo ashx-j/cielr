@@ -92,7 +92,6 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
         .thread_stack_size(limits::THREAD_STACK)
-        .max_io_events_per_tick(limits::IO_EVENTS)
         .build()
         .map_err(|error| error.to_string())?;
     let local = tokio::task::LocalSet::new();

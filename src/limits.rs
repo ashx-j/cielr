@@ -133,10 +133,6 @@ pub const BLOCKING_THREADS: usize = 4;
 /// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own.
 pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
 
-/// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
-/// size in memory, and the system holds further events for the next poll.
-pub const IO_EVENTS: usize = 64;
-
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
 /// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
 pub const TOOL_RESULT_MAX_LINES: usize = 2000;
