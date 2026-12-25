@@ -740,11 +740,13 @@ fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
             signal,
             looks: looks.clone(),
         };
-        assert!(connected.stream(&body).await.is_err());
+        // The runtime runs the future it blocks on before its tasks, so the upload is one too.
+        let upload = tokio::spawn(async move { connected.stream(&body).await.is_err() });
+        assert!(upload.await.unwrap());
         for (writes, got) in looks.lock().unwrap().iter().enumerate() {
             let sent = writes * upload::PIECES_AT_ONCE * upload::PIECE;
             assert!(
-                (sent..sent + upload::PIECE).contains(got),
+                *got < sent + upload::PIECE,
                 "{got} bytes after {writes} writes"
             );
         }

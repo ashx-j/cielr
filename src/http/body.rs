@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn what_nobody_reads_has_a_limit() {
         let long = "x".repeat(HTTP_CHUNK_EXTRA_MAX_BYTES);
-        let many = "1;aaaaaaaaaaaaaaa\r\nx\r\n".repeat(HTTP_CHUNK_EXTRA_MAX_BYTES / 16 + 1);
+        let many = "1;aaaaaaaaaaaaaaaa\r\nx\r\n".repeat(HTTP_CHUNK_EXTRA_MAX_BYTES / 16 + 1);
         for bytes in [
             format!("5;{long}"),
             many,
