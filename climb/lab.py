@@ -149,7 +149,7 @@ class Model:
             if not line: return
             h = {}
             while (l := f.readline().strip()): k, _, v = l.decode().partition(":"); h[k.lower()] = v.strip()
-            if h.get("upgrade", "").lower() == "websocket": return self.socket(c, f, h["sec-websocket-key"])
+            if h.get("upgrade", "").lower() == "websocket" and self.takes(c): return self.socket(c, f, h["sec-websocket-key"])
             if line.startswith(b"HEAD"): c.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"); continue
             if "content-length" in h: body = f.read(int(h["content-length"]))
             else:
@@ -157,7 +157,8 @@ class Model:
                 while (n := int(f.readline().split(b";")[0], 16)): parts.append(f.read(n)); f.readline()
                 f.readline(); body = b"".join(parts)
             at = time.monotonic(); self.reqs.append((at, len(body), body[-2000:])); self.up += len(body); self.whole += 1
-            items = self.script.pop(0)
+            items = self.next(body[body.index(b',"input":[') + 10:-2], True)
+            if items is None: return
             c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
             if self.think: time.sleep(self.think)
             self.answer(c, items)
@@ -180,17 +181,21 @@ class Model:
             else: self.whole += 1
             if expected:
                 assert expected == (settings, items), "the history from the pieces is not the whole request's"; expected = None; self.checked += 1
-            self.reqs.append((at, size, items[-2000:])); script = self.script.pop(0)
+            self.reqs.append((at, size, items[-2000:])); script = self.next(items, not name)
             if isinstance(script, str):  # What socket.py lets go wrong.
                 if script == "close": c.close(); return
                 if script == "cut": say(c, {"type": "response.created", "response": {"id": "r", "status": "in_progress"}}); say(c, {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "m", "role": "assistant", "content": []}}); say(c, {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Hel"}); c.close(); return
                 say(c, {"type": "error", **json.loads(script)}); held = None; continue
             if self.think: time.sleep(self.think)
             done = self.answer(c, script, say); held = done[0], items + b"".join(b"," + json.dumps(i).encode() for i in done[1])
+    def next(self, items, whole): return self.script.pop(0)
+    def takes(self, c): return True
+    def usage(self, usage): return usage
     def answer(self, c, items, say=lambda c, ev: c.sendall(frame(ev))):
         for ev in events(items, len(self.reqs)):
             if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)
             if ev["type"] == "response.completed": self.ends.append(time.monotonic())
+            if ev["type"] == "response.completed": ev["response"]["usage"] = self.usage(ev["response"]["usage"])
             say(c, ev)
         return ev["response"]["id"], ev["response"]["output"]
 
