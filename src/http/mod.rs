@@ -40,6 +40,7 @@ use rustls::ClientConfig;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
+use tokio::time::Instant;
 
 pub use ahead::Ahead;
 pub use answer::Answer;
@@ -457,11 +458,16 @@ impl Connected {
         }
     }
 
-    /// Sends the request with the chunks `body` writes, and waits for the answer's head. An earlier
-    /// one ends the body if it says that the request failed.
-    pub async fn stream<B: Body>(mut self, body: &B) -> Result<Answer, Unanswered<B::Error>> {
+    /// Sends the request with the chunks `body` writes, and waits for the answer's head. When that
+    /// comes earlier the body goes on until the answer is over, or until `refused_until` if it says
+    /// that the request failed.
+    pub async fn stream<B: Body>(
+        mut self,
+        body: &B,
+        refused_until: Instant,
+    ) -> Result<Answer, Unanswered<B::Error>> {
         let head = self.head(Length::Chunked);
-        let mut upload = Upload::new(&mut self.connection, head);
+        let mut upload = Upload::new(&mut self.connection, head, refused_until);
         let written = body.write_to(&mut upload).await;
         let came = match written {
             Ok(()) => upload.end(),

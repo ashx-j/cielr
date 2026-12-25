@@ -118,20 +118,28 @@ impl Connection {
         }
     }
 
+    /// Waits for more of `answer`, whose head came, and keeps it. `false` when the rest of the
+    /// request is no use: the answer is over, or the connection, or the server says more than cielR
+    /// keeps.
+    pub fn poll_more(&mut self, cx: &mut Context<'_>, answer: &mut Arriving) -> Poll<bool> {
+        if answer.is_over(self.unread()) || self.unread.len() >= HTTP_EARLY_ANSWER_MAX_BYTES {
+            return Poll::Ready(false);
+        }
+        let end = match ready!(self.poll_fill(cx)) {
+            Ok(1..) => return Poll::Ready(true),
+            end => end,
+        };
+        self.broken = end.err();
+        Poll::Ready(false)
+    }
+
     /// Sends what is queued after the head of `answer` came, and keeps what arrives of it. `false`
-    /// when the rest of the request is no use: the answer is over, or the connection, or the server
-    /// says more than cielR keeps.
+    /// as for `poll_more`.
     pub fn poll_send_on(&mut self, cx: &mut Context<'_>, answer: &mut Arriving) -> Poll<bool> {
         loop {
-            if answer.is_over(self.unread()) || self.unread.len() >= HTTP_EARLY_ANSWER_MAX_BYTES {
-                return Poll::Ready(false);
-            }
-            match self.poll_fill(cx) {
-                Poll::Ready(Ok(1..)) => {}
-                Poll::Ready(end) => {
-                    self.broken = end.err();
-                    return Poll::Ready(false);
-                }
+            match self.poll_more(cx, answer) {
+                Poll::Ready(true) => {}
+                Poll::Ready(false) => return Poll::Ready(false),
                 Poll::Pending if self.link.is_flushed() && self.failed.is_none() => {
                     return Poll::Ready(true);
                 }

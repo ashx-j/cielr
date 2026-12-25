@@ -112,6 +112,11 @@ impl Body for Parts {
     }
 }
 
+/// When a refused upload stops.
+fn soon() -> Instant {
+    Instant::now() + LIMIT / 2
+}
+
 fn numbers(length: usize) -> Vec<u8> {
     (0..length).map(|at| (at % 251) as u8).collect()
 }
@@ -572,7 +577,7 @@ fn a_chunked_body_arrives_as_written() {
         let whole_piece = Parts(vec![bytes[..upload::PIECE].to_vec()]);
         for body in [&parts, &whole_piece, &Parts(Vec::new())] {
             let connected = client.connect(get(port)).await.unwrap();
-            let answer = connected.stream(body).await;
+            let answer = connected.stream(body, soon()).await;
             assert_eq!(answer.ok().map(|answer| answer.status()), Some(200));
         }
     });
@@ -639,7 +644,7 @@ fn answered_early(answer: String, body: &Large) -> Vec<u8> {
     let got = run(LIMIT, async {
         let client = plain();
         let connected = client.connect(get(port)).await.unwrap();
-        let Ok(mut answer) = connected.stream(body).await else {
+        let Ok(mut answer) = connected.stream(body, soon()).await else {
             panic!("no answer");
         };
         let got = body_of(&mut answer).await.unwrap();
@@ -697,7 +702,7 @@ fn an_answer_counts_though_the_server_closes_while_the_body_goes_out() {
     run(LIMIT, async {
         for _ in 0..TRIES {
             let connected = plain().connect(get(port)).await.unwrap();
-            let mut answer = match connected.stream(&body).await {
+            let mut answer = match connected.stream(&body, soon()).await {
                 Ok(answer) => answer,
                 Err(Unanswered::Http(error)) => panic!("{error:?}"),
                 Err(Unanswered::Body(Halted)) => panic!("the source is fine"),
@@ -751,7 +756,7 @@ fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
     run(LIMIT, async {
         let client = plain();
         let connected = client.connect(get(port)).await.unwrap();
-        let Ok(mut answer) = connected.stream(&Large::new(MEGABYTES)).await else {
+        let Ok(mut answer) = connected.stream(&Large::new(MEGABYTES), soon()).await else {
             panic!("no answer");
         };
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
@@ -772,7 +777,7 @@ fn an_early_good_answer_that_breaks_off_says_why() {
     let failed = |client: Client, url: Url| {
         run(LIMIT, async {
             let connected = client.connect(Request::new("POST", url)).await.unwrap();
-            let Ok(mut answer) = connected.stream(&body).await else {
+            let Ok(mut answer) = connected.stream(&body, soon()).await else {
                 panic!("no answer");
             };
             body_of(&mut answer).await.unwrap_err().cause()
@@ -868,7 +873,7 @@ fn a_source_that_fails_ends_the_request() {
         });
         run(LIMIT, async {
             let connected = plain().connect(get(port)).await.unwrap();
-            let failed = connected.stream(&Broken).await;
+            let failed = connected.stream(&Broken, soon()).await;
             assert!(matches!(failed, Err(Unanswered::Body(NoFile))), "{early}");
         });
         // The server cannot take it for a whole one.
@@ -926,7 +931,7 @@ fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
             looks: looks.clone(),
         };
         // The runtime runs the future it blocks on before its tasks, so the upload is one too.
-        let upload = tokio::spawn(async move { connected.stream(&body).await.is_err() });
+        let upload = tokio::spawn(async move { connected.stream(&body, soon()).await.is_err() });
         assert!(upload.await.unwrap());
         for (writes, got) in looks.lock().unwrap().iter().enumerate() {
             let sent = writes * upload::PIECES_AT_ONCE * upload::PIECE;
@@ -1063,7 +1068,7 @@ fn answer_twice(mut stream: StreamOwned<ServerConnection, impl Read + Write>, ex
 async fn ask_twice(client: &Client, url: Url, body: &[u8]) {
     let request = Request::new("POST", url.clone());
     let connected = client.connect(request).await.unwrap();
-    let answer = connected.stream(&Parts(vec![body.to_vec()])).await;
+    let answer = connected.stream(&Parts(vec![body.to_vec()]), soon()).await;
     let mut answer = answer.unwrap_or_else(|_| panic!("no answer"));
     assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
     let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
