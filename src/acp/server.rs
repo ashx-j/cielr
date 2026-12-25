@@ -1,7 +1,7 @@
 //! `cielr acp --route <id>`: reads the client's lines, runs each request, and keeps the
 //! process's sessions.
 //!
-//! The main loop reads one batch of lines at a time (`stdio::read_lines`) and handles every line
+//! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
 //! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
@@ -30,7 +30,7 @@ use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
 use super::session::{Activation, Session, error_data};
-use super::stdio::{Line, Out, read_lines};
+use super::stdio::{Input, Line, Out};
 use crate::approvals::Mode;
 use crate::auth::route::SignIn;
 use crate::engine::{Engine, Failure, NewThread, Settings, Thread, ToolSet, new_id};
@@ -84,12 +84,12 @@ impl<E: Engine + 'static> Agent<E> {
 
     /// Serves stdin until it closes or a SIGTERM comes, then ends every session.
     pub async fn serve(self: Rc<Self>) {
-        let mut lines = read_lines(ACP_LINE_MAX_BYTES);
+        let mut lines = Input::start(ACP_LINE_MAX_BYTES);
         let terminated = terminated();
         tokio::pin!(terminated);
         loop {
             let batch = tokio::select! {
-                batch = lines.recv() => batch,
+                batch = lines.next() => batch,
                 () = &mut terminated => None,
             };
             let Some(batch) = batch else {
