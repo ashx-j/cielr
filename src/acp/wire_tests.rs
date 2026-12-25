@@ -24,6 +24,7 @@ use super::client::{
     ClientNotification, ClientRequest, ElicitationResponse, RequestPermissionResponse,
 };
 use super::common::Empty;
+use super::json;
 use super::jsonrpc::{
     Envelope, ErrorResponse, Notification, Request, RequestId, Response, Version,
 };
@@ -183,7 +184,8 @@ fn params<'a>(envelope: &Envelope<'a>, method: &str) -> Check<&'a RawValue> {
 
 /// Reads `json` as `T` and writes it back.
 fn rewrite<T: DeserializeOwned + Serialize>(json: &str) -> Check<Value> {
-    Ok(serde_json::to_value(serde_json::from_str::<T>(json)?)?)
+    let written = json::to_vec(&serde_json::from_str::<T>(json)?, 0);
+    Ok(serde_json::from_slice(&written)?)
 }
 
 /// What the lines so far left open: requests, sessions and turns. Reads the lines as JSON, so phase 2's
