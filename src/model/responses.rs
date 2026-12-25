@@ -339,6 +339,9 @@ pub(super) enum Stop {
     Io(PathBuf, io::Error),
 }
 
+/// What still writes the body of a request.
+type Upload<'r> = Pin<Box<dyn Future<Output = Result<(), Stop>> + Send + 'r>>;
+
 /// What `write_body` hands the HTTP body.
 enum Piece {
     Data(Bytes),
@@ -1292,6 +1295,13 @@ enum NoAnswer {
     Deadline(&'static str),
 }
 
+/// Why an answer that started ends early.
+enum BrokeOff {
+    /// An image file of the request, which still went out, could not be read.
+    Body(PathBuf, io::Error),
+    Http(reqwest::Error),
+}
+
 impl<C: Credentials> Client<C> {
     pub fn new(
         http: reqwest::Client,
@@ -1481,7 +1491,8 @@ impl<C: Credentials> Client<C> {
                     let lead = "The stream ended before the response finished";
                     return Err(stream.broken(lead, None));
                 }
-                Ok(Err(error)) => {
+                Ok(Err(BrokeOff::Body(path, error))) => return Err(unreadable(&path, &error)),
+                Ok(Err(BrokeOff::Http(error))) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
                 Err(_) if stream.last_event.is_some() => {
@@ -1513,16 +1524,16 @@ impl<C: Credentials> Client<C> {
     /// Sends the request and waits for a successful answer's head, which starts the stream.
     /// Every failure here comes before the stream started. Also returns what still writes the
     /// request, for `next_chunk`, when the answer came before its end.
-    async fn open(
+    async fn open<'r>(
         &self,
         way: Way<'_>,
-        request: &Request<'_>,
+        request: &'r Request<'_>,
         token: &str,
         first_event: Instant,
-    ) -> Result<(reqwest::Response, Option<Pin<Box<impl Future>>>, Stream), Failure> {
+    ) -> Result<(reqwest::Response, Option<Upload<'r>>, Stream), Failure> {
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
         // timer of theirs fires while the stream runs.
-        let mut upload;
+        let mut upload: Option<Upload<'r>>;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
@@ -1589,10 +1600,7 @@ impl<C: Credentials> Client<C> {
         };
         let mut response = match answer {
             Ok(response) => response,
-            Err(NoAnswer::Body(path, error)) => {
-                let lead = format!("Could not read {}", path.display());
-                return Err(stream.fatal(&lead, Some(error.to_string())));
-            }
+            Err(NoAnswer::Body(path, error)) => return Err(unreadable(&path, &error)),
             // A bad URL or header: a retry would fail the same way.
             Err(NoAnswer::Http(error)) if error.is_builder() => {
                 let lead = "The request to the provider could not be built";
@@ -1619,7 +1627,7 @@ impl<C: Credentials> Client<C> {
                 while body.len() < ERROR_BODY_MAX_BYTES {
                     // A write to a connection the provider closed would lose the words not read yet.
                     let chunk = match timeout(MODEL_REFUSAL_PAUSE, response.chunk()).await {
-                        Ok(chunk) => chunk,
+                        Ok(chunk) => chunk.map_err(BrokeOff::Http),
                         Err(_) => next_chunk(&mut response, &mut upload).await,
                     };
                     match chunk {
@@ -1648,20 +1656,32 @@ impl<C: Credentials> Client<C> {
     }
 }
 
+/// A request whose image file cannot be read. It never gets whole, so the provider has no prompt to
+/// answer, also when an answer started. A retry would fail the same way.
+fn unreadable(path: &Path, error: &io::Error) -> Failure {
+    let lead = format!("Could not read {}", path.display());
+    let mut failure = Stream::default().fatal(&lead, Some(error.to_string()));
+    failure.error.before_stream = true;
+    failure
+}
+
 /// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
 /// the whole request, and to stop there would close the connection before the answer is here.
-async fn next_chunk<U: Future>(
+async fn next_chunk(
     response: &mut reqwest::Response,
-    upload: &mut Option<Pin<Box<U>>>,
-) -> reqwest::Result<Option<Bytes>> {
+    upload: &mut Option<Upload<'_>>,
+) -> Result<Option<Bytes>, BrokeOff> {
     let mut chunk = pin!(response.chunk());
     poll_fn(|cx| {
-        let next = chunk.as_mut().poll(cx);
+        let next = chunk.as_mut().poll(cx).map_err(BrokeOff::Http);
         if next.is_pending()
             && let Some(rest) = upload
-            && rest.as_mut().poll(cx).is_ready()
+            && let Poll::Ready(ended) = rest.as_mut().poll(cx)
         {
             *upload = None;
+            if let Err(Stop::Io(path, error)) = ended {
+                return Poll::Ready(Err(BrokeOff::Body(path, error)));
+            }
         }
         next
     })
@@ -2381,6 +2401,53 @@ mod tests {
                 let (result, _) = send_text(&client, &[user("hi")]).await;
                 assert_eq!(result.expect_err("it fails").class, ErrorClass::Overloaded);
                 assert_eq!(server.seen().len(), requests);
+            }
+        });
+    }
+
+    /// The answer to a request that never gets whole would never end, and asking again would fail
+    /// the same way.
+    #[test]
+    fn an_unreadable_image_fails_the_request_though_the_answer_started() {
+        run(LIMIT, async {
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            for early in [head.to_owned(), format!("{head}data: {CREATED}\n\n")] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let requests = Cell::new(0);
+                let serve = async {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        requests.set(requests.get() + 1);
+                        let _ = socket.read(&mut [0; 5000]).await;
+                        socket.write_all(early.as_bytes()).await.unwrap();
+                        while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                    }
+                };
+                let missing =
+                    std::env::temp_dir().join(format!("cielr-gone-{}.png", std::process::id()));
+                let mut items: Vec<InputItem> =
+                    (0..400).map(|_| user(&"a".repeat(10_000))).collect();
+                items.push(InputItem::Message {
+                    role: Role::User,
+                    content: vec![Content::Image {
+                        path: missing,
+                        mime: "image/png",
+                    }],
+                });
+                let client = client(url, fast());
+                let sent = tokio::select! {
+                    (sent, _) = send_text(&client, &items) => sent,
+                    () = serve => unreachable!("the server goes on"),
+                };
+                let error = sent.expect_err("an image that cannot be read fails");
+                assert!(
+                    error.message.starts_with("Could not read"),
+                    "{}",
+                    error.message
+                );
+                assert!(!error.retryable && error.before_stream);
+                assert_eq!(requests.get(), 1);
             }
         });
     }
