@@ -501,7 +501,32 @@ def meddle_cases():
             for i in range(2): note(f"prompt {i + 1}", **y.play(small(w)))
             note("sums", bodies=w.sums(first))
         return case
-    return {**{f"in use, {n}": used(f) for n, f in acts.items()}, **{f"resumed, {n}": fresh(f) for n, f in acts.items()}}
+    def resumed(x, sid):
+        r = x.answer(x.ask("session/resume", {"sessionId": sid, "cwd": x.cwd(), "mcpServers": []})); return "ok" if "result" in r else f"error: {r['error'].get('message', '')[:230]}"
+    def has(w, texts):  # which of the user's texts the newest request still has
+        body = w.model.log[-1]["body"]; return "all" if all(t.encode() in body for t in texts) else "lacks " + ", ".join(str(n + 1) for n, t in enumerate(texts) if t.encode() not in body)
+    def rounds(saves, compact=False):
+        """Saves, prompts and resumes by turns. `saves` has for each round how many prompts go between the save and the resume."""
+        def case(w, note):
+            w.model.keep = True; x = begin(w); sid = x.sid; p = w.home / f"sessions/{sid}.jsonl"; said = []
+            def ask(at): said.append(f"This is note {len(said) + 1} of {sid}."); got = x.play(small(w), said[-1]); note(at, got=got["got"], history=has(w, said))
+            ask("before")
+            for i, count in enumerate(saves):
+                replace(p, p.read_bytes())
+                for n in range(count): ask(f"{i + 1}. save, prompt {n + 1}")
+                if compact and i == 0: note("compact", **x.play([], "/compact")); said.clear(); ask("after the compaction")
+                note(f"{i + 1}. resume", got=resumed(x, sid)); x.full(); ask(f"after the {i + 1}. resume")
+            x.end(); y, r = again(w, sid); said.append("The last one."); got = y.play(small(w), said[-1]); note("new process", resumed=r, got=got["got"], history=has(w, said)); first = y.play(small(w)); note("new process, again", got=first["got"])
+        return case
+    def copy_back(w, note):  # a backup from before the last 2 turns takes the log's place
+        w.model.keep = True; x = begin(w); sid = x.sid; p = w.home / f"sessions/{sid}.jsonl"; old = p.read_bytes(); said = []
+        for n in range(2): said.append(f"This is note {n + 1} of {sid}."); x.play(small(w), said[-1])
+        replace(p, old); note("resume", got=resumed(x, sid)); x.full(); note("prompt", got=x.play(small(w))["got"], history=has(w, said)); x.close(sid); note("resume after a close", got=resumed(x, sid)); x.full(); note("prompt after it", got=x.play(small(w))["got"], history=has(w, said))
+    def other_process(w, note):  # after the save, another process goes on in the new file
+        w.model.keep = True; x = begin(w); sid = x.sid; p = w.home / f"sessions/{sid}.jsonl"; said = [f"This is note 1 of {sid}.", f"This is note 2 of {sid}."]; replace(p, p.read_bytes()); x.play(small(w), said[0]); v = second(w); v.model.keep = True; y, r = again(v, sid); note("2nd resumes", got=r)
+        if r == "resumed": note("2nd prompts", got=y.play(small(v), said[1])["got"]); note("1st resumes", got=resumed(x, sid)); note("1st prompts", got=x.play(small(w))["got"], history=has(w, said))
+    more = {"saved, then a resume at once": rounds([0]), "saved, 1 prompt, resume": rounds([1]), "saved, 3 prompts, resume, 3 times": rounds([3, 3, 3]), "saved, resume and prompts by turns": rounds([0, 2, 0, 1]), "saved, 2 prompts, a compaction, resume": rounds([2, 1], True), "a backup takes its place, resume": copy_back, "saved, another process goes on": other_process}
+    return {**{f"in use, {n}": f for n, f in more.items()}, **{f"in use, {n}": used(f) for n, f in acts.items()}, **{f"resumed, {n}": fresh(f) for n, f in acts.items()}}
 def meddle(a): cases(a, meddle_cases())
 
 # ------------------------------------------------------------------------------------------------- sleep and clock
