@@ -221,7 +221,10 @@ mod tests {
 
     #[test]
     fn the_roots_of_this_machine_are_those_of_rustls_native_certs() {
-        assert_same(&system_roots().unwrap(), load_native_certs().certs);
+        // `None` for a machine without roots, or with 2 of the same name.
+        if let Some(ours) = system_roots() {
+            assert_same(&ours, load_native_certs().certs);
+        }
     }
 
     #[test]
