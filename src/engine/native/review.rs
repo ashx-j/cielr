@@ -5,8 +5,6 @@ use std::borrow::Cow;
 use std::io;
 use std::time::Instant;
 
-use serde_json::value::RawValue;
-
 use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Entry, History, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
@@ -275,24 +273,27 @@ impl ReviewContext {
         let calls = turn_calls(entries);
         let pending = (calls.iter()).position(|call| call.call_id == call_id);
         let pending = pending.unwrap_or(calls.len());
-        let from = pending.saturating_sub(REVIEW_OTHER_ACTIONS);
-        let actions = (calls.into_iter().enumerate())
-            .filter(|(index, _)| *index != pending)
-            .skip(from)
+        let read = |call: &TurnCall<'_>| call.read(&log.history).transpose();
+        let mut before = (calls[..pending].iter().rev())
+            .filter_map(read)
             .take(REVIEW_OTHER_ACTIONS)
-            .filter_map(|(index, call)| {
-                let acted = call.read(|item| log.history.read(item)).transpose()?;
-                Some(acted.map(|acted| Action {
-                    name: acted.name,
-                    arguments: acted.arguments,
-                    state: match acted.rejected {
-                        true => ActionState::Rejected,
-                        false if index > pending => ActionState::Waiting,
-                        false => ActionState::Ran,
-                    },
-                }))
-            })
-            .collect::<io::Result<_>>()?;
+            .collect::<io::Result<Vec<Acted>>>()?;
+        before.reverse();
+        let after = (calls.iter().skip(pending + 1))
+            .filter_map(read)
+            .take(REVIEW_OTHER_ACTIONS - before.len())
+            .collect::<io::Result<Vec<Acted>>>()?;
+        let action = |acted: Acted, state| Action {
+            name: acted.name,
+            arguments: acted.arguments,
+            state: match acted.rejected {
+                true => ActionState::Rejected,
+                false => state,
+            },
+        };
+        let before = (before.into_iter()).map(|acted| action(acted, ActionState::Ran));
+        let after = (after.into_iter()).map(|acted| action(acted, ActionState::Waiting));
+        let actions = before.chain(after).collect();
         Ok(ReviewContext {
             instructions,
             asked,
@@ -317,16 +318,12 @@ enum CallSource<'e> {
 }
 
 impl TurnCall<'_> {
-    /// `read` reads its item from the log. `None` for an item that is no call, which cielR never
-    /// logs as one.
-    fn read(
-        &self,
-        read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>,
-    ) -> io::Result<Option<Acted>> {
+    /// `None` for an item that is no call, which cielR never logs as one.
+    fn read(&self, history: &History) -> io::Result<Option<Acted>> {
         let acted = match self.source {
             CallSource::Cut(acted) => acted.clone(),
             CallSource::Item(item) => {
-                let item = read(item)?;
+                let item = history.read(item)?;
                 let Ok(ItemView::FunctionCall {
                     call_id,
                     namespace,
@@ -384,13 +381,14 @@ fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
 /// What the reviewer still sees of the running turn's calls before `cut`, for a compaction.
 pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Record>> {
     let calls = turn_calls(history.entries());
-    let from = calls.len().saturating_sub(REVIEW_OTHER_ACTIONS);
-    let mut log = history.ahead(&history.entries()[..cut]);
-    (calls.into_iter().skip(from))
-        .filter(|call| call.index < cut)
-        .filter_map(|call| call.read(|item| log.item(item)).transpose())
-        .map(|acted| acted.map(Record::Acted))
-        .collect()
+    let mut acted = (calls.iter().rev())
+        .filter_map(|call| Some((call.index, call.read(history).transpose()?)))
+        .take(REVIEW_OTHER_ACTIONS)
+        .filter(|(index, _)| *index < cut)
+        .map(|(_, acted)| acted.map(Record::Acted))
+        .collect::<io::Result<Vec<Record>>>()?;
+    acted.reverse();
+    Ok(acted)
 }
 
 /// A call as the reviews of later calls show it.
