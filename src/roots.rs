@@ -1,0 +1,328 @@
+//! The certificates cielR trusts, which are the system's. `client_config` reads every file that
+//! `rustls-native-certs` would read for reqwest, at the same moment, and decodes them faster.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File};
+use std::hash::BuildHasher;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::PAD;
+use base64::engine::simd::Simd;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
+
+const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----\n";
+const END: &[u8] = b"-----END CERTIFICATE-----\n";
+/// The characters in each line of a certificate but the last.
+const LINE: usize = 64;
+
+/// How much of a file is read at once, a few certificates.
+const TEXT: usize = 32 * 1024;
+
+/// The TLS settings reqwest makes when it is given none. `None` when they are left to reqwest: the
+/// system has no certificates, or 2 roots of the same name, whose order can matter.
+pub fn client_config() -> Option<ClientConfig> {
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(system_roots()?)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(config)
+}
+
+/// The certificates of the file and the folders that `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or
+/// of those where Linux distributions keep them.
+fn system_roots() -> Option<RootCertStore> {
+    let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
+    let dirs = env::var_os("SSL_CERT_DIR").unwrap_or_default();
+    let dirs: Vec<PathBuf> = env::split_paths(&dirs)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    if file.is_some() || !dirs.is_empty() {
+        return read(file.as_deref(), &dirs).into_store();
+    }
+    let found = openssl_probe::probe();
+    read(found.cert_file.as_deref(), &found.cert_dir).into_store()
+}
+
+/// Skips what cannot be read or parsed.
+fn read(file: Option<&Path>, dirs: &[PathBuf]) -> Roots {
+    let mut roots = Roots::default();
+    // The device and the inode of each file. Most entries of a folder are a second link to one.
+    let mut seen = HashSet::new();
+    if let Some(file) = file {
+        if let Ok(metadata) = fs::metadata(file) {
+            seen.insert((metadata.dev(), metadata.ino()));
+        }
+        roots.add_file(file);
+    }
+    for entry in dirs.iter().flat_map(fs::read_dir).flatten().flatten() {
+        let path = entry.path();
+        if let Ok(metadata) = fs::metadata(&path)
+            && metadata.is_file()
+            && seen.insert((metadata.dev(), metadata.ino()))
+        {
+            roots.add_file(&path);
+        }
+    }
+    roots
+}
+
+struct Roots {
+    store: RootCertStore,
+    /// The place in `store` of the first root with a name, by the name's hash.
+    named: HashMap<u64, usize>,
+    /// 2 different roots have the same name.
+    share_a_name: bool,
+    decoder: Simd,
+    /// What was read of a file and not decoded yet.
+    text: Vec<u8>,
+}
+
+impl Default for Roots {
+    fn default() -> Roots {
+        Roots {
+            store: RootCertStore::empty(),
+            named: HashMap::new(),
+            share_a_name: false,
+            decoder: Simd::standard(PAD),
+            text: vec![0; TEXT],
+        }
+    }
+}
+
+impl Roots {
+    /// `None` as for `client_config`.
+    fn into_store(self) -> Option<RootCertStore> {
+        (!self.share_a_name && !self.store.is_empty()).then_some(self.store)
+    }
+
+    fn add_file(&mut self, path: &Path) {
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+        let mut text = std::mem::take(&mut self.text);
+        let mut length = 0;
+        while let Ok(read @ 1..) = file.read(&mut text[length..]) {
+            length += read;
+            let done = self.add_plain(&text[..length]);
+            text.copy_within(done..length, 0);
+            length -= done;
+        }
+        // Whatever is written in another way, or longer than the buffer.
+        let rest = text[..length].chain(file);
+        for certificate in CertificateDer::pem_reader_iter(rest).flatten() {
+            self.add(&certificate);
+        }
+        self.text = text;
+    }
+
+    /// Adds the certificates at the front of `text` that are written as OpenSSL writes them.
+    /// Returns where the first one starts that is not, or is not complete.
+    fn add_plain(&mut self, text: &[u8]) -> usize {
+        let (mut base64, mut der) = (Vec::new(), Vec::new());
+        let mut rest = text;
+        while let Some(after) = self.next_plain(rest, &mut base64, &mut der) {
+            rest = after;
+        }
+        text.len() - rest.len()
+    }
+
+    /// Reads a certificate, or a line that is outside of one, and returns what follows it.
+    fn next_plain<'t>(
+        &mut self,
+        text: &'t [u8],
+        base64: &mut Vec<u8>,
+        der: &mut Vec<u8>,
+    ) -> Option<&'t [u8]> {
+        let Some(mut body) = text.strip_prefix(BEGIN) else {
+            let end = text.iter().position(|b| matches!(b, b'\n' | b'\r'))?;
+            return (!text.starts_with(b"-----BEGIN")).then(|| &text[end + 1..]);
+        };
+        base64.clear();
+        let after = loop {
+            if let Some(after) = body.strip_prefix(END) {
+                break after;
+            }
+            let line = match body.split_first_chunk::<LINE>() {
+                Some((line, [b'\n', ..])) if !has_line_break(line) => line,
+                _ => &body[..body.iter().position(|b| *b == b'\n')?],
+            };
+            base64.extend_from_slice(line);
+            body = &body[line.len() + 1..];
+        };
+        der.resize(base64.len().div_ceil(4) * 3, 0);
+        let length = self.decoder.decode_slice(&*base64, der).ok()?;
+        self.add(&der[..length]);
+        Some(after)
+    }
+
+    fn add(&mut self, der: &[u8]) {
+        let (added, _) = (self.store).add_parsable_certificates([CertificateDer::from(der)]);
+        if added == 0 {
+            return;
+        }
+        let Some((new, others)) = self.store.roots.split_last() else {
+            return;
+        };
+        let name = self.named.hasher().hash_one(&new.subject);
+        let first = *self.named.entry(name).or_insert(others.len());
+        match others.get(first) {
+            // A folder holds the certificates of the file again.
+            Some(first) if first == new => drop(self.store.roots.pop()),
+            Some(_) => self.share_a_name = true,
+            None => {}
+        }
+    }
+}
+
+/// Looks at every byte, which the compiler turns into 4 steps.
+fn has_line_break(line: &[u8; LINE]) -> bool {
+    line.iter().fold(false, |found, b| found | (*b == b'\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use rustls::RootCertStore;
+    use rustls::pki_types::CertificateDer;
+    use rustls_native_certs::{load_certs_from_paths, load_native_certs};
+
+    use super::{Roots, TEXT, read, system_roots};
+    use crate::tools::test_support::Scratch;
+
+    /// Root certificates that OpenSSL made, each after a line with its name. One has name
+    /// constraints, one is of version 1 and one has a long name.
+    const CERTIFICATES: &str = include_str!("roots/certificates.pem");
+
+    fn pem(name: &str) -> &'static str {
+        let (_, rest) = CERTIFICATES.split_once(&format!("# {name}\n")).expect(name);
+        rest.split("# ").next().unwrap()
+    }
+
+    /// Checks that `ours` holds each root of `certificates` once and no other.
+    fn assert_same(ours: &RootCertStore, certificates: Vec<CertificateDer<'_>>) {
+        let mut theirs = RootCertStore::empty();
+        theirs.add_parsable_certificates(certificates);
+        let set = |store: &RootCertStore| store.roots.iter().cloned().collect::<HashSet<_>>();
+        assert_eq!(set(ours), set(&theirs));
+        assert_eq!(ours.len(), set(ours).len());
+    }
+
+    fn assert_reads_as_the_library(file: Option<&Path>, dir: Option<&Path>) -> usize {
+        let dirs: Vec<PathBuf> = dir.map(Path::to_owned).into_iter().collect();
+        let ours = read(file, &dirs).store;
+        assert_same(&ours, load_certs_from_paths(file, dir).certs);
+        ours.len()
+    }
+
+    #[test]
+    fn the_roots_of_this_machine_are_those_of_rustls_native_certs() {
+        assert_same(&system_roots().unwrap(), load_native_certs().certs);
+    }
+
+    #[test]
+    fn a_file_in_any_form_gives_what_rustls_reads_in_it() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("bundle.pem");
+        let (a, v1, long) = (pem("root-a"), pem("root-v1"), pem("root-long"));
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let cut = &long[..long.len() / 2];
+        for (text, roots) in [
+            (CERTIFICATES.to_owned(), 5),
+            (a.repeat(3), 1),
+            (a.trim_end().to_owned(), 1),
+            (CERTIFICATES.replace('\n', "\r\n"), 5),
+            (CERTIFICATES.replace('\n', " \n"), 5),
+            (a.replace("CERTIFICATE", "TRUSTED CERTIFICATE") + v1, 1),
+            (format!("{key}{a}{key}{v1}"), 2),
+            (format!("{a}{cut}"), 1),
+            // The second one goes on until the end of the third one.
+            (format!("{a}{cut}{v1}"), 1),
+            (format!("{a}{cut}\n{v1}"), 1),
+            (format!("{a}{cut}\n-----END CERTIFICATE-----\n{v1}"), 2),
+            (a.replacen("MII", "M!I", 1) + v1, 1),
+            (format!("not at the start of a line {a}{v1}"), 1),
+            // The end of a last line of 36 characters is 64 bytes before the end of this comment.
+            (
+                a.replace("CERTIFICATE-----\n", "CERTIFICATE-----\n#\n") + v1,
+                1,
+            ),
+            // More than the buffer, in lines, in 1 line and in a certificate.
+            (format!("{}{a}", "a comment\n".repeat(TEXT / 5)), 1),
+            (format!("{}\n{a}", "x".repeat(2 * TEXT)), 1),
+            (
+                format!(
+                    "-----BEGIN CERTIFICATE-----\n{}{a}{v1}",
+                    "AAAA\n".repeat(TEXT)
+                ),
+                1,
+            ),
+            (String::new(), 0),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let read = assert_reads_as_the_library(Some(&path), None);
+            assert_eq!(read, roots, "{}", &text[..text.len().min(3000)]);
+        }
+        assert_eq!(
+            assert_reads_as_the_library(Some(&scratch.0.join("gone")), None),
+            0
+        );
+    }
+
+    #[test]
+    fn roots_that_share_a_name_are_left_to_reqwest() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("bundle.pem");
+        for (names, ours) in [
+            (&["root-a", "root-v1", "root-a"][..], true),
+            (&["root-a", "root-v1", "root-a2"], false),
+            (&[], false),
+        ] {
+            fs::write(
+                &path,
+                names.iter().map(|name| pem(name)).collect::<String>(),
+            )
+            .unwrap();
+            let store = read(Some(&path), &[]).into_store();
+            assert_eq!(store.is_some(), ours, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_can_be_cut_by_the_buffer_anywhere() {
+        let text = CERTIFICATES.as_bytes();
+        for end in 0..=text.len() {
+            let mut roots = Roots::default();
+            let done = roots.add_plain(&text[..end]);
+            roots.add_plain(&text[done..]);
+            assert_eq!(roots.store.len(), 5, "cut at {end}");
+        }
+    }
+
+    #[test]
+    fn a_folder_gives_each_root_of_its_files_once() {
+        let scratch = Scratch::new();
+        let (bundle, folder) = (scratch.0.join("bundle.pem"), scratch.0.join("certs"));
+        fs::create_dir_all(folder.join("folder.pem")).unwrap();
+        fs::write(&bundle, pem("root-a")).unwrap();
+        for name in ["root-a", "root-v1", "root-names"] {
+            fs::write(folder.join(name), pem(name)).unwrap();
+        }
+        fs::write(folder.join("folder.pem/inner.pem"), pem("root-long")).unwrap();
+        fs::write(folder.join("notes.txt"), "no certificate").unwrap();
+        symlink("root-v1", folder.join("0a1b2c3d.0")).unwrap();
+        symlink("gone", folder.join("4e5f6a7b.0")).unwrap();
+        symlink(&bundle, folder.join("bundle.pem")).unwrap();
+        assert_eq!(assert_reads_as_the_library(Some(&bundle), Some(&folder)), 3);
+        assert_eq!(assert_reads_as_the_library(None, Some(&folder)), 3);
+    }
+}
