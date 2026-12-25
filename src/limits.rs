@@ -129,6 +129,14 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// `PLAN.md`). The runtime is built with this as its `max_blocking_threads`.
 pub const BLOCKING_THREADS: usize = 4;
 
+/// The stack of each thread that `cielr acp` starts. A mapping of 2 MiB, the usual size, can get a huge
+/// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own.
+pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
+
+/// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
+/// size in memory, and the system holds further events for the next poll.
+pub const IO_EVENTS: usize = 64;
+
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
 /// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
 pub const TOOL_RESULT_MAX_LINES: usize = 2000;
@@ -288,6 +296,10 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// Time a request's upload stops after each part of the answer that refuses it. When no more comes
+/// in it the upload goes on, for a provider that reads the whole request before it says why.
+pub const MODEL_REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
 /// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
 pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;

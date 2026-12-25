@@ -1,0 +1,56 @@
+//! Puts the functions cielR runs, and the constants it reads, next to each other in the Linux
+//! binary, which it ships for. Linux maps the binary in pieces of 64 KiB, so a thread also holds what
+//! lies around the code it runs. In this order an empty thread holds about 1.4 MiB of the binary, and
+//! one after a turn about 3.6. See `scripts/layout/layout.py`.
+
+use std::path::Path;
+use std::{env, fs};
+
+const ORDER: &str = "scripts/layout/order.txt";
+
+fn main() {
+    println!("cargo::rerun-if-changed={ORDER}");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+        return;
+    }
+    let (mut functions, mut constants, mut pointers) =
+        (String::new(), String::new(), String::new());
+    let Ok(order) = fs::read_to_string(ORDER) else {
+        return println!("cargo::error={ORDER} is missing, `git restore {ORDER}` gets it back");
+    };
+    for name in order.lines() {
+        if name.starts_with(".rodata.") {
+            constants += &format!("*({name})\n");
+        } else if name.starts_with(".data.rel.ro.") {
+            pointers += &format!("*({name})\n");
+        } else if !name.starts_with('#') {
+            // Code that LLVM thinks rarely runs is in a section with a prefix, and zig's own C library
+            // in one with another prefix once the binary is stripped.
+            functions += &format!("*(.text.{name} .text.unlikely.{name} .text..L{name})\n");
+        }
+    }
+    // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
+    // runs ring's, so all of it is in front of the listed functions.
+    // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
+    // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
+    // After a turn a thread has written to 3 pages of `.data` and `.bss`, 2 of them the state of zig's
+    // malloc. The large things it leaves alone, or rarely needs, are at their ends. The constants
+    // before them end with a page, because Linux would take a private one to clear the rest of it.
+    let script = format!(
+        "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
+SECTIONS {{
+.rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
+.rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
+}} INSERT BEFORE .gcc_except_table;
+SECTIONS {{ .data.rel.ro : {{
+{pointers}*(.data.rel.ro..Lanon.*)
+*(.data.rel.ro .data.rel.ro.*)
+. = ALIGN(4096);
+}} }} INSERT AFTER .got;
+SECTIONS {{ .data.large : {{ *(.data.*MAPPINGS_CACHE) . = ALIGN(4096); }} }} INSERT BEFORE .data;
+SECTIONS {{ .bss.large : {{ *(.bss.__pthread_tsd_main) *(.bss._ZN*) }} }} INSERT AFTER .bss;\n"
+    );
+    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
+    fs::write(&path, script).expect("the linker script is writable");
+    println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
+}
