@@ -108,8 +108,11 @@ pub fn read(home: &Path, cwd: &Path, variable: &dyn Fn(&str) -> Option<String>) 
         }
     };
     add(&own, Scope::User { home });
+    let missing = |file: &Path| {
+        fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
     // In the home folder both are one file, which is the user's own.
-    if real(&own) != real(&project) {
+    if !missing(&project) && real(&own) != real(&project) {
         let checkout = checkout(cwd).to_string_lossy().into_owned();
         add(&project, Scope::Project { checkout });
     }

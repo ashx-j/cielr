@@ -46,7 +46,7 @@ const UNREADABLE: &str = "[not shown: it cannot be read as text]";
 const MISSING: &str = "[not shown: there is no such file]";
 
 /// The latest record of each file the agent changed, in the order of these records.
-pub fn latest(entries: &[Entry]) -> Vec<&Changed> {
+pub fn latest<B>(entries: &[Entry<B>]) -> Vec<&Changed> {
     let mut known = HashSet::new();
     let mut latest: Vec<&Changed> = (entries.iter().rev())
         .filter_map(|entry| match &entry.record {

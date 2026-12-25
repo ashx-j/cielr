@@ -51,26 +51,25 @@ pub enum Cut {
 }
 
 /// The global file: `<cielR home>/AGENTS.md`, or `~/.claude/CLAUDE.md` when that one is missing.
-pub fn global(homes: &Homes, guard: &Guard) -> Option<InstructionFile> {
-    let mut candidates = vec![real(&homes.cielr).join("AGENTS.md")];
-    if let Some(user) = &homes.user {
-        candidates.push(real(user).join(".claude").join("CLAUDE.md"));
+pub fn global(guard: &Guard) -> Option<InstructionFile> {
+    let mut candidates = vec![guard.cielr.join("AGENTS.md")];
+    if let Some(user) = &guard.user {
+        candidates.push(user.join(".claude").join("CLAUDE.md"));
     }
     first_present(candidates, guard)
 }
 
-/// The project's files, outermost first: one per folder from the repository root down to
-/// `cwd`, `AGENTS.md` before `CLAUDE.md` in the same folder. Outside a repository only `cwd`
+/// The project's files, outermost first: one per folder from the repository root down to the
+/// cwd, `AGENTS.md` before `CLAUDE.md` in the same folder. Outside a repository only the cwd
 /// itself is read, so a thread in a loose folder never picks up files from the folders above.
-/// The walk follows `cwd` with its symlinks resolved, so the paths are the real ones.
-pub fn project(cwd: &Path, guard: &Guard) -> Vec<InstructionFile> {
-    let cwd = real(cwd);
-    let folders: Vec<&Path> = match repo_root(&cwd) {
+/// The walk follows the cwd with its symlinks resolved, so the paths are the real ones.
+pub fn project(guard: &Guard) -> Vec<InstructionFile> {
+    let folders: Vec<&Path> = match guard.repo.as_deref() {
         Some(root) => {
-            let below_root = cwd.ancestors().take_while(|folder| *folder != root);
+            let below_root = guard.cwd.ancestors().take_while(|folder| *folder != root);
             below_root.chain([root]).collect()
         }
-        None => vec![&cwd],
+        None => vec![&guard.cwd],
     };
     folders
         .into_iter()
@@ -168,11 +167,13 @@ fn read(path: &Path, guard: &Guard) -> io::Result<InstructionFile> {
 /// file is longer. A path that is not a file is an error other than `NotFound`. The check comes
 /// before the open, because opening a FIFO waits for a writer that may never come.
 pub(super) fn read_start(path: &Path, limit: usize) -> io::Result<(String, bool)> {
-    if !fs::metadata(path)?.is_file() {
+    let found = fs::metadata(path)?;
+    if !found.is_file() {
         return Err(io::Error::other("not a file"));
     }
     let file = File::open(path)?;
-    let mut bytes = Vec::new();
+    // With room for the whole file, so that reading it takes 2 system calls.
+    let mut bytes = Vec::with_capacity(limit.min(found.len() as usize) + 1);
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     let cut = bytes.len() > limit;
     if cut {
