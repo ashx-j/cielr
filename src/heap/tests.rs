@@ -1,11 +1,11 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
-use std::{env, fs, slice, thread};
+use std::{env, fs, io, slice, thread};
 
 use super::{
     Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, LEAST_KEPT, MOST_KEPT, PAGE, PAGES,
-    State, chunk_of, system,
+    State, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -493,4 +493,36 @@ fn bits_find_runs_across_words() {
     bits.clear(4, 100);
     assert_eq!((bits.take(), bits.take()), (Some(3), Some(104)));
     assert_eq!(Bits::first(256).run(0), Some((0, 256)));
+}
+
+#[test]
+fn c_gets_blocks_that_keep_their_size() {
+    unsafe {
+        let mut memory = c::strdup(c"cielR".as_ptr()).cast::<u8>();
+        for size in [6, 700, 9 * PAGE, 3 * CHUNK, 9 * PAGE, 6] {
+            memory = c::realloc(memory.cast(), size).cast();
+            assert!(memory.addr().is_multiple_of(16));
+            memory.add(6).write_bytes(9, size - 6);
+            assert_eq!(slice::from_raw_parts(memory, 6), b"cielR\0");
+        }
+        c::free(memory.cast());
+
+        for size in [40, 5000] {
+            let zeros = c::calloc(3, size).cast::<u8>();
+            assert!(
+                slice::from_raw_parts(zeros, 3 * size)
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            c::free(zeros.cast());
+        }
+
+        assert!(c::calloc(usize::MAX, 2).is_null());
+        assert_eq!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        c::free(c::malloc(0));
+        c::free(c::malloc(usize::MAX));
+    }
 }
