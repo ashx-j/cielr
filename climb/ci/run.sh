@@ -14,7 +14,7 @@
 # It takes several new binaries, and plays each against the first one. 10 seeds on each runner take 5 minutes for each.
 # `limits` plays limits.py `rounds` (6) times on each of 3 runners and names the numbers that are worse than main's: memory peaks,
 #   delays of streamed text, idle wakeups and what the first prompt after them costs, exit times, the network, the disk and what
-#   is left behind. It takes about 5 minutes and 5 more for each further binary. `parts` are some of peak,delay,exit,trace,idle.
+#   is left behind. It takes about 3 minutes for each binary, main included, and more than 17 at once do not fit in memory. `parts` are some of peak,delay,exit,trace,idle.
 #   A verdict needs 14 pairs, so 5 rounds or more. The header of limits.py says what each number is.
 # `judge` runs the repo's judge on a runner. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
