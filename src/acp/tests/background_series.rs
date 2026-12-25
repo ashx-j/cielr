@@ -391,6 +391,27 @@ impl Client {
         self.acp.set_option(50, &session, "mode", "full").await;
     }
 
+    /// Reads until the log says once of each command that ended, and of no other, that the model
+    /// was told. The wake after an answer tells of a command that ended during it.
+    async fn hear_all(&mut self, model: &Mutex<Model>, scratch: &Scratch, seed: u64) {
+        let started = Instant::now();
+        loop {
+            // Before the lines, so they hold the final update of each command it says was told.
+            let told = told(scratch, &self.session);
+            self.drain(Duration::from_millis(50), scratch).await;
+            self.settle(model, scratch).await;
+            let wrong = (told.iter())
+                .find(|(id, times)| **times != usize::from(!self.running.contains_key(*id)));
+            let Some((id, times)) = wrong else {
+                return;
+            };
+            assert!(
+                started.elapsed() < LINE_WAIT,
+                "seed {seed}: {id} was told {times} times"
+            );
+        }
+    }
+
     /// The turns no prompt started.
     fn wakes(&self) -> usize {
         self.ended.difference(&self.prompted).count()
@@ -432,16 +453,30 @@ async fn all_gone(scratch: &Scratch, number: usize) {
     }
 }
 
+/// The lines of the session's log. A kill may leave a partial last one, which is left out.
+fn log_lines(scratch: &Scratch, session: &str) -> Vec<Value> {
+    let log = fs::read_to_string(scratch.home().join(format!("sessions/{session}.jsonl")));
+    let lines = log.unwrap_or_default();
+    (lines.lines())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The log's commands that ended, as the log or a final update says.
+fn ended(scratch: &Scratch, client: &Client) -> Vec<String> {
+    let lines = log_lines(scratch, &client.session);
+    let logged: HashSet<&str> = (lines.iter())
+        .filter_map(|line| line["background_exit"]["commandId"].as_str())
+        .collect();
+    (told(scratch, &client.session).into_keys())
+        .filter(|id| logged.contains(id.as_str()) || !client.running.contains_key(id))
+        .collect()
+}
+
 /// The log's commands, and how often it says of each that the model was told.
 fn told(scratch: &Scratch, session: &str) -> HashMap<String, usize> {
-    let log = fs::read_to_string(scratch.home().join(format!("sessions/{session}.jsonl")));
     let mut told = HashMap::new();
-    // A kill may leave a partial last line.
-    let lines = log.unwrap_or_default();
-    for line in lines
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
+    for line in log_lines(scratch, session) {
         if let Some(id) = line["background_start"]["commandId"].as_str() {
             told.entry(id.to_owned()).or_default();
         }
@@ -572,19 +607,21 @@ async fn series(seed: u64) -> Coverage {
         }
     }
 
-    // Every command that can end by itself has ended by now, and a wake or this prompt tells it.
+    // Most commands that can end by themselves have ended by the time of the last prompt.
     model.lock().unwrap().calm = true;
     client.settle(&model, &scratch).await;
     client.drain(Duration::from_secs(2), &scratch).await;
     client.settle(&model, &scratch).await;
     // It stays set after a kill, and `settle` would cancel this prompt if its request is slow.
     model.lock().unwrap().hangs = false;
+    let ended = ended(&scratch, &client);
     client.prompt("And now?").await;
     client.settle(&model, &scratch).await;
-    for (id, times) in told(&scratch, &client.session) {
-        let expected = usize::from(!client.running.contains_key(&id));
-        assert_eq!(times, expected, "seed {seed}: {id}");
+    let counts = told(&scratch, &client.session);
+    for id in ended {
+        assert_eq!(counts[&id], 1, "seed {seed}: {id} ended before the prompt");
     }
+    client.hear_all(&model, &scratch, seed).await;
     // The ones that never end are stopped by the close, and the resumed thread hears of them.
     client.close(&scratch).await;
     coverage.wakes += client.wakes();

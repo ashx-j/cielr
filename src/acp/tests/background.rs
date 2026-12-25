@@ -187,6 +187,31 @@ fn a_prompt_right_after_an_exit_tells_the_model_and_no_wake_follows() {
 }
 
 #[test]
+fn an_exit_during_the_final_answer_is_told_by_a_wake() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            calls_reply(0, json!([held("one")])),
+            after(Duration::from_millis(1500), text_reply("It runs.")),
+            text_reply("It ended."),
+        ];
+        let (server, mut acp, session) = session(&scratch, &["one"], replies).await;
+        acp.send(&[prompt_request(3, &session, "Start it.")]).await;
+        wait_for_requests(&server, 2).await;
+        scratch.release("holds/one").await;
+        let exit = acp.next_where(exited).await;
+        let answer = acp.next_where(|line| line["id"] == 3).await;
+        assert_eq!(turn_id(&exit), turn_id(&answer));
+        let wake = acp.next_where(turn_end).await;
+        assert_ne!(turn_id(&wake), turn_id(&answer));
+        stays_quiet(&mut acp).await;
+        acp.end().await;
+        assert_eq!((notices(&server, 1), notices(&server, 2)), (0, 1));
+        assert_eq!(server.seen().len(), 3);
+    });
+}
+
+#[test]
 fn a_result_that_says_how_a_command_ended_is_the_only_one_that_tells_it() {
     let scratch = Scratch::new();
     for hold in ["task", "round"] {
