@@ -92,12 +92,13 @@ def world():
     d.Server.listen = tolerant; return d
 
 def wipe(folder):
-    if not folder.exists(): return
-    subprocess.run(["attrib", "-r", "/s", "/d", str(folder / "*")], capture_output=True)
+    """Links lead in circles, so nothing here may follow them."""
+    def again(act, path, _): os.chmod(path, 0o700); act(path)
     for _ in range(50):
-        subprocess.run(["cmd", "/c", "rd", "/s", "/q", "\\\\?\\" + str(folder)], capture_output=True)
         if not folder.exists(): return
-        time.sleep(0.1)
+        subprocess.run(["cmd", "/c", "rd", "/s", "/q", "\\\\?\\" + str(folder)], capture_output=True)
+        try: folder.exists() and shutil.rmtree(folder, onerror=again)
+        except OSError: time.sleep(0.1)
     raise SystemExit(f"cannot remove {folder}")
 
 def play(exe, case, seed, out):
@@ -123,7 +124,7 @@ def main():
     def once(exe, case, seed):
         wipe(TMP / "w"); wipe(TMP / "net"); out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
         at = time.monotonic(); r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
-        if (took := time.monotonic() - at) > 60: print(f"   {case} {seed} with {exe.stem} took {took:.0f} s")
+        if (took := time.monotonic() - at) > 60: print(f"   {case} {seed} with {exe.stem} took {took:.0f} s: {r.stderr[-3000:]}")
         return pickle.loads(out.read_bytes()) if out.exists() else {"broken": [f"the play ended without a trace: exit {r.returncode} {r.stderr[-1500:]}"]}
     def problems(t): return t.get("broken", []) + [n for n in t.get("notes", []) if "broke" in n]
     for seed in range(a.seed, a.seed + a.seeds):
