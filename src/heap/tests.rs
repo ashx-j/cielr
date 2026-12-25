@@ -1,15 +1,16 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
+use std::hint::black_box;
 use std::process::{Command, ExitStatus};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
-use std::{env, fs, slice, thread};
+use std::{env, fs, io, slice, thread};
 
 use super::{
     Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
-    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, chunk_of, system,
+    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -746,7 +747,7 @@ fn a_mapping_is_not_touched_after_a_part_of_it_went() {
 fn blocks_have_their_alignment() {
     let heap = Heap::new();
     for align in [0, 3, 4, 5, 7, 8, 11, 12, 13, 20, 21].map(|bits| 1 << bits) {
-        let blocks: Vec<Block> = [1, 24, 100, 700, 3000, 5000, 70_000, 300_000]
+        let blocks: Vec<Block> = [0, 1, 24, 100, 700, 3000, 5000, 70_000, 300_000]
             .into_iter()
             .flat_map(|size| [size; 3])
             .map(|size| Layout::from_size_align(size, align).unwrap())
@@ -777,4 +778,56 @@ fn bits_find_runs_across_words() {
     bits.clear(4, 100);
     assert_eq!((bits.take(), bits.take()), (Some(3), Some(104)));
     assert_eq!(Bits::first(256).run(0), Some((0, 256)));
+}
+
+#[test]
+fn c_gets_blocks_that_keep_their_size() {
+    unsafe {
+        let mut memory = c::strdup(c"cielR".as_ptr()).cast::<u8>();
+        for size in [6, 700, 9 * PAGE, 3 * CHUNK, 9 * PAGE, 6] {
+            memory = c::realloc(memory.cast(), size).cast();
+            assert_eq!(c::malloc_usable_size(memory.cast()), size);
+            assert!(memory.addr().is_multiple_of(16));
+            memory.add(6).write_bytes(9, size - 6);
+            assert_eq!(slice::from_raw_parts(memory, 6), b"cielR\0");
+        }
+        c::free(memory.cast());
+
+        for size in [40, 5000] {
+            let zeros = c::calloc(3, size).cast::<u8>();
+            assert!(
+                slice::from_raw_parts(zeros, 3 * size)
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            c::free(zeros.cast());
+        }
+
+        for align in [8, 64, PAGE, 2 * CHUNK] {
+            let mut memory = null_mut();
+            assert_eq!(c::posix_memalign(&mut memory, align, 100), 0);
+            memory.write_bytes(7, 100);
+            memory = c::realloc(memory, 5000);
+            assert!(memory.addr().is_multiple_of(align));
+            assert_eq!(c::malloc_usable_size(memory), 5000);
+            assert_eq!(slice::from_raw_parts(memory.cast::<u8>(), 100), [7; 100]);
+            c::free(memory);
+        }
+        for align in [0, 4, 24] {
+            assert_eq!(c::posix_memalign(&mut null_mut(), align, 9), libc::EINVAL);
+        }
+        *libc::__errno_location() = 0;
+        let refused = c::posix_memalign(&mut null_mut(), 64, usize::MAX);
+        assert_eq!((refused, *libc::__errno_location()), (libc::ENOMEM, 0));
+
+        // LLVM drops a `calloc` nobody uses, and takes it for one that succeeded.
+        assert!(black_box(c::calloc(usize::MAX, 2)).is_null());
+        assert_eq!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        c::free(c::malloc(0));
+        assert!(black_box(c::realloc(c::malloc(9), 0)).is_null());
+        c::free(c::malloc(usize::MAX));
+    }
 }

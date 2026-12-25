@@ -7,9 +7,11 @@ use std::path::Path;
 use std::{env, fs};
 
 const ORDER: &str = "scripts/layout/order.txt";
+const ONE_MALLOC: &str = "scripts/one-malloc.ld";
 
 fn main() {
     println!("cargo::rerun-if-changed={ORDER}");
+    println!("cargo::rerun-if-changed={ONE_MALLOC}");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         return;
     }
@@ -33,10 +35,10 @@ fn main() {
     // runs ring's, so all of it is in front of the listed functions.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
-    // After a turn a thread has written to 3 pages of `.data` and `.bss`, 2 of them the state of zig's
-    // malloc. The large things it leaves alone, or rarely needs, are at their ends. The constants
-    // before them end with a page, because Linux would take a private one to clear the rest of it.
-    let script = format!(
+    // A thread writes to few of its statics. The large ones it leaves alone, or rarely needs, are at the
+    // ends of `.data` and `.bss`. The constants before them end with a page, because Linux would take a
+    // private one to clear the rest of it.
+    let order = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
@@ -50,7 +52,9 @@ SECTIONS {{ .data.rel.ro : {{
 SECTIONS {{ .data.large : {{ *(.data.*MAPPINGS_CACHE) . = ALIGN(4096); }} }} INSERT BEFORE .data;
 SECTIONS {{ .bss.large : {{ *(.bss.__pthread_tsd_main) *(.bss._ZN*) }} }} INSERT AFTER .bss;\n"
     );
-    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
-    fs::write(&path, script).expect("the linker script is writable");
+    // zig reads only the last script it gets, so both are in 1 file.
+    let one_malloc = fs::read_to_string(ONE_MALLOC).expect("the script is readable");
+    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("bin.ld");
+    fs::write(&path, one_malloc + &order).expect("the linker script is writable");
     println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
 }
