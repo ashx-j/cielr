@@ -1799,15 +1799,31 @@ impl<C: Credentials> Client<C> {
                 return Err(stream.fatal(lead, None));
             }
             let mut got_event = false;
+            // The client gets no update for a piece of a call's arguments, so one may be late.
+            let mut in_arguments = None;
+            let mut hear = |event: StreamEvent<'_>| {
+                match event {
+                    StreamEvent::ItemAdded(item) => {
+                        let is_call = matches!(view(item), Ok(ItemView::FunctionCall { .. }));
+                        in_arguments = Some(is_call);
+                    }
+                    StreamEvent::ItemDone(_) => in_arguments = Some(false),
+                    _ => {}
+                }
+                on_event(event);
+            };
             while let Some(data) = decoder.next_event() {
                 got_event = true;
                 let remedy = self.credentials.remedy();
-                if let Some(finished) = stream.handle(&data, on_event, remedy)? {
+                if let Some(finished) = stream.handle(&data, &mut hear, remedy)? {
                     if way.kept {
                         response.finish(self.timing.between_events);
                     }
                     return Ok(finished);
                 }
+            }
+            if let Some(in_arguments) = in_arguments {
+                response.expect_small_pieces(in_arguments);
             }
             if got_event {
                 stream.last_event = Some(Instant::now());

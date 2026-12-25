@@ -111,6 +111,20 @@ impl Link {
         }
     }
 
+    /// Whether Linux acknowledges only every second of the small pieces that follow each other, and
+    /// not each one when it is read. A server without `TCP_NODELAY` waits for that before it sends
+    /// more, so what it says can then be late once, by 40 ms or a longer round trip. Linux goes back
+    /// by itself after that, and after any pause.
+    pub fn expect_small_pieces(&self, expected: bool) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Link::Tcp(tcp) => drop(tcp.stream.set_quickack(!expected)),
+            #[cfg(not(target_os = "linux"))]
+            Link::Tcp(_) => {}
+            Link::Tls(tls) => tls.under.expect_small_pieces(expected),
+        }
+    }
+
     /// Ends a connection that no other request goes out on.
     pub fn end(mut self) {
         if let Link::Tls(tls) = &mut self
@@ -286,5 +300,31 @@ impl Write for Blocking<'_, '_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::model::testkit::run;
+
+    #[test]
+    fn a_link_that_expects_small_pieces_does_not_acknowledge_each() {
+        run(Duration::from_secs(20), async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await;
+            let link = Link::tcp(stream.unwrap());
+            let acknowledges_each = || match &link {
+                Link::Tcp(tcp) => tcp.stream.quickack().unwrap(),
+                Link::Tls(_) => unreachable!("it has no TLS"),
+            };
+            assert!(acknowledges_each());
+            link.expect_small_pieces(true);
+            assert!(!acknowledges_each());
+            link.expect_small_pieces(false);
+            assert!(acknowledges_each());
+        });
     }
 }
