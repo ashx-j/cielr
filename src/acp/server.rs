@@ -362,6 +362,7 @@ impl<E: Engine + 'static> Agent<E> {
     ) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
             session.forget_allows();
+            session.thread.resumed();
             session.thread.set_mcp_servers(servers);
             let config_options = session.config_options();
             self.peer

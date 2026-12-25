@@ -163,6 +163,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a read of the session log waits on Windows while another program has the bytes locked.
+#[cfg(windows)]
+pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
+
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -532,6 +536,10 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// The fewest characters a summary request that overflows on one item shortens the item to. An
 /// overflow past that fails the compaction.
 pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
+
+/// The most bytes of the session log that a compaction reads at once. Between two reads it sees that
+/// the user stopped it.
+pub const LOG_READ_AHEAD_BYTES: u64 = 256 * KIB as u64;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.
