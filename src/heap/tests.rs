@@ -665,6 +665,18 @@ fn c_gets_blocks_that_keep_their_size() {
             c::free(zeros.cast());
         }
 
+        for align in [8, 64, PAGE, 2 * CHUNK] {
+            let mut memory = null_mut();
+            assert_eq!(c::posix_memalign(&mut memory, align, 100), 0);
+            memory.write_bytes(7, 100);
+            memory = c::realloc(memory, 5000);
+            assert!(memory.addr().is_multiple_of(align));
+            assert_eq!(c::malloc_usable_size(memory), 5000);
+            assert_eq!(slice::from_raw_parts(memory.cast::<u8>(), 100), [7; 100]);
+            c::free(memory);
+        }
+        assert_eq!(c::posix_memalign(&mut null_mut(), 24, 100), libc::EINVAL);
+
         assert!(c::calloc(usize::MAX, 2).is_null());
         assert_eq!(
             io::Error::last_os_error().kind(),
