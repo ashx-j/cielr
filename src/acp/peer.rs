@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
 use super::agent::{AgentNotification, AgentRequest};
+use super::json;
 use super::jsonrpc::{
     ErrorResponse, Notification, Request, RequestId, Response, RpcError, Version,
 };
@@ -106,7 +107,7 @@ impl Peer {
     }
 
     fn line(&self, message: &impl Serialize) {
-        let mut line = serde_json::to_vec(message).expect("cielR's messages serialize");
+        let mut line = json::to_vec(message);
         line.push(b'\n');
         self.out.send(line);
     }
