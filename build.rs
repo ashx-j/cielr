@@ -21,9 +21,16 @@ fn main() {
         .map(|name| format!("*(.text.{name} .text.unlikely.{name})\n"))
         .collect();
     let script = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
+    // Nothing may reach zig's `malloc`, since `src/heap/c.rs` has cielR's. The linker fails if
+    // anything does.
     fs::write(
         &script,
-        format!("SECTIONS {{ .text.hot : {{\n{functions}*(.text)\n}} }} INSERT BEFORE .text;\n"),
+        format!(
+            "SECTIONS {{
+/DISCARD/ : {{ *(.bss..Lheap.SmpAllocator.global) }}
+.text.hot : {{\n{functions}*(.text)\n}}
+}} INSERT BEFORE .text;\n"
+        ),
     )
     .expect("the linker script is writable");
     println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", script.display());
