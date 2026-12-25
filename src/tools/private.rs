@@ -183,11 +183,10 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
-/// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call a part. `None` past `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an
-/// NTFS stream, and through a link in a process's `/proc` folder, such as `fd/3` or `root`: Linux
-/// opens the file itself there, and the link's text can name another one. On Windows the result
-/// starts with `\\?\`, and `approvals::path_text` drops that.
+/// they are, since a write creates them. `None` past `limits::PATH_MAX_BYTES` or
+/// `limits::SYMLINK_HOPS`, for an NTFS stream, and through a link in a process's `/proc` folder,
+/// such as `fd/3` or `root`: Linux opens the file itself there, and the link's text can name another
+/// one. On Windows the result starts with `\\?\`, and `approvals::path_text` drops that.
 pub fn real(path: &Path) -> Option<PathBuf> {
     real_beside(path, &[])
 }
@@ -196,16 +195,61 @@ pub fn real(path: &Path) -> Option<PathBuf> {
 /// it returned for the ones before. No folder on the way to these is a symlink, so this one looks
 /// only at the others.
 fn real_beside(path: &Path, resolved: &[PathBuf]) -> Option<PathBuf> {
-    let too_long = |path: &Path| path.as_os_str().len() > limits::PATH_MAX_BYTES;
     // On Windows this also applies `..` before any symlink, as Windows does when it opens a path.
     let path = std::path::absolute(path)
         .ok()
         .filter(|path| !too_long(path) && !names_stream(path))?;
+    #[cfg(target_os = "linux")]
+    {
+        let plain: PathBuf = path.components().collect();
+        let climbs = plain.components().any(|part| part == Component::ParentDir);
+        if !climbs && has_no_link(&plain) {
+            return Some(plain);
+        }
+    }
+    follow(&path, resolved)
+}
+
+fn too_long(path: &Path) -> bool {
+    path.as_os_str().len() > limits::PATH_MAX_BYTES
+}
+
+/// Whether Linux meets no symlink on `path`, up to its end or its first missing part, and none at its
+/// end. `false` when it does not say, as before Linux 5.6.
+#[cfg(target_os = "linux")]
+fn has_no_link(path: &Path) -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` ends with a NUL, all zeroes is a valid `open_how`, and nothing else owns the
+    // new descriptor.
+    unsafe {
+        let mut how: libc::open_how = std::mem::zeroed();
+        // For anything but a folder this fails after the last part, and leaves nothing to close.
+        how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        let (call, at, size) = (libc::SYS_openat2, libc::AT_FDCWD, size_of_val(&how));
+        let opened = libc::syscall(call, at, path.as_ptr(), &how, size);
+        if opened >= 0 {
+            drop(OwnedFd::from_raw_fd(opened as _));
+            return true;
+        }
+    }
+    let error = io::Error::last_os_error().kind();
+    matches!(error, ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// `real_beside` for an absolute path. It walks the path once from front to back, with 1 system call
+/// a part.
+fn follow(path: &Path, resolved: &[PathBuf]) -> Option<PathBuf> {
     let parts = |path: &Path| -> Vec<OsString> {
         let parts = path.components().rev();
         parts.map(|part| part.as_os_str().to_owned()).collect()
     };
-    let mut rest = parts(&path);
+    let mut rest = parts(path);
     let mut real = PathBuf::new();
     let mut links = 0;
     while let Some(part) = rest.pop() {
@@ -413,6 +457,49 @@ mod tests {
             real_beside(&scratch.path("escape/new"), &resolved),
             real(&scratch.path("cielr/new"))
         );
+    }
+
+    /// Every path of up to 4 parts over folders, files, missing names and links to all of them.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_path_without_a_link_is_what_following_it_part_by_part_gives() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(scratch.path("d/d/d")).unwrap();
+        for folder in ["", "d", "d/d"] {
+            let folder = scratch.path(folder);
+            std::fs::write(folder.join("f"), "").unwrap();
+            for (link, to) in [
+                ("ld", "d"),
+                ("lf", "f"),
+                ("ln", "n"),
+                ("lu", ".."),
+                ("ll", "ll"),
+            ] {
+                symlink(to, folder.join(link)).unwrap();
+            }
+        }
+        let names = ["d", "f", "n", "ld", "lf", "ln", "lu", "ll", "..", "f/"];
+        let mut paths = vec![scratch.0.clone()];
+        let mut from = 0;
+        for _ in 0..4 {
+            let until = paths.len();
+            for at in from..until {
+                paths.extend(names.map(|name| paths[at].join(name)));
+            }
+            from = until;
+        }
+        paths.extend(["/", "/proc/self/fd/0", "/proc/self/x", "/proc/1/cwd"].map(PathBuf::from));
+        let mut plain = 0;
+        for path in &paths {
+            let expected = follow(path, &[]);
+            let found = real(path);
+            assert_eq!(found, expected, "{}", path.display());
+            let text = |path: &Option<PathBuf>| path.as_ref().map(|p| p.as_os_str().to_owned());
+            assert_eq!(text(&found), text(&expected));
+            plain += usize::from(has_no_link(path));
+        }
+        assert!(plain > 50, "{plain}");
     }
 
     #[test]
