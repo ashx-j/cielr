@@ -46,7 +46,7 @@ use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
-use crate::session::history::{LogFile, LogSlice, changed};
+use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -349,17 +349,69 @@ pub(super) enum Stop {
     Io(PathBuf, io::Error),
 }
 
-/// Reads the session log from `at` on into the free part of `buffer`: at least `need` bytes, and up
-/// to the end of a `piece` when `ahead` of them are of use. Returns how many. What the page cache
-/// lacks comes from the blocking pool, and then `piece` grows.
-async fn read_log(
-    log: &Arc<LogFile>,
+/// The file that a request reads on the blocking pool right now, and the end of that read. An
+/// attempt that gave up leaves its read here, because nothing can stop it.
+#[derive(Default)]
+struct Reading(Cell<Option<(PathBuf, oneshot::Receiver<()>)>>);
+
+impl Reading {
+    /// Runs `work` on the file at `path` on the blocking pool.
+    async fn pooled<T: Send + 'static>(
+        &self,
+        path: &Path,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> Result<T, Stop> {
+        let (running, ended) = oneshot::channel::<()>();
+        self.0.set(Some((path.to_owned(), ended)));
+        let done = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            work()
+        });
+        let done = done.await;
+        self.0.set(None);
+        done.unwrap_or_else(|join| Err(io::Error::other(join)))
+            .map_err(|error| Stop::Io(path.to_owned(), error))
+    }
+
+    /// Waits until `deadline` for the read that an attempt left. Fails with its file when the read
+    /// still runs then: every further attempt would wait for the same disk on 1 more thread.
+    async fn ended(&self, deadline: Instant) -> Result<(), PathBuf> {
+        let Some((path, ended)) = self.0.take() else {
+            return Ok(());
+        };
+        match timeout_at(deadline, ended).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(path),
+        }
+    }
+}
+
+/// A part of the session log that a request goes on with.
+struct Wanted<'l> {
+    log: &'l Arc<LogFile>,
     at: u64,
+    need: usize,
+    /// How many bytes the request takes from the log before anything else, `need` included.
+    ahead: usize,
+}
+
+/// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
+/// the end of a `piece`. Returns how many bytes. What the page cache lacks comes from the blocking
+/// pool, and then `piece` grows. The first time, unless `loading`, Linux gets to load all that is
+/// ahead at once, so a request waits for a slow disk about once and not once per piece.
+async fn read_log(
+    wanted: Wanted<'_>,
     buffer: &mut Buffer,
     piece: &mut usize,
-    need: usize,
-    ahead: usize,
+    loading: &mut bool,
+    reading: &Reading,
 ) -> Result<usize, Stop> {
+    let Wanted {
+        log,
+        at,
+        need,
+        ahead,
+    } = wanted;
     let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
     let len = most(*piece, buffer.filled);
     let cached = log.read_cached(buffer.free(len), at);
@@ -369,37 +421,41 @@ async fn read_log(
     *piece = POOLED_PIECE;
     let len = most(*piece, buffer.filled);
     let (from, mut taken) = (log.clone(), std::mem::take(buffer));
-    let read = pooled(move || {
+    let load = !std::mem::replace(loading, true) && ahead > len;
+    let read = reading.pooled(log.path(), move || {
+        if load {
+            from.load_ahead(at, ahead);
+        }
         from.read_exact_at(taken.free(len), at)?;
         Ok(taken)
     });
-    *buffer = (read.await).map_err(|error| Stop::Io(log.path().to_owned(), error))?;
+    *buffer = read.await?;
     Ok(len)
 }
 
 /// Fails unless `sum`, of the bytes that came from the log, is the item's. A log that something else
 /// changed must not go out.
 fn check(slice: &LogSlice, sum: u64) -> Result<(), Stop> {
-    match sum == slice.sum {
-        true => Ok(()),
-        false => Err(Stop::Io(slice.log.path().to_owned(), changed())),
-    }
+    let checked = slice.log.check(sum, slice.sum);
+    checked.map_err(|error| Stop::Io(slice.log.path().to_owned(), error))
 }
 
 /// The part of the session log the `anthropic` route read last. Items mostly follow each other in
 /// the log, so a read brings the next ones along.
-pub(super) struct LogWindow {
+pub(super) struct LogWindow<'r> {
     start: u64,
     /// How many bytes of `buffer` are the log's from `start` on.
     len: usize,
     buffer: Buffer,
     piece: usize,
+    loading: bool,
     /// Where the request's last item ends. Nothing past it is read ahead.
     end: u64,
+    reading: &'r Reading,
 }
 
-impl LogWindow {
-    fn over(items: &[InputItem]) -> LogWindow {
+impl<'r> LogWindow<'r> {
+    fn over(items: &[InputItem], reading: &'r Reading) -> LogWindow<'r> {
         let ends = items.iter().filter_map(|item| match item {
             InputItem::Logged { slice, .. } => Some(slice.at + slice.len as u64),
             _ => None,
@@ -409,7 +465,9 @@ impl LogWindow {
             len: 0,
             buffer: Buffer::default(),
             piece: BODY_PIECE,
+            loading: false,
             end: ends.max().unwrap_or(0),
+            reading,
         }
     }
 
@@ -424,10 +482,16 @@ impl LogWindow {
             InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
         };
         if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
-            let (at, ahead) = (slice.at, (self.end - slice.at) as usize);
+            let wanted = Wanted {
+                log: &slice.log,
+                at: slice.at,
+                need: slice.len,
+                ahead: (self.end - slice.at) as usize,
+            };
             let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            self.len = read_log(&slice.log, at, buffer, piece, slice.len, ahead).await?;
-            self.start = at;
+            let read = read_log(wanted, buffer, piece, &mut self.loading, self.reading);
+            self.len = read.await?;
+            self.start = slice.at;
         }
         let from = (slice.at - self.start) as usize;
         let json = &self.buffer.bytes[from..from + slice.len];
@@ -499,16 +563,17 @@ impl Drop for Sent {
 
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about `piece` bytes,
 /// so the body is never whole in memory. All pieces go out in one buffer, one after the other.
-pub(super) struct BodyWriter {
+pub(super) struct BodyWriter<'r> {
     tx: mpsc::Sender<Piece>,
     buffer: Buffer,
     /// Brings the buffer back while the connection has it.
     sent: Option<oneshot::Receiver<Buffer>>,
     piece: usize,
+    reading: &'r Reading,
 }
 
-impl BodyWriter {
-    fn new(tx: mpsc::Sender<Piece>) -> BodyWriter {
+impl<'r> BodyWriter<'r> {
+    fn new(tx: mpsc::Sender<Piece>, reading: &'r Reading) -> BodyWriter<'r> {
         BodyWriter {
             tx,
             buffer: Buffer {
@@ -517,6 +582,7 @@ impl BodyWriter {
             },
             sent: None,
             piece: BODY_PIECE,
+            reading,
         }
     }
 
@@ -602,11 +668,9 @@ impl BodyWriter {
     /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
     /// take it, so a slow upload holds no thread of the pool.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
+        let (from, reading) = (path.to_owned(), self.reading);
+        let open = move || std::fs::File::open(from);
+        let mut file = reading.pooled(path, open).await?;
         self.piece = POOLED_PIECE;
         let mut raw = Vec::new();
         loop {
@@ -614,7 +678,7 @@ impl BodyWriter {
             // A multiple of 3 bytes, so each piece encodes to base64 on its own.
             let len = (piece - self.buffer().await?.filled) / 4 * 3;
             let mut buffer = std::mem::take(&mut self.buffer);
-            let read = pooled(move || {
+            let read = reading.pooled(path, move || {
                 raw.clear();
                 raw.reserve_exact(len);
                 (&file).take(len as u64).read_to_end(&mut raw)?;
@@ -625,7 +689,7 @@ impl BodyWriter {
                 buffer.filled += encoded;
                 Ok((file, raw, buffer))
             });
-            (file, raw, self.buffer) = read.await.map_err(fail)?;
+            (file, raw, self.buffer) = read.await?;
             if raw.len() < len {
                 return self.flush_full().await;
             }
@@ -642,6 +706,7 @@ impl BodyWriter {
         };
         // The item to write next, how many of its bytes are written, and their sum.
         let (mut index, mut written, mut sum) = (0, 0, Sum::default());
+        let mut loading = false;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
@@ -652,8 +717,14 @@ impl BodyWriter {
                 self.flush().await?;
                 self.buffer().await?;
             }
+            let wanted = Wanted {
+                log: &slice.log,
+                at,
+                need: 1,
+                ahead,
+            };
             let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(&slice.log, at, buffer, piece, 1, ahead).await?;
+            let read = read_log(wanted, buffer, piece, &mut loading, self.reading).await?;
 
             let Buffer { bytes, filled } = &mut self.buffer;
             let (start, end) = (*filled, *filled + read);
@@ -741,14 +812,6 @@ impl BodyWriter {
     }
 }
 
-/// Runs file work on the blocking pool.
-async fn pooled<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.unwrap_or_else(|join| Err(io::Error::other(join)))
-}
-
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
 /// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
 /// Boxed, because a review holds the futures of several sends inside each other.
@@ -756,12 +819,13 @@ fn write_body(
     tx: mpsc::Sender<Piece>,
     api: Api,
     request: &Request<'_>,
+    reading: &Reading,
 ) -> Pin<Box<impl Future<Output = Result<(), Stop>>>> {
     Box::pin(async move {
-        let mut writer = BodyWriter::new(tx);
+        let mut writer = BodyWriter::new(tx, reading);
         writer.write(request.prefix).await?;
         if api == Api::Anthropic {
-            let mut log = LogWindow::over(request.items);
+            let mut log = LogWindow::over(request.items, reading);
             anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
         } else {
             writer.write_items(request.items).await?;
@@ -1172,6 +1236,11 @@ enum Next {
 pub(super) struct Failure {
     pub(super) error: ModelError,
     next: Next,
+}
+
+/// The failure of a request whose file at `path` could not be read.
+fn unread(path: &Path, why: String) -> Failure {
+    Stream::default().fatal(&format!("Could not read {}", path.display()), Some(why))
 }
 
 fn internal(message: String) -> ModelError {
@@ -1606,12 +1675,20 @@ impl<C: Credentials> Client<C> {
             .map_err(|error| before_stream(error, false))?;
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
+        let reading = Reading::default();
         loop {
-            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
+            let first_event = Instant::now() + self.timing.first_event;
+            let attempt = self.attempt(way, request, &token, first_event, &reading, &mut on_event);
+            let mut failure = match attempt.await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
             reached |= !failure.error.before_stream;
+            if !matches!(failure.next, Next::Stop)
+                && let Err(path) = reading.ended(first_event).await
+            {
+                failure = unread(&path, "the disk did not answer in time".to_owned());
+            }
             failure.error.before_stream = !reached;
             match failure.next {
                 Next::Refresh if renewable => {
@@ -1657,11 +1734,12 @@ impl<C: Credentials> Client<C> {
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
+        first_event: Instant,
+        reading: &Reading,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
-        let first_event = Instant::now() + self.timing.first_event;
         let (mut response, mut stream) = self
-            .open(way, request, token, first_event)
+            .open(way, request, token, first_event, reading)
             .await
             .map_err(|mut failure| {
                 failure.error.before_stream = true;
@@ -1716,6 +1794,7 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
+        reading: &Reading,
     ) -> Result<(reqwest::Response, Stream), Failure> {
         // The body's writer and this attempt's connect and answer deadlines live only until the
         // answer arrives, so no timer of theirs fires while the stream runs.
@@ -1737,7 +1816,7 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            let mut produce = pin!(write_body(tx, self.api, request));
+            let mut produce = pin!(write_body(tx, self.api, request, reading));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             poll_fn(|cx| {
@@ -1779,10 +1858,7 @@ impl<C: Credentials> Client<C> {
         };
         let mut response = match answer {
             Ok(response) => response,
-            Err(NoAnswer::Body(path, error)) => {
-                let lead = format!("Could not read {}", path.display());
-                return Err(stream.fatal(&lead, Some(error.to_string())));
-            }
+            Err(NoAnswer::Body(path, error)) => return Err(unread(&path, error.to_string())),
             // A bad URL or header: a retry would fail the same way.
             Err(NoAnswer::Http(error)) if error.is_builder() => {
                 let lead = "The request to the provider could not be built";
@@ -1967,7 +2043,11 @@ mod tests {
             }
             body
         };
-        let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
+        let (written, body) = join2(
+            write_body(tx, Api::ChatGpt, request, &Reading::default()),
+            collect,
+        )
+        .await;
         assert!(written.is_ok(), "the body was written");
         body
     }
@@ -2007,7 +2087,12 @@ mod tests {
                 while rx.recv().await.is_some() {}
                 ran
             };
-            join2(write_body(tx, Api::ChatGpt, &request), other).await.1
+            join2(
+                write_body(tx, Api::ChatGpt, &request, &Reading::default()),
+                other,
+            )
+            .await
+            .1
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
@@ -2960,6 +3045,76 @@ mod tests {
                 r#""name":"read","output":""}]}"#,
             );
             assert_eq!(String::from_utf8(body).expect("UTF-8"), expected);
+        });
+    }
+
+    /// The pool's only thread is taken until `release` drops, so a read hangs as on a dead disk.
+    fn with_a_hanging_disk<F: Future>(test: impl FnOnce(std::sync::mpsc::Sender<()>) -> F) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, hangs) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || hangs.recv());
+        runtime
+            .block_on(async { timeout_at(Instant::now() + LIMIT, test(release)).await })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_read_that_hangs_fails_the_request_and_is_not_tried_again() {
+        with_a_hanging_disk(|release| async move {
+            let server = FakeServer::start(vec![hello()]).await;
+            let timing = Timing {
+                first_event: Duration::from_millis(300),
+                ..fast()
+            };
+            let content = vec![Content::Image {
+                path: "folder/1.png".into(),
+                mime: "image/png",
+            }];
+            let items = [InputItem::Message {
+                role: Role::User,
+                content,
+            }];
+            let request = Request {
+                prefix: b"{\"input\":[1",
+                items: &items,
+            };
+            let started = Instant::now();
+            let sent = client(server.url(), timing).send(&request, |_| {}).await;
+            let error = sent.unwrap_err();
+            assert_eq!(
+                error.message,
+                "Could not read folder/1.png (the disk did not answer in time)."
+            );
+            assert_eq!(
+                (error.class, error.retryable),
+                (ErrorClass::Internal, false)
+            );
+            assert!(started.elapsed() < 2 * timing.first_event);
+            assert!(server.seen().is_empty());
+            drop(release);
+        });
+    }
+
+    #[test]
+    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
+        with_a_hanging_disk(|release| async move {
+            let reading = Reading::default();
+            let path = Path::new("log");
+            let soon = || Instant::now() + Duration::from_millis(20);
+            let leave = || timeout_at(soon(), reading.pooled(path, || Ok(())));
+            assert!(leave().await.is_err());
+            assert_eq!(reading.ended(soon()).await, Err(path.to_owned()));
+
+            assert!(leave().await.is_err());
+            drop(release);
+            assert_eq!(reading.ended(Instant::now() + LIMIT).await, Ok(()));
+            // Nothing is left of a read that ended.
+            assert!(reading.pooled(path, || Ok(())).await.is_ok());
+            assert_eq!(reading.ended(Instant::now()).await, Ok(()));
         });
     }
 

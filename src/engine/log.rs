@@ -43,6 +43,15 @@ impl<B: Body> Log<B> {
         Ok(())
     }
 
+    /// Makes the next `lock` read the log again, unless this process has used it and no read found
+    /// it changed. For a thread that is resumed while it is open.
+    pub(super) fn read_again(&mut self) {
+        if self.writer.is_none() || self.history.found_changed() {
+            self.writer = None;
+            self.history.read_again();
+        }
+    }
+
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
         self.writer.as_mut().ok_or_else(not_locked)
     }

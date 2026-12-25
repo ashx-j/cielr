@@ -392,7 +392,8 @@ fn a_compaction_that_finds_the_log_changed_says_that_it_cannot_read_it() {
             let failure = thread.compact(None, &sink).await.result.unwrap_err();
             assert_eq!(
                 failure.message,
-                "cannot read the session log: it was changed"
+                "cannot read the session log: something else changed it, resume the thread to \
+                 read it again"
             );
             assert_eq!(server.seen().len(), requests, "{text}");
             assert!(!fs::read_to_string(&log).unwrap().contains("SUMMARY"));
