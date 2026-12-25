@@ -61,8 +61,8 @@ release's, also not by a little.
   boat exec $B --timeout 0 -- bash -lc 'cd ~/lab && git pull -q; agent-build python3 climb/boat/count.py 8 "turn+turns=5 long stream" main=/tmp/main new=$HOME/w/<attempt>/target/x86_64-unknown-linux-musl/release/cielr'
   ```
   `count.py` compares instructions, cycles, TLB and cache misses and page faults. Instructions repeat within 0.3%, so it shows
-  gains that the runners' times cannot. Everything heavy there goes through its own `agent-build`, which runs 2 commands at once.
-  **Measure on the second sandbox, `bx_dvcfsmx6`.** It builds nothing and runs 1 command at a time, so its cycles are quiet too. Copy
+  gains that the runners' times cannot. Everything heavy there goes through its own `agent-build`, which runs 3 commands at once.
+  **Measure on the second sandbox, `bx_dvcfsmx6`.** It builds nothing and runs 2 commands at a time, each on a core of its own (`LAB_CPU`, which lab.py reads), so its cycles are quiet too. A play that only looks at memory or page faults needs no quiet machine: run it on the first sandbox without `agent-build`. Copy
   the finished binary there: `boat scp bx_skbenmcz:w/<attempt>/... ./new && boat scp ./new bx_dvcfsmx6:w/<attempt>/new`.
   Keep a measurement under 10 minutes, because others wait. On both, stay in `~/w/<attempt>` and delete its `target` when you are done. The account is a trial with 25 hours in total: start no sandbox of
   your own, pass no secret or token into it, use no model from it, and never buy anything.

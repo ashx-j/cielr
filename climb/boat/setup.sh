@@ -8,13 +8,13 @@ sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq va
 ln -sf "$(ls /usr/lib/linux-tools-*/perf | head -1)" ~/.local/bin/perf  # Ubuntu's own wrapper refuses the host's newer kernel.
 cat > ~/.local/bin/agent-build.new <<'X'
 #!/bin/bash
-# Runs a heavy command when one of the sandbox's places is free, first come, first served. The builders have 2, a machine for measuring has 1.
+# Runs a heavy command when one of the sandbox's places is free, first come, first served. LAB_CPU is a core that no other place gives out, for lab.py.
 places=$(cat ~/.build-places 2>/dev/null || echo 2)
-exec 8> /tmp/build.queue; flock 8
+exec 8> /tmp/build.queue.2; flock 8
 while :; do
-  for n in $(seq "$places"); do
+  for n in $(seq "$places" -1 1); do
     exec 9> "/tmp/build.$n.lock"
-    flock -n 9 && { exec 8>&-; exec "$@"; }
+    flock -n 9 && { exec 8>&-; LAB_CPU=$(((n - 1) * $(nproc) / places)) exec "$@"; }
   done
   sleep 0.5
 done

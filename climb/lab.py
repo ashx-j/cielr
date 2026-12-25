@@ -132,7 +132,7 @@ class Lab:
     strace_options = ()
     def before(self):
         """Runs in the child before it becomes cielR."""
-        if not self.a.nopin: os.sched_setaffinity(0, {0})
+        if not self.a.nopin: os.sched_setaffinity(0, {int(os.environ.get('LAB_CPU', 0))})
 
 class Acp:
     def __init__(self, lab, cmd, env):
