@@ -638,7 +638,10 @@ fn environment_cwd(history: &History) -> io::Result<Option<String>> {
     let Some(item) = item else {
         return Ok(None);
     };
-    let body = history.read(item)?;
+    let body = history.read(item).map_err(|error| {
+        let message = format!("cannot read the session log: {error}");
+        io::Error::new(error.kind(), message)
+    })?;
     let message = serde_json::from_str::<StoredMessage>(body.get());
     Ok(message.ok().and_then(|message| {
         let Some(PartBody::InputText { text }) = message.content.first() else {
@@ -675,10 +678,10 @@ impl<C: Credentials> NativeThread<C> {
                 }
                 log.lock()?;
                 let history = &log.history;
-                Ok::<_, session::Error>((
+                Ok::<_, Failure>((
                     Logged::read(history),
                     held_blocks(history),
-                    logged_offers(history)?,
+                    logged_offers(history).map_err(read_failure)?,
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api),
                 ))
