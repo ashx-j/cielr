@@ -1,5 +1,8 @@
 //! Stdin or stdout of `cielr acp` when it is a pipe or a socket: reads and writes that end with
-//! `WouldBlock` where they would have to wait, so the runtime's thread can make them.
+//! `WouldBlock` when there is no data or no room, so the runtime's thread can make them.
+//!
+//! On a pipe they can still wait for its lock, which the client holds while it copies, page faults
+//! on its own buffer included. Sockets, which Node gives its children, have no such wait.
 //!
 //! `O_NONBLOCK` belongs to the open file description, which the client and every process that
 //! inherited the stream share, so cielR never sets it there. It opens a pipe a second time, for

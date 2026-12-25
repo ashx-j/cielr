@@ -1,7 +1,8 @@
 //! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a pipe or a
-//! socket itself, without ever waiting for the client. What stdout has no room for, every other
-//! kind of stream and Windows use a thread per stream, so a blocked read or write never holds
-//! the runtime or one of its blocking threads. An idle process sleeps in 1 system call per thread.
+//! socket itself, and never waits for data or for room (`nonblocking` names the wait a pipe still
+//! has). What stdout has no room for, every other kind of stream and Windows use a thread per
+//! stream, so a client that does not read or write never holds the runtime or one of its blocking
+//! threads. An idle process sleeps in 1 system call per thread.
 //!
 //! - `Input` reads stdin and hands on every complete line one read returned, as one batch. A
 //!   batch keeps lines the client wrote together together, so a `session/cancel` written right
@@ -168,7 +169,8 @@ impl AsRawFd for Lines<BufReader<NonBlocking>> {
 /// Writes lines to stdout, in order. A line that has no room, or whose stream cannot say so, goes
 /// to a thread of its own, and so does every line after it until that thread wrote them all.
 pub struct Out {
-    /// Stdout, where a write never waits. `None` when only the thread writes.
+    /// Stdout, where a write returns at once when there is no room. `None` when only the thread
+    /// writes.
     direct: RefCell<Option<Box<dyn Write>>>,
     /// To the writer thread. `None` once `finish` ran.
     sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
