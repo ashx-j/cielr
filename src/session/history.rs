@@ -1126,7 +1126,8 @@ impl LogReader {
         self.filled = self.line.len();
         self.line = 0..self.filled;
         if self.filled == self.buffer.len() {
-            self.buffer.resize((2 * self.filled).max(LOG_READ), 0);
+            // The capacity doubles, but only what a read fills takes memory.
+            self.buffer.resize(self.filled + LOG_READ, 0);
         }
         let read = loop {
             match self.file.read(&mut self.buffer[self.filled..]) {
