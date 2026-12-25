@@ -4,16 +4,19 @@
 //! of an answer costs 1 wake and 1 read.
 
 use std::io::{self, IoSlice, Read, Write};
+use std::mem::{self, MaybeUninit};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::url::bare;
+use crate::limits::HTTP_NAP_MAX_BYTES;
 
 pub enum Link {
     Tcp(Tcp),
@@ -27,6 +30,10 @@ pub struct Tcp {
     written: usize,
     /// How often it may still be read.
     reads_left: usize,
+    /// The system reports the socket as readable once this many bytes are here.
+    wake_after: usize,
+    /// More may be here than the system reported.
+    is_unreported: bool,
 }
 
 pub struct Tls {
@@ -51,6 +58,8 @@ impl Link {
             queue: Vec::new(),
             written: 0,
             reads_left: usize::MAX,
+            wake_after: 1,
+            is_unreported: false,
         })
     }
 
@@ -59,6 +68,23 @@ impl Link {
         match self {
             Link::Tcp(tcp) => tcp.reads_left = count,
             Link::Tls(tls) => tls.under.bound_reads(count),
+        }
+    }
+
+    /// Has the system wake nobody for the socket before `bytes` arrived. The end of the connection
+    /// still wakes at once. Only Linux can do it.
+    pub fn wake_after(&mut self, bytes: usize) {
+        match self {
+            Link::Tcp(tcp) => tcp.set_wake_after(bytes.clamp(1, HTTP_NAP_MAX_BYTES)),
+            Link::Tls(tls) => tls.under.wake_after(bytes),
+        }
+    }
+
+    /// Has the next read take what came without a report.
+    pub fn look(&mut self) {
+        match self {
+            Link::Tcp(tcp) => tcp.is_unreported = true,
+            Link::Tls(tls) => tls.under.look(),
         }
     }
 
@@ -83,6 +109,11 @@ impl Link {
             Link::Tcp(tcp) => {
                 let left = tcp.reads_left.checked_sub(1);
                 tcp.reads_left = left.ok_or_else(|| io::Error::other("too much to read"))?;
+                if mem::take(&mut tcp.is_unreported)
+                    && let Some(read) = tcp.read_unreported(into)
+                {
+                    return Poll::Ready(read);
+                }
                 let before = into.filled().len();
                 ready!(Pin::new(&mut tcp.stream).poll_read(cx, into))?;
                 Poll::Ready(Ok(into.filled().len() - before))
@@ -156,6 +187,50 @@ impl Link {
 }
 
 impl Tcp {
+    fn set_wake_after(&mut self, bytes: usize) {
+        // A mark that is too low only wakes sooner, so it need not follow each small step up.
+        if bytes >= self.wake_after && bytes < 2 * self.wake_after {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mark = bytes as libc::c_int;
+            // SAFETY: the pointer and the size are those of `mark`.
+            let set = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVLOWAT,
+                    (&raw const mark).cast(),
+                    size_of_val(&mark) as libc::socklen_t,
+                )
+            };
+            if set != 0 {
+                return;
+            }
+        }
+        // Linux before 4.17 does not report what is already here.
+        self.is_unreported |= bytes < self.wake_after;
+        self.wake_after = bytes;
+    }
+
+    /// Reads past tokio, which only reads a socket that the system reported. `None` when nothing is here.
+    fn read_unreported(&mut self, into: &mut ReadBuf<'_>) -> Option<io::Result<usize>> {
+        let free = into.initialize_unfilled();
+        // SAFETY: `recv` only writes initialized bytes.
+        let raw = unsafe { &mut *(&raw mut *free as *mut [MaybeUninit<u8>]) };
+        match SockRef::from(&self.stream).recv(raw) {
+            Ok(read) => {
+                self.is_unreported = read == free.len();
+                into.advance(read);
+                Some(Ok(read))
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.written < self.queue.len() {
             let rest = &self.queue[self.written..];

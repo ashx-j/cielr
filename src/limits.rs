@@ -299,6 +299,10 @@ pub const MODEL_FIRST_EVENT: Duration = Duration::from_secs(120);
 /// connection.
 pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 
+/// How long cielR sleeps at most while a model writes the arguments of a tool call. What else comes
+/// meanwhile, such as an error, is seen up to this much later.
+pub const MODEL_ARGUMENTS_NAP: Duration = Duration::from_millis(20);
+
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
 
@@ -335,6 +339,9 @@ pub const HTTP_CHUNK_EXTRA_MAX_BYTES: usize = 16 * KIB;
 
 /// The answer of a proxy to `CONNECT`. A longer one fails the request.
 pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
+
+/// The most that arrives for a sleeping cielR before the system wakes it.
+pub const HTTP_NAP_MAX_BYTES: usize = 16 * KIB;
 
 /// Reads for the rest of an answer that nobody wants. A server that sends without a pause must not
 /// hold up whoever drops it.

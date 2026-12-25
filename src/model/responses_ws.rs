@@ -316,7 +316,13 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let event = match timeout_at(deadline, socket.message()).await {
+            let next = async {
+                match stream.useless_bytes().saturating_sub(socket.held()) {
+                    0 => socket.message().await,
+                    bytes => socket.message_after(bytes, MODEL_ARGUMENTS_NAP).await,
+                }
+            };
+            let event = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(event))) => event,
                 Ok(Ok(None)) => {
                     let lead = "The provider closed the connection before the response finished";
@@ -332,7 +338,7 @@ impl<C: Credentials> Client<C> {
             if let Some(finished) = stream.handle(&event, on_event, remedy)? {
                 return Ok(finished);
             }
-            stream.last_event = Some(Instant::now());
+            stream.heard(1);
         }
     }
 

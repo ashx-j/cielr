@@ -551,6 +551,55 @@ fn a_finished_answer_gives_its_connection_back_when_the_rest_came() {
     server.join().unwrap();
 }
 
+/// Answers with 100 pieces, then once more over the same connection.
+#[cfg(target_os = "linux")]
+fn answer_in_pieces(mut stream: impl Read + Write) {
+    read_head(&mut stream);
+    let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    stream.write_all(head).unwrap();
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(2));
+        stream.write_all(b"5\r\nhello\r\n").unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").unwrap();
+    read_head(&mut stream);
+    stream.write_all(OK).unwrap();
+}
+
+/// Reads as if nothing before 1 MiB were of use, which never comes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nap_gathers_small_pieces_and_holds_nothing_back_for_long() {
+    let (tcp, tcp_server) = serve(|listener| answer_in_pieces(accept(&listener)));
+    let (tls, tls_server) = serve(|listener| answer_in_pieces(secured(accept(&listener))));
+    let over_tls = Client::with(Some(trusting()), Proxies::default());
+    let local = url(format!("https://localhost:{tls}/"));
+    for (client, to) in [(plain(), get(tcp).url), (over_tls, local)] {
+        run(LIMIT, async {
+            let get = || Request::new("GET", to.clone());
+            let mut answer = client.send(get(), b"").await.unwrap();
+            let (mut body, mut waits) = (Vec::new(), 0);
+            let started = Instant::now();
+            loop {
+                let before = Instant::now();
+                let nap = Duration::from_millis(40);
+                let Some(chunk) = answer.chunk_after(1 << 20, nap).await.unwrap() else {
+                    break;
+                };
+                waits += usize::from(before.elapsed() > Duration::from_millis(1));
+                body.extend_from_slice(chunk);
+            }
+            assert_eq!(body, b"hello".repeat(100));
+            assert!(waits < 50, "{waits}");
+            assert!(started.elapsed() < LIMIT / 4, "{:?}", started.elapsed());
+            let mut answer = client.send(get(), b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        });
+    }
+    tcp_server.join().unwrap();
+    tls_server.join().unwrap();
+}
+
 #[test]
 fn a_chunked_body_arrives_as_written() {
     const PIECE: usize = upload::PIECE;

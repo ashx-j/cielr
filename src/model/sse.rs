@@ -71,6 +71,11 @@ impl SseDecoder {
         Ok(())
     }
 
+    /// The bytes received of an event that is not whole.
+    pub fn held(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
     /// The data of the next complete event, or `None` until more bytes arrive. Events with no
     /// `data` line, or a single empty one, are skipped.
     pub fn next_event(&mut self) -> Option<Cow<'_, str>> {

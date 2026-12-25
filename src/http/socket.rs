@@ -5,12 +5,14 @@ use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker, ready};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::task::unconstrained;
+use tokio::time::timeout;
 
 use super::connection::Connection;
 use super::upload::{Body, Upload};
@@ -36,7 +38,7 @@ pub struct Socket {
     /// A message that came in several frames, as far as it is here.
     parts: Vec<u8>,
     /// `parts` was handed out whole, so the next message starts it again.
-    taken: bool,
+    handed_out: bool,
 }
 
 /// How a server answered `Connected::upgrade`.
@@ -70,7 +72,7 @@ impl Connected {
         Ok(Upgraded::Socket(Box::new(Socket {
             connection: self.connection,
             parts: Vec::new(),
-            taken: false,
+            handed_out: false,
         })))
     }
 }
@@ -203,15 +205,57 @@ impl Socket {
 
     /// The next message, `None` when the server closed the WebSocket.
     pub async fn message(&mut self) -> io::Result<Option<&[u8]>> {
-        Ok(match poll_fn(|cx| self.poll_message(cx)).await? {
+        self.connection.link.wake_after(1);
+        let next = poll_fn(|cx| self.poll_message(cx)).await?;
+        Ok(self.taken(next))
+    }
+
+    /// As `message`, for a caller that has no use for less than `bytes` more. See
+    /// `Answer::chunk_after`.
+    pub async fn message_after(
+        &mut self,
+        bytes: usize,
+        nap: Duration,
+    ) -> io::Result<Option<&[u8]>> {
+        let arrived = poll_fn(|cx| {
+            let next = self.poll_message(cx);
+            if next.is_pending() {
+                self.connection.link.wake_after(bytes);
+            }
+            next
+        });
+        let next = match timeout(nap, arrived).await {
+            Ok(next) => next?,
+            Err(_) => {
+                self.connection.link.look();
+                poll_fn(|cx| match self.poll_message(cx) {
+                    Poll::Pending => {
+                        self.connection.link.wake_after(1);
+                        self.poll_message(cx)
+                    }
+                    next => next,
+                })
+                .await?
+            }
+        };
+        Ok(self.taken(next))
+    }
+
+    /// The bytes received of a message that is not whole.
+    pub fn held(&self) -> usize {
+        self.connection.unread().len()
+    }
+
+    fn taken(&self, place: Option<Place>) -> Option<&[u8]> {
+        match place {
             Some(Place::Buffer(range)) => Some(self.connection.taken(range)),
             Some(Place::Parts) => Some(&self.parts),
             None => None,
-        })
+        }
     }
 
     fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Place>>> {
-        if std::mem::take(&mut self.taken) {
+        if std::mem::take(&mut self.handed_out) {
             self.parts = Vec::new();
         }
         loop {
@@ -244,7 +288,7 @@ impl Socket {
                     }
                     (self.parts).extend_from_slice(self.connection.taken(content));
                     if last {
-                        self.taken = true;
+                        self.handed_out = true;
                         return Poll::Ready(Ok(Some(Place::Parts)));
                     }
                 }
@@ -264,6 +308,7 @@ impl Socket {
     /// Answers the server's pings until no other message can go out. Between 2 requests a server
     /// says nothing else, so a message, a close or an error ends it.
     pub fn poll_unusable(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.connection.link.wake_after(1);
         self.connection.link.bound_reads(HTTP_IDLE_READS_MAX);
         let said = pin!(unconstrained(poll_fn(|cx| self.poll_message(cx).map(drop)))).poll(cx);
         self.connection.link.bound_reads(usize::MAX);
