@@ -70,6 +70,7 @@ use crate::tools::{self, Input, Tool, ToolId, same_path};
 mod access;
 #[cfg(test)]
 mod cases;
+mod file_hash;
 pub mod files;
 #[cfg(test)]
 mod tests;
