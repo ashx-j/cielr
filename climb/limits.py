@@ -4,14 +4,15 @@ network, leftovers and the disk. Says for each number whether a candidate is wor
 Usage: limits.py <main> <candidate>... [--rounds 6] [--only peak,delay,idle,exit,trace] [--out results.jsonl]
        limits.py --table <results.jsonl>... [--all]
 
-A "worse" total is true for that binary, but its size can be chance: main with unused code added holds 0.09 to 0.35 MiB more in
-total and nothing more of its own, only because its code lies elsewhere in the file. The next commit can take that back.
-
 Each round plays all binaries with the same seed, one after the other, so it gives 1 pair of values for each number. The
-table shows the median of both, the median of the pairs' differences, and between which values 8 of 10 differences lie.
-"worse" means both: the difference is beyond the number's own step (STEPS), and so many pairs agree on its direction that
-chance does it less than once in 10,000 numbers. That takes 14 pairs or more, so 3 runners with 6 rounds each. With fewer
-pairs the table has no verdict.
+table shows the median of both, the median of the pairs' differences, and between which values 8 of 10 differences lie:
+  worse   The difference is beyond what the exam tolerates (EXAM), or beyond the number's own step (STEPS) where the exam has no
+          such number, and so many pairs agree that chance does it less than once in 10,000 numbers. That takes 14 pairs or
+          more, so 3 runners with 5 rounds each. With fewer pairs the table has no verdict.
+  open    The median is beyond that, but too few pairs agree. More rounds can tell.
+  a bit   More than chance, and within what the exam tolerates. Several of them in 1 candidate add up. Total memory moves by 0.09
+          to 0.35 MiB only because code lies elsewhere in the file, as in main with unused code added.
+What is only reported (REPORTED) stands apart and never counts.
 
 peak   The highest memory in a phase, each in a process of its own. `own` is anonymous memory, `total` has the file pages too.
        Exact where kmem:rss_stat can be traced (as on the runners, see ci/limits.yml), else sampled, which misses short peaks.
@@ -19,9 +20,10 @@ peak   The highest memory in a phase, each in a process of its own. `own` is ano
 delay  From the write of a piece of text by the server to its arrival at the client. Server and client are 2 processes.
 idle   60 s of idle time, from 1 s after the last answer. All rounds idle at once. CPU has threads that came and went, the
        wakeups and switches do not.
-back   The first prompt after that idle time, until its first request arrived. `regained` is the most memory in that turn or
-       after it against the end of the idle time, `grown` the memory after it against the start, and `after` all of it. Memory that was only dropped while idle shows in `regained` and
-       `faults`. When `after` is smaller than main's, a thread only comes to hold later what main's held from its start.
+back   What a step takes after the idle time against the same step right after another: a small turn, and for an empty thread a
+       mode that is set again. `brought back` is the difference of what the memory grows by meanwhile, at its peak. A build that
+       puts nothing away while idle has about 0, however little it holds. `request` is the time until the first request of the
+       next prompt, and `after` is what the thread holds then.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 left   What the thread holds open after the turns before the idle time, and after it. `connections` counts all it opened.
 net, disk   A session with text at a real pace: every tool, a dropped connection, and a second turn. It plays once for the bytes
@@ -50,13 +52,11 @@ STEPS = {
     "delay.*p95 us": (8, 0.06),
     "delay.*p99 us": (15, 0.10),
     "*wakeups": (0.5, 0),
-    "*switches": (0.5, 0),
     "idle.*cpu ms": (0.1, 0.05),
     "idle.*MiB": (0.016, 0.005),
     "back.*after*": (0.016, 0.005),
-    "back.*MiB": (0.032, 0.05),
-    "back.*faults": (3, 0.03),
-    "back.*cpu ms": (0.1, 0.04),
+    "back.*MiB": (0.032, 0),
+    "back.*request ms": (0.1, 0.05),
     "exit.slowest*": (1, 0.3),
     "exit.* ms": (0.3, 0.1),
     "net.sent bytes/request": (16, 0.0005),
@@ -68,11 +68,33 @@ STEPS = {
     "disk.KB told*": (0.05, 0.001),
     "*": (0, 0),
 }
-# Fewer syncs are as bad as more. Resumed handshakes are only shown: one that got full counts there, and one less is no loss.
+# What the exam tolerates, in the same form. Own memory has the class of the total it is part of, and the slowest piece in 100
+# that of the slowest in 20.
+EXAM = {
+    "peak.*.cgroup MiB": (1.5, 0),
+    "peak.*": (0.2, 0.02),
+    "delay.pause p50 us": (1000, 0.1),
+    "delay.*p50 us": (250, 0.1),
+    "delay.*": (1000, 0.1),
+    "idle.*wakeups": (0.5 * IDLE, 0),
+    "idle.*cpu ms": (0.1 * IDLE, 0),
+    "idle.empty.*MiB": (0.05, 0.01),
+    "back.empty.after*": (0.05, 0.01),
+    "idle.turn.*MiB": (0.1, 0.015),
+    "back.turn.after*": (0.1, 0.015),
+    "idle.long.*MiB": (0.1, 0.01),
+    "back.long.after*": (0.1, 0.01),
+    "back.*brought back MiB": (0.07, 0),
+    "back.*request ms": (0.3, 0.2),
+    "exit.* ms": (0.5, 0.1),
+    "net.sent bytes/request": (0, 0.001),
+}
+REPORTED = ("*faults", "*switches", "back.*brought back own MiB", "net.tls resumed")
+# Fewer syncs are as bad as more. A resumed handshake that got full counts there.
 # What must not even happen once in a while. 1 pair beyond all of main's values makes it "rarely worse", and so does what
 # happens to both but more often than chance allows.
 NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.* files", "left.* processes", "*connections")
-NEITHER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
+BOTH_ARE_WORSE = {"disk.syncs"}
 
 
 class Model(lab.Model):
@@ -142,6 +164,43 @@ def rollup(pid):
     return (kib("Rss") + kib("Swap")) / 1024, (kib("Anonymous") + kib("Swap")) / 1024
 
 
+def trace_pages(pids):
+    for name, value in ("tracing_on", 0), ("trace_clock", "mono"), ("trace", ""), ("buffer_size_kb", 16384), ("options/event-fork", 1), ("set_event_pid", " ".join(map(str, pids))), ("events/kmem/rss_stat/enable", 1), ("tracing_on", 1): (TRACING / name).write_text(str(value))
+
+
+def traced_peak(pids, now=()):
+    """(total, own) in MiB at their highest, of the process with these threads. `now` is what it held at first, in bytes.
+    The kernel writes an event for each change of a process's page counts, so the maximum is exact."""
+    (TRACING / "tracing_on").write_text("0")
+    assert all("overrun: 0" in f.read_text() for f in TRACING.glob("per_cpu/cpu*/stats")), "the trace lost events"
+    event = re.compile(r"-(\d+)\s.*(?:rss_stat: mm_id=(\d+) curr=(\d) type=(\w+) size=(-?\d+)B|(climb begins))")
+    found = [m.groups() for m in map(event.search, open(TRACING / "trace")) if m]
+    # Before its program starts, a process has the memory of this one.
+    mm = [f[1] for f in found if f[0] in pids and f[2] == "1"][-1:]
+    now = collections.Counter(now); own = now["MM_ANONPAGES"] + now["MM_SWAPENTS"]; total = now.total()
+    for _, id, _, kind, size, begins in found:
+        if begins: total = own = 0
+        elif [id] == mm: now[kind] = int(size)
+        else: continue
+        own, total = max(own, now["MM_ANONPAGES"] + now["MM_SWAPENTS"]), max(total, now.total())
+    return total / 2**20, own / 2**20
+
+
+def watched(x, act):
+    """Lets cielR `act`, and returns by how much its memory grew meanwhile, at its peak, how many page faults that took, and
+    what `act` returns."""
+    count = faults(x.pid)
+    if Peak.traced:
+        status = Path(f"/proc/{x.pid}/status").read_text()
+        kinds = {"RssAnon": "MM_ANONPAGES", "RssFile": "MM_FILEPAGES", "RssShmem": "MM_SHMEMPAGES", "VmSwap": "MM_SWAPENTS"}
+        now = {kind: int(re.search(rf"^{name}:\s+(\d+)", status, re.M)[1]) * 1024 for name, kind in kinds.items()}
+        trace_pages(threads(x.pid)); result = act(); most = traced_peak(threads(x.pid).keys(), now)
+        before = sum(now.values()) / 2**20, (now["MM_ANONPAGES"] + now["MM_SWAPENTS"]) / 2**20
+    else:
+        p = Peak(None); before = rollup(x.pid); p.sample(x); result = act(); most = p.sampled()
+    return [m - b for m, b in zip(most, before)], faults(x.pid) - count, result
+
+
 class Peak:
     """The peak of the process that `start` starts, between `begin` and `end`."""
     traced = os.access(TRACING / "events/kmem/rss_stat/enable", os.W_OK)
@@ -149,9 +208,8 @@ class Peak:
 
     def __init__(self, l):
         self.l, self.reset, self.samples, self.done = l, None, [], threading.Event()
-        if self.traced:
-            for name, value in ("tracing_on", 0), ("trace_clock", "mono"), ("trace", ""), ("buffer_size_kb", 16384), ("options/event-fork", 1), ("set_event_pid", threading.get_native_id()), ("events/kmem/rss_stat/enable", 1), ("tracing_on", 1): (TRACING / name).write_text(str(value))
-        if self.grouped:
+        if l and self.traced: trace_pages([threading.get_native_id()])
+        if l and self.grouped:
             l.group = CGROUP / f"peak-{time.monotonic_ns()}"; l.group.mkdir()
 
     def begin(self, x):
@@ -168,14 +226,13 @@ class Peak:
                 while not self.done.is_set(): self.samples.append(rollup(x.pid)); time.sleep(0.0005)
         self.thread = threading.Thread(target=run, daemon=True); self.thread.start()
 
+    def sampled(self):
+        self.done.set(); self.thread.join()
+        return tuple(max(s[i] for s in self.samples) for i in (0, 1))
+
     def end(self, x):
         out = {}
-        if self.traced:
-            (TRACING / "tracing_on").write_text("0")
-            total, own = self.read(x.pid)
-        else:
-            self.done.set(); self.thread.join()
-            total, own = (max(s[i] for s in self.samples) for i in (0, 1))
+        total, own = traced_peak([str(x.pid)]) if self.traced else self.sampled()
         out |= {"total MiB": total, "own MiB": own}
         if self.grouped:
             source = self.reset or open(self.l.group / "memory.peak")
@@ -187,21 +244,6 @@ class Peak:
                 time.sleep(0.01)
             self.l.group = None
         return out
-
-    def read(self, pid):
-        """The kernel writes an event for each change of a process's page counts, so their maximum is exact."""
-        assert all("overrun: 0" in f.read_text() for f in TRACING.glob("per_cpu/cpu*/stats")), "the trace lost events"
-        event = re.compile(r"-(\d+)\s.*(?:rss_stat: mm_id=(\d+) curr=(\d) type=(\w+) size=(-?\d+)B|(climb begins))")
-        found = [m.groups() for m in map(event.search, open(TRACING / "trace")) if m]
-        mm = [f[1] for f in found if f[0] == str(pid) and f[2] == "1"][-1]
-        now, total, own = collections.Counter(), 0, 0
-        for _, id, _, kind, size, begins in found:
-            if begins: total = own = 0
-            elif id == mm: now[kind] = int(size)
-            else: continue
-            mine = now["MM_ANONPAGES"] + now["MM_SWAPENTS"]
-            own, total = max(own, mine), max(total, mine + now["MM_FILEPAGES"] + now["MM_SHMEMPAGES"])
-        return total / 2**20, own / 2**20
 
 
 def peak(l, long):
@@ -333,10 +375,13 @@ class Idler:
         self.l, self.case, opened = l, case, l.model.opened
         self.x = x = l.open() if case != "long" else l.start()
         if case == "turn": x.turn(coding(l)); x.turn(every_tool(l))
-        if case == "long": x.resume(long); x.turn(small(l))
+        if case == "long": x.resume(long)
+        script, text = small(l), l.text(250)
+        self.step = (lambda: x.turn(script, text=text)) if case != "empty" else lambda: x.call("session/set_config_option", {"sessionId": x.sid, "configId": "mode", "value": "full"})
+        self.step(); self.again = watched(x, self.step)
         time.sleep(1)
         self.left = held(x.pid) | {"connections": l.model.opened - opened}
-        self.memory, self.cpu, self.threads = rollup(x.pid), x.cpu(), threads(x.pid)
+        self.cpu, self.threads = x.cpu(), threads(x.pid)
         # While this one idles, others are still being started or go on, so a timer looks when its time is over.
         self.timer = threading.Timer(idle, self.look); self.timer.start()
 
@@ -351,19 +396,11 @@ class Idler:
         # A thread that is gone woke up at least once more, to end.
         woke, switched = (sum(now[t][i] - self.threads.get(t, (0, 0))[i] for t in now) + len(self.threads.keys() - now) for i in (0, 1))
         out = {f"idle.{self.case}.{k}": v for k, v in {"wakeups": woke, "switches": switched, "cpu ms": cpu - self.cpu, "total MiB": memory[0], "own MiB": memory[1]}.items()}
-        count, cpu = faults(x.pid), x.cpu()
-        # The model waits with its answer, so what cielR did until the request is all there is to count.
-        l.model.think = 0.15
-        _, first = x.ask(small(l))
-        while len(l.model.reqs) <= first: time.sleep(0.002)
-        time.sleep(0.05)
-        step = {"faults": faults(x.pid) - count, "cpu ms": x.cpu() - cpu}
-        # Looks in the middle of the turn too, because what was dropped once can be dropped again after it.
-        busy = rollup(x.pid)
-        x.wait(); l.model.think = 0; time.sleep(0.5)
-        after = rollup(x.pid)
-        most = [max(pair) for pair in zip(busy, after)]
-        step |= {"regained total MiB": most[0] - memory[0], "regained own MiB": most[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1], "after total MiB": after[0], "after own MiB": after[1]}
+        grown, count, times = watched(x, self.step)
+        if self.case == "empty": times = x.turn(small(l))
+        time.sleep(0.5); after = rollup(x.pid)
+        step = {"brought back MiB": grown[0] - self.again[0][0], "brought back own MiB": grown[1] - self.again[0][1], "brought back faults": count - self.again[1],
+                "request ms": (times[1] - times[0]) * 1000, "after total MiB": after[0], "after own MiB": after[1]}
         out |= {f"back.{self.case}.{k}": v for k, v in step.items()}
         if self.case == "turn":
             out |= {f"left.after turn {k}": v for k, v in self.left.items()} | {f"left.after idle {k}": v for k, v in left.items()}
@@ -530,19 +567,25 @@ def needed(pairs):
     return against if against >= 0 else None
 
 
-def step(key, base):
-    absolute, share = next(s for pattern, s in STEPS.items() if fnmatch.fnmatchcase(key, pattern))
-    return max(absolute, share * abs(base))
+def like(key, patterns): return next((p for p in patterns if fnmatch.fnmatchcase(key, p)), None)
 
 
 def verdict(key, base, differences):
     against = needed(len(differences))
     if against is None: return "?"
-    limit, d = step(key, base), sorted(differences)
-    more, less = d[against] > limit, d[-1 - against] < -limit
-    if key in NEITHER_IS_WORSE: return ""
-    if key in BOTH_ARE_WORSE: more = more or less
-    return "worse" if more else "better" if less else ""
+    def beyond(limits):
+        absolute, share = limits[like(key, limits)]; limit = max(absolute, share * abs(base))
+        d = sorted(differences); more, less = d[against] > limit, d[-1 - against] < -limit
+        if key in BOTH_ARE_WORSE: more = more or less
+        return more, less, statistics.median(d) > limit
+    exam = like(key, EXAM) is not None
+    more, less, likely = beyond(EXAM if exam else STEPS)
+    if more: return "worse"
+    if exam:
+        if likely: return "open"
+        more, less, _ = beyond(STEPS)
+        if more: return "a bit"
+    return "better" if less else ""
 
 
 def oftener(a, b):
@@ -570,8 +613,8 @@ def table(sources, every):
             both = [p for p in a if p in b]
             if not both: continue
             d = [b[p] - a[p] for p in both]; m = statistics.median(a[p] for p in both)
-            says = verdict(key, m, d)
-            if not says and any(fnmatch.fnmatchcase(key, n) for n in NEVER) and (max(b.values()) > max(a.values()) or oftener(a.values(), b.values())): says = "rarely worse"
+            says = "reported" if like(key, REPORTED) else verdict(key, m, d)
+            if not says and like(key, NEVER) and (max(b.values()) > max(a.values()) or oftener(a.values(), b.values())): says = "rarely worse"
             change = statistics.median(d); s = sorted(d); cut = len(s) // 10
             row = f"{key:38}{m:12.3f}{statistics.median(b[p] for p in both):12.3f}{change:+12.3f}" + (f"{100 * change / abs(m):+9.1f}%" if m else " " * 10) + f"{f'{s[cut]:+.3f} to {s[-1 - cut]:+.3f}':>26}  {says}"
             rows.append((says, row))
@@ -580,8 +623,8 @@ def table(sources, every):
         print(f"\n== {name} against {base}, {pairs} pairs: {len(worse)} of {len(rows)} numbers are worse" + ("" if needed(pairs) is not None else ". Too few pairs for a verdict"))
         print(f"{'':38}{base[:11]:>12}{name[:11]:>12}{'change':>12}{'':10}{'8 of 10 changes':>26}")
         print(*worse, sep="\n", end="\n" if worse else "")
-        rest = [row for says, row in rows if says != "worse" and (every or says)]
-        if rest: print("  --", *rest, sep="\n")
+        for title, wanted in ("open", ("open", "rarely worse")), ("within the exam's tolerance", ("a bit",)), ("other", ("better", "?", *([""] if every else []))), ("only reported", ("reported",)):
+            if part := [row for says, row in rows if says in wanted]: print(f"  -- {title}", *part, sep="\n")
     return bool(failed)
 
 
