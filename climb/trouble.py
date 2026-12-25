@@ -16,12 +16,13 @@ Usage: trouble.py <scenario> main=<binary> new=<binary> [--seed N] [--minutes N]
   client   a client that stops reading, or leaves.
   early    what runs of an answer that breaks off after a call.
   names    no proxy, and a provider's name with dead addresses, a network that goes away, a name that moves. Needs root.
+  old      small turns on a kernel without cachestat, which level 3 reads its log with.
   answers  answers that HTTP allows and few servers give.
 
 Each case plays the same on both binaries, each in a home of its own. A line of the output is a JSON object. `bodies` is a checksum of
 all requests of a case without what differs by itself, so equal ones mean that the model got the same.
 """
-import argparse, base64, collections, concurrent.futures, contextlib, fnmatch, hashlib, json, os, random, re, select, shutil, signal, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, traceback
+import argparse, base64, collections, concurrent.futures, contextlib, ctypes, fnmatch, hashlib, json, os, random, re, select, shutil, signal, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, traceback
 from pathlib import Path
 import lab, soak
 from lab import coding, small
@@ -403,6 +404,7 @@ def meddle_cases():
         "edited in place, same length": lambda p: inplace(p, item(p.read_bytes()), b"EDITED"),
         "edited by an editor, same text": lambda p: replace(p, p.read_bytes()),
         "edited by an editor, longer": lambda p: replace(p, (d := p.read_bytes())[:item(d)] + b"EDITED BY HAND" + d[item(d):]),
+        "edited in place, longer": lambda p: (d := p.read_bytes(), p.write_bytes(d[:item(d)] + b"EDITED BY HAND" + d[item(d):])),
         "a stray line at its end": lambda p: p.open("ab").write(b"hello\n"),
         "text without a line end at its end": lambda p: p.open("ab").write(b"hello"),
         "touched": lambda p: os.utime(p),
@@ -569,6 +571,25 @@ def names(a):
     cases(a, {"1 address": addresses([V4], []), "IPv6 and IPv4": addresses([V6, V4], []), "2 IPv4, the 1st is dead": addresses([V4, W4], [V4]), "2 IPv4, the 2nd is dead": addresses([V4, W4], [W4]), "IPv6 is dead": addresses([V6, V4], [V6]), "2 IPv6 are dead": addresses([V6, W6, V4, W4], [V6, W6]), "IPv6 and the 1st IPv4 are dead": addresses([V6, W6, V4, W4], [V6, W6, V4]), "all are dead": addresses([V4, W4], [V4, W4]),
               "IPv6 has no route": addresses(["2001:db8:1::1", V4], []), "off for 1 s": off(1, False), "off for 8 s": off(8, False), "off for 40 s": off(40, False), "off for 1 s, not connected": off(1, True), "off for 8 s, not connected": off(8, True), "off for 40 s, not connected": off(40, True), "the name moves": moved, "the name is unknown for 4 s": unknown})
 
+# ------------------------------------------------------------------------------------------------- old
+
+def no_cachestat():
+    """Has the kernel answer cachestat as Linux before 6.5 does."""
+    code = b"".join(struct.pack("HBBI", *i) for i in [(0x20, 0, 0, 0), (0x15, 0, 1, 451), (0x06, 0, 0, 0x50000 | 38), (0x06, 0, 0, 0x7FFF0000)]); held = ctypes.create_string_buffer(code, len(code))
+    libc = ctypes.CDLL(None, use_errno=True); program = ctypes.create_string_buffer(struct.pack("HxxxxxxP", 4, ctypes.addressof(held)))
+    if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0): raise OSError(ctypes.get_errno(), "seccomp")
+def old(a):
+    """Small turns with a context of 100 and of 800 KB, on the kernel as it is and on one without cachestat."""
+    for kernel, before in ("this kernel", None), ("before Linux 6.5", no_cachestat):
+        for kb in (100, 800):
+            xs = [Place(l, b, a).start(before=before) for l, b in a.binaries]; rows = {x: [] for x in xs}
+            for x in xs:
+                x.new()
+                while x.play([[soak.big(x.w)] * (1 if kb < 200 else 2), [{"text": x.w.text(300)}]])["kb"] < kb: pass
+            for i in range(a.turns // 2):
+                for x in xs[::1 if i % 2 else -1]: c, v, f = x.cpu(), woken(x), x.faults(); got = x.play(small(x.w)); time.sleep(.02); rows[x].append({"cpu": x.cpu() - c, "switches": woken(x) - v, "faults": x.faults() - f, "ms": got["s"] * 1e3, "request_ms": got["request_ms"], "kb": got["kb"]})
+            for x in xs: say(at=f"{kb} KB", case=kernel, label=x.w.label, **{k: statistics.median(r[k] for r in rows[x]) for k in rows[x][0]}, **x.mem(False)); x.end(); x.w.end()
+
 # ------------------------------------------------------------------------------------------------- answers
 
 def answer_cases():
@@ -632,7 +653,8 @@ def main():
     if sys.argv[1] == "table": return table(sys.argv[2:])
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out"); p.add_argument("--root")
     p.add_argument("--only", type=lambda t: t.split(";"), default=["*"]); p.add_argument("--jobs", type=int, default=4); p.add_argument("--turns", type=int, default=200)
+    p.add_argument("--socket", action="store_true", help="socket pairs for stdin and stdout, as Node gives its children")
     p.add_argument("--sizes", type=lambda t: [float(x) for x in t.split(",")], default=[5, 5, 8, 8, 10, 10, 10, 15, 15, 15, 20, 20, 20, 20, 25, 25, 25, 30, 30, 30])
     a = p.parse_args(); a.strace = False; soak.out = open(a.out, "a") if a.out else sys.stdout; ROOT = a.root
-    {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers}[a.scenario](a)
+    {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers, "old": old}[a.scenario](a)
 if __name__ == "__main__": main()

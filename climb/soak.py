@@ -165,7 +165,9 @@ class Agent:
         self.trace = str(world.dir / "strace") if world.a.strace else None
         if self.trace: cmd = ["strace", "-f", "--seccomp-bpf", "-ttt", "-e", "trace=madvise,mmap,munmap,mremap,brk,futex", "-e", "signal=none", "-o", self.trace, *cmd]
         self.err = world.dir / "err"; t = time.monotonic()
-        self.p = subprocess.Popen(cmd, env=env, cwd=world.dir / "work", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err, "a"), preexec_fn=before)
+        ours, theirs = zip(socket.socketpair(), socket.socketpair()) if getattr(world.a, "socket", False) else ((), (subprocess.PIPE,) * 2)
+        self.p = subprocess.Popen(cmd, env=env, cwd=world.dir / "work", stdin=theirs[0], stdout=theirs[1], stderr=open(self.err, "a"), preexec_fn=before)
+        if ours: self.p.stdin, self.p.stdout = ours[0].makefile("wb"), ours[1].makefile("rb"); [s.close() for s in (*ours, *theirs)]
         self.pid = self.p.pid; self.closed = False; threading.Thread(target=self.read, daemon=True).start()
         self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}, "compaction": {}}}}); self.ready = (time.monotonic() - t) * 1e3
         if self.trace: self.pid = int(Path(f"/proc/{self.p.pid}/task/{self.p.pid}/children").read_text().split()[0])

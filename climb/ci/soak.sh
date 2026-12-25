@@ -19,8 +19,8 @@ case $part in
     IFS=- read -r _ seed turns pages <<<"$part"; huge "$pages"; soak life --seed "$seed" --turns "$turns" ;;
   heavy-*) # heavy-<seed>-<turns>, with a compaction, a fork or a resume in every 3rd turn
     IFS=- read -r _ seed turns <<<"$part"; soak life --heavy --seed "$seed" --turns "$turns" ;;
-  t-*) # t-<scenario of trouble.py>[+<another>...][-<seed>]
-    IFS=- read -r _ scenarios seed <<<"$part"
+  t-*|s-*) # t-<scenario of trouble.py>[+<another>...][-<seed>], or s- to talk with cielR over sockets
+    IFS=- read -r how scenarios seed <<<"$part"; [ "$how" = t ] || all+=(--socket)
     for scenario in ${scenarios//+/ }; do
       who=(); case $scenario in network|cold|disk|sleep|clock|names) who=(sudo) ;; esac
       timeout 3300 "${who[@]}" python3 climb/trouble.py "$scenario" "${all[@]}" --out "$out" --seed "${seed:-1}" --root "$RUNNER_TEMP" || echo "FAILED: $scenario ($?)" | tee -a "failed-$part.txt"
