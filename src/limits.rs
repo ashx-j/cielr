@@ -303,6 +303,13 @@ pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 /// meanwhile, such as an error, is seen up to this much later.
 pub const MODEL_ARGUMENTS_NAP: Duration = Duration::from_millis(20);
 
+/// cielR naps only after the events came no further apart than `MODEL_STEADY_GAP_MAX` for this long,
+/// and stops when a nap brought less than `MODEL_NAP_EVENTS_MIN`. So a slow stream, or one in bursts,
+/// costs no more than without naps.
+pub const MODEL_STEADY_FOR: Duration = Duration::from_millis(100);
+pub const MODEL_STEADY_GAP_MAX: Duration = Duration::from_millis(8);
+pub const MODEL_NAP_EVENTS_MIN: usize = 2;
+
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
 

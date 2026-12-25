@@ -39,7 +39,8 @@ use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswer
 use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_ARGUMENTS_NAP, MODEL_BACKOFF,
-    MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
+    MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_NAP_EVENTS_MIN,
+    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, MODEL_STEADY_FOR, MODEL_STEADY_GAP_MAX,
     PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
@@ -1049,26 +1050,33 @@ struct Stream {
     message: Option<anthropic::Message>,
     /// The bytes so far of a tool call's arguments that the model still writes.
     arguments: usize,
-    /// The last events came so close together that cielR can sleep through some.
-    is_quick: bool,
+    /// Since when events come so close together that naps are worth it.
+    steady_since: Option<Instant>,
 }
 
 impl Stream {
     /// How many bytes come at least before cielR can do something. It has no use for the pieces of a
     /// tool call's arguments, because the end of the call repeats them all.
     fn useless_bytes(&self) -> usize {
-        match self.is_quick && cfg!(target_os = "linux") {
+        let is_steady = |since: Instant| since.elapsed() >= MODEL_STEADY_FOR;
+        match self.steady_since.is_some_and(is_steady) && cfg!(target_os = "linux") {
             true => self.arguments,
             false => 0,
         }
     }
 
-    /// Notes when `events` events came.
-    fn heard(&mut self, events: usize) {
+    /// Notes that `events` events came. A nap that gathered too few cost more than it saved, so the
+    /// next one waits until the events have been steady again.
+    fn heard(&mut self, events: usize, napped: bool) {
         let now = Instant::now();
-        let before = self.last_event.replace(now);
-        self.is_quick =
-            events > 1 || before.is_some_and(|before| now - before < MODEL_ARGUMENTS_NAP / 2);
+        let gap = self.last_event.replace(now).map(|last| now - last);
+        let is_steady = match napped {
+            true => events >= MODEL_NAP_EVENTS_MIN,
+            false => gap.is_some_and(|gap| gap <= MODEL_STEADY_GAP_MAX),
+        };
+        if !is_steady || self.steady_since.is_none() {
+            self.steady_since = Some(now);
+        }
     }
 
     /// Handles one event's data. Returns the finished response at a terminal event.
@@ -1810,8 +1818,9 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
+            let useless = stream.useless_bytes().saturating_sub(decoder.held());
             let next = async {
-                match stream.useless_bytes().saturating_sub(decoder.held()) {
+                match useless {
                     0 => response.chunk().await,
                     bytes => response.chunk_after(bytes, MODEL_ARGUMENTS_NAP).await,
                 }
@@ -1843,7 +1852,7 @@ impl<C: Credentials> Client<C> {
                 }
             }
             if events > 0 {
-                stream.heard(events);
+                stream.heard(events, useless > 0);
             } else if Instant::now() >= deadline {
                 // `timeout_at` never looks at its timer while comments come without a pause.
                 return Err(stream.silent());

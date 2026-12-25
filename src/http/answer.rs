@@ -11,7 +11,6 @@ use tokio::time::timeout;
 use super::body::{Framing, Step};
 use super::connection::Connection;
 use super::head::{Head, Headers};
-use super::link::Link;
 use super::{Error, Home};
 use crate::limits::HTTP_READS_AT_DROP_MAX;
 
@@ -77,7 +76,7 @@ impl Answer {
     }
 
     /// As `chunk`, for a caller that has no use for less than `bytes` more of the body. cielR sleeps
-    /// while they arrive in small pieces, for up to `nap`.
+    /// while they arrive in small pieces, for up to `nap`. After that it takes what is there.
     pub async fn chunk_after(
         &mut self,
         bytes: usize,
@@ -93,7 +92,9 @@ impl Answer {
         let next = match timeout(nap, arrived).await {
             Ok(next) => next,
             Err(_) => {
-                self.link(Link::look);
+                if let Some(connection) = &mut self.connection {
+                    connection.link.look();
+                }
                 poll_fn(|cx| match self.poll_next(cx) {
                     Poll::Pending => {
                         self.wake_after(1);
@@ -108,12 +109,9 @@ impl Answer {
     }
 
     fn wake_after(&mut self, bytes: usize) {
-        self.link(|link| link.wake_after(bytes));
-    }
-
-    fn link(&mut self, change: impl FnOnce(&mut Link)) {
         if let Some(connection) = &mut self.connection {
-            change(&mut connection.link);
+            let more = bytes.saturating_sub(connection.unread().len());
+            connection.link.wake_after(more);
         }
     }
 

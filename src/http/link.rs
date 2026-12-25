@@ -40,6 +40,40 @@ pub struct Tls {
     /// What carries the encrypted bytes. TLS itself on the way to an `https` proxy.
     under: Link,
     session: ClientConnection,
+    records: Records,
+}
+
+/// Follows where TLS records end, because rustls does not say what it holds of one that is not whole.
+#[derive(Default)]
+struct Records {
+    head: [u8; RECORD_HEAD_BYTES],
+    /// The bytes that came of the record that is not whole, its head included.
+    held: usize,
+}
+
+/// A kind, a version, and the length of what follows in the last 2 bytes.
+const RECORD_HEAD_BYTES: usize = 5;
+
+impl Records {
+    fn pass(&mut self, mut bytes: &[u8]) {
+        while let Some(first) = bytes.first() {
+            if self.held < RECORD_HEAD_BYTES {
+                self.head[self.held] = *first;
+                self.held += 1;
+                bytes = &bytes[1..];
+            }
+            if self.held >= RECORD_HEAD_BYTES {
+                let length = u16::from_be_bytes([self.head[3], self.head[4]]);
+                let left = RECORD_HEAD_BYTES + usize::from(length) - self.held;
+                let more = left.min(bytes.len());
+                self.held += more;
+                bytes = &bytes[more..];
+                if more == left {
+                    self.held = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Makes the keys and the first message of a TLS connection to `host`. `Link::secured` sends it.
@@ -71,12 +105,12 @@ impl Link {
         }
     }
 
-    /// Has the system wake nobody for the socket before `bytes` arrived. The end of the connection
-    /// still wakes at once. Only Linux can do it.
+    /// Has the system wake nobody for the socket before `bytes` more arrived, what this link holds of
+    /// them included. The end of the connection still wakes at once. Only Linux can do it.
     pub fn wake_after(&mut self, bytes: usize) {
         match self {
             Link::Tcp(tcp) => tcp.set_wake_after(bytes.clamp(1, HTTP_NAP_MAX_BYTES)),
-            Link::Tls(tls) => tls.under.wake_after(bytes),
+            Link::Tls(tls) => tls.under.wake_after(bytes.saturating_sub(tls.records.held)),
         }
     }
 
@@ -94,6 +128,7 @@ impl Link {
         let mut tls = Tls {
             under: self,
             session,
+            records: Records::default(),
         };
         std::future::poll_fn(|cx| tls.poll_handshake(cx)).await?;
         Ok(Link::Tls(Box::new(tls)))
@@ -296,6 +331,7 @@ impl Tls {
     fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut under = Blocking {
             link: &mut self.under,
+            records: Some(&mut self.records),
             cx,
         };
         let read = match self.session.read_tls(&mut under) {
@@ -320,6 +356,7 @@ impl Tls {
         while self.session.wants_write() {
             let mut under = Blocking {
                 link: &mut self.under,
+                records: None,
                 cx,
             };
             match self.session.write_tls(&mut under) {
@@ -335,13 +372,19 @@ impl Tls {
 /// A link as rustls reads and writes it. `WouldBlock` stands for a wait, whose waker is set.
 struct Blocking<'a, 'b> {
     link: &'a mut Link,
+    records: Option<&'a mut Records>,
     cx: &'a mut Context<'b>,
 }
 
 impl Read for Blocking<'_, '_> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
         match self.link.poll_read(self.cx, &mut ReadBuf::new(into)) {
-            Poll::Ready(read) => read,
+            Poll::Ready(read) => {
+                if let (Ok(read), Some(records)) = (&read, &mut self.records) {
+                    records.pass(&into[..*read]);
+                }
+                read
+            }
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
     }
