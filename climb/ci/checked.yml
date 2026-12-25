@@ -29,7 +29,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: checked, path: cielr-checked, retention-days: 7 }
   tests:
-    if: ${{ '@ONE@' == '' || contains('@ONE@', 'tests') }}
+    if: ${{ contains('@ONE@' || 'tests differ limits', 'tests') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -51,10 +51,10 @@ jobs:
       - name: All tests, those of the Claude route too
         run: |
           python3 climb/heap/apply.py cand; cd cand
-          CHECKED_HEAP_LOG=/tmp/counts cargo test > ../full.txt 2>&1; code=$?
+          CHECKED_HEAP_LOG=/tmp/counts cargo test --no-fail-fast > ../full.txt 2>&1; code=$?
           { echo "##### cargo test on the checked heap: exit $code"; grep -E '^error|FAILED|panicked|test result' ../full.txt | head -40
             echo "calls of each process that ended:"; sort -t' ' -k2 -rn /tmp/counts | head -5
-            echo "reports of the checks: $(grep -c 'CHECKED HEAP' /tmp/checked-heap.txt 2>/dev/null || true)"; head -150 /tmp/checked-heap.txt; } 2>/dev/null | tee ../tests.txt
+            echo "reports of the checks: $(cat /tmp/checked-heap.txt 2>/dev/null | grep -c 'CHECKED HEAP')"; head -150 /tmp/checked-heap.txt; } 2>/dev/null | tee ../tests.txt
           [ $code = 0 ] && ! [ -s /tmp/checked-heap.txt ]
         shell: bash --noprofile --norc {0}
       - if: always()
@@ -62,7 +62,7 @@ jobs:
         with: { name: tests, path: "tests.txt\nfull.txt", retention-days: 7 }
   differ:
     needs: build
-    if: ${{ '@ONE@' == '' || contains('@ONE@', 'differ') }}
+    if: ${{ contains('@ONE@' || 'tests differ limits', 'differ') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -95,7 +95,7 @@ jobs:
         with: { name: sessions, path: kept, retention-days: 7, if-no-files-found: ignore }
   limits:
     needs: build
-    if: ${{ '@ONE@' == '' || contains('@ONE@', 'limits') }}
+    if: ${{ contains('@ONE@' || 'tests differ limits', 'limits') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -108,7 +108,7 @@ jobs:
           for scenario in fleet "stream --pace"; do timeout 600 python3 climb/lab.py bin/checked $scenario --seed 7 >> all.txt 2>&1 || echo "FAILED lab.py $scenario" >> all.txt; done
           { echo "##### limits.py and lab.py on the checked heap. Their numbers mean nothing here, since the checks cost memory and time."
             echo "plays: $(grep -c 'played$' all.txt), failed: $(grep -c FAILED all.txt)"; grep FAILED all.txt | cut -c1-400
-            echo "reports of the checks: $(grep -c 'CHECKED HEAP' /tmp/checked-heap.txt 2>/dev/null || true)"; head -150 /tmp/checked-heap.txt; } 2>/dev/null | tee limits.txt
+            echo "reports of the checks: $(cat /tmp/checked-heap.txt 2>/dev/null | grep -c 'CHECKED HEAP')"; head -150 /tmp/checked-heap.txt; } 2>/dev/null | tee limits.txt
           grep -q 'played$' all.txt && ! grep -q FAILED all.txt && ! [ -s /tmp/checked-heap.txt ]
         shell: bash --noprofile --norc {0}
       - if: always()

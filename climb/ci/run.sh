@@ -55,5 +55,5 @@ out=$(mktemp -d); ask gh run download "$id" -R $repo -D "$out"
 # Its recorded sessions are up to 1 GB, and stay with the run on GitHub.
 [ "$mode" != differ ] || { cat "$out"/*/differ*.txt; rm -rf "$out"; echo "recorded sessions: gh run download $id -R $repo"; exit; }
 echo "raw results: $out"
-[ "$mode" != checked ] || { cat "$out"/{tests/tests,differ/differ,limits/limits}.txt; exit; }
+[ "$mode" != checked ] || { cat "$out"/{tests/tests,differ/differ,limits/limits}.txt 2>/dev/null || true; exit; }
 cat "$out"/result/{result,judge}.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
