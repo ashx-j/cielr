@@ -75,7 +75,8 @@ struct Shared {
 struct Idle {
     origin: Origin,
     connection: Connection,
-    watch: Watch,
+    /// The task that closes the connection when its server does.
+    watch: Stop,
 }
 
 /// A request whose new connection is not open yet. It takes one that gets free before.
@@ -84,10 +85,10 @@ struct Waiting {
     offer: oneshot::Sender<Connection>,
 }
 
-/// The task that closes an idle connection when its server does.
-struct Watch(AbortHandle);
+/// Stops a task when nobody needs it any more.
+struct Stop(AbortHandle);
 
-impl Drop for Watch {
+impl Drop for Stop {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -281,12 +282,12 @@ impl Home {
         idle.push(Idle {
             origin: self.origin,
             connection,
-            watch: Watch(watch.abort_handle()),
+            watch: Stop(watch.abort_handle()),
         });
     }
 }
 
-/// Waits next to the idle connection whose `Watch` runs this. It wakes only when the server says
+/// Waits next to the idle connection whose `watch` runs this. It wakes only when the server says
 /// something, which between 2 requests is that it closed.
 async fn close_with_server(client: Weak<Shared>) {
     let me = task::id();
