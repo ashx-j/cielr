@@ -80,9 +80,12 @@ release's, also not by a little.
   release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
   run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
 - Measure on the runners: `git show origin/climb/lab:climb/ci/run.sh > /tmp/run-<attempt>.sh`, then
-  `bash /tmp/run-<attempt>.sh ab <attempt> "main=51241728392 new=<your CI run>" "start turn long stream stream+pace fleet" 10`.
+  `bash /tmp/run-<attempt>.sh ab <attempt> "main=51241728392 new=<your CI run>" "start turn turn+pace long stream fleet" 10`.
   It plays climb/lab.py on 3 runners, in turns, prints medians and the change with its spread, and leaves the raw results in a
   folder. Keep it as a background command, so that you get woken. Several of them can run at once. 51241728392 is main at 61688f2.
+- `ab`'s last line, "in the exam's mix", ranks ideas: total CPU with the exam's shares (`long` 55%, `turn+pace` 35%), and start, turn and resume above what a bare client
+  needs. The smallest of the 4 is the headline. Never tune for it. It needs `start turn turn+pace long fleet`, and most pieces of the paced turn are tool arguments, not text.
+  It reads too high. For d17b39ec and 05237c08: CPU 1.20 and 1.20 (exam 1.16, 1.13), start 1.21, 1.22 (1.15, 1.10), turn 1.21, 1.26 (1.18, 1.18), resume 1.42, 1.38 (1.16, 1.20).
 - Compare behavior with main: `bash /tmp/run-<attempt>.sh differ <attempt> "main=51241728392 new=<your CI run>" 25` plays
   climb/differ.py on 3 runners with 25 random seeds each. It prints every difference with its seed and case. To see one again, give
   the seeds and the case after it: `... 25 'steer,mcp*'`, or run `python3 climb/differ.py <main> <new> --only steer --seed 20` once.

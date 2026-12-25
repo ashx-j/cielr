@@ -117,7 +117,7 @@ def away(port, near, trip):
 class Model:
     def __init__(self, think=0.0, piece=0.0, real=False, far=0):
         self.real = real
-        self.think, self.piece, self.script, self.reqs, self.opened, self.conns = think, piece, [], [], 0, []
+        self.think, self.piece, self.script, self.reqs, self.ends, self.opened, self.conns = think, piece, [], [], [], 0, []
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(*((REAL / "chain.pem", REAL / "leaf.key") if real else (CERTS / "s.pem", CERTS / "s.key"))); self.ctx.set_alpn_protocols(["http/1.1"])
         self.sock = socket.create_server(("127.0.0.1", 443 if real and not far else 0)); self.port = self.sock.getsockname()[1]
         if far: self.port = away(443 if real else 0, self.port, far)
@@ -153,11 +153,11 @@ class Model:
             c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
             if self.think: time.sleep(self.think)
             self.answer(c, items)
-            self.done = time.monotonic()
     def joined(self, c): self.conns.append(c)
     def answer(self, c, items):
         for ev in events(items, len(self.reqs)):
             if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)
+            if ev["type"] == "response.completed": self.ends.append(time.monotonic())
             c.sendall(frame(ev))
 
 def frame(ev):
@@ -299,12 +299,17 @@ class Acp:
 def coding(l):
     s = [[l.grep(), {"call": "find", "args": {"pattern": "*.rs"}}], [l.read() for _ in range(6)], [l.edit()], [l.edit("src/big.rs")], [l.read(), l.grep()], [l.write()], [l.bash()], [l.edit(), l.read()], [l.grep()], [l.write()], *l.tools()]
     return [[{"think": l.text(l.rng.randrange(80, 350))}, *x] for x in s] + [[{"think": l.text(150)}, {"text": l.text(1500)}]]
+def overhead(l, script, sent, answered):
+    """The time of the last turn that the model did not spend, without the rounds that run a command."""
+    came, ends = [r[0] for r in l.model.reqs[-len(script):]], l.model.ends[-len(script):]
+    return came[0] - sent + sum(b - a for a, b, items in zip(ends, came[1:], script) if not any(i.get("call") == "bash" for i in items)) + answered - ends[-1]
 def small(l): return [[l.read()], [{"text": l.text(300)}]]
 def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--far", type=float, nargs="?", const=20, default=0, metavar="MS", help="the servers a round trip away"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    sys.setswitchinterval(0.0002)  # Else the client's thread holds up the model's for 5 ms, and that counts as cielR's time.
     a = p.parse_args(); l = Lab(a); out = {}
     try:
         if a.scenario == "start":
@@ -313,7 +318,7 @@ def main():
                 x = l.start(); x.new(); s, r, e = x.turn([[{"text": l.text(150)}]]); rs.append({"ready": x.ready * 1e3, "first_req": (r - x.t0) * 1e3, "prompt_to_req": (r - s) * 1e3, "cpu": x.cpu(), "pss": x.mem()["pss"]}); x.end()
             out = {k: round(statistics.median(r[k] for r in rs), 3) for k in rs[0]}
         elif a.scenario == "turn":
-            x = l.start(); x.new(); time.sleep(.3); out["empty"] = x.mem(); c0 = x.cpu(); s, r, e = x.turn(coding(l)); out["turn_ms"] = (e - s) * 1e3; out["turn_cpu"] = x.cpu() - c0; time.sleep(.3); out["after"] = x.mem(); u = x.usersys(); out["user_sys"] = u
+            x = l.start(); x.new(); time.sleep(.3); out["empty"] = x.mem(); c0 = x.cpu(); script = coding(l); s, r, e = x.turn(script); out["turn_ms"] = (e - s) * 1e3; out["overhead_ms"] = overhead(l, script, s, e) * 1e3; out["turn_cpu"] = x.cpu() - c0; time.sleep(.3); out["after"] = x.mem(); u = x.usersys(); out["user_sys"] = u
             if a.smaps: shutil.copy(f"/proc/{x.pid}/smaps", a.smaps)
             out["cpu"] = x.end(); out["updates"] = len(x.ups)
         elif a.scenario == "long":
@@ -327,7 +332,7 @@ def main():
         elif a.scenario == "fleet":
             xs = []
             for _ in range(5): x = l.start(); x.new(); x.turn([[l.read()], [l.bash()], *l.tools(), [{"text": l.text(300)}]]); x.turn(small(l)); xs.append(x)
-            time.sleep(.4); ms = [x.mem() for x in xs]; out = {"each_pss": sum(m["pss"] for m in ms) / 5, "each_anon": sum(m["anon"] for m in ms) / 5, "each_rss": sum(m["rss"] for m in ms) / 5}; [x.end() for x in xs]
+            time.sleep(.4); ms = [x.mem() for x in xs]; out = {"each_pss": sum(m["pss"] for m in ms) / 5, "each_anon": sum(m["anon"] for m in ms) / 5, "each_rss": sum(m["rss"] for m in ms) / 5, "cpu": sum([x.end() for x in xs])}
     finally:
         if a.keep: print(l.dir, file=sys.stderr)
         else: [shutil.rmtree(d, ignore_errors=True) for d in (l.dir, l.disk) if d]
