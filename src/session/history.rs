@@ -550,7 +550,7 @@ impl<B: Body> History<B> {
     /// Whether the file of `writer` still has all it wrote.
     fn is_whole(&self, writer: &LogWriter) -> io::Result<bool> {
         let len = writer.log.file.metadata()?.len();
-        Ok(len >= writer.committed && self.is_unchanged())
+        Ok(writer.has_place(len)? && self.is_unchanged())
     }
 
     /// Whether the log still has every item of the history.
@@ -794,7 +794,9 @@ impl LogWriter {
     ///
     /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
     /// end. A write that fails, such as on a full disk, is cut off the file and leaves
-    /// `history` unchanged, so memory and the log hold the same items.
+    /// `history` unchanged, so memory and the log hold the same items. Nothing is written when
+    /// something else cut the log or made its lines longer: the new one would follow a gap or half a
+    /// line, and no process could read the log again.
     pub fn append<B: Body>(&mut self, history: &mut History<B>, record: Record) -> io::Result<()> {
         self.append_all(history, vec![record])
     }
@@ -846,6 +848,9 @@ impl LogWriter {
             ));
         }
         let len = self.log.file.metadata()?.len();
+        if !self.has_place(len)? {
+            return Err(self.log.has_changed());
+        }
         let lines = encode(history.next_seq, &mut records);
         if let Err(error) = write(&self.log, &lines, self.committed) {
             self.broken = self.log.file.set_len(self.committed).is_err();
@@ -857,6 +862,16 @@ impl LogWriter {
             self.cut();
         }
         Ok(())
+    }
+
+    /// Whether the next line can start at `committed` in the file, which has `len` bytes.
+    fn has_place(&self, len: u64) -> io::Result<bool> {
+        if len <= self.committed {
+            return Ok(len == self.committed);
+        }
+        let mut before = [0];
+        self.log.read_exact_at(&mut before, self.committed - 1)?;
+        Ok(before == *b"\n")
     }
 
     /// Cuts off what something else wrote behind the lines of this writer. The next `append` tries

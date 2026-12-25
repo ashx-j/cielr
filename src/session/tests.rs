@@ -864,6 +864,33 @@ fn what_something_else_adds_to_an_open_log_is_cut_off() {
 }
 
 #[test]
+fn nothing_is_written_to_a_log_whose_lines_something_else_cut_or_made_longer() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let edits: [fn(&str) -> String; 2] = [
+            |log| log[..log.len() - 5].to_owned(),
+            |log| log.replace("one", "one, and more"),
+        ];
+        for (id, edit) in ["s1", "s2"].into_iter().zip(edits) {
+            let (mut history, mut writer) = session(&home, id, vec![user("one"), user("two")]);
+            let log = Paths::new(&home, id).unwrap().log();
+            let edited = edit(&fs::read_to_string(&log).unwrap());
+            fs::write(&log, &edited).unwrap();
+
+            let failed = writer.append(&mut history, user("three")).unwrap_err();
+            assert!(failed.to_string().contains("resume the thread"), "{failed}");
+            assert_eq!(fs::read_to_string(&log).unwrap(), edited);
+            assert_eq!(summary(&history), ["one", "two"]);
+
+            let mut writer = history.read_again(writer).unwrap();
+            writer.append(&mut history, user("three")).unwrap();
+            drop(writer);
+            assert_eq!(summary(&load(&home, id).unwrap()), summary(&history));
+        }
+    });
+}
+
+#[test]
 fn a_log_of_another_format_version_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
