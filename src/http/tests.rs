@@ -1117,17 +1117,17 @@ fn a_new_connection_resumes_the_tls_session_of_the_one_before() {
 
 /// Such as the answer to an MCP server's own request, right before cielR exits.
 #[test]
-fn a_connection_that_gets_free_goes_to_the_request_that_waits() {
+fn a_connection_that_gets_free_goes_to_the_request_that_waits_and_its_own_is_kept() {
     let (port, server) = serve(|listener| {
         let mut first = secured(accept(&listener));
         read_head(&mut first);
-        // The 2nd connection never gets past its handshake.
+        // The 2nd connection gets past its handshake only after both answers.
         let slow = accept(&listener);
         first.write_all(OK).unwrap();
         read_head(&mut first);
         first.write_all(OK).unwrap();
         first.flush().unwrap();
-        drop(slow);
+        assert_eq!(secured(slow).read(&mut [0]).unwrap_or(0), 0);
     });
     run(LIMIT, async {
         let client = Client::with(Some(trusting()), Proxies::default());
@@ -1147,6 +1147,9 @@ fn a_connection_that_gets_free_goes_to_the_request_that_waits() {
         };
         tokio::join!(ask, wait);
         assert!(client.0.waiting().iter().all(|one| one.offer.is_closed()));
+        while client.0.idle().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     });
     server.join().unwrap();
 }

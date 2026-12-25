@@ -40,7 +40,7 @@ use rustls::ClientConfig;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 pub use ahead::Ahead;
 pub use answer::Answer;
@@ -54,6 +54,7 @@ use head::Head;
 use link::Link;
 use proxy::{Proxies, Proxy};
 
+use crate::limits::MODEL_CONNECT;
 use crate::{identity, tls};
 
 /// Sends requests and keeps the connections between them. Clones share the connections.
@@ -178,11 +179,15 @@ impl Client {
             Some(connection) => connection,
             None => {
                 let mut freed = self.0.wait_for(&origin);
+                let (client, to, at) = (self.clone(), url.clone(), origin.clone());
                 // On the heap, since it is large and most requests find a connection.
-                let mut opened = Box::pin(self.open(&origin, url));
+                let mut opened = Box::pin(async move { client.open(&at, &to).await });
                 tokio::select! {
                     biased;
-                    Ok(connection) = &mut freed => connection,
+                    Ok(connection) = &mut freed => {
+                        self.keep_once_open(origin.clone(), opened);
+                        connection
+                    }
                     opened = &mut opened => {
                         opened.map_err(|cause| Error::Connect(url.to_string(), cause))?
                     }
@@ -197,6 +202,21 @@ impl Client {
             },
             request,
         })
+    }
+
+    /// Keeps a connection whose request got another one meanwhile. Without it a message to an MCP
+    /// server right before cielR ends would more often have to open its own, and come too late.
+    fn keep_once_open(
+        &self,
+        origin: Origin,
+        opened: impl Future<Output = io::Result<Connection>> + Send + 'static,
+    ) {
+        let client = self.clone();
+        task::spawn(async move {
+            if let Ok(Ok(connection)) = timeout(MODEL_CONNECT, opened).await {
+                Home { client, origin }.keep(connection);
+            }
+        });
     }
 
     pub async fn send(&self, request: Request, body: &[u8]) -> Result<Answer, Error> {
