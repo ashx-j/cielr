@@ -18,6 +18,7 @@ mod agent;
 mod cards;
 mod client;
 mod common;
+mod json;
 mod jsonrpc;
 mod models;
 #[cfg(target_os = "linux")]
