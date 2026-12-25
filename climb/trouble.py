@@ -15,6 +15,8 @@ Usage: trouble.py <scenario> main=<binary> new=<binary> [--seed N] [--minutes N]
   clock    the clock jumps. Needs root, and a machine of its own.
   client   a client that stops reading, or leaves.
   early    what runs of an answer that breaks off after a call.
+  names    no proxy, and a provider's name with dead addresses, a network that goes away, a name that moves. Needs root.
+  answers  answers that HTTP allows and few servers give.
 
 Each case plays the same on both binaries, each in a home of its own. A line of the output is a JSON object. `bodies` is a checksum of
 all requests of a case without what differs by itself, so equal ones mean that the model got the same.
@@ -36,6 +38,11 @@ class Server(soak.Model):
     when it is whole. `how` is fin, tls (with a goodbye), rst or drop (silence, by the firewall)."""
     def __init__(self):
         self.policy, self.log, self.connections, self.live, self.stall = None, [], 0, [], None; super().__init__()
+    def linger(self, c, f):
+        """Takes what still comes for a second, as nginx does, so that the answer arrives."""
+        end = time.monotonic() + 1; c.settimeout(1)
+        with contextlib.suppress(OSError, ValueError):
+            while time.monotonic() < end and f.read1(1 << 16): pass
     def leave(self, c, how):
         if how == "rst": c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         if how == "tls":
@@ -43,22 +50,25 @@ class Server(soak.Model):
         with contextlib.suppress(OSError): c.close()
     def answer(self, c):
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1); head = b""; peer = c.getpeername()[1]
-        while b"\r\n\r\n" not in head:
+        while not self.direct and b"\r\n\r\n" not in head:
             d = c.recv(4096)
             if not d: return
             head += d
-        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n"); self.connections += 1; n = self.connections
+        if not self.direct: c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        self.connections += 1; n = self.connections
         c = self.ctx.wrap_socket(c, server_side=True); self.live.append((c, peer))
         while True:
             if not c.pending() and not select.select([c], [], [], self.policy[0] if self.policy else None)[0]: return self.leave(c, self.policy[1])
             f = c.makefile("rb", 0); f = __import__("io").BufferedReader(f, 1 << 16); line = f.readline()
             if not line: return
+            self.live.remove((c, peer)); self.live.append((c, peer))  # The last one is that of the last request. Main opens some that it never uses.
             began = time.monotonic(); step = self.script[0] if self.script and isinstance(self.script[0], dict) else {}
             if step.get("on") == "start": self.script.pop(0); self.log.append({"began": began, "whole": None, "size": 0, "connection": n}); return self.leave(c, step["how"])
             h = {}
             while (l := f.readline().strip()): k, _, v = l.decode().partition(":"); h[k.lower()] = v.strip()
             if not line.startswith(b"POST"): c.sendall(b"HTTP/1.1 404 No\r\ncontent-length: 0\r\n\r\n"); continue
             if self.stall: self.reached.set(); self.stall.wait(400)
+            if self.early: f.read(100_000); self.log.append({"began": began, "whole": None, "size": 0, "connection": n}); c.sendall(self.early); self.linger(c, f); return self.leave(c, "tls")
             body = self.body(f, h); self.sent += len(body); now = time.monotonic()
             if b"/token" in line:
                 text = json.dumps({"access_token": "t" * 900, "refresh_token": "r2", "expires_in": 90000, "scope": "chatgpt.tokens.use.direct"}).encode()
@@ -67,12 +77,18 @@ class Server(soak.Model):
             self.log.append({"began": began, "whole": now, "size": len(body), "connection": n, "sum": hashlib.sha1(plain).hexdigest(), "summary": SUMMARY in body[:20000], "body": plain if self.keep else None})
             if step.get("on") == "body": self.script.pop(0); return self.leave(c, step["how"])
             if not self.reply(c, line, body): return
-    keep = False
+    def reply(self, c, line, body):
+        step = self.script[0] if self.script and SUMMARY not in body[:20000] else None
+        if not isinstance(step, dict) or "shape" not in step: return super().reply(c, line, body)
+        self.script.pop(0); self.reqs.append((time.monotonic(), len(body), b"")); return step["shape"](self, c, step["items"])
+    keep, direct, early = False, False, None
 soak.Model = Server
 
 class Client(Agent):
     """soak.Agent that keeps what the user would see besides text, and knows its time."""
-    def __init__(self, *a, **k): self.seen, self.hold, self.asked = [], threading.Event(), []; self.hold.set(); super().__init__(*a, **k)
+    def __init__(self, world, cmd, env, **k):
+        if world.model.direct: del env["HTTPS_PROXY"]
+        self.seen, self.hold, self.asked = [], threading.Event(), []; self.hold.set(); super().__init__(world, cmd, env, **k)
     def read(self):
         for l in self.p.stdout:
             self.hold.wait(); at = time.monotonic(); j = json.loads(l)
@@ -96,6 +112,7 @@ class Client(Agent):
         if (n := [str(s[3])[:160] for s in self.seen[seen:] if s[1] == "notice"]): out["notices"] = n
         return {**out, **(extra or {})}
 soak.Agent = Client
+threading.excepthook = lambda a, usual=threading.excepthook: None if a.thread and "(accept)" in a.thread.name else usual(a)  # A server that was closed.
 
 class Place(World):
     def __init__(self, label, binary, a, root=None): super().__init__(label, binary, a, root or ROOT)
@@ -107,7 +124,11 @@ def grow(x, turns=6):
     """A history of some 100 KB."""
     for i in range(turns): x.turn([[x.w.read(), x.w.read()], [{"text": x.w.text(300)}]])
 
-def cases(a, table, make=None):
+def kept(m, first):
+    """Whether the first request since `first` has all that the one before it had, which was in memory then and comes from the log now."""
+    was, now = (json.loads(q["body"])["input"] for q in (m.log[first - 1], m.log[first])); return "all" if now[:len(was)] == was else f"differs at {next((i for i, (x, y) in enumerate(zip(was, now)) if x != y), len(now))} of {len(was)}, {len(now)} now"
+
+def cases(a, table):
     """Plays each case on each binary. A case gets a fresh world and a function that notes a line."""
     names = [n for n in table if any(fnmatch.fnmatch(n, p) for p in a.only)]
     def one(name, label, binary):
@@ -149,6 +170,11 @@ def pauses(a):
 
 # ------------------------------------------------------------------------------------------------- network
 
+def ip(*a): subprocess.run(["ip", *a], check=True)
+def alone():
+    """Goes on in a network and mounts of its own, so that no rule of the firewall can stay behind on the machine."""
+    if os.environ.get("ALONE"): return ip("link", "set", "lo", "up")
+    os.environ["ALONE"] = "1"; os.execvp("unshare", ["unshare", "-m", "-n", sys.executable, *sys.argv])
 def firewall(peer, on):
     """Loses all packets of the client's port `peer`, in both directions."""
     for chain in ("INPUT", "OUTPUT"): subprocess.run(["iptables", "-w", "-I" if on else "-D", chain, "-p", "tcp", "-m", "multiport", "--ports", str(peer), "-j", "DROP"], check=True)
@@ -205,7 +231,7 @@ def network_cases():
             got = x.play(small(w), words(w, size), then=then); note(f"cancel at {size} bytes", cancel_ms=(time.monotonic() - at[0]) * 1e3, **got); m.stall = None; stall.set(); note("after", **x.play(small(w)))
     t["a server that takes no more, and a cancel"] = cancel_stalled
     return t
-def network(a): cases(a, network_cases())
+def network(a): alone(); cases(a, network_cases())
 
 # ------------------------------------------------------------------------------------------------- cold
 
@@ -335,14 +361,14 @@ def disk(a):
     global ROOT
     def full(leave, kind):
         def case(w, note):
-            x = begin(w, 4); fill = Path(w.home / "filler"); m = w.model; free = lambda: os.statvfs(w.home).f_bavail * 4096
+            w.model.keep = True; x = begin(w, 4); fill = Path(w.home / "filler"); m = w.model; free = lambda: os.statvfs(w.home).f_bavail * 4096
             with open(fill, "wb") as f:
                 with contextlib.suppress(OSError):
                     while free() > leave: f.write(b"x" * min(1 << 20, max(4096, free() - leave))); f.flush(); os.fsync(f.fileno())
             act = {"turn": lambda: x.play(small(w)), "large": lambda: x.play([[soak.big(w)] * 6, [{"text": w.text(400)}]]), "image": lambda: x.play(small(w), more=[w.image(400_000)]), "compact": lambda: x.play([], "/compact"), "coding": lambda: x.play(coding(w))}[kind]
             for i in range(4): note(f"full {i + 1}", **act())
             note("free", kib=free() // 1024); fill.unlink(); os.sync(); first = len(m.log); note("space again", **x.play(small(w))); note("space again 2", **x.play(small(w))); note("sums", after=w.sums(first)); sid = x.sid; note("exit", code=x.end())
-            y, r = again(w, sid); first = len(m.log); note("new process", resumed=r, **(y.play(small(w)) if r == "resumed" else {})); note("sums 2", after=w.sums(first), messages=len(re.findall(rb'"type":"(?:message|function_call|function_call_output)"', (w.logs()[-1]).read_bytes())))
+            y, r = again(w, sid); first = len(m.log); note("new process", resumed=r, **(y.play(small(w)) if r == "resumed" else {})); note("sums 2", history=kept(m, first), after=w.sums(first), messages=len(re.findall(rb'"type":"(?:message|function_call|function_call_output)"', (w.logs()[-1]).read_bytes())))
         return case
     table = {f"{kind}, {leave // 1024} KiB left": full(leave, kind) for kind in ("turn", "large", "image", "compact", "coding") for leave in (0, 8 << 10, 60 << 10, 400 << 10)}; names = [n for n in table if any(fnmatch.fnmatch(n, p) for p in a.only)]; base = Path(tempfile.mkdtemp(prefix="full-", dir=ROOT)); keep = ROOT
     for n, name in enumerate(names):
@@ -426,7 +452,7 @@ def stopped(seconds, when, line="lives"):
         if line == "gone": [firewall(p, False) for _, p in lost]
         note("after", **x.play(small(w))); note("left", **x.left())
     return case
-def sleep(a): cases(a, {f"{when}, {s} s, the connection {line}": stopped(s, when, line) for s in (20, 150, 330) for when in ("idle", "request", "waiting", "answer", "tool") for line in ("lives", "closed", "gone")})
+def sleep(a): alone(); cases(a, {f"{when}, {s} s, the connection {line}": stopped(s, when, line) for s in (20, 150, 330) for when in ("idle", "request", "waiting", "answer", "tool") for line in ("lives", "closed", "gone")})
 
 def clock(a):
     """The jump is the whole machine's, so all cases of a jump run at once and 1 jump follows the other."""
@@ -467,10 +493,10 @@ def client_cases():
         got = x.play([{"items": [{"text": w.text(3_000_000)}], "wait": 5}, *small(w)], then=then); note("turn", **got); note("after", **x.play(small(w)))
     def leaves(how):
         def case(w, note):
-            x = begin(w); m = w.model; m.script = [[w.bash("sleep 30")], *small(w)]; seen = x.started; x.prompt("Go."); time.sleep(1); t = time.monotonic(); kids = lambda: subprocess.run(["pgrep", "-f", "-x", "sleep 30"], capture_output=True, text=True).stdout.split()
+            w.model.keep = True; x = begin(w); m = w.model; m.script = [[w.bash("sleep 30")], *small(w)]; seen = x.started; x.prompt("Go."); time.sleep(1); t = time.monotonic()
             if how == "stdin": x.p.stdin.close()
             else: x.hold.clear(); x.p.stdin.close()
-            code = x.p.wait(60); note("left", exit_ms=(time.monotonic() - t) * 1e3, code=code); sid = x.sid; x.hold.set(); first = len(m.log); y, r = again(w, sid); note("resumed", got=r, **{k: v for k, v in y.play(small(w)).items() if k != "got"}); note("sums", bodies=w.sums(first))
+            code = x.p.wait(60); note("left", exit_ms=(time.monotonic() - t) * 1e3, code=code); sid = x.sid; x.hold.set(); first = len(m.log); y, r = again(w, sid); note("resumed", got=r, **{k: v for k, v in y.play(small(w)).items() if k != "got"}); note("sums", history=kept(m, first), bodies=w.sums(first))
         return case
     def huge(w, note):  # lines of 25 MB, with a thread at work
         x = begin(w); m = w.model; first = x.sid; second = x.new(); x.sid = first
@@ -498,6 +524,86 @@ def early_cases():
     return {f"{n} calls, {e}": broken(n, e) for n in (1, 3) for e in ("whole", "breaks off", "cancel")}
 def early(a): cases(a, early_cases())
 
+# ------------------------------------------------------------------------------------------------- names
+
+HOST = "api.openai.com"
+def dead(address, on=True): subprocess.run(["ip6tables" if ":" in address else "iptables", "-w", "-I" if on else "-D", "OUTPUT", "-d", address, "-j", "DROP"], check=True)
+def names(a):
+    """Without a proxy, in a network of its own where the provider's name has the addresses that a case gives it."""
+    alone(); hosts = Path(tempfile.mkdtemp(prefix="names-", dir=ROOT)); (hosts / "resolv.conf").write_text("nameserver 10.9.9.9\n"); (hosts / "hosts").touch()
+    for f in ("hosts", "resolv.conf"): subprocess.run(["mount", "--bind", hosts / f, os.path.realpath("/etc/" + f)], check=True)
+    V4, W4, V6, W6 = "10.9.0.1", "10.9.0.2", "2001:db8::1", "2001:db8::2"
+    def up(): [ip("addr", "add", x, "dev", "lo", *(["nodad"] if ":" in x else [])) for x in (V4 + "/32", W4 + "/32", V6 + "/128", W6 + "/128")]
+    up()
+    def named(*addresses): (hosts / "hosts").write_text("127.0.0.1 localhost\n" + "".join(f"{x} {HOST}\n" for x in addresses))
+    last = []
+    def direct(w):
+        for s in [*last, w.model.sock]: s.shutdown(socket.SHUT_RDWR); s.close()
+        time.sleep(.2); w.model.direct = True; w.model.sock = socket.create_server(("::", 443), family=socket.AF_INET6, dualstack_ipv6=True); last[:] = [w.model.sock]; threading.Thread(target=w.model.accept, daemon=True).start()
+    def addresses(those, lost):
+        def case(w, note):
+            named(*those); direct(w); [dead(x) for x in lost]
+            try: x = w.start(); w.running = [x]; x.new(); note("first turn", **x.play(small(w))); note("2nd turn", **x.play(small(w))); w.model.live[-1][0].shutdown(socket.SHUT_RDWR); time.sleep(1.2); note("on a new connection", **x.play(small(w)))
+            finally: [dead(x, False) for x in lost]
+        return case
+    def off(seconds, close):
+        def case(w, note):
+            named(V4); direct(w); x = begin(w)
+            if close: w.model.live[-1][0].shutdown(socket.SHUT_RDWR); time.sleep(.3)
+            def then(x, t): time.sleep(seconds); ip("link", "set", "lo", "up"); up4 = subprocess.run(["ip", "addr", "show", "dev", "lo"], capture_output=True, text=True).stdout; [ip("addr", "add", a, "dev", "lo", "nodad") for a in (V6 + "/128", W6 + "/128") if a not in up4]; return {"after_it_came_back": time.monotonic()}
+            ip("link", "set", "lo", "down"); got = x.play(small(w), then=then); got["after_it_came_back"] = got["s"] - seconds; note("turn", **got); note("after", **x.play(small(w)))
+        return case
+    def moved(w, note):
+        named(V4); direct(w); x = begin(w); named(W4); dead(V4)
+        try: w.model.live[-1][0].shutdown(socket.SHUT_RDWR); time.sleep(.3); note("turn", **x.play(small(w)))
+        finally: dead(V4, False)
+    def unknown(w, note):
+        named(V4); direct(w); x = begin(w); w.model.live[-1][0].shutdown(socket.SHUT_RDWR); time.sleep(.3); named()
+        def then(x, t): time.sleep(4); named(V4)
+        note("turn", **x.play(small(w), then=then)); note("after", **x.play(small(w)))
+    a.jobs = 1
+    cases(a, {"1 address": addresses([V4], []), "IPv6 and IPv4": addresses([V6, V4], []), "2 IPv4, the 1st is dead": addresses([V4, W4], [V4]), "2 IPv4, the 2nd is dead": addresses([V4, W4], [W4]), "IPv6 is dead": addresses([V6, V4], [V6]), "2 IPv6 are dead": addresses([V6, W6, V4, W4], [V6, W6]), "IPv6 and the 1st IPv4 are dead": addresses([V6, W6, V4, W4], [V6, W6, V4]), "all are dead": addresses([V4, W4], [V4, W4]),
+              "IPv6 has no route": addresses(["2001:db8:1::1", V4], []), "off for 1 s": off(1, False), "off for 8 s": off(8, False), "off for 40 s": off(40, False), "off for 1 s, not connected": off(1, True), "off for 8 s, not connected": off(8, True), "off for 40 s, not connected": off(40, True), "the name moves": moved, "the name is unknown for 4 s": unknown})
+
+# ------------------------------------------------------------------------------------------------- answers
+
+def answer_cases():
+    """Answers that HTTP allows and few servers give."""
+    def lines(m, items): return [f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode() for ev in lab.events(items, len(m.reqs))]
+    def chunk(d, more=b""): return b"%x%s\r\n%s\r\n" % (len(d), more, d)
+    OK = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n"; PART = b"transfer-encoding: chunked\r\n\r\n"; END = b"0\r\n\r\n"
+    def whole(head, pieces=lambda ds: [chunk(d) for d in ds], end=END, go=True):
+        def shape(m, c, items): c.sendall(head); [c.sendall(p) for p in pieces(lines(m, items))]; c.sendall(end); return go
+        return shape
+    def refuses(status, body, go=True, head=b"", slow=0):
+        def shape(m, c, items):
+            c.sendall(b"HTTP/1.1 " + status + b"\r\ncontent-type: text/html\r\n" + head + (b"content-length: %d\r\n\r\n" % len(body) if slow == 0 else PART))
+            if not slow: c.sendall(body); return go
+            for _ in range(slow): c.sendall(chunk(body)); time.sleep(.05)
+            return False
+        return shape
+    crowd = b"".join(b"set-cookie: __cf_bm_%d=%s; path=/; expires=Fri, 25-Dec-26 10:00:00 GMT; HttpOnly; Secure\r\n" % (i, b"a" * 180) for i in range(60))
+    shapes = {
+        "as usual": whole(OK + PART), "connection: close": whole(OK + b"connection: close\r\n" + PART, go=False), "connection: close, and it stays open": whole(OK + b"connection: close\r\n" + PART), "no length, ends with the connection": whole(OK + b"\r\n", lambda ds: ds, b"", False), "HTTP/1.0": whole(OK.replace(b"/1.1", b"/1.0") + b"\r\n", lambda ds: ds, b"", False),
+        "with a length": lambda m, c, items: (c.sendall(OK + b"content-length: %d\r\n\r\n%s" % (len(b := b"".join(lines(m, items))), b)), True)[1], "100 first": whole(b"HTTP/1.1 100 Continue\r\n\r\n" + OK + PART), "103 first": whole(b"HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n" + OK + PART), "60 cookies": whole(OK + crowd + PART), "120 headers": whole(OK + b"".join(b"x-h-%d: 1\r\n" % i for i in range(120)) + PART), "a header of 200 KB": whole(OK + b"x-long: " + b"a" * 200_000 + b"\r\n" + PART),
+        "chunks of 1 byte": whole(OK + PART, lambda ds: [b"".join(chunk(b[i:i + 1]) for i in range(len(b))) for b in ds]), "all in 1 chunk": whole(OK + PART, lambda ds: [chunk(b"".join(ds))]), "chunk extensions": whole(OK + PART, lambda ds: [chunk(d, b";x=1") for d in ds]), "a trailer": whole(OK + PART, end=b"0\r\nx-sum: 1\r\n\r\n"), "CRLF lines and comments": whole(OK + PART, lambda ds: [chunk(b": ping\r\n\r\n" + d.replace(b"\n", b"\r\n")) for d in ds]),
+        "headers in capitals": whole((OK + PART).replace(b"content-type", b"Content-Type").replace(b"transfer-encoding", b"Transfer-Encoding")), "bytes after the end": whole(OK + PART, end=END + b"HTTP/1.1 408 Request Time-out\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", go=False), "no end of the chunks": whole(OK + PART, end=b"", go=False), "gzip that nobody asked for": lambda m, c, items: (c.sendall(OK + b"content-encoding: gzip\r\ncontent-length: %d\r\n\r\n%s" % (len(b := __import__("gzip").compress(b"".join(lines(m, items)))), b)), True)[1],
+        "307 to itself": refuses(b"307 Temporary Redirect", b"", head=b"location: /v1/responses\r\n"), "502 with a page": refuses(b"502 Bad Gateway", b"<html>" + b"x" * 9000 + b"</html>"), "503 with a page of 5 MB": refuses(b"503 No", b"<html>" + b"x" * 5_000_000 + b"</html>"), "503 whose page does not end": refuses(b"503 No", b"x" * 1000, slow=400), "429 for a long time": refuses(b"429 No", b'{"error":{"message":"Slow down.","type":"rate_limit_exceeded"}}', head=b"retry-after: 3\r\n"), "401": refuses(b"401 No", b'{"error":{"message":"Expired."}}'), "408 and closed": refuses(b"408 Request Timeout", b"", False, b"connection: close\r\n"), "204": refuses(b"204 No Content", b""), "not HTTP": lambda m, c, items: (c.sendall(b"SSH-2.0-OpenSSH_9.9\r\n"), False)[1], "nothing in its head but a wait": lambda m, c, items: (c.sendall(OK), time.sleep(2), c.sendall(PART), [c.sendall(chunk(d)) for d in lines(m, items)], c.sendall(END), True)[-1],
+    }
+    def case_of(shape):
+        def case(w, note):
+            x = begin(w, 3); note("turn", **x.play([{"shape": shape, "items": [w.read()]}, [{"text": "Yes."}]])); note("after", **x.play(small(w))); note("sums", bodies=w.sums())
+        return case
+    t = {n: case_of(f) for n, f in shapes.items()}
+    def before(status, size, images=0):  # refuses a large request while it still comes
+        def case(w, note):
+            x = begin(w, 3); w.model.early = b"HTTP/1.1 " + status + b"\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 41\r\n\r\n" + b'{"error":{"message":"Request too large."}}'; got = x.play([], words(w, size), [w.image(3_000_000) for _ in range(images)]); w.model.early = None; note("turn", **got); note("after", **x.play(small(w)))
+        return case
+    for size in (400_000, 900_000): t[f"413 before the end of {size} bytes"] = before(b"413 Too Large", size); t[f"429 before the end of {size} bytes"] = before(b"429 No", size)
+    t["413 before the end of 3 images"] = before(b"413 Too Large", 1000, 3)
+    return t
+def answers(a): cases(a, answer_cases())
+
 # ------------------------------------------------------------------------------------------------- table
 
 def table(files):
@@ -524,5 +630,5 @@ def main():
     p.add_argument("--only", type=lambda t: t.split(";"), default=["*"]); p.add_argument("--jobs", type=int, default=4); p.add_argument("--turns", type=int, default=120)
     p.add_argument("--sizes", type=lambda t: [float(x) for x in t.split(",")], default=[5, 5, 8, 8, 10, 10, 10, 15, 15, 15, 20, 20, 20, 20, 25, 25, 25, 30, 30, 30])
     a = p.parse_args(); a.strace = False; soak.out = open(a.out, "a") if a.out else sys.stdout; ROOT = a.root
-    {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early}[a.scenario](a)
+    {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers}[a.scenario](a)
 if __name__ == "__main__": main()

@@ -22,7 +22,7 @@ case $part in
   t-*) # t-<scenario of trouble.py>[+<another>...][-<seed>]
     IFS=- read -r _ scenarios seed <<<"$part"
     for scenario in ${scenarios//+/ }; do
-      who=(); case $scenario in network|cold|disk|sleep|clock) who=(sudo) ;; esac
+      who=(); case $scenario in network|cold|disk|sleep|clock|names) who=(sudo) ;; esac
       timeout 3300 "${who[@]}" python3 climb/trouble.py "$scenario" "${all[@]}" --out "$out" --seed "${seed:-1}" --root "$RUNNER_TEMP" || echo "FAILED: $scenario ($?)" | tee -a "failed-$part.txt"
     done
     python3 climb/trouble.py table "$out" | tee "out-$part.txt"; [ ! -e "failed-$part.txt" ]; exit ;;
