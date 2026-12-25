@@ -10,7 +10,7 @@
 //!
 //! `alloc` memory is full of `NEW`, so code that reads what it never wrote behaves differently, and freed memory is full of
 //! `FREED`. With CHECKED_HEAP_LOG=<file> each process adds a line with its counts at its end.
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::backtrace::Backtrace;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::CStr;
@@ -56,6 +56,18 @@ impl Write for Report {
         Ok(())
     }
 }
+/// Memory for a report, zero and never freed. It is not libc's, because a candidate may give libc cielR's heap for its malloc.
+fn spare(layout: Layout) -> *mut u8 {
+    const BYTES: usize = 512 << 20;
+    struct Spare(UnsafeCell<[u8; BYTES]>);
+    unsafe impl Sync for Spare {}
+    static SPARE: Spare = Spare(UnsafeCell::new([0; BYTES]));
+    static USED: AtomicUsize = AtomicUsize::new(0);
+    let from = USED.fetch_add(layout.size() + layout.align(), Relaxed);
+    if from + layout.size() + layout.align() > BYTES { return std::ptr::null_mut() }
+    let at = unsafe { SPARE.0.get().cast::<u8>().add(from) };
+    unsafe { at.add(at.align_offset(layout.align())) }
+}
 /// `trace` is false where only async-signal-safe calls are allowed.
 #[cold]
 #[inline(never)]
@@ -63,7 +75,7 @@ fn die(trace: bool, what: fmt::Arguments) -> ! {
     if DYING.swap(true, SeqCst) { loop { unsafe { libc::pause() }; } }
     let mut report = Report::new();
     let _ = writeln!(report, "CHECKED HEAP: {what}");
-    // From here on every call goes to libc's malloc, so this needs none of the heap's locks.
+    // From here on every call gets `spare` memory, so this needs none of the heap's locks.
     if trace { let _ = writeln!(report, "{}", Backtrace::force_capture()); }
     unsafe { libc::abort() }
 }
@@ -194,7 +206,7 @@ impl Checked {
 
 unsafe impl GlobalAlloc for Checked {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if DYING.load(Relaxed) { return unsafe { System.alloc(layout) } }
+        if DYING.load(Relaxed) { return spare(layout) }
         let _inside = Inside::new();
         if layout.size() == 0 { die(true, format_args!("a block of size 0")) }
         COUNTS[0].fetch_add(1, Relaxed);
@@ -207,7 +219,7 @@ unsafe impl GlobalAlloc for Checked {
         at
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if DYING.load(Relaxed) { return unsafe { System.alloc_zeroed(layout) } }
+        if DYING.load(Relaxed) { return spare(layout) }
         let _inside = Inside::new();
         if layout.size() == 0 { die(true, format_args!("a block of size 0")) }
         let at = kept("alloc_zeroed", || unsafe { self.heap.alloc_zeroed(layout) });
@@ -235,8 +247,8 @@ unsafe impl GlobalAlloc for Checked {
     }
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         if DYING.load(Relaxed) {
-            let new = unsafe { System.alloc(Layout::from_size_align_unchecked(size, layout.align())) };
-            unsafe { new.copy_from_nonoverlapping(at, size.min(layout.size())) };
+            let new = spare(unsafe { Layout::from_size_align_unchecked(size, layout.align()) });
+            if !new.is_null() { unsafe { new.copy_from_nonoverlapping(at, size.min(layout.size())) } }
             return new;
         }
         let _inside = Inside::new();
