@@ -62,6 +62,7 @@ case $part in
   many-*) huge "${part#many-}"; soak many ;;
   crowd*) [ "$part" = crowd ] || huge "${part#crowd-}"
     for seed in 1 2; do sudo python3 climb/soak.py crowd "${all[@]}" --out "$out" --seed $seed --turns 300 --root "$RUNNER_TEMP" --limits 400,200,150,120,100,80,65,50,40,30 || echo "FAILED: crowd" | tee -a "failed-$part.txt"; done ;;
+  squeeze) for seed in 11 12 13 14 15 16 17 18; do sudo python3 climb/soak.py crowd "${all[@]}" --out "$out" --seed $seed --turns 300 --root "$RUNNER_TEMP" --limits 45,40,35 || echo "FAILED: squeeze" | tee -a "failed-$part.txt"; done ;;  # where the first of 20 threads die
   claude*) [ "$part" = claude ] || huge "${part#claude-}"
     curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
     CLAUDE=$(readlink -f ~/.local/bin/claude); export CLAUDE; for seed in 1 2 3; do soak claude --turns 100 --seed $seed; done ;;
