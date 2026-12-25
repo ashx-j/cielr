@@ -16,8 +16,8 @@ peak   The highest memory in a phase, each in a process of its own. `own` is ano
 delay  From the write of a piece of text by the server to its arrival at the client. Server and client are 2 processes.
 idle   60 s of idle time, from 1 s after the last answer. All rounds idle at once. CPU has threads that came and went, the
        wakeups and switches do not.
-back   The first prompt after that idle time, until its first request arrived. `regained` is the memory against the end of the
-       idle time, `grown` against its start, `after` all of it. Memory that was only dropped while idle shows in `regained` and
+back   The first prompt after that idle time, until its first request arrived. `regained` is the most memory in that turn or
+       after it against the end of the idle time, `grown` the memory after it against the start, and `after` all of it. Memory that was only dropped while idle shows in `regained` and
        `faults`. When `after` is smaller than main's, a thread only comes to hold later what main's held from its start.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
@@ -316,20 +316,25 @@ def held(pid): return {"files": len(os.listdir(f"/proc/{pid}/fd")), "threads": l
 
 class Idler:
     """1 thread that did something, idles, and goes on."""
-    def __init__(self, l, long, case):
+    def __init__(self, l, long, case, idle):
         self.l, self.case = l, case
         self.x = x = l.open() if case != "long" else l.start()
         if case == "turn": x.turn(coding(l)); x.turn(every_tool(l))
         if case == "long": x.resume(long); x.turn(small(l))
         time.sleep(1)
         self.left = held(x.pid)
-        self.memory, self.cpu, self.threads, self.since = rollup(x.pid), x.cpu(), threads(x.pid), time.monotonic()
+        self.memory, self.cpu, self.threads = rollup(x.pid), x.cpu(), threads(x.pid)
+        # While this one idles, others are still being started or go on, so a timer looks when its time is over.
+        self.timer = threading.Timer(idle, self.look); self.timer.start()
 
-    def go_on(self, idle):
+    def look(self):
+        x = self.x
+        self.seen = x.cpu(), threads(x.pid), held(x.pid), rollup(x.pid)
+
+    def go_on(self):
         x, l = self.x, self.l
-        time.sleep(max(0, self.since + idle - time.monotonic()))
-        cpu, now, left = x.cpu(), threads(x.pid), held(x.pid)
-        memory = rollup(x.pid)
+        self.timer.join()
+        cpu, now, left, memory = self.seen
         # A thread that is gone woke up at least once more, to end.
         woke, switched = (sum(now[t][i] - self.threads.get(t, (0, 0))[i] for t in now) + len(self.threads.keys() - now) for i in (0, 1))
         out = {f"idle.{self.case}.{k}": v for k, v in {"wakeups": woke, "switches": switched, "cpu ms": cpu - self.cpu, "total MiB": memory[0], "own MiB": memory[1]}.items()}
@@ -340,9 +345,12 @@ class Idler:
         while len(l.model.reqs) <= first: time.sleep(0.002)
         time.sleep(0.05)
         step = {"faults": faults(x.pid) - count, "cpu ms": x.cpu() - cpu}
+        # Looks in the middle of the turn too, because what was dropped once can be dropped again after it.
+        busy = rollup(x.pid)
         x.wait(); l.model.think = 0; time.sleep(0.5)
         after = rollup(x.pid)
-        step |= {"regained total MiB": after[0] - memory[0], "regained own MiB": after[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1], "after total MiB": after[0], "after own MiB": after[1]}
+        most = [max(pair) for pair in zip(busy, after)]
+        step |= {"regained total MiB": most[0] - memory[0], "regained own MiB": most[1] - memory[1], "grown total MiB": after[0] - self.memory[0], "grown own MiB": after[1] - self.memory[1], "after total MiB": after[0], "after own MiB": after[1]}
         out |= {f"back.{self.case}.{k}": v for k, v in step.items()}
         if self.case == "turn":
             out |= {f"left.after turn {k}": v for k, v in self.left.items()} | {f"left.after idle {k}": v for k, v in left.items()}
@@ -486,8 +494,8 @@ def play(binaries, rounds, only, out, idle, seed):
                 print(f"round {r + 1} of {rounds}: {name} played", file=sys.stderr, flush=True)
         # Only now, because `outlived` would take them for leftovers.
         for name, r, l, long in ready if not only or "idle" in only else []:
-            for case in "empty", "turn", "long": idlers.append((name, r, case, Idler(l, long, case)))
-        for name, r, case, i in idlers: note(name, r, f"idle {case}", lambda: i.go_on(idle))
+            for case in "empty", "turn", "long": idlers.append((name, r, case, Idler(l, long, case, idle)))
+        for name, r, case, i in idlers: note(name, r, f"idle {case}", lambda: i.go_on())
     finally:
         for l in labs: l.close()
 
