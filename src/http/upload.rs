@@ -14,7 +14,7 @@ pub const PIECE: usize = 16 * 1024 - 8;
 
 /// Chunks that go to the socket in 1 write. Fewer, larger writes cost less, and the queued ones
 /// are all that a request holds of its body.
-const PIECES_AT_ONCE: usize = 16;
+const PIECES_AT_ONCE: usize = 4;
 
 /// A source of body bytes.
 pub trait Body {
