@@ -912,7 +912,7 @@ fn a_wake_that_fails_while_its_end_is_logged_ends_with_the_error() {
             registration,
             settings,
         };
-        let (sender, received) = mpsc::channel::<crate::unread::Unread>();
+        let (sender, received) = mpsc::channel::<crate::unread::UnreadLine>();
         let lines = RefCell::new(Vec::<Value>::new());
         let turns_ended = async |count| {
             while lines.borrow().iter().filter(|line| turn_end(line)).count() < count {

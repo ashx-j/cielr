@@ -77,16 +77,16 @@ impl Client {
 }
 
 /// A line that counts as unread until it is dropped.
-pub struct Unread(Vec<u8>);
+pub struct UnreadLine(Vec<u8>);
 
-impl Unread {
-    pub fn new(line: Vec<u8>) -> Unread {
+impl UnreadLine {
+    pub fn new(line: Vec<u8>) -> UnreadLine {
         CLIENT.queued(line.len());
-        Unread(line)
+        UnreadLine(line)
     }
 }
 
-impl Deref for Unread {
+impl Deref for UnreadLine {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -94,7 +94,7 @@ impl Deref for Unread {
     }
 }
 
-impl Drop for Unread {
+impl Drop for UnreadLine {
     fn drop(&mut self) {
         let length = self.0.len();
         drop(std::mem::take(&mut self.0));
