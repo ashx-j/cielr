@@ -32,4 +32,5 @@ swap(SRC / "main.rs", "static HEAP: heap::Heap = heap::Heap::new();", "static HE
 swap(SRC / "main.rs", "\nmod heap;\n", "\nmod heap;\n#[allow(warnings)]\nmod checked;\n")
 if len(sys.argv) > 2:
     to = Path(sys.argv[2]) / "src"
-    shutil.copy(SRC / "heap.rs", to); shutil.copy(SRC / "checked.rs", to); shutil.copytree(SRC / "heap", to / "heap", dirs_exist_ok=True)
+    for file in ("heap.rs", "checked.rs", "limits.rs"): shutil.copy(SRC / file, to)
+    shutil.copytree(SRC / "heap", to / "heap", dirs_exist_ok=True)

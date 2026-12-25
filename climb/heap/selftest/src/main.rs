@@ -2,6 +2,7 @@
 #![allow(warnings)]
 mod checked;
 mod heap;
+mod limits;
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc};
 use std::hint::black_box;
 use std::os::unix::process::CommandExt;
