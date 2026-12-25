@@ -58,8 +58,6 @@ fn acp_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // What `main` does before it reads its arguments.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     println!("{STDOUT_MARK}");
     let code = super::main(&args);
     std::process::exit(if code == std::process::ExitCode::SUCCESS {

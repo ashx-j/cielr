@@ -85,6 +85,16 @@ async fn cancelled(server: &FakeMcp, id: &serde_json::Value) -> Seen {
 }
 
 #[test]
+fn a_session_id_goes_back_as_it_came() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| standard(seen, "sé 1", TOOLS)).await;
+        let client = client(&server, &[], TIMING);
+        client.list_tools().await.expect("the list works");
+        assert_eq!(server.seen()[2].header("mcp-session-id"), Some("sé 1"));
+    });
+}
+
+#[test]
 fn the_first_call_initializes_and_later_requests_carry_the_session() {
     run(LIMIT, async {
         let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
