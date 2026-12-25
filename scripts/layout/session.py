@@ -522,7 +522,7 @@ def everyday(start, work, write):
     told = write(5000)
     ciel.turn(
         "Repair the parser.",
-        [work.grep(), ("find", {"pattern": "*.rs"}), ("ls", {})],
+        [work.grep(), ("grep", {"pattern": r"let \w+_\d+ = (parse|store)"}), ("find", {"pattern": "*.rs"}), ("ls", {})],
         [work.read(8000), work.read(24000)],
         [work.edit()],
         [work.write(), work.bash()],
@@ -616,7 +616,7 @@ def claude(start, work, write):
     ciel.show("empty Claude thread")
     ciel.turn(
         "Repair the parser.",
-        [work.grep(), ("find", {"pattern": "*.rs"}), ("ls", {})],
+        [work.grep(), ("grep", {"pattern": r"let \w+_\d+ = (parse|store)"}), ("find", {"pattern": "*.rs"}), ("ls", {})],
         [work.read(8000), work.read(24000)],
         [work.edit()],
         [work.write(), work.bash()],
