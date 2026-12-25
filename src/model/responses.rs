@@ -615,37 +615,32 @@ impl BodyWriter<'_, '_> {
     /// connection takes nothing.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         let mut open: Option<ImageFile> = None;
-        let mut ended = false;
-        while !ended {
+        while !open.as_ref().is_some_and(ImageFile::ended) {
             // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
             if self.piece - self.buffer.filled < 4 {
                 self.flush().await?;
             }
-            let room = (self.piece - self.buffer.filled) / 4 * 4;
-            let mut len = 0;
-            if let Some(image) = &mut open {
-                len = image.read_cached(image::raw(self.buffer.free(room)));
-                // Without a cached read the size may have to come from a server, as with NFS.
-                let at_end = if len > 0 { image.at_end() } else { Ok(false) };
-                ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
-                if !ended && len < room / 4 * 3 {
-                    self.piece = POOLED_PIECE;
+            let mut room = (self.piece - self.buffer.filled) / 4 * 4;
+            let free = self.buffer.free(room);
+            let len = match open.as_mut().and_then(|image| image.read_cached(free)) {
+                Some(len) => len,
+                None => {
+                    if open.is_some() {
+                        self.piece = POOLED_PIECE;
+                        room = (self.piece - self.buffer.filled) / 4 * 4;
+                    }
+                    let (from, image) = (path.to_owned(), open.take());
+                    let mut taken = std::mem::take(&mut self.buffer);
+                    let read = self.reading.pooled(path, move || {
+                        let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
+                        let len = image.read(taken.free(room))?;
+                        Ok((image, taken, len))
+                    });
+                    let (image, buffer, len) = read.await?;
+                    (open, self.buffer) = (Some(image), buffer);
+                    len
                 }
-            }
-            if !ended && len < room / 4 * 3 {
-                let (from, image) = (path.to_owned(), open.take());
-                let mut taken = std::mem::take(&mut self.buffer);
-                let read = self.reading.pooled(path, move || {
-                    let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
-                    let bytes = &mut image::raw(taken.free(room))[len..];
-                    let read = image.fill(bytes)?;
-                    let ended = read < bytes.len() || image.at_end()?;
-                    Ok((image, taken, len + read, ended))
-                });
-                let image;
-                (image, self.buffer, len, ended) = read.await?;
-                open = Some(image);
-            }
+            };
             self.buffer.filled += image::encode(self.buffer.free(room), len);
             self.flush_full().await?;
         }
