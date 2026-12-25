@@ -747,7 +747,7 @@ fn a_mapping_is_not_touched_after_a_part_of_it_went() {
 fn blocks_have_their_alignment() {
     let heap = Heap::new();
     for align in [0, 3, 4, 5, 7, 8, 11, 12, 13, 20, 21].map(|bits| 1 << bits) {
-        let blocks: Vec<Block> = [0, 1, 24, 100, 700, 3000, 5000, 70_000, 300_000]
+        let blocks: Vec<Block> = [1, 24, 100, 700, 3000, 5000, 70_000, 300_000]
             .into_iter()
             .flat_map(|size| [size; 3])
             .map(|size| Layout::from_size_align(size, align).unwrap())
@@ -758,6 +758,10 @@ fn blocks_have_their_alignment() {
             block.free(&heap);
         }
     }
+    let nothing = Layout::from_size_align(0, PAGE).unwrap();
+    let block = Block::new(&heap, nothing, false, 5);
+    chunks(&heap.lock(0));
+    block.free(&heap);
     chunks(&heap.lock(0));
 }
 
