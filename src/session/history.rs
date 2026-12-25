@@ -423,11 +423,6 @@ impl<B: Body> History<B> {
         log.is_some_and(|log| log.changed.load(Ordering::Relaxed))
     }
 
-    /// Makes the next `lock` read the log again.
-    pub fn read_again(&mut self) {
-        self.seen = None;
-    }
-
     pub fn has_open_calls(&self) -> bool {
         !self.open_calls().is_empty()
     }
@@ -525,6 +520,16 @@ impl<B: Body> History<B> {
     /// calls. From here on the history reads the file it writes.
     pub fn lock(&mut self) -> Result<LogWriter, Error> {
         let lock = SessionLock::acquire(&self.paths.lock(), limits::SESSION_LOCK_WAIT)?;
+        self.open_locked(lock)
+    }
+
+    /// Reads the log again under the lock that `writer` holds.
+    pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
+        self.seen = None;
+        self.open_locked(writer.lock)
+    }
+
+    fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
         let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(&self.paths));
@@ -564,7 +569,7 @@ impl<B: Body> History<B> {
             broken: false,
             #[cfg(test)]
             fail_sync: false,
-            _lock: lock,
+            lock,
         })
     }
 }
@@ -739,7 +744,7 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
-    _lock: SessionLock,
+    lock: SessionLock,
 }
 
 impl LogWriter {
