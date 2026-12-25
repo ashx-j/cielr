@@ -48,12 +48,29 @@ fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, S
     refuse_special(path, &args.path)?;
     let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
     let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(fail)?);
-    let start = reader.fill_buf().map_err(fail)?;
-    if let Some(mime_type) = image_type(start) {
+    let mime_type = start_type(&mut reader).map_err(fail)?;
+    if let Some(mime_type) = mime_type {
         return read_image(reader.into_inner(), mime_type, &args.path);
     }
     read_text(reader, args, cancel)
 }
+
+/// `image_type` of a file, whose reader stays at the start.
+fn start_type(reader: &mut BufReader<impl Read + Seek>) -> std::io::Result<Option<&'static str>> {
+    let start = reader.fill_buf()?;
+    if start.len() >= IMAGE_TYPE_BYTES {
+        return Ok(image_type(start));
+    }
+    // The file ends here, or its file system gave less than there is.
+    let mut start = Vec::with_capacity(IMAGE_TYPE_BYTES);
+    let mut first = reader.by_ref().take(IMAGE_TYPE_BYTES as u64);
+    first.read_to_end(&mut start)?;
+    reader.rewind()?;
+    Ok(image_type(&start))
+}
+
+/// How many bytes `image_type` looks at.
+const IMAGE_TYPE_BYTES: usize = 12;
 
 /// The type of an image file by its first bytes, if a provider takes that type.
 pub fn image_type(magic: &[u8]) -> Option<&'static str> {
@@ -295,6 +312,7 @@ impl<'a> Lines<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
     use std::time::Duration;
 
     use serde_json::json;
@@ -399,6 +417,34 @@ mod tests {
                 assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));
             }
         });
+    }
+
+    #[test]
+    fn an_image_is_known_when_its_start_comes_in_pieces() {
+        struct Pieces(Cursor<&'static [u8]>);
+        impl Read for Pieces {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let size = buffer.len().min(5);
+                self.0.read(&mut buffer[..size])
+            }
+        }
+        impl Seek for Pieces {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let files: [(&[u8], _); 3] = [
+            (b"RIFF\x04\0\0\0WEBPmore", Some("image/webp")),
+            (b"GIF89a", Some("image/gif")),
+            (b"RIFF, a text", None),
+        ];
+        for (file, expected) in files {
+            let mut reader = BufReader::new(Pieces(Cursor::new(file)));
+            assert_eq!(super::start_type(&mut reader).unwrap(), expected);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, file);
+        }
     }
 
     #[test]
