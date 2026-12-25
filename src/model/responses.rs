@@ -1078,7 +1078,7 @@ fn retry_after(headers: &Headers) -> Option<Duration> {
 
 /// The process's one HTTP client, for every model request and the model list. It is made at
 /// the first request and kept.
-pub fn http_client() -> Result<http::Client, rustls::Error> {
+pub fn http_client() -> Result<http::Client, http::Error> {
     http::Client::new()
 }
 

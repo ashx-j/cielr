@@ -317,7 +317,7 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 /// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
-pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+pub const ERROR_BODY_MAX_BYTES: usize = 128 * KIB;
 
 /// Characters of a provider's or MCP server's own words kept in an error message. Longer words
 /// are cut.

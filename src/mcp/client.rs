@@ -235,7 +235,7 @@ pub struct HttpClients {
 }
 
 impl HttpClients {
-    fn of(&self, url: &Url) -> Result<http::Client, rustls::Error> {
+    fn of(&self, url: &Url) -> Result<http::Client, http::Error> {
         let made = if url.https { &self.secure } else { &self.plain };
         if let Some(client) = made.get() {
             return Ok(client.clone());

@@ -36,6 +36,7 @@ use std::task::Poll;
 use rustls::ClientConfig;
 use rustls::client::Resumption;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::task::{self, AbortHandle};
 
 pub use answer::Answer;
@@ -57,6 +58,7 @@ struct Shared {
     tls: Option<Tls>,
     proxies: Proxies,
     idle: Mutex<Vec<Idle>>,
+    waiting: Mutex<Vec<Waiting>>,
 }
 
 /// An open connection without a request.
@@ -64,6 +66,12 @@ struct Idle {
     origin: Origin,
     connection: Connection,
     watch: Watch,
+}
+
+/// A request whose new connection is not open yet. It takes one that gets free before.
+struct Waiting {
+    origin: Origin,
+    offer: oneshot::Sender<Connection>,
 }
 
 /// The task that closes an idle connection when its server does.
@@ -99,14 +107,14 @@ struct Tls {
 
 impl Client {
     /// A client that uses the proxies of the environment.
-    pub fn new() -> Result<Client, rustls::Error> {
+    pub fn new() -> Result<Client, Error> {
         let config = tls::client_config()?;
         Ok(Client::with(Some(config), Proxies::from_env()))
     }
 
     /// A client that uses no proxy. Without `tls` it reaches `http` addresses only, and loads no
     /// certificates.
-    pub fn direct(tls: bool) -> Result<Client, rustls::Error> {
+    pub fn direct(tls: bool) -> Result<Client, Error> {
         let config = tls.then(tls::client_config).transpose()?;
         Ok(Client::with(config, Proxies::default()))
     }
@@ -116,6 +124,7 @@ impl Client {
             tls: config.map(Tls::from),
             proxies,
             idle: Mutex::default(),
+            waiting: Mutex::default(),
         }))
     }
 
@@ -146,10 +155,17 @@ impl Client {
         let connection = match self.idle(&origin) {
             Some(connection) => connection,
             None => {
+                let mut freed = self.0.wait_for(&origin);
                 // On the heap, since it is large and most requests find a connection.
-                let link = Box::pin(connect::open(url, proxy, self.0.tls.as_ref())).await;
-                let failed = |cause| Error::Connect(url.to_string(), cause);
-                Connection::new(link.map_err(failed)?)
+                let mut opened = Box::pin(connect::open(url, proxy, self.0.tls.as_ref()));
+                tokio::select! {
+                    biased;
+                    Ok(connection) = &mut freed => connection,
+                    link = &mut opened => {
+                        let failed = |cause| Error::Connect(url.to_string(), cause);
+                        Connection::new(link.map_err(failed)?)
+                    }
+                }
             }
         };
         Ok(Connected {
@@ -182,6 +198,34 @@ impl Shared {
     fn idle(&self) -> MutexGuard<'_, Vec<Idle>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<Waiting>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives the next connection to `origin` that gets free, after those who waited before.
+    fn wait_for(&self, origin: &Origin) -> oneshot::Receiver<Connection> {
+        let (offer, freed) = oneshot::channel();
+        let mut waiting = self.waiting();
+        waiting.retain(|other| !other.offer.is_closed());
+        waiting.push(Waiting {
+            origin: origin.clone(),
+            offer,
+        });
+        freed
+    }
+
+    /// Hands `connection` to a request that waits for one, or back.
+    fn offer(&self, origin: &Origin, mut connection: Connection) -> Option<Connection> {
+        let mut waiting = self.waiting();
+        while let Some(first) = waiting.iter().position(|other| other.origin == *origin) {
+            match waiting.remove(first).offer.send(connection) {
+                Ok(()) => return None,
+                Err(back) => connection = back,
+            }
+        }
+        Some(connection)
+    }
 }
 
 impl Home {
@@ -190,10 +234,13 @@ impl Home {
         if !connection.is_idle() {
             return;
         }
+        let shared = &self.client.0;
+        let Some(connection) = shared.offer(&self.origin, connection) else {
+            return;
+        };
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
-        let shared = &self.client.0;
         let mut idle = shared.idle();
         let watch = runtime.spawn(close_with_server(Arc::downgrade(shared)));
         idle.push(Idle {
@@ -446,6 +493,12 @@ impl fmt::Display for Error {
             Error::Connect(url, _) | Error::Send(url, _) => write!(f, " for url ({url})"),
             Error::Unusable(_) | Error::Body(_) => Ok(()),
         }
+    }
+}
+
+impl From<rustls::Error> for Error {
+    fn from(error: rustls::Error) -> Error {
+        Error::Unusable(error.to_string())
     }
 }
 

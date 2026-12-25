@@ -756,6 +756,42 @@ fn requests_go_through_tls() {
     server.join().unwrap();
 }
 
+/// Such as the answer to an MCP server's own request, right before cielR exits.
+#[test]
+fn a_connection_that_gets_free_goes_to_the_request_that_waits() {
+    let (port, server) = serve(|listener| {
+        let mut first = secured(accept(&listener));
+        read_head(&mut first);
+        // The 2nd connection never gets past its handshake.
+        let slow = accept(&listener);
+        first.write_all(OK).unwrap();
+        read_head(&mut first);
+        first.write_all(OK).unwrap();
+        first.flush().unwrap();
+        drop(slow);
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        let first = client
+            .connect(Request::new("GET", url.clone()))
+            .await
+            .unwrap();
+        let ask = async {
+            let mut answer = first.send(b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        };
+        let wait = async {
+            let request = Request::new("GET", url);
+            let mut answer = client.send(request, b"").await.unwrap();
+            assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        };
+        tokio::join!(ask, wait);
+        assert!(client.0.waiting().iter().all(|one| one.offer.is_closed()));
+    });
+    server.join().unwrap();
+}
+
 #[test]
 fn a_certificate_for_another_name_or_from_nobody_fails() {
     let ask = |config: ClientConfig, host: &str| {
