@@ -3,7 +3,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::ops::Range;
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use super::body::{Framing, Step};
@@ -18,6 +18,9 @@ pub struct Answer {
     connection: Option<Connection>,
     /// Where the connection goes after the body, unless it has to close.
     home: Option<Home>,
+    /// How many more bytes of the body come at least before one matters.
+    quiet: usize,
+    low_mark: i32,
 }
 
 impl Answer {
@@ -33,6 +36,8 @@ impl Answer {
             connection: Some(connection),
             home: home.filter(|_| head.keeps_the_connection()),
             head,
+            quiet: 0,
+            low_mark: 1,
         })
     }
 
@@ -53,6 +58,23 @@ impl Answer {
         match self.framing {
             Framing::Length(length) => Some(length),
             _ => None,
+        }
+    }
+
+    /// Promises that nothing in the next `bytes` of the body matters before they are all here.
+    pub fn expect(&mut self, bytes: usize) {
+        self.quiet = bytes;
+    }
+
+    fn rest(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(connection) = &self.connection {
+            let quiet = self.quiet.saturating_sub(connection.unread().len());
+            let mark = quiet.clamp(1, 16 * 1024) as i32;
+            if mark != self.low_mark {
+                connection.link.set_low_mark(mark);
+                self.low_mark = mark;
+            }
         }
     }
 
@@ -79,7 +101,11 @@ impl Answer {
                 }
                 Ok(Step::More { skip }) => {
                     connection.take(skip, 0);
-                    match ready!(connection.poll_fill(cx)) {
+                    let Poll::Ready(filled) = connection.poll_fill(cx) else {
+                        self.rest();
+                        return Poll::Pending;
+                    };
+                    match filled {
                         Ok(0) => break self.framing.at_close().map_err(io::Error::other),
                         Ok(_) => {}
                         Err(error) => break Err(error),
@@ -87,6 +113,9 @@ impl Answer {
                 }
                 Ok(Step::End { skip }) => {
                     connection.take(skip, 0);
+                    // The next answer may be short.
+                    self.quiet = 0;
+                    self.rest();
                     match (self.connection.take(), self.home.take()) {
                         (Some(connection), Some(home)) => home.keep(connection),
                         (Some(connection), None) => connection.link.end(),

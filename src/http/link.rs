@@ -93,6 +93,25 @@ impl Link {
         }
     }
 
+    /// Has the kernel wake nobody for this connection before `bytes` more have arrived. A close or
+    /// an error wakes at once.
+    #[cfg(target_os = "linux")]
+    pub fn set_low_mark(&self, bytes: i32) {
+        use std::os::fd::AsRawFd;
+        match self {
+            Link::Tcp(tcp) => unsafe {
+                libc::setsockopt(
+                    tcp.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVLOWAT,
+                    (&raw const bytes).cast(),
+                    size_of::<i32>() as libc::socklen_t,
+                );
+            },
+            Link::Tls(tls) => tls.under.set_low_mark(bytes),
+        }
+    }
+
     /// Ends a connection that no other request goes out on.
     pub fn end(mut self) {
         if let Link::Tls(tls) = &mut self

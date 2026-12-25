@@ -701,6 +701,8 @@ struct Stream {
     request_id: Option<String>,
     /// The answer so far on route `anthropic`, whose events are of another kind.
     message: Option<anthropic::Message>,
+    /// The arguments so far of the function call that is being written.
+    arguments: Option<usize>,
 }
 
 impl Stream {
@@ -735,9 +737,11 @@ impl Stream {
             "response.reasoning_summary_part.done" => {
                 self.emit(on_event, StreamEvent::ReasoningDelta("\n\n"));
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+            "response.function_call_arguments.delta" => {
                 self.output = true;
+                *self.arguments.get_or_insert(0) += delta.len();
             }
+            "response.function_call_arguments.done" => self.output = true,
             "response.output_item.added" => {
                 if let Some(item) = event.item {
                     self.emit(on_event, StreamEvent::ItemAdded(item));
@@ -748,6 +752,7 @@ impl Stream {
                     .item
                     .ok_or_else(|| self.fatal("An output item ended without the item", None))?;
                 self.output = true;
+                self.arguments = None;
                 self.items.push(item.to_owned());
                 on_event(StreamEvent::ItemDone(
                     self.items.last().expect("just pushed"),
@@ -1366,6 +1371,8 @@ impl<C: Credentials> Client<C> {
                     return Ok(finished);
                 }
             }
+            let quiet = stream.arguments.map_or(0, |bytes| bytes + 200);
+            response.expect(quiet.saturating_sub(decoder.held()));
             if got_event {
                 stream.last_event = Some(Instant::now());
             }
