@@ -1,0 +1,104 @@
+# Log of the climb
+
+What was tried to make cielR cost less than release 0.1.0 (commit 61688f2), and what came of it. The newest entry is on top. "Judge" is `scripts/judge.sh`, "exam" is the benchmark in `cielr-bench`, and "lab" is the climb's own quick measurement (branch `climb/lab`), which decides nothing.
+
+## What we know about the floor
+
+- **CPU.** The exam's scripted work sends 346 MB and streams about 6,000 pieces at a real model's pace. A bare client needs at least 219 ms for the bodies and 246 to 456 ms for the pieces on the exam's machine. So 294 ms, 10x less than the release's 2,935, cannot be reached. Most of a paced piece's cost is the processor waking up at a low clock.
+- **Sending**, in ms of CPU per MB: rustls with 256 KiB writes 0.63, reqwest with a new 64 KiB buffer per piece (the release) 2.07, with 16 KiB pieces 1.03, with reused 256 KiB buffers 0.86. A buffer of 32 KiB or more is a fresh mapping each time.
+- **Memory.** An open thread of the release holds 868 KiB of its own after 3 small turns: 455 are free memory the allocator keeps, 284 live data, 88 the main thread's stack, 48 the stacks of pool threads.
+
+- **What a user notices.** With a provider 20 or 60 ms away, everything local before a request is about 1.5 ms of a turn's 31 to 92 ms. All of level 3 (ab1cbac) sends the first request of a second turn at most 0.4 ms earlier than 0.1.0. What saves real time is work that overlaps with the network: connecting while a slow MCP server (30 ms per answer) still starts brings the first turn and a resume 32 to 100 ms forward. The lab's provider is on the same machine and hides both, and it hid a 10 ms wait that cost 11 ms. Test each change of the start with a distant provider too (`climb/review-start`, `far.py`).
+
+## Attempts
+
+### 1. MERGED: the order of the binary, a heap of cielR's own, and requests that leave in fewer writes, #123 (ebbf6b7c, main 623e99b6)
+
+What it does:
+
+- **Order of the code (#87, #109, #111).** Linux maps a file in pieces of 64 KiB, so a thread that runs 2 MB of scattered functions keeps most of the 7 MB binary in memory. `scripts/layout/` records real use (both subscriptions, both key routes, tools, MCP servers, a Claude Code thread) and writes `order.txt`, and the linker puts the listed functions and constants next to each other. The check in CI fails when more than 3% of the functions that run are missing from the list.
+- **A heap of its own on Linux (#92, #108).** `src/heap.rs` replaces zig's `SmpAllocator`, which keeps 1 set of free lists per CPU and never gives memory back (see "main's memory grows in long threads"). It returns free pages after a turn, in the turn's own time.
+- **Requests (3 commits on `src/model/responses.rs`).** Each piece of a body leaves in 1 write with its frame, and an answer that arrives before the request ends is kept. The release loses many of these answers: it reports a broken connection instead of the provider's reason.
+
+Judge (runner): REVIEW, memory 37.2 to 22.4 (-39.7%), CPU 184.4 to 163.2 ms (-11.7%). `differ.py`: 0 of 1,965 sessions differ. Lab, medians of 3 runners: a thread as Ciel opens it 6.21 to 1.79 MiB empty and 8.94 to 5.21 after a turn, CPU of a turn -8.9%, of building a long thread -30%, of a resume -34%.
+
+Worse than the release, and accepted: 8 greps at once cost 7 to 12% more CPU on Intel and 8 finds 4 to 15% more, with the same time. 8 mixed searches take up to 6% more of both. In 1 case of the older refusal test, 9 of 720 early answers got lost with 1 image, 1 of 720 before. All other cases got better, for example 0 of 1,620 against 95 with 1 or 2 images and 1 MB of text.
+
+Exam of d17b39ec: all limits kept, correctness same, 11 rounds. Memory **1.76x** (each of 5 open threads 2.10 to 1.20 MiB; 1 thread alone 8.16 to 4.32, 1.89x), speed **1.15x** (start to first request 6.26 to 5.91 ms with a floor of 3.58; CPU over all work 3,023 to 2,612 ms, 1.16x; a replayed turn 47.4 to 41.7 ms, 1.17x; resume to first request 27.1 to 24.3 ms, 1.16x). It was not merged, because the examiner found 2 faults by reading: a large text left in 1 piece on the Anthropic route, and an early answer hid the error of an image that could not be read. Our own auditor had found the first one an hour before. Read the diff as the examiner does BEFORE the exam.
+
+Exam of 05237c08, the repaired version: all limits kept, correctness same, 11 rounds, 118 of 429 measurements disturbed. Memory 1.67x (each of 5), speed 1.10x (start to first request). Its list of functions was older than its code, which costs memory. It was not merged, because the examiner found 2 more faults by reading: after a failed request the look for an unreadable image had no deadline, and a connection that broke inside the body counted as a paid request, so a key route sent it again 1 time instead of 3. 2 other readers had missed both.
+
+**Exam of ebbf6b7c, merged.** All limits kept, correctness same, 8 rounds, 7 of 312 measurements disturbed, and the reading found nothing that calls for a rejection. Memory **1.75x** (1.73 to 1.77, each of 5 threads 2.10 to 1.20 MiB; 1 thread alone 1.93x), speed **1.14x** (1.10 to 1.16, start to first request 6.24 to 5.91 ms with a floor of 3.58; CPU 1.15x, a replayed turn 1.24x, resume to first request 1.16x). Judge: REVIEW, memory 37.2 to 21.9 (-41.4%), CPU 192.8 to 169.3 ms (-12.2%). Since 05237c08: thread stacks that cannot get a huge page (38% of idle processes did where Linux uses them on its own), both repairs, and a new list. The examiner noted about 49 more page faults for 5 threads in the first turn after idle.
+
+What we learned:
+
+- For each of 5 open threads 1 KiB of own memory weighs as much as 5 KiB of the binary, because the threads share the binary.
+- An exam from a noisy laptop is worth nothing. The first try (an older version of this) was inconclusive: 1.77x for 1 thread, 1.57x for each of 5, CPU 1.11x. Since then nothing else runs on that machine during an exam.
+- A list of functions gets stale with every larger change. With the old list an empty thread of the next step took 2.56 MiB, with a new one 1.58. So the recording is always the last commit.
+- Measure with transparent huge pages set to `always` too. A 2 MiB stack got a whole huge page for its first byte.
+- Every fault an examiner found was a small change on a path that rarely runs: a wait without a deadline, a retry limit that got lower in 1 case, an error that hid another. Readers who know that find more.
+- `Vec` and zeroed memory: the heap has to keep `errno`, return zeroed memory for `calloc` and survive a thread that ends. `climb/lab` has a checking heap that proves it (`climb/ci/run.sh checked`).
+
+### Ideas that did not work
+
+- **A runtime of cielR's own instead of tokio** (study, branch `climb/runtime-study`). Saves 0.1 to 0.2 MiB per process and under 1 us per streamed event, for about 1,000 lines of wakeup code. The prototype lost a wakeup that every simple test had missed. What helped is tokio's own `LocalRuntime` in place of `LocalSet`: it ends the waits of 0 ms (2,177 in a coding turn, then 6), and is part of #70.
+
+## Fact: main's memory grows in long threads
+
+A thread of 200 turns on 4 CPUs held up to 266 MiB of its own memory on the `anthropic` route and up to 39 MiB on `chatgpt`, with a live heap of about 6 MiB. The cause is zig's `SmpAllocator`: 1 set of free lists per CPU, and a thread that moves to another set does not see the blocks it freed before. A run pinned to 1 CPU does not show it, so measure memory without pinning. cielR's own heap (#82) ends it: 6.6 MiB at most, 1.4 MiB at most together with the history in the log (#73).
+
+## Parked: the turn loop, #72 (df57b4c)
+
+Idea: append to the thread's log on the runtime thread instead of through the blocking pool, and clone and buffer less between requests. A round with a read-only tool took 50 us less CPU (5 to 6%), nothing measurable on a whole turn. The review found that a slow append then freezes every thread of the process: with writes delayed by 1.5 s the other thread's text stopped 5 times for 1.5 s (0.04 s on main), and on a busy laptop's ext4 a single append took 517 ms. So file writes stay off the runtime thread. No lost work and no change to the order of writes and syncs was found.
+
+## Parked: optimize cielR's own code for size, #78 and climb/less-code-2 (14bf254)
+
+Saves 270 KB of the functions a session runs, but turns automatic vector code off, so loops over bytes get 2 to 5 times slower and need `memchr` or the like. With 3 of them replaced a tool turn still takes 4.6% more instructions than the same code at the normal setting. Kept: the commit that puts `memchr` into the 3 searches (e98cdd7), 4.0% fewer instructions in a tool turn at the normal setting. Sizing down dependencies gains 49 KB more for 5% CPU. A profile that moves unused blocks away gets more, see there.
+
+## Rejected: read the root certificates on demand, #75 (45448a1)
+
+Took 0.24 MiB off an empty thread on main, but nearly all of that was freed parse memory that cielR's own heap gives back anyway. On top of the heap, keeping no roots at all saves 33 to 48 KiB for each of 5 open threads. The review also showed that roots read after the start change what a running process trusts, that a hanging file freezes it and that a deleted one breaks it. Left to try: decode the roots faster at start, which costs about 0.6 of the 2.4 ms until cielR is ready.
+
+## Rejected: pad jumps away from 32-byte borders, climb/jcc
+
+Kaby Lake decodes a jump that crosses such a border slowly, so padding (`-x86-branches-within-32B-boundaries`) looked like the cure for the slower turn of the first layout. In 180 rounds on thinkpad2 it changed a turn's CPU by -0.9% (-2.2 to +1.5) and its time by +1.4% (+0.4 to +3.2) against the same order without padding, and it grows the file by 2.4%. What helped was the order itself: functions in the order of their first call take a turn's instruction TLB misses from 30,000 to 9,000 in a simulation, and its CPU 2.4% (1.0 to 4.2) below the release. The first layout, alphabetical inside its groups, was 2.5% above it. 32-byte alignment of all functions gained nothing either.
+
+## Rejected in part: start reads while the answer still streams, #93 (2803be5)
+
+`read`, `grep`, `find` and `ls` began as soon as their call was complete in the stream. An 11-request turn waits 2 to 5 of its 15 ms less, also when the pause before the end of the answer is only 1 ms. The review showed that the model can then get an old file next to newer news: a background command or the user changes the file while the answer goes on, and the window is the rest of the answer instead of the moment of the read. Results of a cut-off answer also piled up to 373 MiB, and 2 hanging reads left the log without a pool thread. Some milliseconds are not worth a wrong file for the model. Kept: the sign-in file is read in the pool trip that logs the last tool result, and private paths are looked up on the pool.
+
+## Rejected: reuse the buffers of a request body, #86 (501fc0f)
+
+On main, handing out the same 64 KiB buffers again took 23 to 25% off the CPU of building a long thread, because every new buffer costs page faults. cielR's own heap keeps those pages, so on top of it only 1.9% (4.0% not pinned to 1 CPU) is left, for 60 lines. A first version with only 2 buffers also lost early answers of the provider: hyper then notices that the body was cut before it reads the answer. Left to try: `BODY_PIECE = 64 * 1024 - 16`, so that a piece fits into 1 write with its chunk frame (135 of 332 writes were tiny ones).
+
+## Sleeping through tool arguments (climb/quiet-args, #106): parked, needs Ash
+
+While a call's arguments stream, cielR does nothing with the pieces, and the end of the item repeats them. Raising `SO_RCVLOWAT` on the provider's socket for that time took a paced `write` call of 896 pieces from 76.3 to 15.9 ms of CPU and from 931 to 140 wakeups. But an event shorter than the mark that nothing follows gets stuck: `error`, `response.failed`, `response.incomplete`, a text piece beside the call. A timer that drops the mark after 20 ms frees it (28.3 ms of CPU, 299 wakeups), and then a failure and its retry come up to 20 ms late.
+
+Parked: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
+
+## Rejected: split and sort the code by a profile, climb/hot-code (2f3534b)
+
+LLVM took a profile of the recorded sessions, moved code that never ran into a part of its own and used the counts for its branches. 4 kinds were built. The best one (branch directions only) took 4.1% off the CPU of all lab plays and 8.3% off a streamed answer. But in a clean pair with lists from the same sessions, a thread held 7.7% more memory when empty, 5.6% more after a turn and 2.2% more for each of 5. The kind that only splits saved 4% for each of 5 with MCP servers, and an empty thread held 17% more.
+
+The reason: a branch that the sessions did not take runs from the split part, and each such place maps up to 64 KiB of the file. The profile also adds 3.8 MB to the repo and 48 minutes to every recording. A gain measured on the sessions that made the profile, or the list, proves nothing: play others. The table of what runs is on `climb/hot-code-table`.
+
+## Seen on the way
+
+musl's static start never applies RELRO, so `.data.rel.ro` and `.got` stay writable in the shipped Linux binary, in the release as well. Making them read-only after the start would be a hardening change of its own.
+
+- **Several client lines in 1 write (parked, not built).** Honest under conditions, but `long` has 1.26 lines per network read and 71% of the reads bring exactly 1. The most it could save is 1.9% of a turn's CPU, and the first line of a read would wait 41 us in the median, 415 us at p90.
+- **Fewer trips to the blocking pool (parked).** `long` makes 1,923 trips for 92 requests. 1,415 read the log or an image and go away with `cachestat`. Joining what is left saves about 0.5% of `long`.
+- **The symlink check of a path in 1 system call (#98, parked).** `readlink` calls of a turn fall from 642 to 64 and its CPU by 1.6%. While a folder and a link are swapped without pause, a read after the new check hit a protected file in 40% of tries, on main in 17%. Too little gain for a weaker safety check. Its generators found that the heap overwrote `errno`.
+- **Sessions as tasks of tokio's `LocalRuntime` (#94, parked).** 1 system call and 2 us less per streamed piece in its own measurement. On 3 runners neither turn, start nor stream got clearly faster, a turn had 26% more context switches, and an empty thread held 0.24 MiB more.
+- **Line hashes with AVX2 (`climb/edit-cost-lanes`, parked).** Hashes 8 lines at once and saves 1 ms for the first edit of a 300 KB file on thinkpad2, 0.2 ms on a runner with SHA instructions. That is not worth 290 lines of hand-written SHA-256.
+- **Regex, TLS and `ignore` crates compiled for size (parked).** With `opt-level = "s"` a coding turn runs 138 KiB less code of 2,357, a Claude turn 90 KiB less. The start costs 2.6% more instructions in user code and a grep with a pattern 21% more. `"z"` saves less and costs more. cielR's own code is 1,404 of the 2,357 KiB, so the gain is there.
+- **tokio's sharded queue for blocking work (parked).** CPU of `long` -0.4% on an NVMe disk (90%: -0.7 to +0.7), -2.9% in /dev/shm, a turn -0.3%. It helps only where file reads go to the pool, which a real disk no longer needs, it is unstable in tokio and drops the order of waiting jobs.
+- **Reading the events of the stream in fewer steps (#71, #121, parked).** On thinkpad2 it took 2.7% off the CPU of all plays, on 3 runners and the newer base only 1.2% (streaming alone 4 to 5%). A resumed long thread then held 0.06 MiB more, because fewer allocations also mean fewer looks of the heap for pages it can return. A gain measured on 1 machine and an old base is not a gain yet.
+- **14 block sizes instead of 26, each slab 1 page (part of #112, parked).** Together with 2 smaller changes, each of 5 threads held 0.030 MiB less as Ciel starts them (2.5%) and 0.011 MiB less in the exam's setup. Blocks of 2,049 bytes then take 2.01 bytes for each byte asked, 1.27 before. Too little for that and for checking the heap once more.
+- **Images stored as base64 (not built).** Would save about 11 ms of `long` (2.7%) and nothing without images, for 33% more disk and a new file format.
+- **How low the CPU can go.** On thinkpad2 all plays of the lab need 1,263 ms on 0.1.0. Encrypting, sending and reading the 176 MB that `long` sends takes 124 ms alone, so 10x (126 ms) is impossible as long as every request carries the whole history. Keeping only the kernel, the cipher and base64 leaves about 408 ms (3.1x), with half of cielR's present code about 492 ms (2.6x).
+
+## Rejected after a count: give back free pages inside slabs of the heap
+
+Counted in running processes on 2bc7653d: pages inside slabs of 2 to 7 pages that hold no live block are 12.4 KiB for each of 5 open threads after 2 turns and 16.9 KiB after 11, 1.5 to 2% of a thread's own memory. The rest of the 60 KiB of free blocks lies in pages that also hold a live block, which only other class sizes could change (see the 14 block sizes, #112). Nothing was built.
