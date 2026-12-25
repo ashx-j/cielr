@@ -106,7 +106,7 @@ impl SseDecoder {
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
-                    Data::Line(from, to) => String::from_utf8_lossy(&self.buf[*from..*to]),
+                    Data::Line(from, to) => lossy(&self.buf[*from..*to]),
                     Data::Joined(text) => Cow::Borrowed(text.as_str()),
                     Data::None => unreachable!("checked above"),
                 });
@@ -126,19 +126,24 @@ impl SseDecoder {
             self.data = match std::mem::take(&mut self.data) {
                 Data::None => Data::Line(value_start, line_end),
                 Data::Line(from, to) => {
-                    let mut text = String::from_utf8_lossy(&self.buf[from..to]).into_owned();
+                    let mut text = lossy(&self.buf[from..to]).into_owned();
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
                 Data::Joined(mut text) => {
                     text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(&self.buf[value_start..line_end]));
+                    text.push_str(&lossy(&self.buf[value_start..line_end]));
                     Data::Joined(text)
                 }
             };
         }
     }
+}
+
+/// `String::from_utf8_lossy`, which reads valid text a byte at a time, after a faster check.
+fn lossy(bytes: &[u8]) -> Cow<'_, str> {
+    str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 #[cfg(test)]

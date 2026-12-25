@@ -18,10 +18,13 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::future::poll_fn;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde::ser::SerializeStruct;
@@ -1691,7 +1694,6 @@ impl<C: Credentials> Client<C> {
             })?;
 
         let mut decoder = SseDecoder::default();
-        let remedy = self.credentials.remedy();
         let mut silence = pin!(sleep_until(first_event));
         loop {
             let deadline = stream
@@ -1718,6 +1720,7 @@ impl<C: Credentials> Client<C> {
             let mut got_event = false;
             while let Some(data) = decoder.next_event() {
                 got_event = true;
+                let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     if way.kept {
                         response.finish(self.timing.between_events);
