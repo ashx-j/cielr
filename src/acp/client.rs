@@ -371,9 +371,16 @@ pub fn take_images(line: &mut Vec<u8>) -> Vec<CutImage> {
 
 /// Puts the images back into the line they were cut out of.
 pub fn uncut(line: &mut Vec<u8>, images: Vec<CutImage>) {
-    for CutImage { at, data } in images.into_iter().rev() {
-        line.splice(at..at, data.into_bytes());
+    let size: usize = images.iter().map(|image| image.data.len()).sum();
+    let mut whole = Vec::with_capacity(line.len() + size);
+    let mut from = 0;
+    for CutImage { at, data } in images {
+        whole.extend_from_slice(&line[from..at]);
+        whole.extend_from_slice(data.as_bytes());
+        from = at;
     }
+    whole.extend_from_slice(&line[from..]);
+    *line = whole;
 }
 
 /// Where the data of each image is in the line of a prompt. None for any other line, nor for one
