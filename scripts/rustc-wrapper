@@ -2,11 +2,15 @@
 # rustc wrapper set in .cargo/config.toml. For x86_64-pc-windows-gnu it adds
 # `-C dlltool=<this folder>/zig-dlltool` with an absolute path: a relative one in rustflags
 # breaks, because cargo runs rustc for registry crates from their own folder.
-# Every other call passes through unchanged. A RUSTC_WRAPPER in the environment (sccache, for
+# It also leaves the folder of the registry out of the paths of the crates, which panics name. They were
+# 20 KiB between constants that every thread reads. A RUSTC_WRAPPER in the environment (sccache, for
 # example) replaces this file, and the Windows build then fails on raw-dylib crates.
 set -euo pipefail
 rustc="$1"
 shift
+if [[ "${CARGO_MANIFEST_DIR:-}" == */registry/src/* ]]; then
+  set -- "$@" "--remap-path-prefix=$(dirname "$CARGO_MANIFEST_DIR")/="
+fi
 if [[ " $* " == *" --target x86_64-pc-windows-gnu "* ]]; then
   exec "$rustc" "$@" -C "dlltool=$(dirname "$(realpath "$0")")/zig-dlltool"
 fi

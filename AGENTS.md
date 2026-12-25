@@ -4,7 +4,7 @@ cielR (command `cielr`) is a small Rust coding-agent harness. It runs threads on
 
 ## Build
 
-This server has no C compiler. `.cargo/config.toml` sends every link and C compile through `scripts/zig-cc` (a wrapper around `zig cc`), and `scripts/rustc-wrapper` adds `zig dlltool` for Windows. Put `~/.cargo/bin` on `PATH`; `rust-toolchain.toml` pins the toolchain and targets. The build needs zig 0.17.0 (`~/.local/bin/zig`, or `ZIG=<path>`) and binutils' `ar`. A `RUSTC_WRAPPER` in the environment replaces `scripts/rustc-wrapper` and breaks the Windows build. Run heavy commands through `agent-build`:
+This server has no C compiler. `.cargo/config.toml` sends every link and C compile through `scripts/zig-cc` (a wrapper around `zig cc`), and `scripts/rustc-wrapper` adds `zig dlltool` for Windows and shortens the paths of crates in the binary. Put `~/.cargo/bin` on `PATH`; `rust-toolchain.toml` pins the toolchain and targets. The build needs zig 0.17.0 (`~/.local/bin/zig`, or `ZIG=<path>`) and binutils' `ar`. A `RUSTC_WRAPPER` in the environment replaces `scripts/rustc-wrapper` and breaks the Windows build. Run heavy commands through `agent-build`:
 
 - `agent-build cargo build --release` builds for this server.
 - `agent-build cargo build --release --target x86_64-pc-windows-gnu` builds `cielr.exe`. Every phase keeps it building.
