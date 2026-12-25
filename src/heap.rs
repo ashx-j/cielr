@@ -11,6 +11,8 @@
 //! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
 //!   while the lock is held, so the heap aborts instead.
 
+#[cfg(any(target_env = "musl", test))]
+mod c;
 mod system;
 
 use std::alloc::{GlobalAlloc, Layout};
