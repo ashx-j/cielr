@@ -35,7 +35,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::anthropic::{self, Heard};
@@ -345,6 +345,18 @@ enum Piece {
     End,
 }
 
+/// The bytes of a piece, which say when the connection dropped them.
+struct Written {
+    bytes: Vec<u8>,
+    _written: oneshot::Sender<()>,
+}
+
+impl AsRef<[u8]> for Written {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about
 /// `BODY_PIECE` bytes, so the body is never whole in memory.
 pub(super) struct BodyWriter {
@@ -376,20 +388,29 @@ impl BodyWriter {
         Ok(())
     }
 
-    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
-    /// piece is made only once the connection has this one. So a provider that refuses the request
-    /// and closes the connection has its answer read, before a piece fails on the closed connection.
     async fn flush(&mut self) -> Result<(), Stop> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
+        self.send(piece).await
+    }
+
+    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
+    /// piece is made only once the connection wrote this one. hyper drops an answer it has read when
+    /// it then fails to write a piece it still holds, as it does when a provider refuses the request
+    /// and closes the connection.
+    async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Stop> {
         tokio::task::yield_now().await;
-        let sent = self.tx.send(Piece::Data(piece.into())).await;
+        let (written, done) = oneshot::channel();
+        let piece = Bytes::from_owner(Written {
+            bytes,
+            _written: written,
+        });
+        let sent = self.tx.send(Piece::Data(piece)).await;
         sent.map_err(|_| Stop::Closed)?;
-        // The channel holds 1 piece, so it has room again when the connection took this one.
-        let taken = self.tx.reserve().await;
-        taken.map(drop).map_err(|_| Stop::Closed)
+        let _ = done.await;
+        Ok(())
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -439,8 +460,7 @@ impl BodyWriter {
             let (rest, encoded, last) = read.await.map_err(fail)?;
             file = rest;
             if !encoded.is_empty() {
-                let piece = Piece::Data(encoded.into());
-                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
+                self.send(encoded.into_bytes()).await?;
             }
             if last {
                 return Ok(());
