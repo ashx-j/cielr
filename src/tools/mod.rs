@@ -33,6 +33,7 @@ mod saved;
 mod shell;
 mod truncate;
 pub mod user;
+mod walk;
 mod write;
 
 use std::borrow::Cow;
@@ -246,21 +247,6 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
         b"tmp" => Some(std::env::temp_dir().join(rest)),
         _ => None,
     }
-}
-
-/// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
-/// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
-/// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
-/// It leaves out the `private` paths, and `.git` folders when `skip_git` is set.
-fn walk(root: &Path, private: Private, skip_git: bool) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |entry| {
-            !(skip_git && entry.file_name() == ".git") && !private.hides(entry.path())
-        });
-    builder
 }
 
 /// A path under `root` as the search tools print it: relative, with `/` between parts.
