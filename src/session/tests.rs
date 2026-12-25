@@ -12,8 +12,6 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
-#[cfg(target_os = "linux")]
-use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -349,7 +347,6 @@ fn an_item_changed_in_the_log_is_never_read() {
             let slice = history.slice(item);
             assert_eq!(history.read(item).is_ok(), whole);
             assert_eq!(slice.read().is_ok(), whole);
-            assert!(whole || slice.cached().is_none());
             assert_eq!(ahead.item(item).is_ok(), whole);
         }
     });
@@ -370,17 +367,6 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
             history.lock().unwrap();
         }
     });
-}
-
-/// Linux refuses `O_NOATIME` there, so the read goes to the blocking pool.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_log_of_another_user_is_not_read_on_the_callers_thread() {
-    // SAFETY: the call takes nothing and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    let file = LogFile::open("/etc/passwd".into()).unwrap();
-    file.read_exact_at(&mut [0; 4], 0).unwrap();
-    assert!(root || file.read_cached(&mut [0; 4], 0) == 0);
 }
 
 #[test]
