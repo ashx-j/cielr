@@ -355,20 +355,22 @@ def proxy():
 class Ciel:
     """Ciel's side of a running `cielr acp`. Its messages are those of `reference/wire/`."""
 
-    def __init__(self, scratch, provider, work, route, **env):
+    def __init__(self, scratch, provider, work, route, pipes=False, program="cielr", **env):
         self.scratch, self.provider, self.work, self.route = scratch, provider, work, route
         env = {"HOME": f"{scratch}/user", "CIELR_HOME": f"{scratch}/home", "PATH": f"{scratch}/user/.local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                "CIEL_THREAD_ID": "thread-1", **({KEYS[route]: "sk-layout"} if route in KEYS else {}), **env}
         self.errors = open(scratch / "stderr", "w+")
-        # Sockets, because Ciel runs on Node, which gives a child those and not pipes.
-        ours, theirs = zip(socket.socketpair(), socket.socketpair())
-        self.process = subprocess.Popen([scratch / "cielr", "acp", "--route", route], env=env, cwd=work.folder,
+        # Ciel runs on Node, which gives a child sockets. Most other clients give it pipes.
+        ours, theirs = ((), (subprocess.PIPE,) * 2) if pipes else zip(socket.socketpair(), socket.socketpair())
+        self.process = subprocess.Popen([scratch / program, "acp", "--route", route], env=env, cwd=work.folder,
                                         stdin=theirs[0], stdout=theirs[1], stderr=self.errors)
-        self.process.stdin, self.process.stdout = ours[0].makefile("wb"), ours[1].makefile("rb")
-        for end in ours + theirs:
-            end.close()
+        if not pipes:
+            self.process.stdin, self.process.stdout = ours[0].makefile("wb"), ours[1].makefile("rb")
+            for end in ours + theirs:
+                end.close()
         self.heard, self.news, self.number, self.choice = [], threading.Condition(), 1 << 30, "allow_once"
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         lines = (json.loads(line)["message"] for line in open(WIRE / "close-and-resume.ndjson") if '"from":"client"' in line)
         self.fixture = {line["method"]: line["params"] for line in lines}
         self.call("initialize", self.fixture["initialize"])
@@ -446,11 +448,11 @@ class Ciel:
         params = {**self.fixture["session/resume"], "cwd": str(self.work.folder), **more}
         if method == "session/new":
             del params["sessionId"]
-        server = params["mcpServers"][0]
-        server["url"] = f"http://127.0.0.1:{CIEL}/mcp"
-        # Only the routes that load a tool late in a way of their own get the second header.
-        server["headers"] = [{**header, "value": "Bearer ciel" if header["value"] == "<any>" else header["value"]}
-                             for header in server["headers"][:2 if self.route in ("chatgpt", "openai") else 1]]
+        for server in params["mcpServers"]:
+            server["url"] = f"http://127.0.0.1:{CIEL}/mcp"
+            # Only the routes that load a tool late in a way of their own get the second header.
+            server["headers"] = [{**header, "value": "Bearer ciel" if header["value"] == "<any>" else header["value"]}
+                                 for header in server["headers"][:2 if self.route in ("chatgpt", "openai") else 1]]
         result = self.call(method, params)
         self.session = result.get("sessionId", params.get("sessionId"))
         for option, value in ("model", MODELS[self.route]), ("reasoningEffort", "high"), ("mode", mode):
@@ -518,9 +520,28 @@ class Ciel:
         if self.process.wait(PATIENCE):
             raise SystemExit(f"cielr exited with {self.process.returncode}")
 
+    def kill(self):
+        """Ends cielR before it runs what a thread runs at its end."""
+        self.process.kill()
+        self.process.wait()
+        self.process.stdin.close()
+        # What reads its constants with valgrind lives on until here.
+        self.reader.join(PATIENCE)
+
+
+def bare(start, work, write):
+    """The least that a thread runs while it is open, with a client on pipes that has no MCP server, as its user has none."""
+    home = work.folder.parent / "home"
+    (home / "mcp.json").unlink()
+    for folder in "skills", "commands":
+        shutil.rmtree(home / folder)
+    ciel = start("chatgpt", pipes=True)
+    ciel.activate("session/new", mcpServers=[])
+    ciel.show("bare thread")
+    ciel.kill()
+
 
 def empty(start, work, write):
-    """What every thread runs, before its first prompt."""
     ciel = start("chatgpt")
     ciel.activate("session/new")
     ciel.show("empty thread")
@@ -533,6 +554,28 @@ def reopened(start, work, write):
     ciel = start("chatgpt")
     ciel.activate("session/resume", sessionId=session)
     ciel.show("reopened thread")
+    ciel.end()
+
+
+def answered(start, work, write):
+    """The least that a turn runs."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn("Hello.", [write(150)], told=write(5000))
+    ciel.show("first answer")
+    ciel.end()
+
+
+def returned(start, work, write):
+    """The user goes on in a thread that cielR wrote itself. What it runs to write it does not count."""
+    first = start("chatgpt", program="other")
+    first.activate("session/new")
+    first.script([work.grep(), work.read(8000)], [work.edit(), work.bash()], [write(800)])
+    first.ended(first.prompt("Repair the parser.", {"type": "image", "data": PICTURE, "mimeType": "image/png"}, told=write(5000)))
+    first.end()
+    ciel = start("chatgpt")
+    ciel.activate("session/resume", sessionId=first.session)
+    ciel.turn("Read it again.", [work.read(10000), work.grep()], [write(800)], told=write(5000))
     ciel.end()
 
 
@@ -704,11 +747,13 @@ def claude(start, work, write):
     again.end()
 
 
-# What threads do before their first prompt.
-STARTS = {"empty": empty, "reopened": reopened, "claude_empty": claude_empty}
+# What threads do before their first prompt, the simplest first.
+STARTS = {"bare": bare, "empty": empty, "reopened": reopened, "claude_empty": claude_empty}
 # From what most threads do to what few do, because the list keeps this order.
 PLAYS = {
     **STARTS,
+    "answered": answered,
+    "returned": returned,
     "everyday": everyday,
     "resumed": resumed,
     "varied": varied,
@@ -757,6 +802,10 @@ def main(binary, what):
         (scratch / "work/.git/HEAD").write_text("ref: refs/heads/main\n")
         (scratch / "work/.gitignore").write_text("/target\n*.log\n")
         shutil.copy(binary, scratch / "cielr")
+        # The recorder knows the binary by its bytes, so it does not see what this one runs.
+        shutil.copy(binary, scratch / "other")
+        with open(scratch / "other", "ab") as other:
+            other.write(b"\n")
         version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
         sign_in(scratch / "home", version.stdout.split()[1])
         certificates(scratch / "tls")

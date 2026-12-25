@@ -13,10 +13,11 @@ which covers errors, the commands and what is rare. It needs valgrind, Claude Co
 user namespaces, and every test of the binary has to pass, because the list would miss what does not
 run. A name leaves out what changes without the function: the crate hashes, which `*` stands for, and
 LLVM's numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
-What every start runs comes first, also of a reopened thread and on the Claude route, then what most
-sessions run, and what only the Claude route runs last. So a thread holds less
-of what others run. The functions of as many sessions are in the order of their first call, because the ones that run together
-are then close to each other. The others are in the order of their names.
+First comes what threads run before their first prompt, then what turns run. In both parts the simplest
+session comes first, then what each longer one adds to it. So a thread holds little that only others run,
+and one that does more holds pieces next to each other. Within that, functions are in the order of their
+first call, because the ones that run together are then close to each other. The others are in the order
+of their names.
 
 Of 1.1 MiB of constants a turn reads 60 KiB. Most have no name in the code. The compiler names them
 after a hash of their crate and a number, so another version, feature or profile of a dependency and
@@ -63,6 +64,8 @@ LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
+# The sessions whose turns the list is sorted by, the simplest first.
+SIMPLE = ["answered", "returned", "everyday", "claude"]
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
@@ -254,13 +257,12 @@ def record():
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
     ran = {play: called(program, play) for play in PLAYS}
-    starts = Counter(name for play in STARTS for name in ran.pop(play))
-    plays = Counter(name for names in ran.values() for name in names)
-    direct = {name for play, names in ran.items() if play != "claude" for name in names}
+    starts = [ran.pop(play) for play in STARTS]
+    turns = [ran.pop(play) for play in SIMPLE]
+    first, plays = dict.fromkeys(name for names in starts for name in names), Counter(name for names in [*turns, *ran.values()] for name in names)
     groups = {
-        # What chance decides comes first, and what only some kinds of starts run last, so a thread holds less of the others.
-        START: [*sorted(filter(WAITING.search, known)), *let_go(starts, known), *sorted(steady(starts, before), key=lambda name: -starts[name])],
-        TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])), *let_go(plays, known)],
+        START: [*sorted(steady(first, before), key=lambda name: [name not in names for names in starts]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
+        TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (*(name not in names for names in turns), -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["# What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
