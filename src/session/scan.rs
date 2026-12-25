@@ -2,6 +2,8 @@
 //! thread's log is nearly all such lines, and most of their bytes are strings. `serde_json` steps
 //! through a string from escape to escape. This looks at 64 bytes at once.
 //!
+//! The same pass finds the line's end, checks its UTF-8 and notices what `LogItem` asks about an item.
+//!
 //! It gives a line up when anything about it is not how `Line::encode` and the providers write it,
 //! so what it reads is valid JSON and serde reads the same from it.
 
@@ -9,26 +11,39 @@ use std::arch::x86_64::{
     _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8, _mm_set_epi64x, _mm_set1_epi8,
 };
 
-use super::record::{Entry, Record, ToolCall, ToolResult};
+use super::record::{Entry, Record, ToolCall, ToolResult, is_telling};
 
-/// The line's entry. `None` for any other line, also one that is not valid.
-pub(super) fn entry(line: &[u8]) -> Option<Entry<&str>> {
-    let text = str::from_utf8(line).ok()?;
-    let mut scan = Scan { text, at: 0 };
+/// A request item of a line.
+pub(super) struct Item<'l> {
+    /// UTF-8.
+    pub json: &'l [u8],
+    /// `is_telling` for one of its strings.
+    pub telling: bool,
+}
+
+/// The entry of the line at the start of `log`, and the line's length. `None` for any other line,
+/// also one that is not valid or whose end `log` does not have.
+pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
+    let mut scan = Scan {
+        bytes: log,
+        at: 0,
+        ascii: true,
+        telling: false,
+    };
     scan.skip("{\"seq\":")?;
-    let seq = scan.integer()?.parse().ok()?;
+    let seq = str::from_utf8(scan.integer()?).ok()?.parse().ok()?;
     scan.skip(",")?;
     let kind = scan.plain_string()?;
     scan.skip(":")?;
     let record = match kind {
-        "user" => Record::User(scan.item()?),
-        "assistant" => Record::Assistant(scan.item()?),
-        "thinking" => Record::Thinking(scan.item()?),
-        "tool_call" => {
+        b"user" => Record::User(scan.item()?),
+        b"assistant" => Record::Assistant(scan.item()?),
+        b"thinking" => Record::Thinking(scan.item()?),
+        b"tool_call" => {
             scan.skip("{\"callId\":")?;
-            let call_id = scan.plain_string()?.to_owned();
+            let call_id = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
             scan.skip(",\"name\":")?;
-            let name = scan.plain_string()?.to_owned();
+            let name = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
             scan.skip(",\"item\":")?;
             let item = scan.item()?;
             scan.skip("}")?;
@@ -38,9 +53,9 @@ pub(super) fn entry(line: &[u8]) -> Option<Entry<&str>> {
                 item,
             })
         }
-        "tool_result" => {
+        b"tool_result" => {
             scan.skip("{\"callId\":")?;
-            let call_id = scan.plain_string()?.to_owned();
+            let call_id = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
             scan.skip(",\"item\":")?;
             let item = scan.item()?;
             let interrupted = scan.skip(",\"interrupted\":true").is_some();
@@ -53,42 +68,51 @@ pub(super) fn entry(line: &[u8]) -> Option<Entry<&str>> {
         }
         _ => return None,
     };
-    (scan.rest() == "}\n").then_some(Entry { seq, record })
+    scan.skip("}\n")?;
+    let line = &log[..scan.at];
+    (scan.ascii || str::from_utf8(line).is_ok()).then_some((Entry { seq, record }, line.len()))
 }
 
 struct Scan<'l> {
-    text: &'l str,
-    /// Always at the start of a character.
+    bytes: &'l [u8],
     at: usize,
+    /// No string so far has a character that is not ASCII. Nothing outside of strings has one.
+    ascii: bool,
+    /// `is_telling` for a string so far.
+    telling: bool,
 }
 
 impl<'l> Scan<'l> {
-    fn rest(&self) -> &'l str {
-        &self.text[self.at..]
+    fn rest(&self) -> &'l [u8] {
+        &self.bytes[self.at..]
     }
 
     fn next(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.at).copied()
+        self.bytes.get(self.at).copied()
     }
 
     fn skip(&mut self, expected: &str) -> Option<()> {
-        self.rest().starts_with(expected).then(|| {
+        self.rest().starts_with(expected.as_bytes()).then(|| {
             self.at += expected.len();
         })
     }
 
+    /// Any space but a newline, which ends the line.
     fn skip_space(&mut self) {
-        while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.next() {
+        while let Some(b' ' | b'\t' | b'\r') = self.next() {
             self.at += 1;
         }
     }
 
     /// A number without a fraction or an exponent.
-    fn integer(&mut self) -> Option<&'l str> {
+    fn integer(&mut self) -> Option<&'l [u8]> {
         let rest = self.rest();
-        let digits = rest.strip_prefix('-').unwrap_or(rest);
-        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-        if len == 0 || len > 1 && digits.starts_with('0') {
+        let digits = rest.strip_prefix(b"-").unwrap_or(rest);
+        let len = digits
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if len == 0 || len > 1 && digits.starts_with(b"0") {
             return None;
         }
         let integer = &rest[..rest.len() - digits.len() + len];
@@ -98,16 +122,15 @@ impl<'l> Scan<'l> {
     }
 
     /// The text of a string without escapes.
-    fn plain_string(&mut self) -> Option<&'l str> {
-        let start = self.at + 1;
-        self.string()?;
-        let text = &self.text[start..self.at - 1];
-        (!text.contains('\\')).then_some(text)
+    fn plain_string(&mut self) -> Option<&'l [u8]> {
+        let text = self.string()?;
+        (!text.contains(&b'\\')).then_some(text)
     }
 
-    fn string(&mut self) -> Option<()> {
+    /// The text of a string, as it is in the line.
+    fn string(&mut self) -> Option<&'l [u8]> {
         self.skip("\"")?;
-        let bytes = self.text.as_bytes();
+        let (bytes, start) = (self.bytes, self.at);
         // Whether the byte before `at` is a backslash that escapes the one there.
         let mut escaping = false;
         while self.at < bytes.len() {
@@ -123,19 +146,22 @@ impl<'l> Scan<'l> {
             if marks.controls & inside != 0 {
                 return None;
             }
-            let mut left = escaped & inside;
+            self.ascii &= marks.high & inside == 0;
+            // Nearly all escapes are one of these 3.
+            let mut left = escaped & inside & !(marks.quotes | marks.backslashes | marks.newlines);
             while left != 0 {
                 let after = &bytes[self.at + left.trailing_zeros() as usize..];
                 match after.first()? {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'/' | b'b' | b'f' | b'r' | b't' => {}
                     b'u' if after.get(1..5)?.iter().all(u8::is_ascii_hexdigit) => {}
                     _ => return None,
                 }
                 left &= left - 1;
             }
             if ends != 0 {
-                self.at += ends.trailing_zeros() as usize + 1;
-                return Some(());
+                let end = self.at + ends.trailing_zeros() as usize;
+                self.at = end + 1;
+                return Some(&bytes[start..end]);
             }
             self.at += block.len();
         }
@@ -143,8 +169,9 @@ impl<'l> Scan<'l> {
     }
 
     /// A JSON object.
-    fn item(&mut self) -> Option<&'l str> {
+    fn item(&mut self) -> Option<Item<'l>> {
         let start = self.at;
+        self.telling = false;
         // Whether each open bracket is an object's, the innermost in the lowest bit.
         let (mut objects, mut depth) = (0u64, 0);
         if self.next() != Some(b'{') {
@@ -169,7 +196,7 @@ impl<'l> Scan<'l> {
                         _ => continue,
                     }
                 }
-                b'"' => self.string()?,
+                b'"' => self.telling_string()?,
                 b't' => self.skip("true")?,
                 b'f' => self.skip("false")?,
                 b'n' => self.skip("null")?,
@@ -192,7 +219,10 @@ impl<'l> Scan<'l> {
                         depth -= 1;
                         objects >>= 1;
                         if depth == 0 {
-                            return Some(&self.text[start..self.at]);
+                            return Some(Item {
+                                json: &self.bytes[start..self.at],
+                                telling: self.telling,
+                            });
                         }
                     }
                     _ => return None,
@@ -201,9 +231,15 @@ impl<'l> Scan<'l> {
         }
     }
 
+    fn telling_string(&mut self) -> Option<()> {
+        let text = self.string()?;
+        self.telling |= is_telling(text);
+        Some(())
+    }
+
     /// The key of an object's entry, up to its value.
     fn key(&mut self) -> Option<()> {
-        self.string()?;
+        self.telling_string()?;
         self.skip_space();
         self.skip(":")?;
         self.skip_space();
@@ -216,8 +252,12 @@ impl<'l> Scan<'l> {
 struct Marks {
     quotes: u64,
     backslashes: u64,
+    /// The letter of the escape of a newline.
+    newlines: u64,
     /// JSON allows none in a string.
     controls: u64,
+    /// Part of a character that is not ASCII.
+    high: u64,
 }
 
 impl Marks {
@@ -231,7 +271,9 @@ impl Marks {
         let mut marks = Marks {
             quotes: 0,
             backslashes: 0,
+            newlines: 0,
             controls: 0,
+            high: 0,
         };
         let (sixteens, _) = block.as_chunks::<16>();
         for sixteen in sixteens.iter().rev() {
@@ -243,6 +285,8 @@ impl Marks {
             let is = |byte: u8| _mm_cmpeq_epi8(sixteen, _mm_set1_epi8(byte as i8));
             add(&mut marks.quotes, is(b'"'));
             add(&mut marks.backslashes, is(b'\\'));
+            add(&mut marks.newlines, is(b'n'));
+            add(&mut marks.high, sixteen);
             let low = _mm_min_epu8(sixteen, _mm_set1_epi8(0x1f));
             add(&mut marks.controls, _mm_cmpeq_epi8(sixteen, low));
         }
@@ -269,16 +313,19 @@ fn escaped(backslashes: u64, escaping: &mut bool) -> u64 {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::entry;
-    use crate::session::record::Entry;
+    use crate::session::record::{Body, Entry, LogItem};
+
+    /// Where the lines are in their log.
+    const AT: u64 = 7;
 
     fn with_serde(line: &[u8]) -> Option<String> {
         let Entry { seq, record } = serde_json::from_slice::<Entry<&RawValue>>(line).ok()?;
-        Some(format!("{seq} {:?}", record.map(|_, item| item.get())))
+        Some(format!("{seq} {:?}", LogItem::loaded(record, line, AT)))
     }
 
-    fn scanned(line: &[u8]) -> Option<String> {
-        entry(line).map(|Entry { seq, record }| format!("{seq} {record:?}"))
+    fn scanned(log: &[u8]) -> Option<(String, usize)> {
+        let (Entry { seq, record }, len) = LogItem::scanned(log, AT)?;
+        Some((format!("{seq} {record:?}"), len))
     }
 
     /// Lines whose strings have escapes and their end at every place of a block.
@@ -295,6 +342,13 @@ mod tests {
             r#"{}"#,
             r#"{ "a" : [ 1 , -20 , 0 ] , "b" : { } , "c" : [ ] , "d":[[{"e":null}]] }"#,
             r#"{"a":true,"b":false,"c":[{"d":""},{"":"\ud800\/\b\f\r\t"}]}"#,
+            r#"{"role":"developer","content":[{"text":"<environment>\nü"}]}"#,
+            r#"{"role":"developer","content":[{"text":"\u003cenvironment>"},{"text":"a <environment>"}]}"#,
+            r#"{"role":"user","content":[{"text":"<environment>"},{"text":"\"blob\":"}]}"#,
+            r#"{"output":[{"blob":"1.png"},{"text":"a","blob":"2.png"}]}"#,
+            r#"{"type":"server_tool_use","blob":1}"#,
+            r#"{"a":{"type":"tool_search_tool_result"}}"#,
+            r#"{"text":"a \"server_tool_use"}"#,
         ];
         let items = blocks.chain(others.map(str::to_owned));
         let line = |item: String| {
@@ -316,22 +370,34 @@ mod tests {
     #[test]
     fn a_line_reads_as_with_serde() {
         for line in lines() {
-            let read = scanned(line.as_bytes());
-            assert!(read.is_some(), "{line}");
-            assert_eq!(read, with_serde(line.as_bytes()));
+            let read = with_serde(line.as_bytes()).unwrap();
+            let read = Some((read, line.len()));
+            assert_eq!(scanned(line.as_bytes()), read, "{line}");
+            let log = line.repeat(2);
+            assert_eq!(scanned(log.as_bytes()), read, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_without_its_end_reads_not_at_all() {
+        for line in lines().iter().step_by(13) {
+            for end in 0..line.len() {
+                assert_eq!(scanned(&line.as_bytes()[..end]), None, "{line}");
+            }
         }
     }
 
     #[test]
     fn a_changed_line_reads_as_with_serde_or_not_at_all() {
-        let check = |line: &[u8]| {
-            if let Some(read) = scanned(line) {
-                let text = String::from_utf8_lossy(line);
-                assert_eq!(Some(read), with_serde(line), "{text}");
+        let check = |log: &[u8]| {
+            if let Some((read, len)) = scanned(log) {
+                let line = log.split_inclusive(|byte| *byte == b'\n').next().unwrap();
+                let text = String::from_utf8_lossy(log);
+                assert_eq!((Some(read), len), (with_serde(line), line.len()), "{text}");
             }
         };
         let lines = lines();
-        for line in lines.iter().step_by(97).chain(&lines[lines.len() - 18..]) {
+        for line in lines.iter().step_by(97).chain(&lines[lines.len() - 60..]) {
             let line = line.as_bytes();
             for at in 0..line.len() {
                 check(&line[..at]);

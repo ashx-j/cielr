@@ -248,16 +248,22 @@ impl<B: Body> History<B> {
         let mut entries = Vec::new();
         // A line before the last compaction may hold a record this version cannot read.
         let mut unreadable_record = None;
-        while reader.read_line()? {
-            let line = &reader.buffer[reader.line.clone()];
-            let at = reader.start.offset;
-            if let Some(entry) = B::scanned(line, at) {
+        loop {
+            let scanned = match reader.scanned() {
+                None if !reader.read_line()? => break,
+                // The line may be whole only now.
+                None => B::scanned(reader.line(), reader.start.offset).map(|(entry, _)| entry),
+                scanned => scanned,
+            };
+            if let Some(entry) = scanned {
                 if entry.seq > reader.last_seq {
                     reader.last_seq = entry.seq;
                     entries.push(entry);
                 }
                 continue;
             }
+            let line = &reader.buffer[reader.line.clone()];
+            let at = reader.start.offset;
             let entry = serde_json::from_slice::<Entry<&RawValue>>(line).ok();
             let (seq, compacts) = match &entry {
                 Some(entry) => (entry.seq, matches!(entry.record, Record::Compaction(_))),
@@ -986,12 +992,26 @@ impl LogReader {
                 return Ok(false);
             }
         }
+        self.took_line();
+        Ok(true)
+    }
+
+    /// `read_line` for a line that is in `buffer` whole and that `Body::scanned` reads.
+    fn scanned<B: Body>(&mut self) -> Option<Entry<B>> {
+        let unread = &self.buffer[self.line.end..self.filled];
+        let (entry, len) = B::scanned(unread, self.next.offset)?;
+        self.line = self.line.end..self.line.end + len;
+        self.took_line();
+        Some(entry)
+    }
+
+    /// `line` is a new one.
+    fn took_line(&mut self) {
         self.start = self.next;
         self.next = Position {
             offset: self.next.offset + self.line.len() as u64,
             lines: self.next.lines + 1,
         };
-        Ok(true)
     }
 
     /// Reads on in the file, behind the start of a line in `line`, which it moves to the front of

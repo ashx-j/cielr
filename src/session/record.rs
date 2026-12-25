@@ -503,8 +503,9 @@ pub trait Body: Sized {
     const IN_LOG: bool;
     /// `record`, whose items are slices of `line`, a line that starts at `at` in the log.
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<Self>;
-    /// The entry of `line`, if there is a faster way than `serde_json` to read it.
-    fn scanned(_line: &[u8], _at: u64) -> Option<Entry<Self>> {
+    /// The entry of the line at the start of `log`, which is at `at` in the log, and the line's
+    /// length, if there is a faster way than `serde_json` to read it.
+    fn scanned(_log: &[u8], _at: u64) -> Option<(Entry<Self>, usize)> {
         None
     }
     /// `record`, whose items are the next ones in `lines`.
@@ -565,37 +566,55 @@ pub struct LogItem {
 impl LogItem {
     fn new(of: Of, item: &str, at: u64) -> LogItem {
         LogItem {
-            at,
-            len: item.len().try_into().expect("an item is under 4 GiB"),
-            sum: Sum::of(item.as_bytes()),
             environment: of == Of::Message && is_environment(item),
             search: of == Of::Answer && is_search(item),
             images: match of {
                 Of::Message | Of::Result => image_names(item).into(),
                 Of::Answer | Of::Other => Box::default(),
             },
+            ..LogItem::plain(item.as_bytes(), at)
         }
     }
 
-    /// `item` is a slice of `line`, which starts at `at` in the log.
-    fn of_line(of: Of, item: &str, line: &[u8], at: u64) -> LogItem {
-        let offset = item.as_ptr().addr() - line.as_ptr().addr();
-        LogItem::new(of, item, at + offset as u64)
+    /// An item none of whose strings `is_telling`.
+    fn plain(item: &[u8], at: u64) -> LogItem {
+        LogItem {
+            at,
+            len: item.len().try_into().expect("an item is under 4 GiB"),
+            sum: Sum::of(item),
+            environment: false,
+            search: false,
+            images: Box::default(),
+        }
     }
+}
+
+/// Where `item`, a slice of `log`, starts in it.
+fn offset(item: &[u8], log: &[u8]) -> u64 {
+    (item.as_ptr().addr() - log.as_ptr().addr()) as u64
 }
 
 impl Body for LogItem {
     const IN_LOG: bool = true;
 
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<LogItem> {
-        record.map(|of, item| LogItem::of_line(of, item.get(), line, at))
+        record.map(|of, item| {
+            let item = item.get();
+            LogItem::new(of, item, at + offset(item.as_bytes(), line))
+        })
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn scanned(line: &[u8], at: u64) -> Option<Entry<LogItem>> {
-        let Entry { seq, record } = scan::entry(line)?;
-        let record = record.map(|of, item| LogItem::of_line(of, item, line, at));
-        Some(Entry { seq, record })
+    fn scanned(log: &[u8], at: u64) -> Option<(Entry<LogItem>, usize)> {
+        let (Entry { seq, record }, len) = scan::entry(log)?;
+        let record = record.map(|of, scan::Item { json, telling }| {
+            let at = at + offset(json, log);
+            match str::from_utf8(json) {
+                Ok(item) if telling => LogItem::new(of, item, at),
+                _ => LogItem::plain(json, at),
+            }
+        });
+        Some((Entry { seq, record }, len))
     }
 
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<LogItem> {
@@ -670,6 +689,16 @@ struct StoredPart<'a> {
     text: Cow<'a, str>,
     #[serde(default)]
     blob: Option<String>,
+}
+
+/// Whether a string in an item, as it is in the JSON, may be what `is_environment`, `is_search` or
+/// `image_names` looks for. Without such a string they find nothing.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn is_telling(string: &[u8]) -> bool {
+    matches!(string, [b'<' | b'\\', ..])
+        || string.ends_with(b"blob")
+        || string.ends_with(b"server_tool_use")
+        || string.ends_with(b"tool_search_tool_result")
 }
 
 /// The image files a message or a tool result names, in order.
