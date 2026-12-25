@@ -70,6 +70,9 @@ release's, also not by a little.
   the finished binary there: `boat scp bx_skbenmcz:w/<attempt>/... ./new && boat scp ./new bx_dvcfsmx6:w/<attempt>/new`.
   Keep a measurement under 10 minutes, because others wait. On both, stay in `~/w/<attempt>` and delete its `target` when you are done. The account is a trial with 25 hours in total: start no sandbox of
   your own, pass no secret or token into it, use no model from it, and never buy anything.
+- **Keep the sandboxes' disks empty.** They have 79 GB for all agents, and Boat writes to Ash when they fill up. `agent-build` starts
+  nothing there while the disk is over 75% full. Delete a `target` as soon as you stop building with it, also between 2 pieces of
+  work, keep at most 20 plays of a run (`--keep`), and leave nothing in `/tmp`.
 - Open a **draft** pull request early (repo `ashx-j/cielr`, base `main`) and push. CI runs clippy and all tests and builds the
   release binary as the artifact `cielr` in about 6 minutes. For a build with symbols, a nightly tool, Miri or a long fuzz
   run, push a branch `climb/<attempt>-lab` that holds a workflow of your own, and delete it when you are done.
