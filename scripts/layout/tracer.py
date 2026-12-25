@@ -93,8 +93,9 @@ def trace(program, command, **options):
             os.dup2(log, 2)
         os.execvpe(command[0], [str(part) for part in command], options.get("env", os.environ))
     _, status = os.waitpid(root, 0)
-    if os.WIFEXITED(status):
-        raise SystemExit(f"Linux does not let this process trace {command[0]}: {os.strerror(os.WEXITSTATUS(status))}.")
+    if not os.WIFSTOPPED(status):
+        reason = os.strerror(os.WEXITSTATUS(status)) if os.WIFEXITED(status) else f"signal {os.WTERMSIG(status)} ended it"
+        raise SystemExit(f"This process cannot trace {command[0]}: {reason}.")
     ptrace(SETOPTIONS, root, 0, FOLLOW)
     ptrace(CONT, root)
     # Of each thread, whether it runs `program`.

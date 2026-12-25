@@ -207,7 +207,7 @@ def gaps():
 def record():
     if not shutil.which("valgrind"):
         raise SystemExit("Install valgrind first.")
-    if not CLAUDE.exists() or "CIELR_SKIP_CLAUDE_TESTS" in os.environ:
+    if not CLAUDE.exists() or os.environ.get("CIELR_SKIP_CLAUDE_TESTS") == "1":
         raise SystemExit(f"The Claude route has to run, with Claude Code at {CLAUDE}.")
     before = listed()
     program, places = shipped()
