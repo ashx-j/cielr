@@ -119,7 +119,8 @@ def main():
     cases = [n[5:] for n, f in d.__dict__.items() if n.startswith("case_") and (any(fnmatch.fnmatch(n[5:], x) for x in a.only.split(",")) if a.only else not hasattr(f, "manual"))]
     new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set(); size = collections.defaultdict(collections.Counter)
     def once(exe, case, seed):
-        wipe(TMP / "w"); wipe(TMP / "net"); out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
+        for folder in TMP / "w", TMP / "net", *(Path(f"{DRIVE}/{n}") for n in ("etc", "proc", "dev")): wipe(folder)  # Some cases write to /etc.
+        out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
         at = time.monotonic(); r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
         if (took := time.monotonic() - at) > 60: print(f"   {case} {seed} with {exe.stem} took {took:.0f} s: {r.stderr[-3000:]}")
         return pickle.loads(out.read_bytes()) if out.exists() else {"broken": [f"the play ended without a trace: exit {r.returncode} {r.stderr[-1500:]}"]}
