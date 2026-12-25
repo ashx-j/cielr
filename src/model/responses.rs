@@ -1971,7 +1971,8 @@ impl<C: Credentials> Client<C> {
         let mut upload: Option<Upload<'r>>;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
-            let (tx, rx) = mpsc::channel(1);
+            // Room for the end next to the last piece, so that both go out in 1 write.
+            let (tx, rx) = mpsc::channel(2);
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
