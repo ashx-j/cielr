@@ -161,7 +161,7 @@ struct Logged<'e> {
 
 /// The commands `entries` name whose exit the model has not been told of, in the order the log
 /// names them.
-fn open(entries: &[Entry]) -> Vec<Logged<'_>> {
+fn open<B>(entries: &[Entry<B>]) -> Vec<Logged<'_>> {
     let mut found: Vec<Logged> = Vec::new();
     let mut told: Vec<&str> = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -193,7 +193,7 @@ fn open(entries: &[Entry]) -> Vec<Logged<'_>> {
 
 /// The ended commands of a thread the model has not been told of. `commands` are the ones this
 /// process ran.
-pub fn untold(entries: &[Entry], commands: &Commands) -> Vec<Untold> {
+pub fn untold<B>(entries: &[Entry<B>], commands: &Commands) -> Vec<Untold> {
     let exit_of = |logged: &Logged| match logged.exit.map(|index| &entries[index].record) {
         Some(Record::BackgroundExit(exit)) => exit.clone(),
         _ => BackgroundExit {
@@ -318,17 +318,21 @@ pub async fn wake_due(
 
 /// The records before `cut` that a compaction carries over: the start of each command that runs
 /// or whose exit the model has not been told of, and that exit.
-pub fn carried(entries: &[Entry], cut: usize) -> Vec<Record> {
+pub fn carried<B>(entries: &[Entry<B>], cut: usize) -> Vec<Record> {
     (open(entries).into_iter())
         .flat_map(|logged| [logged.start, logged.exit])
         .flatten()
         .filter(|index| *index < cut)
-        .map(|index| entries[index].record.clone())
+        .filter_map(|index| match &entries[index].record {
+            Record::BackgroundStart(start) => Some(Record::BackgroundStart(start.clone())),
+            Record::BackgroundExit(exit) => Some(Record::BackgroundExit(exit.clone())),
+            _ => None,
+        })
         .collect()
 }
 
 /// The exits a fork writes for the commands that still ran where it was cut off.
-pub fn forked(entries: &[Entry]) -> Vec<Record> {
+pub fn forked<B>(entries: &[Entry<B>]) -> Vec<Record> {
     (open(entries).into_iter())
         .filter(|logged| logged.exit.is_none())
         .map(|logged| {
