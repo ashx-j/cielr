@@ -12,6 +12,18 @@ What was tried to make cielR cost less than release 0.1.0 (commit 61688f2), and 
 
 ## Attempts
 
+### 2. MERGED: the history in the log, an HTTP client of cielR's own, and shared root certificates, #134 (545c2f96, main 66a5aa18)
+
+It holds levels 2 (#116), 3a (#130) and 3b (#105) of the stack, the guarantee that the client hears of a tool call's end before the provider does (#143), and the root certificates that 5 threads share. The entries below about these levels say why each of them did not merge alone.
+
+**Exam of 545c2f96:** all limits kept, correctness same, 5 rounds, 37 of 195 measurements disturbed. Memory **2.07x** (2.05 to 2.09, each of 5 open threads 2.105 to 1.019 MiB; 1 thread alone 8.17 to 3.06, 2.67x), speed **1.51x** (1.42 to 1.57, CPU over all work 3,084 to 1,985 ms; a replayed turn 48.3 to 31.8 ms, 1.86x; start 2.45x; resume 2.06x). sha256 f9e7dd3e, seed a6fb55ed, ledger lines 90 and 91. The reading found nothing to reject. It names what the benchmark does not see: the log on a disk with a cold cache, reads from the page cache on ext4, and clients on sockets.
+
+Judge (runner): REVIEW, memory 21.5 to 18.5 (-14.3%), CPU 109.8 to 97.1 ms (-13.5%). `limits`: 0 of 96 worse. `differ`: 1,965 sessions, only `resume` seed 10 differs, on purpose: a log cut in the middle of a line no longer loses the thread. Late tool updates: 0 of 76,800 calls, 241 in 0.1.0. On Windows each of 5 threads holds 1.8% more private memory than 0.1.0 (3f103b3c), a coding turn costs 9.6% less CPU, and a provider's refusal during an upload is kept in 100 of 100 turns and not in 8.
+
+Worse, and accepted: 1 empty thread alone holds 1.65 MiB in the judge, main 1.50 (climb/s5 repairs it). A long thread's request waits for its log when the page cache lost it: 585 ms in a play on a disk of 20 MB/s, 1.3 ms warm. A client that never catches up can cost 100 ms per request.
+
+**Read before a release:** nobody with a background in cryptography has read `src/session/sum.rs` and `src/approvals/file_hash.rs`.
+
 ### 1. MERGED: the order of the binary, a heap of cielR's own, and requests that leave in fewer writes, #123 (ebbf6b7c, main 623e99b6)
 
 What it does:
@@ -71,11 +83,13 @@ Kaby Lake decodes a jump that crosses such a border slowly, so padding (`-x86-br
 
 On main, handing out the same 64 KiB buffers again took 23 to 25% off the CPU of building a long thread, because every new buffer costs page faults. cielR's own heap keeps those pages, so on top of it only 1.9% (4.0% not pinned to 1 CPU) is left, for 60 lines. A first version with only 2 buffers also lost early answers of the provider: hyper then notices that the body was cut before it reads the answer. Left to try: `BODY_PIECE = 64 * 1024 - 16`, so that a piece fits into 1 write with its chunk frame (135 of 332 writes were tiny ones).
 
-## Sleeping through tool arguments (climb/quiet-args, #106): parked, needs Ash
+## Sleeping through tool arguments (climb/quiet-args, #106, now #140): allowed under conditions, not merged
 
 While a call's arguments stream, cielR does nothing with the pieces, and the end of the item repeats them. Raising `SO_RCVLOWAT` on the provider's socket for that time took a paced `write` call of 896 pieces from 76.3 to 15.9 ms of CPU and from 931 to 140 wakeups. But an event shorter than the mark that nothing follows gets stuck: `error`, `response.failed`, `response.incomplete`, a text piece beside the call. A timer that drops the mark after 20 ms frees it (28.3 ms of CPU, 299 wakeups), and then a failure and its retry come up to 20 ms late.
 
-Parked: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
+**Allowed on 25 December, with a timer of at most 20 ms,** when no pace costs more than today (the version of that day failed this for bursts 30 ms apart), the end of a call comes as early as today, also when a TLS record is split over 2 reads, and a recording of a real stream shows that the pieces come close enough together. At a median gap of 10 ms or more, or with 3 or more events per read, it is out. Expected: 250 to 470 of about 2,000 ms.
+
+First parked for this reason: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
 
 ## Rejected: split and sort the code by a profile, climb/hot-code (2f3534b)
 
@@ -102,3 +116,58 @@ musl's static start never applies RELRO, so `.data.rel.ro` and `.got` stay writa
 ## Rejected after a count: give back free pages inside slabs of the heap
 
 Counted in running processes on 2bc7653d: pages inside slabs of 2 to 7 pages that hold no live block are 12.4 KiB for each of 5 open threads after 2 turns and 16.9 KiB after 11, 1.5 to 2% of a thread's own memory. The rest of the 60 KiB of free blocks lies in pages that also hold a live block, which only other class sizes could change (see the 14 block sizes, #112). Nothing was built.
+
+## Parked: children and signals without tokio's drivers, #129 (410ecd07)
+
+tokio's `signal` and `process` features cost each thread a table of 24 to 28 KiB. Waiting for children through `pidfd_open` and taking SIGTERM with a handler and an `eventfd` removes it: each of 5 threads holds 0.380 MiB of its own instead of 0.405, about 2% of the memory headline. The CPU of a streamed piece does not change (0.9% fewer instructions). 183 lines, 1,122 sessions without a difference, also with a refused `pidfd_open`, which then costs 1 thread for each running child. It changes 9 lines of `engine/claude_code/process.rs`, which only the Claude route runs, so it needs Ash's word.
+
+## What is left of the CPU after level 3 (profile, ca3828b5)
+
+In the exam's mix the paced turn is 47% of level 3's CPU and the building of a long thread 38%. The largest costs: the ACK the kernel sends for each read 19%, sleeping and waking in epoll 9%, the writes of requests 7%, grep and find 6%, cielR's own request code 6%, tokio 5%, reading the log and images 5%, TLS decryption 5%.
+
+- **Fewer ACKs (`TCP_QUICKACK` off before each read), left out.** 9.2% off a paced turn on 3 runners, but 4.0% on the exam's laptop, about 1.3% of all CPU, and a fast turn seemed 8.6% dearer there. A server that holds small packets until the last one is acknowledged could then send text up to 40 ms late.
+- **No JSON parsing for argument pieces, not built into anything.** cielR parses them and throws them away. About 1% of all CPU for 8 lines, but broken JSON in such a piece would no longer fail the stream.
+
+## The code between 2 pieces of an answer, packed together (climb/stream-group, 1804762d)
+
+While a model streams, 1 piece runs 114 functions on 92 pages of 4 KiB. A group of its own in the list brings that to 43 pages, but the 850 cache lines stay, because 9 large functions hold most of it and a piece runs a small part of each. A paced turn then takes 1.1% less CPU (0.5 to 1.5). Goes in with the last recording of level 3.
+
+## Parked: one deadline for each stream, #132 (194572a1)
+
+1 `timerfd` for the silence limits of a stream, less work per event. CPU against level 3b (3bf8675d), 60 pairs on 3 runners: `turn+pace` -1.6% (90% range -2.0 to -1.3), `stream+pace` -3.1%, `turn` -1.7%. Too little for what it changes: after a pause of 330 s of the whole process in the middle of an answer, 0.1.0 ends the turn with "went silent mid-stream", and the `timerfd` finishes it. Commit 532e7ed9 (`from_utf8` before the lossy check) stands alone and is not measured alone.
+
+## Parked: tokio's LocalRuntime, #128 (20ce69a7)
+
+Against level 3b with #133, on 3 runners: `turn+pace` over pipes -2.2% CPU (90% range -2.8 to -1.6), `turn` -0.8%, `long` -0.2%, start no change, 1.00x in the exam's mix. Not worth a change of the runtime. A lighter runtime of our own was not tried after this: the epoll waits themselves stay.
+
+## What a second look found after level 3 (Fable, 25 Dec)
+
+Nothing with a proven 3% that needs neither the live benchmark nor the Claude route. Looked at and dropped: direct writes to a client's pipe (Linux takes the pipe's lock before any flag), fewer pool threads (tokio ends idle ones after 10 s, the exam looks after 0.4 s, so only the exam would gain), giving back the 56 KiB of kept free pages (the next turn pays), ring's P-256 table (2.4%, needs a patched ring), TLS tickets shared between processes (rustls cannot export a session), file times in place of the log's checksum (1.3 to 1.9% CPU, a writer inside 1 clock tick gets through), a faster checksum (<1%), 256 KiB writes (<1%), mapping the log into memory (a cut log kills the process), io_uring (many sandboxes block it). Near miss: `write_logged` in `src/model/responses.rs` moves every item to close the gaps between log lines, handing the slices on unmoved saves 0.8 to 1.3% CPU for about 80 lines. Open lead: the constants of the binary that stay resident, 2 to 4% of each of 5 threads or nothing.
+
+## Not merged alone: level 2, #116 (e684862c, 46e64d75)
+
+Tools, stdio over sockets, stacks of 1.5 MiB, the heap's crowd fix. Exam of e684862c: all limits kept, same work, memory 1.70x (each of 5 threads 1.232 MiB, main's exam 1.202), speed 1.14x (start), CPU 1.23x, turn 1.79x, resume 1.15x. The judge rejected 46e64d75: memory +5.6%, CPU -1.1%. The code holds less, the function list held more: its start group had put what a resumed thread runs before what every short turn runs. Remedy: 1 recorded turn per built-in tool, first what a turn with any tool runs, then 1 group per tool (199ade38). Windows: main's limit of 64 events per poll raised the context switches of a coding turn by 56%, level 2 took it out again.
+
+## Not merged alone: level 3a, #130 (b75a7e1f, holds level 2)
+
+The history of a thread stays in its log and not in memory, the system's certificates are decoded faster, less work per request. Exam: all limits kept, same work, memory 1.75x (1.74 to 1.82, each of 5 threads 2.098 to 1.203 MiB), 1 alone 2.50x, speed 1.28x (1.25 to 1.33, CPU), turn 1.95x, start 1.78x, resume 1.97x, sha256 2e3adfc8, seed 007edd90, ledger lines 86 and 87. Against main the lab still saw each of 5 threads 1.4% higher over pipes and an empty thread 2.6%, so it goes on inside level 3b. The judge gave its first list (9368523a) REVIEW: memory -8.49%, CPU -9.06%.
+
+## Rejected: start the hot code at the edge of a 64 KiB window
+
+1 linker line. 1 empty thread alone 1,712 to 1,756 KiB on level 3b, each of 5 threads 1.070 to 1.083 MiB with #134. The order inside the windows matters, not where the first one starts.
+
+## Failed an exam: level 3b, #105 (7b9930b0)
+
+The client heard how a tool call ended only after the request with its result had left, over pipes: `grep` 27 of 80 calls (0.1.0 1, level 3a 8), all 7 tools 35 of 560 (1, 8). 0.1.0 had no guarantee either, its way to the request was only slower than its stdout thread. Every gain on that way and #133's single wake per line made the main thread win. `differ` compares the order on each side and not between them, so nothing of ours showed it, and level 3a passed its exam by luck. Remedy: a guarantee in the code and a play in the lab that counts late updates over hundreds of calls.
+
+## Parked for Ash: fewer acknowledgements while a model streams, #141 (139ba4f2)
+
+Linux acknowledges every small piece as soon as cielR reads it, 22% of the CPU of a paced turn. With `TCP_QUICKACK` 0 from the start of an output item it acknowledges every second one: `turn+pace` -11.1% CPU (90% range -12.5 to -8.6), about -4% in the exam's mix. A sender without `TCP_NODELAY` waits for the acknowledgement, so a few pieces then come up to 40 ms late (p99 25 to 28 ms, before 0.1). The brief allows no later update. The 3 savings it started from do not pay: writing log items out unmoved, `from_utf8` before the lossy check, and arguments without the general parse.
+
+## Not taken: 1 buffer for all requests of a turn, #137 (2abbab75)
+
+CPU -1.4% (0.9 to 1.8) in the exam's mix, but only with a home on `/dev/shm`, where a pool thread reads the log. On a disk with Linux 6.5 or newer a turn has 63 page faults and not 77, the CPU stays, and a thread keeps up to 256 KiB more while a turn runs. A gain that only the benchmark's surroundings give is none.
+
+## Rejected: cut the program's mapping into small pieces
+
+Linux maps 64 KiB around each page that a program touches. `madvise(MADV_DONTDUMP)` on every second piece splits the mapping and stops that: 20 scattered pages held 304 KiB and not 1,280. It lowers only what a process maps. The pages stay in the page cache, so the machine has no more memory than before, and about 270 mappings cost some 50 KiB of kernel memory per process, which the numbers do not show. The same goes for dropping code that ran once.
