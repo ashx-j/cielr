@@ -20,7 +20,6 @@ use std::process::Stdio as Pipe;
 use std::rc::Rc;
 
 use bytes::Bytes;
-use reqwest::Url;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,6 +31,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use super::blocking;
 use super::client::{Failure, Incoming, Kind, RpcError, answer_to_server, cancelled, incoming};
 use super::secrets::Secrets;
+use crate::http::file_url;
 use crate::limits::{MCP_ANSWER_MAX_BYTES, MCP_STOP_WAIT};
 use crate::proc;
 
@@ -183,8 +183,8 @@ impl Stdio {
             .stdout(Pipe::piped())
             .stderr(Pipe::null());
         let child = proc::spawn(command).map_err(|error| refused(error.to_string()))?;
-        let roots: Vec<_> = (Url::from_file_path(project).into_iter())
-            .map(|uri| json!({"uri": uri.as_str()}))
+        let roots: Vec<_> = (file_url(project).into_iter())
+            .map(|uri| json!({"uri": uri}))
             .collect();
         let (queue, messages) = mpsc::channel(QUEUE);
         let task = tokio::spawn(serve(child, messages, json!({"roots": roots})));
