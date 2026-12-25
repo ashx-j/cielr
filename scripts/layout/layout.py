@@ -2,7 +2,7 @@
 linker put next to each other.
 
 Usage, from the root of the repo:
-  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 30 minutes, with valgrind
+  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 40 minutes, with valgrind
   agent-build python3 -B scripts/layout/layout.py check    says how well the list fits this code
 
 Linux maps a file in pieces of 64 KiB around each page a program touches. With the functions in the
@@ -13,7 +13,8 @@ which covers errors, the commands and what is rare. It needs valgrind, Claude Co
 user namespaces, and every test of the binary has to pass, because the list would miss what does not
 run. A name leaves out what changes without the function: the crate hashes, which `*` stands for, and
 LLVM's numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
-What most sessions run comes first, and what only the Claude route runs last, so a thread holds less
+What every start runs comes first, also of a reopened thread and on the Claude route, then what most
+sessions run, and what only the Claude route runs last. So a thread holds less
 of what others run. The functions of as many sessions are in the order of their first call, because the ones that run together
 are then close to each other. The others are in the order of their names.
 
@@ -38,7 +39,7 @@ from fnmatch import filter as matching
 from pathlib import Path
 from statistics import median
 
-from session import CLAUDE, PLAYS
+from session import CLAUDE, PLAYS, STARTS
 from tracer import Program, trace
 
 HERE = Path(__file__).resolve().parent
@@ -66,8 +67,9 @@ UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
 TIMES = 7
-# The first line of the list.
+# The first line of the list, and the titles of the groups that the sessions fill.
 TOTAL = "# {} names."
+START, TURNS, READ = "# Every thread, from its start on.", "# Turns.", "# Constants the sessions read."
 # How to see the linker's map, for an error that needs it.
 MAP = f"cargo rustc --bin cielr --release --target {TARGET} -- -C link-arg=-Wl,--print-map -W linker-messages"
 # The constants that `build.rs` orders, by the name of their section.
@@ -101,7 +103,8 @@ def traceable():
         if sections and not matching(sections, name):
             raise SystemExit(f"build.rs moves the statics `{name}` out of a thread's way, and none has such a name now. Find the new name with `{MAP}`.")
     # `shipped` builds to the same path.
-    return Program(shutil.copy(path, FOLDER / "traceable")), constants(linker)
+    program = Program(shutil.copy(path, FOLDER / "traceable"))
+    return program, constants(program, linker)
 
 
 def shipped(program):
@@ -132,16 +135,19 @@ def names(program, addresses):
     return {plain(symbol) for address in addresses for symbol in program.functions[address]}
 
 
-def constants(linker):
+def constants(program, linker):
     """The address, the size and the name of each constant in the linker's map, by address."""
     found = re.findall(r"^ *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +\d+ .*:\((\.\S+)\)$", linker, re.M)
-    hashes = Counter(re.findall(r":\(\S+\.Lanon\.([0-9a-f]+)", linker))
-    if not found or not hashes:
+    # The unnamed constants of a crate share a hash. cielR's own is that of a text in its source.
+    text = re.search(r'description: "(.+)"', (ROOT / "src/tools/registry.rs").read_text())[1]
+    base = next(int(line.split()[2], 16) for line in program.readelf("-l") if line.split()[:1] == ["LOAD"])
+    place = base + program.image.index(text.encode())
+    own = next((re.search(r"\.Lanon\.[0-9a-f]+\.", section) for address, size, section in found if 0 <= place - int(address, 16) < int(size, 16)), None)
+    if not own:
         raise SystemExit(f"The linker's map looks different now. See it with `{MAP}` and correct `constants` in {Path(__file__).relative_to(ROOT)}.")
-    own = f".Lanon.{hashes.most_common(1)[0][0]}."
     places = []
     for address, size, section in found:
-        if (named := CONSTANT.fullmatch(section)) and own not in section:
+        if (named := CONSTANT.fullmatch(section)) and own[0] not in section:
             kind, name = named.groups()
             if name.startswith("_R"):
                 name = plain(name)
@@ -153,7 +159,7 @@ def constants(linker):
 
 def playable():
     """The sessions this machine can play. CI's has no Claude Code."""
-    plays = [play for play in PLAYS if play != "claude" or CLAUDE.exists()]
+    plays = [play for play in PLAYS if not play.startswith("claude") or CLAUDE.exists()]
     if len(plays) < len(PLAYS):
         print(f"There is no Claude Code at {CLAUDE}, so nothing here is about its route.")
     return plays
@@ -225,8 +231,15 @@ def tests(program):
     return modules
 
 
-def listed():
-    return [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
+def listed(*titles):
+    """The names of the list, or those of these groups."""
+    title, found = None, []
+    for line in ORDER.read_text().splitlines():
+        if line.startswith("#"):
+            title = line
+        elif not titles or title in titles:
+            found.append(line)
+    return found
 
 
 def record():
@@ -234,22 +247,23 @@ def record():
         raise SystemExit("Install valgrind first.")
     if not CLAUDE.exists() or os.environ.get("CIELR_SKIP_CLAUDE_TESTS") == "1":
         raise SystemExit(f"The Claude route has to run, with Claude Code at {CLAUDE}.")
-    old, before = ORDER.read_text(), listed()
+    old, before = ORDER.read_text(), listed(START, TURNS, READ)
     program, places = traceable()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
     ran = {play: called(program, play) for play in PLAYS}
-    start = ran.pop("empty")
+    starts = Counter(name for play in STARTS for name in ran.pop(play))
     plays = Counter(name for names in ran.values() for name in names)
     direct = {name for play, names in ran.items() if play != "claude" for name in names}
     groups = {
-        "Every thread, from its start on.": [*steady(start, before), *sorted(filter(WAITING.search, known)), *let_go(start, known)],
-        "Turns.": [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])), *let_go(plays, known)],
+        # What chance decides comes first, and what only some kinds of starts run last, so a thread holds less of the others.
+        START: [*sorted(filter(WAITING.search, known)), *let_go(starts, known), *sorted(steady(starts, before), key=lambda name: -starts[name])],
+        TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
-    groups["What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
+    groups["# What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
     features = {}
     for module, chosen in sorted(tests(suite).items()):
         ran, code = trace(suite, [suite.path, "--exact", *chosen], cwd=ROOT, log=FOLDER / f"{module}.log")
@@ -258,24 +272,25 @@ def record():
         print(f"tests of {module}: {len(ran)} functions", flush=True)
         features[module] = names(suite, ran)
     often = Counter(name for ran in features.values() for name in ran)
-    groups["Small functions of the tests."] = sorted(small & often.keys())
-    groups["Tests of many modules."] = sorted(name for name, count in often.items() if count >= MANY)
-    groups |= {f"Tests of {module}.": sorted(ran) for module, ran in features.items()}
+    groups["# Small functions of the tests."] = sorted(small & often.keys())
+    groups["# Tests of many modules."] = sorted(name for name, count in often.items() if count >= MANY)
+    groups |= {f"# Tests of {module}.": sorted(ran) for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
-        lines += [f"# {title}", *(name for name in dict.fromkeys(ran) if name in known and name not in placed)]
+        lines += [title, *(name for name in dict.fromkeys(ran) if name in known and name not in placed)]
         placed.update(ran)
     used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
-    lines += ["# Constants the sessions read.", *steady(used, before)]
+    lines += [READ, *steady(used, before)]
     lines.insert(0, TOTAL.format(sum(not line.startswith("#") for line in lines)))
     try:
         # The builds need the names, and the sizes need the builds.
         ORDER.write_text("\n".join(lines) + "\n")
         program, places = traceable()
         path = shipped(program)
-        lines[1:1] = [f"# {state}: {size} MiB of the binary in memory" for state, size in held(path).items()]
+        now = held(path)
+        lines[1:1] = [f"# {state}: {size} MiB of the binary in memory" for state, size in now.items()]
         ORDER.write_text("\n".join(lines) + "\n")
-        if not report(program, places, path):
+        if not report(program, places, now):
             raise SystemExit("The new list does not fit its own binary.")
     except BaseException:
         ORDER.write_text(old)
@@ -300,7 +315,7 @@ def sizes(text):
     return {state: float(size) for state, size in re.findall(r"^(?:# )?(.+): ([\d.]+) MiB of the binary in memory$", text, re.M)}
 
 
-def report(program, places, path):
+def report(program, places, now):
     """Prints how well the list fits the binary, and returns whether that is good enough."""
     names_of_all = {*listed()}
     constant = {name for name in names_of_all if name.startswith(".")}
@@ -315,7 +330,7 @@ def report(program, places, path):
         good &= share <= limit
         print(f"{len(bad)} of {len(all_of_them)} ({share:.1f}%, at most {limit}%) {what}.")
     print(f"{len(constant - {name for _, _, name in places})} of {len(constant)} listed constants are not in this binary.")
-    new, now = sizes(ORDER.read_text()), held(path)
+    new = sizes(ORDER.read_text())
     if not new:
         print("The list has no sizes to compare with.")
         good = False
@@ -336,7 +351,7 @@ def check():
     if first != whole:
         print(f"The list lost or got names since `record` wrote it: its first line is `{first}` in place of `{whole}`.")
     program, places = traceable()
-    if not report(program, places, shipped(program)) or first != whole:
+    if not report(program, places, held(shipped(program))) or first != whole:
         raise SystemExit("The list does not fit. Write it again: agent-build python3 -B scripts/layout/layout.py record")
 
 
