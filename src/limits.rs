@@ -170,6 +170,10 @@ pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
+/// A request reads the sign-in file again when it was read longer ago than this, since another
+/// process may have changed it.
+pub const STORED_SIGN_IN_MAX_AGE: Duration = Duration::from_millis(10);
+
 /// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
 pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
 
