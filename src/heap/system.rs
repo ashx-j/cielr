@@ -101,7 +101,7 @@ mod calls {
 #[cfg(miri)]
 mod calls {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::ptr::null_mut;
+    use std::ptr::{null_mut, with_exposed_provenance_mut};
 
     use super::super::{CHUNK, PAGE};
     use super::full;
@@ -114,14 +114,18 @@ mod calls {
         if full() {
             return null_mut();
         }
-        unsafe { System.alloc_zeroed(layout(size, align)) }
+        let start = unsafe { System.alloc_zeroed(layout(size, align)) };
+        start.expose_provenance();
+        start
     }
 
     pub unsafe fn map_chunk() -> *mut u8 {
         unsafe { map(CHUNK, CHUNK) }
     }
 
+    /// The caller's pointer may be valid for its block alone, which ends before the mapping does.
     pub unsafe fn unmap(start: *mut u8, size: usize, align: usize) {
+        let start = with_exposed_provenance_mut(start.addr());
         unsafe { System.dealloc(start, layout(size, align)) }
     }
 
@@ -129,7 +133,11 @@ mod calls {
         if full() {
             return null_mut();
         }
-        unsafe { System.realloc(start, layout(old, PAGE), new.next_multiple_of(PAGE)) }
+        let start = with_exposed_provenance_mut(start.addr());
+        let new = new.next_multiple_of(PAGE);
+        let moved = unsafe { System.realloc(start, layout(old, PAGE), new) };
+        moved.expose_provenance();
+        moved
     }
 
     /// Refuses, since a write would be one to a block that is still being dropped.
