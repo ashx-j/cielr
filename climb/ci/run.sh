@@ -9,6 +9,8 @@
 #   run.sh judge <name> <full commit id>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #   run.sh told <name> "main=51241728392 new=<run id>" [calls per tool and runner] [modes]
+#   run.sh win <name> "main=51241728392 new=<run id>" [rounds] [parts]
+#   run.sh win <name> "main=51241728392 new=<run id>" tools|files|differ [seeds per runner][:<cases>]
 #
 # A binary is <label>=<CI run id>[/<artifact>[/<file>]], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
@@ -32,6 +34,8 @@
 #   Its parts `t-<scenario>` play trouble.py: pauses, network, cold, hang, pair, disk, meddle, sleep, clock, client and early.
 # `told` counts the tool calls whose end the client hears only after the model, over pipes and sockets, on 1 and on all processors,
 #   with and without a tracer. The modes are those of told.py. 300 calls of 3 binaries take about 20 minutes in all 8.
+# `win` measures cielr.exe on 2 Windows runners: climb/win/winlab.py `rounds` (10) times, or some of its parts, such as start,turn,long,stream,fleet.
+#   `tools` and `files` play climb/win/winplay.py there, `differ` those cases of differ.py that Windows can play, with climb/win/windiffer.py.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
