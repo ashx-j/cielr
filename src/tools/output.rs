@@ -3,15 +3,18 @@
 //! hours, keeps only what no longer fits in the file (`background`).
 
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use memchr::{memchr_iter, memrchr};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
-use crate::session;
+use crate::{proc, session};
 
 /// The end of an output a result is made from.
 pub const TAIL_BYTES: usize = 2 * TOOL_RESULT_MAX_BYTES;
@@ -44,8 +47,8 @@ impl OutputFile {
         })
     }
 
-    /// Writes what still fits of `bytes` and returns the rest. After a failed write, as on a
-    /// full disk, the file takes nothing more.
+    /// Writes what still fits of `bytes` and returns the rest. After a failed write, as on a full
+    /// disk or when the system has no room for a thread, the file takes nothing more.
     pub async fn save<'b>(&mut self, bytes: &'b [u8]) -> &'b [u8] {
         if self.full {
             return bytes;
@@ -66,12 +69,81 @@ impl OutputFile {
     }
 }
 
-/// Adds `bytes` to the end of an output kept in memory.
-pub fn push_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
-    tail.extend(bytes);
-    if tail.len() > TAIL_BYTES {
-        tail.drain(..tail.len() - TAIL_BYTES);
+/// A command's output pipes, read with 1 buffer.
+pub struct Pipes {
+    stdout: Option<proc::Stdout>,
+    stderr: Option<proc::Stderr>,
+    stderr_first: bool,
+    buffer: Vec<u8>,
+}
+
+impl Pipes {
+    /// The pipes of `child`, read up to `size` bytes at once.
+    pub fn of(child: &mut proc::Child, size: usize) -> Pipes {
+        Pipes {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            stderr_first: false,
+            buffer: vec![0; size],
+        }
     }
+
+    pub fn are_closed(&self) -> bool {
+        self.stdout.is_none() && self.stderr.is_none()
+    }
+
+    /// The next bytes of either pipe, in turns when both have some. `None` once both are closed.
+    /// Cancel-safe.
+    pub async fn next(&mut self) -> Option<&[u8]> {
+        let read = poll_fn(|cx| {
+            let mut buffer = ReadBuf::new(&mut self.buffer);
+            let found = match self.stderr_first {
+                true => {
+                    poll_pipe(&mut self.stderr, cx, &mut buffer)
+                        || poll_pipe(&mut self.stdout, cx, &mut buffer)
+                }
+                false => {
+                    poll_pipe(&mut self.stdout, cx, &mut buffer)
+                        || poll_pipe(&mut self.stderr, cx, &mut buffer)
+                }
+            };
+            let read = buffer.filled().len();
+            match found || self.are_closed() {
+                true => Poll::Ready(read),
+                false => Poll::Pending,
+            }
+        })
+        .await;
+        self.stderr_first = !self.stderr_first;
+        (read > 0).then(|| &self.buffer[..read])
+    }
+}
+
+/// Whether `pipe` gave bytes. Drops it at its end or on an error.
+fn poll_pipe(
+    pipe: &mut Option<impl AsyncRead + Unpin>,
+    cx: &mut Context<'_>,
+    buffer: &mut ReadBuf<'_>,
+) -> bool {
+    let Some(open) = pipe else {
+        return false;
+    };
+    match Pin::new(open).poll_read(cx, buffer) {
+        Poll::Ready(Ok(())) if !buffer.filled().is_empty() => true,
+        Poll::Ready(_) => {
+            *pipe = None;
+            false
+        }
+        Poll::Pending => false,
+    }
+}
+
+/// Adds `bytes` to the end of an output kept in memory, of which it keeps `TAIL_BYTES`.
+pub fn push_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
+    let bytes = &bytes[bytes.len().saturating_sub(TAIL_BYTES)..];
+    let over = (tail.len() + bytes.len()).saturating_sub(TAIL_BYTES);
+    tail.drain(..over);
+    tail.extend(bytes);
 }
 
 /// The last `max` bytes of an output whose first `saved` bytes are in the file at `path` and
@@ -173,5 +245,45 @@ impl Counts {
             ));
         }
         (text, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::test_support::Scratch;
+
+    #[test]
+    fn a_write_that_gets_no_thread_keeps_the_output() {
+        let scratch = Scratch::new();
+        let file = std::fs::File::create(scratch.path("output")).unwrap();
+        // No thread starts with a stack larger than the address space.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .thread_stack_size(1 << 60)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut output = OutputFile {
+                file: file.into(),
+                saved: 0,
+                full: false,
+            };
+            for bytes in [b"first", b"later"] {
+                assert_eq!(output.save(bytes).await, bytes);
+            }
+            assert_eq!(output.saved, 0);
+        });
+    }
+
+    #[test]
+    fn a_tail_keeps_the_last_bytes() {
+        let output: Vec<u8> = (0..3 * TAIL_BYTES).map(|at| at as u8).collect();
+        for size in [1000, 64 * 1024, TAIL_BYTES, 2 * TAIL_BYTES] {
+            let mut tail = VecDeque::new();
+            for bytes in output.chunks(size) {
+                push_tail(&mut tail, bytes);
+            }
+            assert_eq!(Vec::from(tail), output[2 * TAIL_BYTES..], "{size}");
+        }
     }
 }
