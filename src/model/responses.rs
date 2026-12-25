@@ -1500,7 +1500,8 @@ impl<C: Credentials> Client<C> {
     }
 
     /// Sends the request once. When that fails before the whole request went out, an image that was
-    /// not reached yet may be the true reason, so it looks for one that cannot be read.
+    /// not reached yet may be the true reason, so it looks for one that cannot be read. A final
+    /// refusal counts more, so that is only when the request would go out again.
     async fn attempt(
         &self,
         way: Way<'_>,
@@ -1518,7 +1519,13 @@ impl<C: Credentials> Client<C> {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
         };
-        if !sent.load(Ordering::Relaxed)
+        let again = match failure.next {
+            Next::Retry(_) | Next::Resend => true,
+            Next::Refresh => self.credentials.renews(),
+            Next::Stop => false,
+        };
+        if again
+            && !sent.load(Ordering::Relaxed)
             && let Some((path, error)) = unreadable_image(request.items).await
         {
             let before_stream = failure.error.before_stream;
@@ -1705,16 +1712,12 @@ impl<C: Credentials> Client<C> {
                     };
                     match chunk {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                        Err(BrokeOff::Body(path, error)) => {
-                            return Err(stream.unreadable(&path, &error));
-                        }
-                        Ok(None) | Err(BrokeOff::Http(_)) => break,
+                        _ => break,
                     }
                 }
-                Ok(())
             };
             // A body that stops coming is classified with what arrived.
-            timeout_at(first_event, read).await.unwrap_or(Ok(()))?;
+            let _ = timeout_at(first_event, read).await;
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut failure = classify(
@@ -2533,16 +2536,30 @@ mod tests {
     #[test]
     fn an_unreadable_image_fails_the_request_though_the_answer_started() {
         run(LIMIT, async {
-            let head = |status| format!("HTTP/1.1 {status}\r\nx-request-id: req_1\r\n\r\n");
-            for (early, before_stream) in [
-                (head("200 OK"), false),
-                (format!("{}data: {CREATED}\n\n", head("200 OK")), false),
-                (head("429 Too Many Requests"), true),
+            let head = |status| format!("HTTP/1.1 {status}\r\nx-request-id: req_1\r\n");
+            let whole = |status, body: &str| {
+                format!(
+                    "{}content-length: {}\r\n\r\n{body}",
+                    head(status),
+                    body.len()
+                )
+            };
+            let (ok, limited) = ("200 OK", "429 Too Many Requests");
+            let spent = r#"{"error":{"type":"usage_limit_reached","message":"The limit is reached","resets_at":4102444800}}"#;
+            let (image, limit) = (ErrorClass::Internal, ErrorClass::UsageLimit);
+            for (early, before_stream, class) in [
+                (head(ok) + "\r\n", false, image),
+                (format!("{}\r\ndata: {CREATED}\n\n", head(ok)), false, image),
+                (head(limited) + "\r\n", true, image),
+                (whole(limited, "{}"), true, image),
                 (
-                    "HTTP/1.1 429 Too Many Requests\r\nx-request-id: req_1\r\ncontent-length: 2\r\n\r\n{}".to_owned(),
+                    head("503 Service Unavailable") + "\r\n{\"error\":",
                     true,
+                    image,
                 ),
-                (head("503 Service Unavailable") + "{\"error\":", true),
+                // The provider's reason counts, also when the answer does not end.
+                (format!("{}\r\n{spent}", head(limited)), true, limit),
+                (whole(limited, spent), true, limit),
             ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -2565,11 +2582,9 @@ mod tests {
                     () = serve => unreachable!("the server goes on"),
                 };
                 let error = sent.expect_err("an image that cannot be read fails");
-                assert!(
-                    error.message.starts_with("Could not read") && error.message.contains("req_1"),
-                    "{early}: {}",
-                    error.message
-                );
+                let lead = error.message.starts_with("Could not read");
+                assert_eq!((error.class, lead), (class, class == image), "{early}");
+                assert!(error.message.contains("req_1"), "{}", error.message);
                 assert_eq!((error.retryable, requests.get()), (false, 1), "{early}");
                 assert_eq!(error.before_stream, before_stream, "{early}");
             }
