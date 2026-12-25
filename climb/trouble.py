@@ -286,7 +286,7 @@ def cold(a):
                         notes["requests over 2"] += max(0, got["requests"] - 2)
                         with lock: free.append(x)
                     except (Ended, OSError) as e: dead.append(str(e)[:200])
-            ts = [threading.Thread(target=work, args=(n,)) for n in range(6 if limit else 1)]  # alone for exact times, 6 to press the cache; [t.start() for t in ts]; [t.join() for t in ts]; ms = sorted(r["request_ms"] for r in rows if "request_ms" in r); took = time.monotonic() - t0
+            ts = [threading.Thread(target=work, args=(n,)) for n in range(6 if limit else 1)]; [t.start() for t in ts]; [t.join() for t in ts]; ms = sorted(r["request_ms"] for r in rows if "request_ms" in r); took = time.monotonic() - t0
             stat = (group / "memory.stat").read_text(); out = {"resume_ms": statistics.median(resumed) if resumed else 0, "resume_worst": max(resumed, default=0), "turns": len(rows), "request_ms": statistics.median(ms), "p95": ms[len(ms) * 95 // 100], "worst": ms[-1], "kb": statistics.median(r["kb"] for r in rows), "turn_s": statistics.median(r["s"] for r in rows), "took_s": took, "read_mb_per_turn": (io() - before) / 1e6 / max(1, len(rows)), "extra_requests": notes["requests over 2"], "oom": int(re.search(r"^oom_kill (\d+)", (group / "memory.events").read_text(), re.M)[1]), "bad": len(dead), "why": dead[:3], "anon": int(re.search(r"^anon (\d+)", stat, re.M)[1]) / MIB}
             say(at=name, label=label, **out)
             # What else waits while a request reads a cold log.
