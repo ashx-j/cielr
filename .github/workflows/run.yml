@@ -1,0 +1,30 @@
+name: climb stack layout
+on: { push: { branches: ["climb-run/**"] } }
+permissions: { contents: write }
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: { CARGO_TERM_COLOR: never }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install zig
+        run: |
+          eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' ci.yml)"
+          curl -fsSL --retry 5 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/zig" && tar -xf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components 1 && rm zig.tar.xz
+          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update -q && sudo apt-get install -yq valgrind
+      - run: rustup toolchain install
+      - run: |
+          npm install -g @anthropic-ai/claude-code@2.1.322
+          echo "CIELR_CLAUDE_PATH=$(realpath $(which claude))" >> "$GITHUB_ENV"
+      - run: python3 -B scripts/layout/layout.py check > /tmp/out.txt 2>&1 && echo PASSED >> /tmp/out.txt || echo FAILED >> /tmp/out.txt
+      - run: |
+          mkdir /tmp/logs; cp target/layout/*.log /tmp/logs/ || true
+          cp scripts/layout/order.txt /tmp/order.txt
+          git checkout -q --orphan out && git rm -rfq . && cp -r /tmp/out.txt /tmp/order.txt /tmp/logs . && git add -f out.txt order.txt logs
+          git -c user.name=ci -c user.email=ci@invalid commit -qm out
+          git push -q origin "HEAD:refs/heads/climb-out/${GITHUB_REF_NAME#climb-run/}"
