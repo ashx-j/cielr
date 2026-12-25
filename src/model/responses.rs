@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use http_body::Frame;
 use serde::ser::SerializeStruct;
@@ -42,6 +41,7 @@ use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
+use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
@@ -702,39 +702,49 @@ impl<'r> BodyWriter<'r> {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
-    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool. The first one is read before what
-    /// comes in front of the image goes out, so a missing image fails also when the connection
-    /// takes nothing.
+    /// Writes an image file as base64, read in pieces, so a large image never sits in memory whole.
+    /// What the page cache lacks comes from the blocking pool, but no piece waits there for the
+    /// connection to take it, so a slow upload holds no thread of the pool. The file is opened
+    /// before what comes in front of the image goes out, so a missing image fails also when the
+    /// connection takes nothing.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let (from, reading) = (path.to_owned(), self.reading);
-        let open = move || std::fs::File::open(from);
-        let mut file = reading.pooled(path, open).await?;
-        self.piece = POOLED_PIECE;
-        let mut raw = Vec::new();
-        loop {
-            let piece = self.piece;
-            // A multiple of 3 bytes, so each piece encodes to base64 on its own.
-            let len = (piece - self.buffer().await?.filled) / 4 * 3;
-            let mut buffer = std::mem::take(&mut self.buffer);
-            let read = reading.pooled(path, move || {
-                raw.clear();
-                raw.reserve_exact(len);
-                (&file).take(len as u64).read_to_end(&mut raw)?;
-                let encoded = raw.len().div_ceil(3) * 4;
-                base64::engine::general_purpose::STANDARD
-                    .encode_slice(&raw, buffer.free(encoded))
-                    .map_err(io::Error::other)?;
-                buffer.filled += encoded;
-                Ok((file, raw, buffer))
-            });
-            (file, raw, self.buffer) = read.await?;
-            if raw.len() < len {
-                return self.flush_full().await;
+        let mut open: Option<ImageFile> = None;
+        let mut ended = false;
+        while !ended {
+            // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
+            if self.piece - self.buffer().await?.filled < 4 {
+                self.flush().await?;
+                self.buffer().await?;
             }
-            self.flush().await?;
+            let room = (self.piece - self.buffer.filled) / 4 * 4;
+            let mut len = 0;
+            if let Some(image) = &mut open {
+                len = image.read_cached(image::raw(self.buffer.free(room)));
+                // Without a cached read the size may have to come from a server, as with NFS.
+                let at_end = if len > 0 { image.at_end() } else { Ok(false) };
+                ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
+                if !ended && len < room / 4 * 3 {
+                    self.piece = POOLED_PIECE;
+                }
+            }
+            if !ended && len < room / 4 * 3 {
+                let (from, image) = (path.to_owned(), open.take());
+                let mut taken = std::mem::take(&mut self.buffer);
+                let read = self.reading.pooled(path, move || {
+                    let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
+                    let bytes = &mut image::raw(taken.free(room))[len..];
+                    let read = image.fill(bytes)?;
+                    let ended = read < bytes.len() || image.at_end()?;
+                    Ok((image, taken, len + read, ended))
+                });
+                let image;
+                (image, self.buffer, len, ended) = read.await?;
+                open = Some(image);
+            }
+            self.buffer.filled += image::encode(self.buffer.free(room), len);
+            self.flush_full().await?;
         }
+        Ok(())
     }
 
     /// Writes `,` and an item for each of `slices`, which are in the order of the log. A read fills
@@ -1946,7 +1956,7 @@ impl<C: Credentials> Client<C> {
         let mut upload: Option<Upload<'r>>;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -2104,6 +2114,8 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -3691,37 +3703,36 @@ mod tests {
     #[test]
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
-        // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..POOLED_PIECE * 2 + 1000)
-            .map(|i| (i * 7 % 251) as u8)
-            .collect();
-        std::fs::write(&path, &image).expect("the image is written");
         run(LIMIT, async {
             let prefix = prefix();
-            let items = [InputItem::Message {
-                role: Role::User,
-                content: vec![
-                    Content::Text("look".into()),
-                    Content::Image {
-                        path: path.clone(),
-                        mime: "image/png",
-                    },
-                ],
-            }];
-            let body = collect_body(&Request {
-                prefix: &prefix,
-                items: &items,
-            })
-            .await;
-            let body: Value = serde_json::from_slice(&body).expect("the body is JSON");
-            let expected = format!(
-                "data:image/png;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(&image)
-            );
-            assert_eq!(
-                body["input"][1]["content"][1]["image_url"],
-                expected.as_str()
-            );
+            for size in [0, 1, 2, 3, 48_000, POOLED_PIECE * 2 + 1000] {
+                let image: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+                std::fs::write(&path, &image).expect("the image is written");
+                let expected = format!("data:image/png;base64,{}", STANDARD.encode(&image));
+                for text in [4]
+                    .into_iter()
+                    .chain((BODY_PIECE - 400..BODY_PIECE).step_by(57))
+                {
+                    let items = [InputItem::Message {
+                        role: Role::User,
+                        content: vec![
+                            Content::Text("a".repeat(text).into()),
+                            Content::Image {
+                                path: path.clone(),
+                                mime: "image/png",
+                            },
+                        ],
+                    }];
+                    let body = collect_body(&Request {
+                        prefix: &prefix,
+                        items: &items,
+                    })
+                    .await;
+                    let body: Value = serde_json::from_slice(&body).expect("the body is JSON");
+                    let url = &body["input"][1]["content"][1]["image_url"];
+                    assert!(*url == expected.as_str(), "{size} bytes after {text}");
+                }
+            }
         });
         let _ = std::fs::remove_file(&path);
     }
