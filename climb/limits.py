@@ -22,7 +22,8 @@ idle   60 s of idle time, from 1 s after the last answer. All rounds idle at onc
        wakeups and switches do not.
 back   What a step takes after the idle time against the same step right after another: a small turn, and for an empty thread a
        mode that is set again. `brought back` is the difference of what the memory grows by meanwhile, at its peak. A build that
-       puts nothing away while idle has about 0, however little it holds. `request` is the time until the first request of the
+       puts nothing away while idle has about 0, however little it holds. Rule 2 of COMMON.md forbids any of it on purpose, so read "a bit"
+       here as a reason to look: s0-heap with its heap trimmed while idle brings back only 0.05 to 0.07 MiB, as it keeps little. `request` is the time until the first request of the
        next prompt, and `after` is what the thread holds then.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 left   What the thread holds open after the turns before the idle time, and after it. `connections` counts all it opened.
@@ -55,7 +56,7 @@ STEPS = {
     "idle.*cpu ms": (0.1, 0.05),
     "idle.*MiB": (0.016, 0.005),
     "back.*after*": (0.016, 0.005),
-    "back.*MiB": (0.032, 0),
+    "back.*MiB": (0.005, 0),
     "back.*request ms": (0.1, 0.05),
     "exit.slowest*": (1, 0.3),
     "exit.* ms": (0.3, 0.1),
