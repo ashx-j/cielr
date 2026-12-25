@@ -131,12 +131,12 @@ fn queue_frame(
     head.extend_from_slice(&mask);
     masked.clear();
     masked.extend_from_slice(bytes);
-    for group in masked.chunks_mut(4) {
-        group
-            .iter_mut()
-            .zip(mask)
-            .for_each(|(byte, key)| *byte ^= key);
+    // 4 bytes at a time, since a whole request can have several MB.
+    let (groups, rest) = masked.as_chunks_mut();
+    for group in groups {
+        *group = (u32::from_ne_bytes(*group) ^ u32::from_ne_bytes(mask)).to_ne_bytes();
     }
+    (rest.iter_mut().zip(mask)).for_each(|(byte, key)| *byte ^= key);
     connection
         .link
         .queue(&[&head[..], masked].map(IoSlice::new))
