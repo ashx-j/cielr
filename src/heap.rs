@@ -203,6 +203,8 @@ struct State {
     looked: usize,
     /// Since the last check.
     frees: usize,
+    /// Whether Linux refused to take pages back, as it does for locked memory. It is not asked again.
+    locked: bool,
     /// Whether a look found it unused. Its threads go back to the first part.
     rests: bool,
     /// For each class, its slabs with a free block, in the order `list` gives them.
@@ -336,6 +338,7 @@ impl State {
             checked: 0,
             looked: 0,
             frees: 0,
+            locked: false,
             rests: false,
             slabs: [null_mut(); CLASSES.len()],
         }
@@ -504,7 +507,8 @@ impl State {
             (*chunk).kept.set(first, count);
             (*chunk).free_pages += count;
             self.kept += count;
-            if self.kept > MOST_KEPT {
+            // Of locked memory only an empty chunk goes back.
+            if self.kept > MOST_KEPT && (!self.locked || (*chunk).free_pages == PAGES - HEAD) {
                 self.give_back(self.kept - KEPT_LEFT, true);
             }
         }
@@ -559,15 +563,20 @@ impl State {
                     spare = true;
                 }
                 let mut from = 0;
-                while let Some((start, len)) = (*chunk).kept.run(from) {
+                while !self.locked
+                    && let Some((start, len)) = (*chunk).kept.run(from)
+                {
                     from = start + len;
                     let first = start + stay.min(len);
                     stay -= first - start;
                     let gone = from - first;
-                    if gone > 0 && system::empty(chunk.cast::<u8>().add(first * PAGE), gone * PAGE)
-                    {
-                        (*chunk).kept.clear(first, gone);
-                        self.kept -= gone;
+                    if gone > 0 {
+                        let start = chunk.cast::<u8>().add(first * PAGE);
+                        self.locked = !system::empty(start, gone * PAGE);
+                        if !self.locked {
+                            (*chunk).kept.clear(first, gone);
+                            self.kept -= gone;
+                        }
                     }
                 }
                 link = &raw mut (*chunk).next;

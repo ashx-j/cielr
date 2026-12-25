@@ -75,6 +75,7 @@ impl Block {
             let slice = slice::from_raw_parts_mut(self.start, self.layout.size());
             heap.realloc(slice.as_mut_ptr(), self.layout, size)
         };
+        assert!(!self.start.is_null());
         assert!(self.start.addr().is_multiple_of(self.layout.align()));
         self.layout = Layout::from_size_align(size, self.layout.align()).unwrap();
         self.check(kept);
@@ -490,6 +491,24 @@ fn pages_that_linux_does_not_take_back_are_cleared_before_use() {
     drop(state);
     system::LOCKED.set(false);
     Block::new(&heap, layout, true, 1).free(&heap);
+}
+
+#[test]
+fn locked_memory_is_asked_back_once_and_goes_with_its_chunk() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(LARGEST_RUN * PAGE, 8).unwrap();
+    // 3 fit in a chunk.
+    let blocks: Vec<Block> = (0..6)
+        .map(|at| Block::new(&heap, layout, false, at + 1))
+        .collect();
+    let kept = blocks.into_iter().map(|block| {
+        system::LOCKED.set(true);
+        block.free(&heap);
+        // From the first refusal on, no page goes back although Linux would take it.
+        system::LOCKED.set(false);
+        heap.lock(0).kept / LARGEST_RUN
+    });
+    assert_eq!(kept.collect::<Vec<_>>(), [1, 2, 3, 4, 5, 3]);
 }
 
 /// The variable that names the case for `alone`.
