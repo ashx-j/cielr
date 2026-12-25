@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
@@ -44,7 +44,7 @@ use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
-    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -1574,7 +1574,12 @@ impl<C: Credentials> Client<C> {
             let mut body = Vec::new();
             let read = async {
                 while body.len() < ERROR_BODY_MAX_BYTES {
-                    match next_chunk(&mut response, &mut upload).await {
+                    // A write to a connection the provider closed would lose the words not read yet.
+                    let chunk = match timeout(MODEL_REFUSAL_PAUSE, response.chunk()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => next_chunk(&mut response, &mut upload).await,
+                    };
+                    match chunk {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                         _ => break,
                     }
@@ -1630,7 +1635,7 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
         )
     };
     if !done {
-        tokio::spawn(tokio::time::timeout(limit, async move {
+        tokio::spawn(timeout(limit, async move {
             while let Ok(Some(_)) = response.chunk().await {}
         }));
     }
@@ -1788,7 +1793,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 let work = tokio::task::spawn_blocking(|| ());
-                let ran = tokio::time::timeout(Duration::from_secs(2), work).await;
+                let ran = timeout(Duration::from_secs(2), work).await;
                 while rx.recv().await.is_some() {}
                 ran
             };
@@ -1845,7 +1850,8 @@ mod tests {
     }
 
     /// A provider may refuse a large request, or start its answer, before it has read the end, and
-    /// the words after the answer's head may come later.
+    /// the words after the answer's head may come later, also right before the connection closes or
+    /// only after the whole request.
     #[test]
     fn an_answer_before_the_end_of_the_request_is_read_whole() {
         let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
@@ -1854,8 +1860,19 @@ mod tests {
         let answers = [("429 No", refusal.to_owned()), ("200 OK", stream.unwrap())];
         run(LIMIT, async {
             for (status, body) in &answers {
-                for (size, gap) in [(300_000, 1), (300_000, 40), (4_000_000, 1), (4_000_000, 40)] {
-                    let case = format!("{status}, {size} bytes, {gap} ms");
+                for (size, gap, then) in [
+                    (300_000, 1, "read"),
+                    (300_000, 40, "read"),
+                    (4_000_000, 1, "read"),
+                    (4_000_000, 40, "read"),
+                    (4_000_000, 40, "close"),
+                    (4_000_000, 0, "read first"),
+                ] {
+                    // Nobody can send the rest of a request to a closed connection.
+                    if then == "close" && *status == "200 OK" {
+                        continue;
+                    }
+                    let case = format!("{status}, {size} bytes, {gap} ms, {then}");
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let url = format!("http://{}/", listener.local_addr().unwrap());
                     let requests = Cell::new(0);
@@ -1870,9 +1887,18 @@ mod tests {
                             );
                             let _ = socket.write_all(head.as_bytes()).await;
                             sleep(Duration::from_millis(gap)).await;
-                            let _ = socket.write_all(body.as_bytes()).await;
                             let mut rest = [0; 5000];
-                            while let Ok(1..) = socket.read(&mut rest).await {}
+                            let mut last = Vec::new();
+                            while then == "read first" && !last.ends_with(b"0\r\n\r\n") {
+                                let read = socket.read(&mut rest).await.unwrap();
+                                assert_ne!(read, 0, "{case}: the request ends");
+                                last.drain(..last.len().saturating_sub(5));
+                                last.extend_from_slice(&rest[..read]);
+                            }
+                            let _ = socket.write_all(body.as_bytes()).await;
+                            while then != "close" && matches!(socket.read(&mut rest).await, Ok(1..))
+                            {
+                            }
                         }
                     };
                     let client = client(url, fast());
