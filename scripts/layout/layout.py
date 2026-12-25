@@ -54,8 +54,11 @@ MANY = 4
 SMALL_BYTES = 256
 # Code that exists once for each kind of processor. The recording one runs only its own.
 PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
-# Waiting for a lock. Whether 2 threads of a start meet at one is chance, so it is with the start's code.
-WAITING = re.compile(r"5cielr4heap.*_4Heap(4wait|4look|12wait_or_move)$|5futex.*contended$|^__(timed)?wait$")
+# Waiting for a lock or another thread. Whether a start does is chance, so it is with the start's code.
+WAITING = re.compile(r"5cielr4heap.*_4Heap(4wait|4look|12wait_or_move)$|5futex.*contended$|5tokio7runtime4park|^__(timed)?wait(_cp)?$")
+# tokio has a copy of these for each kind of task. Which thread lets go of a task last, and so runs them, is chance.
+TASK = re.compile(r"5tokio7runtime4task3raw\d+([a-z_]+)(.*)")
+LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
@@ -189,6 +192,12 @@ def steady(ran, before):
     return order
 
 
+def let_go(ran, known):
+    """What may let go of the tasks whose code ran."""
+    tasks = {found[2] for name in ran if (found := TASK.search(name))}
+    return sorted(name for name in known if (found := TASK.search(name)) and found[1] in LAST and found[2] in tasks)
+
+
 def tests(program):
     """The names of the tests by module. Those of the Claude route are a module of their own."""
     printed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
@@ -220,8 +229,8 @@ def record():
     plays = Counter(name for names in ran.values() for name in names)
     direct = {name for play, names in ran.items() if play != "claude" for name in names}
     groups = {
-        "Every thread, from its start on.": [*dict.fromkeys(steady(start, before) + sorted(filter(WAITING.search, known)))],
-        "Turns.": sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])),
+        "Every thread, from its start on.": [*steady(start, before), *sorted(filter(WAITING.search, known)), *let_go(start, known)],
+        "Turns.": [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
@@ -238,7 +247,7 @@ def record():
     groups |= {f"Tests of {module}.": sorted(ran) for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
-        lines += [f"# {title}", *(name for name in ran if name in known and name not in placed)]
+        lines += [f"# {title}", *(name for name in dict.fromkeys(ran) if name in known and name not in placed)]
         placed.update(ran)
     used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
     lines += ["# Constants the sessions read.", *steady(used, before)]
