@@ -606,10 +606,12 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
 }
 
 /// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the
-/// connection first asks for body bytes, which is how `send` knows it connected.
+/// connection first asks for body bytes, which is how `send` knows it connected. `whole` turns true
+/// when it takes the end.
 struct ChannelBody {
     rx: mpsc::Receiver<Piece>,
     polled: Arc<AtomicBool>,
+    whole: Arc<AtomicBool>,
 }
 
 impl http_body::Body for ChannelBody {
@@ -623,7 +625,10 @@ impl http_body::Body for ChannelBody {
         self.polled.store(true, Ordering::Relaxed);
         self.rx.poll_recv(cx).map(|piece| match piece {
             Some(Piece::Data(bytes)) => Some(Ok(Frame::data(bytes))),
-            Some(Piece::End) => None,
+            Some(Piece::End) => {
+                self.whole.store(true, Ordering::Relaxed);
+                None
+            }
             None => Some(Err(io::Error::other("the request body was cut short"))),
         })
     }
@@ -840,6 +845,8 @@ impl From<WireUsage> for Usage {
 /// The state of one attempt's stream.
 #[derive(Default)]
 struct Stream {
+    /// The connection took the whole request, as `ChannelBody::whole` says.
+    whole: Arc<AtomicBool>,
     items: Vec<Box<RawValue>>,
     /// An output event arrived, so the attempt can no longer be retried.
     output: bool,
@@ -1388,7 +1395,7 @@ impl<C: Credentials> Client<C> {
     /// Before the first output event, a refused, reset or silent connection, a 429 without a
     /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
     /// retried, up to `Timing::max_retries` times, `Api::resends` of them after the provider had
-    /// all of it or the connection broke in the body. A 401 refreshes the token once, where a token renews.
+    /// the whole request. A 401 refreshes the token once and retries, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,
@@ -1513,8 +1520,8 @@ impl<C: Credentials> Client<C> {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        let sent = AtomicBool::new(false);
-        let answer = self.exchange(way, request, token, on_event, &mut stream, &sent);
+        let first_event = Instant::now() + self.timing.first_event;
+        let answer = self.exchange(way, request, token, first_event, on_event, &mut stream);
         let mut failure = match answer.await {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
@@ -1525,8 +1532,9 @@ impl<C: Credentials> Client<C> {
             Next::Stop => false,
         };
         if again
-            && !sent.load(Ordering::Relaxed)
-            && let Some((path, error)) = unreadable_image(request.items).await
+            && !stream.whole.load(Ordering::Relaxed)
+            && let look = timeout_at(first_event, unreadable_image(request.items))
+            && let Ok(Some((path, error))) = look.await
         {
             let before_stream = failure.error.before_stream;
             failure = stream.unreadable(&path, &error);
@@ -1535,19 +1543,17 @@ impl<C: Credentials> Client<C> {
         Err(failure)
     }
 
-    /// `sent` turns true when the whole request went out.
     async fn exchange(
         &self,
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
+        first_event: Instant,
         on_event: &mut impl FnMut(StreamEvent<'_>),
         stream: &mut Stream,
-        sent: &AtomicBool,
     ) -> Result<Finished, Failure> {
-        let first_event = Instant::now() + self.timing.first_event;
         let (mut response, mut upload) = self
-            .open(way, request, token, first_event, stream, sent)
+            .open(way, request, token, first_event, stream)
             .await
             .map_err(|mut failure| {
                 failure.error.before_stream = true;
@@ -1608,7 +1614,6 @@ impl<C: Credentials> Client<C> {
         token: &str,
         first_event: Instant,
         stream: &mut Stream,
-        sent: &'r AtomicBool,
     ) -> Result<(reqwest::Response, Option<Upload<'r>>), Failure> {
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
         // timer of theirs fires while the stream runs.
@@ -1619,6 +1624,7 @@ impl<C: Credentials> Client<C> {
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
+                whole: stream.whole.clone(),
             };
             let mut post = (self.api)
                 .sign(way.http.post(&self.url), token)
@@ -1630,12 +1636,7 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            let api = self.api;
-            upload = Some(Box::pin(async move {
-                write_body(tx, api, request).await?;
-                sent.store(true, Ordering::Relaxed);
-                Ok(())
-            }));
+            upload = Some(Box::pin(write_body(tx, self.api, request)));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             // The answer comes first: a further piece could fail and take the answer with it.
@@ -1667,10 +1668,8 @@ impl<C: Credentials> Client<C> {
             .await
         };
 
-        // Without the whole request the provider did no work, so sending it again costs nothing. A
-        // connection that broke during the body does not say how much of it the provider had.
-        let broke = matches!(answer, Err(NoAnswer::Http(_)));
-        let whole = (upload.is_none() || broke) && polled.load(Ordering::Relaxed);
+        // Without the whole request the provider did no work, so sending it again costs nothing.
+        let whole = stream.whole.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
             let mut failure = Stream::default().broken(lead, detail);
             if !whole {
@@ -2025,6 +2024,53 @@ mod tests {
                 assert!(again.is_err(), "it was sent again");
             }
         });
+    }
+
+    /// A file on a mount that hangs, for which a named pipe without a writer stands in.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_an_image_that_hangs_ends_at_the_deadline() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!("cielr-hangs-{}.png", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            let timing = Timing {
+                connect: Duration::from_millis(100),
+                first_event: Duration::from_millis(500),
+                max_retries: 0,
+                ..fast()
+            };
+            let image = InputItem::Message {
+                role: Role::User,
+                content: vec![Content::Image {
+                    path: path.clone(),
+                    mime: "image/png",
+                }],
+            };
+            let items = [user(&"a".repeat(80_000)), image];
+            let started = Instant::now();
+            let (sent, _) = send_text(&client(url, timing), &items).await;
+            let elapsed = started.elapsed();
+            // Lets the thread go that still opens the pipe. The runtime would wait for it.
+            let mut writer = std::fs::OpenOptions::new();
+            let writer = writer
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            assert!(writer.is_ok(), "the image was looked at");
+            let error = sent.expect_err("the connection stalls");
+            assert!(
+                error.message.contains("did not connect"),
+                "{}",
+                error.message
+            );
+            assert!(within(elapsed, 500, 1500), "{elapsed:?}");
+        });
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Whatever arrived until a piece was made is read before the connection writes the piece. The
@@ -2476,11 +2522,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_resends_once_after_a_connection_that_broke_in_the_body_or_after_it() {
+    fn a_key_has_all_retries_until_the_connection_took_the_whole_request() {
         run(LIMIT, async {
-            let (key, plan) = ((Api::OpenAi, 2), (Api::ChatGpt, 4));
-            for ((api, expected), whole) in [(key, false), (key, true), (plan, false), (plan, true)]
-            {
+            for (api, whole, expected) in [
+                (Api::OpenAi, false, 4),
+                (Api::OpenAi, true, 2),
+                (Api::ChatGpt, false, 4),
+                (Api::ChatGpt, true, 4),
+            ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
                 let requests = Cell::new(0);
@@ -2695,6 +2744,7 @@ mod tests {
             let mut body = pin!(ChannelBody {
                 rx,
                 polled: Arc::default(),
+                whole: Arc::default(),
             });
             let piece = Piece::Data(Bytes::from_static(b"{\"model\""));
             tx.send(piece).await.expect("the body is open");
