@@ -71,25 +71,9 @@ impl LogFile {
         }
     }
 
-    /// Asks Linux to load `len` bytes from `at` on into the page cache, all at once. For the
-    /// blocking pool: the call may wait until the disk took the orders.
+    /// `load_ahead` of this log.
     pub fn load_ahead(&self, at: u64, len: usize) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // 1 call loads no more than the read-ahead of the disk, which is 128 KiB by default.
-            const PART: usize = 128 * 1024;
-            for part in (0..len).step_by(PART) {
-                let (file, at) = (self.file.as_raw_fd(), at + part as u64);
-                let len = PART.min(len - part) as libc::off_t;
-                // SAFETY: the call takes no pointer. A failure only means that nothing is loaded.
-                unsafe {
-                    libc::posix_fadvise(file, at as libc::off_t, len, libc::POSIX_FADV_WILLNEED)
-                };
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (at, len);
+        load_ahead(&self.file, at, len);
     }
 
     /// Writes `bytes` from `at` on.
@@ -159,6 +143,25 @@ impl LogFile {
             Ok(())
         }
     }
+}
+
+/// Asks Linux to load `len` bytes of `file` from `at` on into the page cache, all at once. For the
+/// blocking pool: the call may wait until the disk took the orders.
+fn load_ahead(file: &File, at: u64, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // 1 call loads no more than the read-ahead of the disk, which is 128 KiB by default.
+        const PART: usize = 128 * 1024;
+        for part in (0..len).step_by(PART) {
+            let (file, at) = (file.as_raw_fd(), at + part as u64);
+            let len = PART.min(len - part) as libc::off_t;
+            // SAFETY: the call takes no pointer. A failure only means that nothing is loaded.
+            unsafe { libc::posix_fadvise(file, at as libc::off_t, len, libc::POSIX_FADV_WILLNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, at, len);
 }
 
 /// A request item for `model::responses`, which reads it as the request goes out. Whoever reads the
@@ -969,6 +972,8 @@ impl LogReader {
     /// first. Checks neither the line nor its number. Leaves the reader to `rewind`.
     pub(super) fn last_compaction(&mut self, first: u64) -> io::Result<Option<u64>> {
         let mut end = self.file.metadata()?.len();
+        // The system reads ahead only for a reader that goes forward.
+        load_ahead(&self.file, first, end.saturating_sub(first) as usize);
         let mut size = LOG_READ as u64;
         while end > first {
             let start = end.saturating_sub(size).max(first);
