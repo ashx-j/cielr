@@ -12,6 +12,18 @@ What was tried to make cielR cost less than release 0.1.0 (commit 61688f2), and 
 
 ## Attempts
 
+### 2. MERGED: the history in the log, an HTTP client of cielR's own, and shared root certificates, #134 (545c2f96, main 66a5aa18)
+
+It holds levels 2 (#116), 3a (#130) and 3b (#105) of the stack, the guarantee that the client hears of a tool call's end before the provider does (#143), and the root certificates that 5 threads share. The entries below about these levels say why each of them did not merge alone.
+
+**Exam of 545c2f96:** all limits kept, correctness same, 5 rounds, 37 of 195 measurements disturbed. Memory **2.07x** (2.05 to 2.09, each of 5 open threads 2.105 to 1.019 MiB; 1 thread alone 8.17 to 3.06, 2.67x), speed **1.51x** (1.42 to 1.57, CPU over all work 3,084 to 1,985 ms; a replayed turn 48.3 to 31.8 ms, 1.86x; start 2.45x; resume 2.06x). sha256 f9e7dd3e, seed a6fb55ed, ledger lines 90 and 91. The reading found nothing to reject. It names what the benchmark does not see: the log on a disk with a cold cache, reads from the page cache on ext4, and clients on sockets.
+
+Judge (runner): REVIEW, memory 21.5 to 18.5 (-14.3%), CPU 109.8 to 97.1 ms (-13.5%). `limits`: 0 of 96 worse. `differ`: 1,965 sessions, only `resume` seed 10 differs, on purpose: a log cut in the middle of a line no longer loses the thread. Late tool updates: 0 of 76,800 calls, 241 in 0.1.0. On Windows each of 5 threads holds 1.8% more private memory than 0.1.0 (3f103b3c), a coding turn costs 9.6% less CPU, and a provider's refusal during an upload is kept in 100 of 100 turns and not in 8.
+
+Worse, and accepted: 1 empty thread alone holds 1.65 MiB in the judge, main 1.50 (climb/s5 repairs it). A long thread's request waits for its log when the page cache lost it: 585 ms in a play on a disk of 20 MB/s, 1.3 ms warm. A client that never catches up can cost 100 ms per request.
+
+**Read before a release:** nobody with a background in cryptography has read `src/session/sum.rs` and `src/approvals/file_hash.rs`.
+
 ### 1. MERGED: the order of the binary, a heap of cielR's own, and requests that leave in fewer writes, #123 (ebbf6b7c, main 623e99b6)
 
 What it does:
@@ -71,11 +83,13 @@ Kaby Lake decodes a jump that crosses such a border slowly, so padding (`-x86-br
 
 On main, handing out the same 64 KiB buffers again took 23 to 25% off the CPU of building a long thread, because every new buffer costs page faults. cielR's own heap keeps those pages, so on top of it only 1.9% (4.0% not pinned to 1 CPU) is left, for 60 lines. A first version with only 2 buffers also lost early answers of the provider: hyper then notices that the body was cut before it reads the answer. Left to try: `BODY_PIECE = 64 * 1024 - 16`, so that a piece fits into 1 write with its chunk frame (135 of 332 writes were tiny ones).
 
-## Sleeping through tool arguments (climb/quiet-args, #106): parked, needs Ash
+## Sleeping through tool arguments (climb/quiet-args, #106, now #140): allowed under conditions, not merged
 
 While a call's arguments stream, cielR does nothing with the pieces, and the end of the item repeats them. Raising `SO_RCVLOWAT` on the provider's socket for that time took a paced `write` call of 896 pieces from 76.3 to 15.9 ms of CPU and from 931 to 140 wakeups. But an event shorter than the mark that nothing follows gets stuck: `error`, `response.failed`, `response.incomplete`, a text piece beside the call. A timer that drops the mark after 20 ms frees it (28.3 ms of CPU, 299 wakeups), and then a failure and its retry come up to 20 ms late.
 
-Parked: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
+**Allowed on 25 December, with a timer of at most 20 ms,** when no pace costs more than today (the version of that day failed this for bursts 30 ms apart), the end of a call comes as early as today, also when a TLS record is split over 2 reads, and a recording of a real stream shows that the pieces come close enough together. At a median gap of 10 ms or more, or with 3 or more events per read, it is out. Expected: 250 to 470 of about 2,000 ms.
+
+First parked for this reason: rule 3 of the brief says that no update may be held back, and the gain belongs to the pace of 4 ms that the lab and the exam use. At 10 ms a piece it would be about 2 times and not 5, and pieces slower than the timer would cost more than today. To build it: Ash accepts the delay, CPU holds back the headline, and a sweep over 4, 10, 20 and 40 ms shows no pace that gets worse.
 
 ## Rejected: split and sort the code by a profile, climb/hot-code (2f3534b)
 
@@ -149,3 +163,11 @@ The client heard how a tool call ended only after the request with its result ha
 ## Parked for Ash: fewer acknowledgements while a model streams, #141 (139ba4f2)
 
 Linux acknowledges every small piece as soon as cielR reads it, 22% of the CPU of a paced turn. With `TCP_QUICKACK` 0 from the start of an output item it acknowledges every second one: `turn+pace` -11.1% CPU (90% range -12.5 to -8.6), about -4% in the exam's mix. A sender without `TCP_NODELAY` waits for the acknowledgement, so a few pieces then come up to 40 ms late (p99 25 to 28 ms, before 0.1). The brief allows no later update. The 3 savings it started from do not pay: writing log items out unmoved, `from_utf8` before the lossy check, and arguments without the general parse.
+
+## Not taken: 1 buffer for all requests of a turn, #137 (2abbab75)
+
+CPU -1.4% (0.9 to 1.8) in the exam's mix, but only with a home on `/dev/shm`, where a pool thread reads the log. On a disk with Linux 6.5 or newer a turn has 63 page faults and not 77, the CPU stays, and a thread keeps up to 256 KiB more while a turn runs. A gain that only the benchmark's surroundings give is none.
+
+## Rejected: cut the program's mapping into small pieces
+
+Linux maps 64 KiB around each page that a program touches. `madvise(MADV_DONTDUMP)` on every second piece splits the mapping and stops that: 20 scattered pages held 304 KiB and not 1,280. It lowers only what a process maps. The pages stay in the page cache, so the machine has no more memory than before, and about 270 mappings cost some 50 KiB of kernel memory per process, which the numbers do not show. The same goes for dropping code that ran once.
