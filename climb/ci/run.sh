@@ -8,6 +8,7 @@
 #   run.sh checked <name> <full commit id> ["tests differ limits"]
 #   run.sh judge <name> <full commit id>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
+#   run.sh told <name> "main=51241728392 new=<run id>" [calls per tool and runner] [modes]
 #
 # A binary is <label>=<CI run id>[/<artifact>[/<file>]], the artifact is `cielr` unless you name another. The base is the one labelled `main`.
 # `ab` plays each scenario of lab.py `rounds` (10) times on 3 runners, in turns, and takes the median of the runners' changes.
@@ -29,6 +30,8 @@
 #   `huge-always-1`, `huge-madvise-1` and `huge-never-1` count the huge pages of 1, 5 and 20 threads and say what they are in. Every level
 #   needs them: no row may hold more than main. Take several binaries, such as "main=... s1=... s2=...", and 2 seeds of `always`.
 #   Its parts `t-<scenario>` play trouble.py: pauses, network, cold, hang, pair, disk, meddle, sleep, clock, client and early.
+# `told` counts the tool calls whose end the client hears only after the model, over pipes and sockets, on 1 and on all processors,
+#   with and without a tracer. The modes are those of told.py. 300 calls of 3 binaries take about 20 minutes in all 8.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
