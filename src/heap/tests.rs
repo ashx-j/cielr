@@ -1,11 +1,14 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::process::{Command, ExitStatus};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use std::sync::mpsc;
+use std::time::Duration;
 use std::{env, fs, io, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, LEAST_KEPT, MOST_KEPT, PAGE, PAGES,
-    State, c, chunk_of, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
+    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -13,12 +16,14 @@ const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
 /// The heap of a process never ends, the ones here do.
 impl Drop for Heap {
     fn drop(&mut self) {
-        let mut chunk = self.lock().chunks;
-        while !chunk.is_null() {
-            unsafe {
-                let next = (*chunk).next;
-                system::unmap(chunk.cast(), CHUNK, CHUNK);
-                chunk = next;
+        for part in 0..PARTS {
+            let mut chunk = self.lock(part).chunks;
+            while !chunk.is_null() {
+                unsafe {
+                    let next = (*chunk).next;
+                    system::unmap(chunk.cast(), CHUNK, CHUNK);
+                    chunk = next;
+                }
             }
         }
     }
@@ -137,7 +142,7 @@ fn churn(heap: &Heap, seed: u64) {
 }
 
 /// The chunks of a heap, after a check of its counts.
-fn chunks(state: &State) -> usize {
+fn chunks(state: &Part) -> usize {
     let (mut chunks, mut kept) = (0, 0);
     let mut chunk = state.chunks;
     while !chunk.is_null() {
@@ -153,6 +158,25 @@ fn chunks(state: &State) -> usize {
     chunks
 }
 
+/// Checks that no block is left, and that a look at the parts gives all memory back.
+fn check_empty(heap: &Heap) {
+    let mut state = heap.lock(0);
+    let kept = state.kept;
+    state.give_back(kept, 1);
+    assert_eq!(chunks(&state), 1);
+    assert_eq!(unsafe { (*state.chunks).free_pages }, PAGES - HEAD);
+    drop(state);
+    for part in 0..PARTS {
+        chunks(&heap.lock(part));
+        assert!(heap.lock(part).slabs.iter().all(|slab| slab.is_null()));
+    }
+    heap.look();
+    heap.look();
+    for part in 1..PARTS {
+        assert_eq!(chunks(&heap.lock(part)), 0);
+    }
+}
+
 #[test]
 fn threads_share_a_heap_and_leave_it_empty() {
     let heap = Heap::new();
@@ -162,14 +186,7 @@ fn threads_share_a_heap_and_leave_it_empty() {
             scope.spawn(move || churn(heap, seed << 32 | 0x9e37_79b9));
         }
     });
-    let mut state = heap.lock();
-    assert!(state.slabs.iter().all(|slab| slab.is_null()));
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept);
-    }
-    assert_eq!(chunks(&state), 1);
-    assert_eq!(unsafe { (*state.chunks).free_pages }, PAGES - HEAD);
+    check_empty(&heap);
 }
 
 #[test]
@@ -183,6 +200,10 @@ fn threads_free_each_others_blocks() {
             scope.spawn(move || {
                 let mut random = Random(seed as u64 + 1);
                 for step in 0..STEPS / 4 {
+                    if step % 16 == 0 {
+                        PART.set(seed);
+                        heap.lock(seed).rests = false;
+                    }
                     let layout = Layout::from_size_align(random.size(), 8).unwrap();
                     sender
                         .send(Block::new(heap, layout, false, step as u8))
@@ -192,13 +213,141 @@ fn threads_free_each_others_blocks() {
                         block.resize(heap, random.size());
                     }
                     block.free(heap);
+                    if step % 64 == 0 {
+                        heap.look();
+                    }
                 }
             });
         }
     });
-    let state = heap.lock();
-    assert!(state.slabs.iter().all(|slab| slab.is_null()));
-    chunks(&state);
+    check_empty(&heap);
+}
+
+#[test]
+fn a_thread_that_waits_often_moves_until_it_rests() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
+    let (part, block) = thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            WAITS.set(0);
+            for _ in 0..MOST_WAITS {
+                assert_eq!(PART.get(), 0);
+                drop(heap.wait_or_move(0));
+            }
+            (PART.get(), Block::new(&heap, layout, false, 1))
+        });
+        thread.join().unwrap()
+    });
+    assert_ne!(part, 0);
+    block.free(&heap);
+    // The block was taken since the last look, so its pages stay.
+    heap.look();
+    assert_eq!(heap.lock(part).kept, 5);
+    assert_eq!(chunks(&heap.lock(part)), 1);
+    heap.look();
+    assert_eq!(chunks(&heap.lock(part)), 0);
+    // Its thread is back with the others now, and can move there again.
+    PART.set(part);
+    Block::new(&heap, layout, false, 1).free(&heap);
+    assert_eq!((PART.get(), chunks(&heap.lock(part))), (0, 0));
+    for _ in 1..PARTS {
+        WAITS.set(MOST_WAITS);
+        assert!(!heap.wait_or_move(0).rests);
+        let block = Block::new(&heap, layout, false, 1);
+        // The check of a block takes memory from the process's own heap, which shares `PART`.
+        assert_ne!(PART.get(), 0);
+        block.free(&heap);
+    }
+}
+
+#[cfg_attr(miri, ignore = "it starts a process")]
+#[test]
+fn the_main_thread_never_moves() {
+    let heap = Heap::new();
+    let wait = || {
+        PART.set(0);
+        WAITS.set(0);
+        for _ in 0..2 * MOST_WAITS {
+            drop(heap.wait_or_move(0));
+        }
+        PART.get()
+    };
+    assert_ne!(wait(), 0);
+    // A test has a thread of its own. In a process it forks, that one is the main thread.
+    let mut status = -1;
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(wait() as i32),
+            child => assert_eq!(libc::waitpid(child, &mut status, 0), child),
+        }
+    }
+    assert_eq!(status, 0);
+}
+
+fn errno() -> *mut i32 {
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg_attr(miri, ignore = "the calls of the stand-in do not fail")]
+#[test]
+fn calls_that_linux_refuses_leave_errno_alone() {
+    unsafe {
+        *errno() = libc::EACCES;
+        let odd = std::ptr::without_provenance_mut(PAGE + 1);
+        assert!(system::map(1 << 60, 16).is_null());
+        assert!(!system::empty(odd, PAGE));
+        assert!(system::remap(odd, PAGE, 2 * PAGE).is_null());
+        system::unmap(odd, PAGE, PAGE);
+        assert_eq!(*errno(), libc::EACCES);
+        system::keep_errno(|| *errno() = libc::EAGAIN);
+        assert_eq!(*errno(), libc::EACCES);
+    }
+}
+
+/// Rust frees a path of more than 384 bytes between a failed call and its look at `errno`.
+#[cfg_attr(miri, ignore = "Miri has no signals")]
+#[test]
+fn waiting_for_another_thread_leaves_errno_alone() {
+    extern "C" fn nothing(_signal: i32) {}
+    // Without `SA_RESTART`, a signal ends the wait with EINTR.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as extern "C" fn(i32) as usize;
+        assert_eq!(libc::sigaction(libc::SIGUSR1, &action, null_mut()), 0);
+    }
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(400, 1).unwrap();
+    let larger = Layout::from_size_align(900, 1).unwrap();
+    let block = AtomicPtr::new(null_mut());
+    let calls: [&(dyn Fn() + Sync); 3] = [
+        &|| block.store(unsafe { heap.alloc(layout) }, Relaxed),
+        &|| {
+            block.store(
+                unsafe { heap.realloc(block.load(Relaxed), layout, 900) },
+                Relaxed,
+            )
+        },
+        &|| unsafe { heap.dealloc(block.load(Relaxed), larger) },
+    ];
+    for call in calls {
+        let (sender, receiver) = mpsc::channel();
+        let first = heap.lock(0);
+        thread::scope(|scope| {
+            scope.spawn(move || unsafe {
+                sender.send(libc::pthread_self() as usize).unwrap();
+                *errno() = libc::EACCES;
+                call();
+                assert_eq!(*errno(), libc::EACCES);
+            });
+            // A number for glibc, a pointer for musl.
+            let waiting = receiver.recv().unwrap() as libc::pthread_t;
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(1));
+                assert_eq!(unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) }, 0);
+            }
+            drop(first);
+        });
+    }
 }
 
 #[test]
@@ -224,7 +373,7 @@ fn blocks_of_every_class_fill_their_slabs() {
         middle.free(&heap);
         blocks.push(Block::new(&heap, layout(size), false, 0));
         assert_eq!(blocks[count - 1].start, start, "a full slab of {size}");
-        let taken = PAGES - HEAD - unsafe { (*heap.lock().chunks).free_pages };
+        let taken = PAGES - HEAD - unsafe { (*heap.lock(0).chunks).free_pages };
         assert_eq!(taken, pages, "a slab of {size}");
         for block in blocks {
             block.free(&heap);
@@ -251,11 +400,11 @@ fn a_run_grows_and_shrinks_in_place() {
     block.resize(&heap, 4 * CHUNK);
     block.free(&heap);
     after.free(&heap);
-    chunks(&heap.lock());
+    chunks(&heap.lock(0));
 }
 
 /// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
-fn piece(state: &mut State) -> usize {
+fn piece(state: &mut Part) -> usize {
     let mut fresh = 0;
     let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
         let (start, zero) = state.pages(count);
@@ -282,16 +431,16 @@ fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
     let first = Block::new(&heap, small, false, 1);
     // From the second time on, 1 run starts with the pages that stayed.
     for fresh in [6, 5, 5] {
-        assert_eq!(piece(&mut heap.lock()), fresh);
+        assert_eq!(piece(&mut heap.lock(0)), fresh);
         for _ in 0..100 {
-            assert_eq!(piece(&mut heap.lock()), 0);
+            assert_eq!(piece(&mut heap.lock(0)), 0);
         }
-        assert_eq!(heap.lock().kept, 52);
+        assert_eq!(heap.lock(0).kept, 52);
         for _ in 0..3 * CHECK_EVERY {
             Block::new(&heap, small, false, 2).free(&heap);
         }
-        assert_eq!(heap.lock().kept, LEAST_KEPT);
-        chunks(&heap.lock());
+        assert_eq!(heap.lock(0).kept, LEAST_KEPT);
+        chunks(&heap.lock(0));
     }
     first.free(&heap);
 }
@@ -305,7 +454,7 @@ fn a_run_of_allocations_or_frees_gives_no_pages_back() {
             .map(|at| Block::new(&heap, layout, false, at as u8))
             .collect();
         blocks.into_iter().for_each(|block| block.free(&heap));
-        assert_eq!(heap.lock().kept, 5 * CHECK_EVERY * 256 / PAGE);
+        assert_eq!(heap.lock(0).kept, 5 * CHECK_EVERY * 256 / PAGE);
     }
 }
 
@@ -318,10 +467,10 @@ fn what_goes_back_is_what_was_asked_for() {
         .map(|at| Block::new(&heap, layout, false, at + 1))
         .collect();
     blocks.into_iter().for_each(|block| block.free(&heap));
-    let mut state = heap.lock();
-    assert_eq!(state.kept, MOST_KEPT);
-    unsafe { state.give_back(10) };
-    assert_eq!(state.kept, MOST_KEPT - 10);
+    let mut state = heap.lock(0);
+    assert_eq!(state.kept, KEPT_LEFT);
+    state.give_back(10, 1);
+    assert_eq!(state.kept, KEPT_LEFT - 10);
     chunks(&state);
 }
 
@@ -331,11 +480,9 @@ fn pages_that_linux_does_not_take_back_are_cleared_before_use() {
     let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
     Block::new(&heap, layout, false, 255).free(&heap);
     system::LOCKED.set(true);
-    let mut state = heap.lock();
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept);
-    }
+    let mut state = heap.lock(0);
+    let kept = state.kept;
+    state.give_back(kept, 1);
     drop(state);
     system::LOCKED.set(false);
     Block::new(&heap, layout, true, 1).free(&heap);
@@ -386,7 +533,7 @@ fn a_wrong_free_ends_the_process() {
         "pages twice" => free(20_000, &[20_000, 20_000]),
         "pages as a block" => free(20_000, &[16]),
         "last pages" => unsafe {
-            let chunk = heap.lock().chunks;
+            let chunk = heap.lock(0).chunks;
             let last = chunk.cast::<u8>().add(CHUNK - PAGE);
             heap.dealloc(last, layout(2 * PAGE));
         },
@@ -455,7 +602,7 @@ fn without_memory_calls_return_null_and_leave_blocks_alone() {
         block.resize(&heap, 4 * CHUNK);
     }
     blocks.into_iter().for_each(|block| block.free(&heap));
-    chunks(&heap.lock());
+    chunks(&heap.lock(0));
 }
 
 #[test]
@@ -473,7 +620,7 @@ fn blocks_have_their_alignment() {
             block.free(&heap);
         }
     }
-    chunks(&heap.lock());
+    chunks(&heap.lock(0));
 }
 
 #[test]
