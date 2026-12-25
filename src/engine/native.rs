@@ -114,6 +114,7 @@ use crate::tools::user;
 use crate::tools::{
     self, Background, CancelSignal, Input, Lane, Scheduler, Tool, ToolContext, ToolId, ToolOutput,
 };
+use crate::unread;
 
 /// The namespace of cielR's own tools. MCP tools have the toolbox's.
 const NAMESPACE: &str = "cielr";
@@ -1872,6 +1873,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     async fn run_call(&self, call: &Call, callee: &Callee) -> ToolOutput {
+        (unread::CLIENT.before_call(&call.input, &self.cancel)).await;
         let output = match callee {
             Callee::Unknown => error_output(format!("Tool {} does not exist.", shown_name(call))),
             // A call the user interrupted before it started never runs, and so is never

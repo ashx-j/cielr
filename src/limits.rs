@@ -15,6 +15,7 @@ pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 pub const UNREAD_MAX_BYTES: usize = 256 * KIB;
 
 /// How long a `write` or `edit` waits for that, in case the client stopped reading.
+/// After such a wait there is no other until the client reads a line.
 pub const UNREAD_WAIT: Duration = Duration::from_secs(1);
 
 /// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to

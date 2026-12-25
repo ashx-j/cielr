@@ -43,8 +43,6 @@ use std::sync::Arc;
 use serde_json::Number;
 use tokio::sync::watch;
 
-use crate::unread;
-
 pub use read::{has_image_end, image_type};
 pub use registry::{Lane, Scheduler, TOOLS, Tool, ToolId, find, join_all};
 
@@ -141,7 +139,7 @@ impl CancelSignal {
 /// `call_id` names the call's output file under `ctx.output_dir`. A call that fails returns a
 /// [`ToolOutput`] with `is_error` set and the reason as text. On `cancel` a read-only call stops
 /// at once, `bash` kills its process group, and `write`, `edit` and `bash_stop` finish what they
-/// started. `write` and `edit` start once the client has read most of what it was sent. A background command keeps running. The tools that talk to the user run through
+/// started. A background command keeps running. The tools that talk to the user run through
 /// [`user::run`] instead.
 pub async fn run(
     input: Input,
@@ -149,12 +147,6 @@ pub async fn run(
     ctx: &ToolContext,
     cancel: &CancelSignal,
 ) -> ToolOutput {
-    if matches!(input, Input::Write(_) | Input::Edit(_)) {
-        tokio::select! {
-            () = unread::few() => {}
-            () = cancel.cancelled() => {}
-        }
-    }
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
