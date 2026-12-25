@@ -38,6 +38,7 @@ A feature is not a climb attempt. Run `scripts/judge.sh --check <checkout or ref
 The judge closes what it can measure. It does not see these:
 
 - **Code that behaves differently when judged.** The fake server is plain `http` on `127.0.0.1`, the home folder is in `/dev/shm`, no MCP server is connected and the model is always the same. A branch on any of that measures one program and ships another. The judge lists added lines that name such things under "look at these lines".
+- **Reads from the page cache.** cielR reads a log and images without another thread only on a disk, on Linux from 6.5 on (`src/cached.rs`). In `/dev/shm`, or on an older kernel, every read goes to the blocking pool, so the judge measures only that. On a disk with Linux 7.0, a long thread takes 3 to 5% less CPU with these reads than with the pool alone. Measure a change of them with the home on a disk and a log of 30 MB too: a look at the page cache that grows with the log made a request of that size cost 55 ms of CPU, against 22 ms now.
 - **A gain in the scenarios only.** Special handling of threads, files or outputs of the sizes `run.py` uses.
 - **Work moved out of the measured time.** A timer that frees memory during the 2 idle seconds and allocates it again later, or work put off until after the last turn.
 - **Pages dropped instead of saved.** `madvise`, swapping out, or trimming in a loop lowers the memory number and costs time at the next use.

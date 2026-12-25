@@ -31,9 +31,10 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. cielR
-/// never changes the bytes a `LogItem` names: a log only grows, and only a line that no history holds
-/// is ever cut off it.
+/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. The
+/// process with the session lock never changes the bytes its own `LogItem`s name: the log only grows,
+/// and it cuts off only lines that its history does not hold. The history of another process may hold
+/// them, so that one looks at the log again when it takes the lock.
 #[derive(Debug)]
 pub struct LogFile {
     path: PathBuf,
