@@ -418,7 +418,7 @@ def slow(l):
         if case == "stopped":
             time.sleep(2.5); m = x.memory(); out |= {"slow client.stopped: private MiB more": m["private MiB"] - before["private MiB"], "slow client.stopped: own set MiB more": m["own set MiB"] - before["own set MiB"], "slow client.stopped: the model could send all": float(len(l.model.ends) > first)}
         at = time.monotonic()
-        while not end.search(data[-4000:]):
+        while not (data.endswith(b"\n") and end.search(data[-4000:])):
             if case == "slow": time.sleep(.005)
             d = os.read(fd, 2048 if case == "slow" else 1 << 16); assert d, "cielR ended"; data += d
         had = "".join(u["content"]["text"] for l_ in data.splitlines() if (u := json.loads(l_).get("params", {}).get("update", {})).get("sessionUpdate") == "agent_message_chunk")
