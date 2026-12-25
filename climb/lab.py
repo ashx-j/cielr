@@ -1,6 +1,6 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
-Usage: lab.py <binary> <scenario> [--real] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
+Usage: lab.py <binary> <scenario> [--real] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
 Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
@@ -160,6 +160,13 @@ def events(items, no):
         yield {"type": "response.output_item.done", **at, "item": w}; done.append(w)
     yield {"type": "response.completed", "response": {"id": f"r{no}", "status": "completed", "output": done, "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 10}, "total_tokens": 1050}}}
 
+def disk():
+    """A new folder on a disk. The page cache of /dev/shm takes no reads that never wait, a disk's does."""
+    CERTS.parent.mkdir(parents=True, exist_ok=True); d = Path(tempfile.mkdtemp(prefix="disk-", dir=CERTS.parent))
+    kind = subprocess.run(["stat", "-f", "-c", "%T", d], capture_output=True, text=True, check=True).stdout.strip()
+    if kind in ("tmpfs", "ramfs", "overlayfs"): d.rmdir(); raise SystemExit(f"{CERTS.parent} is on {kind}, not on a disk")
+    return d
+
 class Lab:
     real = False
     def __init__(self, a):
@@ -170,7 +177,9 @@ class Lab:
         if not a.nopin: os.sched_setaffinity(0, others(CPU))  # Before the model's threads start, which inherit it.
         self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real)
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
-        home = self.dir / "home"; (home / "status").mkdir(parents=True)
+        home = self.dir / "home"; self.disk = getattr(a, "disk", False) and disk()
+        if self.disk: home.symlink_to(self.disk); home = self.disk
+        (home / "status").mkdir(parents=True)
         reg = {"id": 1, "client_id": "oaiapp_lab", "subject": "user-lab", "tokens": {"access_token": "t" * 900, "expires_at": int(time.time()) + 90000}, "scopes": ["chatgpt.tokens.use.direct"]}
         (home / "auth.json").write_text(json.dumps({"chatgpt": {"host_id": f"urn:uuid:{uuid.uuid4()}", "current": 1, "registrations": [reg]}}))
         (home / "status/chatgpt.json").write_text(json.dumps({"format": 1, "version": ver, "route": "chatgpt", "builtAtMs": 0, "state": "ready", "claude": {"claudePath": None, "configDir": None}, "detail": "", "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)), "models": [{"id": MODEL, "label": "A", "default": True, "contextWindow": 272000, "efforts": ["low", "medium", "high"], "defaultEffort": "medium", "images": True}]}))
@@ -199,7 +208,7 @@ class Lab:
         """What a real thread also calls: a tool of Ciel's, and one of the user's server that it looks up first."""
         return [[{"call": "task_status", "args": {"query": "1"}, "from": "ciel"}, {"call": "find_tools", "args": {"query": "note"}, "from": "mcp"}], [{"call": "add_note", "args": {"query": "a"}, "from": "notes"}]] if self.real else []
     def start(self):
-        env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str(self.dir / "home"), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
+        env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str((self.dir / "home").resolve()), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
         if self.real: del env["HTTPS_PROXY"], env["SSL_CERT_FILE"]
         if self.a.prof: env["CIELR_PROF"] = self.a.prof
         cmd = [str(self.bin), "acp", "--route", "chatgpt"]
@@ -268,7 +277,7 @@ def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
     a = p.parse_args(); l = Lab(a); out = {}
     try:
         if a.scenario == "start":
@@ -294,6 +303,6 @@ def main():
             time.sleep(.4); ms = [x.mem() for x in xs]; out = {"each_pss": sum(m["pss"] for m in ms) / 5, "each_anon": sum(m["anon"] for m in ms) / 5, "each_rss": sum(m["rss"] for m in ms) / 5}; [x.end() for x in xs]
     finally:
         if a.keep: print(l.dir, file=sys.stderr)
-        else: shutil.rmtree(l.dir, ignore_errors=True)
+        else: [shutil.rmtree(d, ignore_errors=True) for d in (l.dir, l.disk) if d]
     print(json.dumps(out))
 if __name__ == "__main__": main()
