@@ -38,6 +38,10 @@ libc = "=0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "=1.54.1", features = ["net"] }
+openssl-probe = "=0.2.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustls-native-certs = "=0.8.5"
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "=1.54.1", features = ["net"] }

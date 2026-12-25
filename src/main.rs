@@ -4,6 +4,8 @@
 mod acp;
 mod approvals;
 mod auth;
+#[cfg(all(target_env = "musl", not(test)))]
+mod code;
 mod endpoints;
 mod engine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -14,6 +16,8 @@ mod mcp;
 mod model;
 mod proc;
 mod prompt;
+#[cfg(target_os = "linux")]
+mod roots;
 mod run;
 mod session;
 mod status;
@@ -39,6 +43,9 @@ const SUBCOMMANDS: [&str; 7] = [
 ];
 
 fn main() -> ExitCode {
+    #[cfg(all(target_env = "musl", not(test)))]
+    code::read_ahead();
+
     // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
     // build. rustls then has no crypto provider until this installs ring as the default, and
     // building the first HTTP client would panic without it.

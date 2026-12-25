@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -14,12 +13,12 @@ use super::bodies::{
 };
 use super::images::{left_out, names};
 use super::review::acted_before;
-use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
+use super::{Logged, State, Turn, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
-use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
+use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, new_id};
 use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     COMPACTION_TAIL_RESULT_MAX_BYTES,
@@ -27,12 +26,9 @@ use crate::limits::{
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
 use crate::model::{Credentials, ModelError, Usage};
-use crate::prompt::SystemPrompt;
-use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
 use crate::session::history::History;
 use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
-use crate::tools;
 
 /// What takes the place of an image a compaction takes out of a tool result.
 const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
@@ -306,21 +302,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(summary) = summary else {
             return Ok(None);
         };
-        let (cwd, homes) = (
-            thread.context.cwd.clone(),
-            thread.shared.config.homes.clone(),
-        );
-        let read = blocking(move || {
-            let prompt = match tools {
-                ToolSet::None => SystemPrompt::plain(),
-                ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
-            };
-            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
-        });
-        let Some(read) = self.uninterrupted(read).await else {
+        let (system_prompt, environment) = thread.read_front(tools);
+        let Some(environment) = self.uninterrupted(environment).await else {
             return Ok(None);
         };
-        let (system_prompt, environment) = read.map_err(Unreplaced::NoSummary)?;
+        let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
             let old = prefix_offers(&lock(&thread.log).history);
