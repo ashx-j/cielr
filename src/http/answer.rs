@@ -66,10 +66,10 @@ impl Answer {
         }
     }
 
-    /// See `Link::expect_small_pieces`.
-    pub fn expect_small_pieces(&self, expected: bool) {
-        if let Some(connection) = &self.connection {
-            connection.link.expect_small_pieces(expected);
+    /// See `Link::delay_acknowledgements`.
+    pub fn delay_acknowledgements(&mut self, delay: bool) {
+        if let Some(connection) = &mut self.connection {
+            connection.link.delay_acknowledgements(delay);
         }
     }
 

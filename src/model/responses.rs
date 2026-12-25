@@ -1779,6 +1779,7 @@ impl<C: Credentials> Client<C> {
             })?;
 
         let mut decoder = SseDecoder::default();
+        let mut in_arguments = false;
         loop {
             let deadline = stream
                 .last_event
@@ -1798,16 +1799,13 @@ impl<C: Credentials> Client<C> {
                 let lead = "The provider sent an event past the size limit";
                 return Err(stream.fatal(lead, None));
             }
-            let mut got_event = false;
-            // The client gets no update for a piece of a call's arguments, so one may be late.
-            let mut in_arguments = None;
+            let (mut got_event, was_in_arguments) = (false, in_arguments);
             let mut hear = |event: StreamEvent<'_>| {
                 match event {
                     StreamEvent::ItemAdded(item) => {
-                        let is_call = matches!(view(item), Ok(ItemView::FunctionCall { .. }));
-                        in_arguments = Some(is_call);
+                        in_arguments = matches!(view(item), Ok(ItemView::FunctionCall { .. }));
                     }
-                    StreamEvent::ItemDone(_) => in_arguments = Some(false),
+                    StreamEvent::ItemDone(_) => in_arguments = false,
                     _ => {}
                 }
                 on_event(event);
@@ -1816,14 +1814,16 @@ impl<C: Credentials> Client<C> {
                 got_event = true;
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, &mut hear, remedy)? {
+                    response.delay_acknowledgements(false);
                     if way.kept {
                         response.finish(self.timing.between_events);
                     }
                     return Ok(finished);
                 }
             }
-            if let Some(in_arguments) = in_arguments {
-                response.expect_small_pieces(in_arguments);
+            // The client gets no update for a piece of a call's arguments, so one may come late.
+            if in_arguments != was_in_arguments {
+                response.delay_acknowledgements(in_arguments);
             }
             if got_event {
                 stream.last_event = Some(Instant::now());

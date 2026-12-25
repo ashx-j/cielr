@@ -27,6 +27,9 @@ pub struct Tcp {
     written: usize,
     /// How often it may still be read.
     reads_left: usize,
+    /// `delay_acknowledgements` changed how Linux acknowledges.
+    #[cfg(target_os = "linux")]
+    delays: bool,
 }
 
 pub struct Tls {
@@ -51,6 +54,8 @@ impl Link {
             queue: Vec::new(),
             written: 0,
             reads_left: usize::MAX,
+            #[cfg(target_os = "linux")]
+            delays: false,
         })
     }
 
@@ -111,17 +116,26 @@ impl Link {
         }
     }
 
-    /// Whether Linux acknowledges only every second of the small pieces that follow each other, and
-    /// not each one when it is read. A server without `TCP_NODELAY` waits for that before it sends
-    /// more, so what it says can then be late once, by 40 ms or a longer round trip. Linux goes back
-    /// by itself after that, and after any pause.
-    pub fn expect_small_pieces(&self, expected: bool) {
+    /// Has Linux acknowledge only every second of the small pieces that follow each other, and not
+    /// each one when it is read, or go back to how it did before. A server without `TCP_NODELAY`
+    /// waits for that before it sends more, so what it says can then be late once, by 40 ms or a
+    /// longer round trip. Linux goes back by itself after that, and after any pause.
+    pub fn delay_acknowledgements(&mut self, delay: bool) {
         match self {
             #[cfg(target_os = "linux")]
-            Link::Tcp(tcp) => drop(tcp.stream.set_quickack(!expected)),
+            Link::Tcp(tcp) => {
+                let changes = match delay {
+                    true => tcp.stream.quickack().unwrap_or(false),
+                    false => tcp.delays,
+                };
+                tcp.delays = delay && changes;
+                if changes {
+                    let _ = tcp.stream.set_quickack(!delay);
+                }
+            }
             #[cfg(not(target_os = "linux"))]
             Link::Tcp(_) => {}
-            Link::Tls(tls) => tls.under.expect_small_pieces(expected),
+            Link::Tls(tls) => tls.under.delay_acknowledgements(delay),
         }
     }
 
@@ -311,20 +325,24 @@ mod tests {
     use crate::model::testkit::run;
 
     #[test]
-    fn a_link_that_expects_small_pieces_does_not_acknowledge_each() {
+    fn acknowledgements_go_back_to_how_linux_sent_them_before() {
         run(Duration::from_secs(20), async {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let stream = TcpStream::connect(listener.local_addr().unwrap()).await;
-            let link = Link::tcp(stream.unwrap());
-            let acknowledges_each = || match &link {
-                Link::Tcp(tcp) => tcp.stream.quickack().unwrap(),
-                Link::Tls(_) => unreachable!("it has no TLS"),
-            };
-            assert!(acknowledges_each());
-            link.expect_small_pieces(true);
-            assert!(!acknowledges_each());
-            link.expect_small_pieces(false);
-            assert!(acknowledges_each());
+            let mut link = Link::tcp(stream.unwrap());
+            for at_once in [true, false] {
+                let acknowledges_at_once = |link: &Link| match link {
+                    Link::Tcp(tcp) => tcp.stream.quickack().unwrap(),
+                    Link::Tls(_) => unreachable!("it has no TLS"),
+                };
+                if let Link::Tcp(tcp) = &link {
+                    tcp.stream.set_quickack(at_once).unwrap();
+                }
+                link.delay_acknowledgements(true);
+                assert!(!acknowledges_at_once(&link));
+                link.delay_acknowledgements(false);
+                assert_eq!(acknowledges_at_once(&link), at_once);
+            }
         });
     }
 }
