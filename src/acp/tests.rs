@@ -31,6 +31,7 @@ use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::limits::{UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
@@ -1415,6 +1416,39 @@ fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
         acp.next_where(|line| line["id"] == 3).await;
         acp.end().await;
         assert!(!scratch.dir.join("user/new").exists());
+    });
+}
+
+#[test]
+fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let (user, folder) = (scratch.dir.join("user"), scratch.work().join("d"));
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let link = scratch.work().join("link");
+        link_folder(&user, &link);
+        // The text is so long that the call waits until it is read.
+        let answer = json!({"text": ["x".repeat(2 * UNREAD_MAX_BYTES)],
+            "calls": [write_call("d/f.txt")]});
+        let replies = vec![
+            reply(&serde_json::from_value(answer).unwrap(), 0),
+            block_reply(),
+            text_reply("Stopped."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        wait_for_requests(&server, 1).await;
+        tokio::time::sleep(UNREAD_WAIT / 4).await;
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&link, &folder).unwrap();
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(title.contains("outside the project"), "{title}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!user.join("f.txt").exists());
     });
 }
 
