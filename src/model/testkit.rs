@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{Credentials, ErrorClass, ModelError};
+use super::{Credentials, ErrorClass, ModelError, ReadyCheck};
 
 /// Answers with an event stream of `start` and then comments, until the client goes away. Windows
 /// has the next ones ready at each read. On Linux a client finds short pauses.
@@ -460,6 +460,11 @@ impl Credentials for FakeCredentials {
             return Err(Self::signed_out_error());
         }
         Ok(self.token.borrow().clone())
+    }
+
+    fn ready_check(&self) -> ReadyCheck {
+        let ready = self.signed_out != SignedOut::Always;
+        Box::new(move || ready)
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {

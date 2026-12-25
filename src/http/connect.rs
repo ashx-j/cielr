@@ -4,55 +4,102 @@ use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::task::Poll;
 
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::ReadBuf;
-use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
-use super::link::Link;
+use super::link::{Link, tls_session};
 use super::proxy::{Proxy, Scheme};
 use super::url::{Url, bare};
 use super::{Tls, head, user_agent};
 use crate::limits::{HTTP_KEEPALIVE, HTTP_OTHER_FAMILY_AFTER, HTTP_TUNNEL_HEAD_MAX_BYTES};
 
-/// Opens a link to the server of `url`, or to the proxy that takes requests for it in plain text.
-pub async fn open(url: &Url, proxy: Option<&Proxy>, tls: Option<&Tls>) -> io::Result<Link> {
-    let tls = || tls.ok_or_else(|| io::Error::other("this client speaks no TLS"));
-    let link = match proxy {
-        None => Link::tcp(tcp(url.host(), url.port()).await?),
+/// The host and the port that `open` connects to.
+pub fn first_hop<'a>(url: &'a Url, proxy: Option<&'a Proxy>) -> io::Result<(&'a str, u16)> {
+    let (host, port) = match proxy {
+        None => (url.host(), url.port()),
         Some(proxy) => {
             if let Scheme::Socks(scheme) = &proxy.scheme {
                 return Err(io::Error::other(format!("unsupported scheme {scheme}")));
             }
-            let mut link = Link::tcp(tcp(&proxy.host, proxy.port).await?);
-            if proxy.scheme == Scheme::Https {
-                let config = match url.https {
-                    true => &tls()?.to_proxies,
-                    false => &tls()?.to_servers,
-                };
-                link = link.secured(config.clone(), &proxy.host).await?;
-            }
-            if url.https {
-                tunnel(&mut link, url, proxy.credentials.as_deref()).await?;
-            }
-            link
+            (proxy.host.as_str(), proxy.port)
         }
     };
-    match url.https {
-        true => link.secured(tls()?.to_servers.clone(), url.host()).await,
-        false => Ok(link),
-    }
-}
-
-/// Connects to the first address of `host` that answers. A host may have addresses of 2 kinds,
-/// IPv6 and IPv4, 1 of which may not work here. The kind the system names first gets a head
-/// start of `HTTP_OTHER_FAMILY_AFTER`.
-async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
     if host.is_empty() {
         return Err(io::Error::other("the address has no host"));
     }
-    let addresses: Vec<SocketAddr> = lookup_host((bare(host), port)).await?.collect();
+    Ok((bare(host), port))
+}
+
+/// Opens a link to the server of `url`, or to the proxy that takes requests for it in plain text.
+/// `addresses` are those of `first_hop`.
+pub async fn open(
+    url: &Url,
+    proxy: Option<&Proxy>,
+    tls: Option<&Tls>,
+    addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+) -> io::Result<Link> {
+    let tls = || tls.ok_or_else(|| io::Error::other("this client speaks no TLS"));
+    let session = || tls_session(&tls()?.to_servers, url.host());
+    let connected = tcp(addresses);
+    let Some(proxy) = proxy else {
+        if !url.https {
+            return Ok(Link::tcp(connected.await?));
+        }
+        let (stream, session) = beside(connected, session).await?;
+        return Link::tcp(stream).secured(session?).await;
+    };
+    let mut link = if proxy.scheme == Scheme::Https {
+        let session = || {
+            let config = match url.https {
+                true => &tls()?.to_proxies,
+                false => &tls()?.to_servers,
+            };
+            tls_session(config, &proxy.host)
+        };
+        let (stream, session) = beside(connected, session).await?;
+        Link::tcp(stream).secured(session?).await?
+    } else {
+        Link::tcp(connected.await?)
+    };
+    if !url.https {
+        return Ok(link);
+    }
+    let tunnel = tunnel(&mut link, url, proxy.credentials.as_deref());
+    let ((), session) = beside(tunnel, session).await?;
+    link.secured(session?).await
+}
+
+/// Waits for `other`, the other side of a connection, and does `work` meanwhile. When `other`
+/// fails, its error is the one returned.
+async fn beside<T, W>(
+    other: impl Future<Output = io::Result<T>>,
+    work: impl FnOnce() -> W,
+) -> io::Result<(T, W)> {
+    let mut other = pin!(other);
+    // Polled once first, so that the other side has its question before the work starts.
+    let early = match poll_fn(|cx| Poll::Ready(other.as_mut().poll(cx))).await {
+        Poll::Ready(answer) => Some(answer?),
+        Poll::Pending => None,
+    };
+    let worked = work();
+    let answer = match early {
+        Some(answer) => answer,
+        None => other.await?,
+    };
+    Ok((answer, worked))
+}
+
+/// Connects to the first of a host's `addresses` that answers. A host may have addresses of 2 kinds,
+/// IPv6 and IPv4, 1 of which may not work here. The kind the system names first gets a head
+/// start of `HTTP_OTHER_FAMILY_AFTER`.
+async fn tcp(
+    addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+) -> io::Result<TcpStream> {
+    let addresses = addresses.await?;
     let preferred = addresses.first().is_some_and(SocketAddr::is_ipv6);
     let (first, second): (Vec<_>, Vec<_>) =
         (addresses.into_iter()).partition(|address| address.is_ipv6() == preferred);
@@ -144,4 +191,25 @@ async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Re
         }
     }
     refused("proxy response headers too long")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::beside;
+    use crate::model::testkit::run;
+
+    #[test]
+    fn work_beside_a_wait_does_not_wait_for_its_end() {
+        run(Duration::from_secs(10), async {
+            let (sender, worked) = oneshot::channel();
+            let other = async { worked.await.map_err(io::Error::other) };
+            let (answer, sent) = beside(other, || sender.send("hello")).await.unwrap();
+            assert_eq!((answer, sent), ("hello", Ok(())));
+        });
+    }
 }

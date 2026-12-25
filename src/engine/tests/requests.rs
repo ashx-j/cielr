@@ -1,15 +1,19 @@
 //! The exact requests of the native routes, against the fake model server.
 
-use std::time::SystemTime;
+use std::net::TcpListener;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    LIMIT, Scratch, answer, body, call_in, engine_on, message, new_thread_with, settings, turn,
+    Accounts, LIMIT, SLOW_CHECK, Scratch, answer, body, call_in, engine_on, engine_with, message,
+    new_thread, new_thread_with, settings, turn,
 };
 use crate::acp::ErrorClass;
+use crate::engine::native::History;
 use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
@@ -485,5 +489,63 @@ fn an_answer_that_does_not_fit_a_strict_tool_is_asked_for_once_more() {
         assert!(failure.message.contains("does not fit"), "{failure:?}");
         assert_eq!(server.seen().len(), 4);
         assert!(!scratch.file("a.txt").exists());
+    });
+}
+
+/// The connection of a first request opens while the turn still prepares it.
+#[test]
+fn a_turn_connects_only_with_its_log_locked_and_a_usable_sign_in() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", provider.local_addr().unwrap());
+        let accounts = Accounts::default();
+        let engine = engine_with(&scratch, url, Rc::clone(&accounts));
+        let failure = async |thread| turn(thread, "hi").await.0.unwrap_err();
+
+        let thread = new_thread(&engine, &scratch, Some("1")).await;
+        let signed_out = failure(&thread).await;
+        assert_eq!(signed_out.class, ErrorClass::Auth);
+        let message = "1 is signed out. Run cielr login chatgpt.";
+        assert_eq!(signed_out.message, message);
+        assert!(provider.accept().is_err(), "connected without a sign-in");
+
+        accounts.borrow_mut().insert("1".into(), "token".into());
+        let thread = new_thread(&engine, &scratch, Some("1")).await;
+        let other = History::load(&scratch.home(), thread.id(), |_| unreachable!());
+        let lock = other.unwrap().lock().unwrap();
+        let busy = failure(&thread).await;
+        assert_eq!(busy.class, ErrorClass::SessionBusy);
+        assert_eq!(busy.message, "another cielr process holds the session");
+        assert!(provider.accept().is_err(), "connected without the lock");
+
+        drop(lock);
+        // It goes on without the user's MCP servers when it cannot read their files.
+        std::fs::write(scratch.home().join("mcp.json"), "{").unwrap();
+        std::fs::create_dir_all(scratch.file(".cielr")).unwrap();
+        std::fs::write(scratch.file(".cielr/mcp.json"), "{").unwrap();
+        let connected = async {
+            while provider.accept().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = turn(&thread, "hi") => panic!("the turn ended: {ended:?}"),
+            () = connected => {}
+        }
+    });
+}
+
+#[test]
+fn a_turn_does_not_wait_for_a_look_at_the_sign_in_that_hangs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let accounts = Accounts::default();
+        (accounts.borrow_mut()).insert(SLOW_CHECK.into(), "token".into());
+        let engine = engine_with(&scratch, server.url(), accounts);
+        let thread = new_thread(&engine, &scratch, Some(SLOW_CHECK)).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
     });
 }
