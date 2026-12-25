@@ -23,7 +23,6 @@ use super::record::{
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
-#[cfg(target_os = "linux")]
 use crate::cached;
 use crate::limits;
 
@@ -39,6 +38,8 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 pub struct LogFile {
     path: PathBuf,
     file: File,
+    /// Whether `cached::read` may read it.
+    never_waits: bool,
     /// A read found that something else changed or cut the file.
     changed: AtomicBool,
 }
@@ -52,6 +53,7 @@ impl LogFile {
     fn new(path: PathBuf, file: File) -> LogFile {
         LogFile {
             path,
+            never_waits: cached::never_waits(&file),
             file,
             changed: AtomicBool::new(false),
         }
@@ -95,6 +97,15 @@ impl LogFile {
         self.changed.store(true, Ordering::Relaxed);
         let what = "something else changed it, resume the thread to read it again";
         io::Error::new(io::ErrorKind::InvalidData, what)
+    }
+
+    /// Reads from `at` on without ever waiting for a disk, and returns how many bytes. 0 leaves it to
+    /// the blocking pool.
+    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
+        match self.never_waits {
+            true => cached::read(&self.file, buffer, at),
+            false => 0,
+        }
     }
 
     /// `read_exact_at` for a request that goes on to read what follows. When the page cache lacks a
