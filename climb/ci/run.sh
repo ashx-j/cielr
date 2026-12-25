@@ -25,6 +25,7 @@
 #   all tests with it, the Claude route's too, then differ.py, paths.py and blocked.py against main, and the plays of limits.py.
 #   Every candidate that has src/heap.rs needs 1 clean run of it: "reports of the checks: 0" in all 3 parts, and nothing different.
 # `soak` plays the named parts of climb/ci/soak.sh, long lives and memory pressure, 1 runner for each and 4 at a time.
+#   Its parts `t-<scenario>` play trouble.py: pauses, network, cold, pair, disk, meddle, sleep, clock, client and early.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3

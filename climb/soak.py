@@ -4,7 +4,8 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
        soak.py table <FILE>...
 
   life    1 process of each through the same random days: results of all sizes, images, steering, cancels, failed and
-          repeated requests, compactions, forks and thread changes, with an idle gap after every 10 turns.
+          repeated requests, compactions, forks and thread changes, with an idle gap after every 10 turns. With `--heavy`, 3 of 8
+          turns are a compaction, a fork or a resume.
   peak    small turns, 1 huge turn, idle time, small turns. `--kind` is images, text, edits or resume, `--leave` closes the thread
           after the peak. With `--strace` it counts memory calls of each turn, and its CPU numbers mean nothing.
   burst   the huge turns of `peak` again and again, each in a thread of its own, to time them.
@@ -215,6 +216,13 @@ class Agent:
     def cpu(self): return win_cpu(self.p) if WINDOWS else time.clock_gettime_ns(((~self.pid) << 3) | 2) / 1e6
     def faults(self): return int(Path(f"/proc/{self.pid}/stat").read_text().rpartition(")")[2].split()[7])
     def switches(self): return sum(int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)", p.read_text(), re.M)[1]) for p in Path(f"/proc/{self.pid}/task").glob("*/status"))
+    def left(self):
+        """What it holds open."""
+        fds = []
+        for f in Path(f"/proc/{self.pid}/fd").iterdir():
+            try: fds.append(os.readlink(f))
+            except OSError: pass
+        return {"files": len(fds), "sockets": sum(f.startswith("socket:") for f in fds), "logs": sum(".jsonl" in f for f in fds), "tasks": len(os.listdir(f"/proc/{self.pid}/task"))}
     def mem(self, heap=True):
         """`peak` is the most it held since the last call."""
         if WINDOWS: return win_mem(self.p)
@@ -276,6 +284,7 @@ class Life:
     def step(self, i):
         l, a, r = self.l, self.a, self.l.rng; pick = r.random(); m = l.model
         kinds = [("small", .30), ("coding", .11), ("loud", .09), ("search", .06), ("image", .03), ("shot", .03), ("paste", .03), ("essay", .05), ("steer", .06), ("cancel", .08), ("retry", .06), ("refused", .02), ("compact", .01), ("fork", .015), ("new", .015), ("resume", .02), ("switch", .02)]
+        if l.a.heavy: kinds = [(k, {"small": .20, "compact": .125, "fork": .125, "resume": .125, "coding": .04, "loud": .03}.get(k, share * .62)) for k, share in kinds]
         for kind, share in kinds:
             pick -= share
             if pick < 0: break
@@ -323,13 +332,14 @@ def life(a):
             long = i % 200 == 0; time.sleep(10 if long else 1)
             for l in ls:
                 x = l.a; now = [x.cpu(), x.faults(), l.l.model.sent, l.l.model.over]; was, l.now = l.now, now
-                say(at="idle", label=l.l.label, turn=i, long=long, open=len(l.open), cpu=(now[0] - was[0]) / 10, faults=(now[1] - was[1]) / 10, sent=(now[2] - was[2]) / 1e6, compactions=now[3], **x.mem())
+                say(at="idle", label=l.l.label, turn=i, long=long, open=len(l.open), cpu=(now[0] - was[0]) / 10, faults=(now[1] - was[1]) / 10, sent=(now[2] - was[2]) / 1e6, compactions=now[3], **x.left(), **x.mem())
         if time.monotonic() > end: break
     for l in ls:  # the same threads in a new process, which has only what it needs
         say(at="kinds", label=l.l.label, **l.kinds); time.sleep(10); say(at="aged", label=l.l.label, turn=i, updates=l.a.updates, cpu=l.a.cpu(), **l.a.mem())
         for sid in l.open[:-1]: l.a.close(sid)
         l.a.sid = l.open[-1]; time.sleep(10); say(at="aged, 1 thread", label=l.l.label, turn=i, **l.a.mem())
         l.a.turn(small(l.l)); time.sleep(2); say(at="aged, 1 thread, 1 turn", label=l.l.label, turn=i, **l.a.mem()); say(at="exit", label=l.l.label, code=l.a.end())
+        homes = [f for f in l.l.home.rglob("*") if f.is_file()]; say(at="files left", label=l.l.label, threads=len(list(l.l.home.glob("sessions/*.jsonl"))), mb=sum(f.stat().st_size for f in homes) / 1e6, **collections.Counter("/".join(re.sub(r"[0-9a-f]{8}[0-9a-f-]{8,}", "<id>", q) for q in f.relative_to(l.l.home).parts[:-1]) + "/*" + f.suffix for f in homes))
         x = l.l.start(); x.resume(l.open[-1]); x.turn(small(l.l)); time.sleep(2); say(at="fresh, 1 thread, 1 turn", label=l.l.label, turn=i, **x.mem()); x.end(); l.l.end()
 
 PEAKS = {
@@ -518,7 +528,7 @@ def main():
     if sys.argv[1] == "table": return table(sys.argv[2:])
     if sys.argv[1] == "certs": certs(); return print(lab.CERTS / "ca.pem")
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
-    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
+    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
     {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
