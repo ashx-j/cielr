@@ -33,11 +33,11 @@ pub fn never_waits(file: &File) -> bool {
 }
 
 /// Reads from `at` on into `buffer` what the page cache holds, and returns how many bytes. That is 0
-/// unless the cache holds the file from `at` to its end, and before Linux 6.5. Only for a file that
-/// `never_waits`.
+/// unless the cache also holds what follows up to `LOOK_AHEAD`, and before Linux 6.5. Only for a file
+/// that `never_waits`.
 #[cfg(target_os = "linux")]
 pub fn read(file: &File, buffer: &mut [u8], at: u64) -> usize {
-    if !rest_is_cached(file, at) {
+    if !is_cached(file, at, buffer.len() + LOOK_AHEAD) {
         return 0;
     }
     read_now(file, buffer, at).unwrap_or(0)
@@ -58,12 +58,17 @@ pub fn read_now(file: &File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
     usize::try_from(read).map_err(|_| io::Error::last_os_error())
 }
 
-/// Whether the page cache holds `file` from `at` to its end. `RWF_NOWAIT` does not wait for missing
-/// pages, but orders them from the disk, and that waits while the disk's queue is full. A cached page
-/// can order the ones after it too, up to several MiB further, so a look at the read's own is not
-/// enough.
+/// How far past a read its look at the page cache goes. A cached page can carry the kernel's mark to
+/// order the ones after it, as far as the disk reads ahead, which is 128 KiB by default. Btrfs reads
+/// 4 MiB ahead, but a look that far costs more than the read.
 #[cfg(target_os = "linux")]
-fn rest_is_cached(file: &File, at: u64) -> bool {
+const LOOK_AHEAD: usize = 1024 * 1024;
+
+/// Whether the page cache holds `len` bytes of `file` from `at` on, or all up to its end. `RWF_NOWAIT`
+/// does not wait for missing pages, but orders them from the disk, and that waits while the disk's
+/// queue is full.
+#[cfg(target_os = "linux")]
+fn is_cached(file: &File, at: u64, len: usize) -> bool {
     use std::os::fd::AsRawFd;
 
     // The number of `cachestat` on every processor we build for. `libc` lacks it for musl.
@@ -79,7 +84,8 @@ fn rest_is_cached(file: &File, at: u64) -> bool {
     if at >= size {
         return false;
     }
-    let range = [at, size - at];
+    let end = size.min(at + len as u64);
+    let range = [at, end - at];
     // Pages in the cache, dirty ones, ones on their way to the disk, and 2 counts of dropped ones.
     let mut counts = [0_u64; 5];
     // SAFETY: the kernel reads `range` and writes `counts`, which have the layout it asks for.
@@ -92,7 +98,7 @@ fn rest_is_cached(file: &File, at: u64) -> bool {
             0,
         )
     };
-    done == 0 && counts[0] == (size - 1) / *PAGE - at / *PAGE + 1
+    done == 0 && counts[0] == (end - 1) / *PAGE - at / *PAGE + 1
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -111,16 +117,16 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::time::{Duration, SystemTime};
 
-    use super::{never_waits, read, rest_is_cached};
+    use super::{is_cached, never_waits, read};
     use crate::tools::test_support::Scratch;
 
     /// A cached page can carry the kernel's mark to read ahead, so a page that is missing anywhere
     /// after it matters.
     #[test]
-    fn a_file_is_read_only_while_all_the_rest_of_it_is_cached() {
+    fn a_file_is_read_only_while_what_follows_is_cached() {
         let scratch = Scratch::new();
         let path = scratch.path("file");
-        let bytes: Vec<u8> = (0..1_000_000_u32).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
         fs::write(&path, &bytes).unwrap();
         let file = File::open(&path).unwrap();
         file.sync_all().unwrap();
@@ -130,18 +136,24 @@ mod tests {
             return;
         }
         assert_eq!(buffer, bytes[..5000]);
-        assert_eq!(read(&file, &mut buffer, 999_000), 1000);
-        assert_eq!(buffer[..1000], bytes[999_000..]);
-        assert_eq!(read(&file, &mut buffer, 1_000_000), 0);
+        assert_eq!(read(&file, &mut buffer, 2_999_000), 1000);
+        assert_eq!(buffer[..1000], bytes[2_999_000..]);
+        assert_eq!(read(&file, &mut buffer, 3_000_000), 0);
 
-        // SAFETY: the call takes no pointer.
-        let dropped =
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), 900_000, 0, libc::POSIX_FADV_DONTNEED) };
-        assert_eq!(dropped, 0);
-        assert!(!rest_is_cached(&file, 0), "the end left the cache");
+        let drop_from = |at| {
+            // SAFETY: the call takes no pointer.
+            let done =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), at, 0, libc::POSIX_FADV_DONTNEED) };
+            assert_eq!(done, 0);
+        };
+        drop_from(2_000_000);
+        assert_eq!(read(&file, &mut buffer, 0), 5000);
+        drop_from(900_000);
+        let whole = || is_cached(&file, 0, 1_000_000);
+        assert!(!whole(), "the end left the cache");
         assert_eq!(read(&file, &mut buffer, 0), 0);
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!rest_is_cached(&file, 0), "the read ordered nothing");
+        assert!(!whole(), "the read ordered nothing");
     }
 
     #[test]
