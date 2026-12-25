@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 use super::connect::first_hop;
 use super::connection::Connection;
 use super::link::Link;
-use super::{Client, Origin, Shared, Url};
+use super::{Client, Origin, Shared, Stop, Url};
 
 use crate::limits::HTTP_AHEAD_ALONE;
 
@@ -109,7 +109,16 @@ impl Client {
     /// back since the first one asked for its server, so a new one starts beside an old one that
     /// has no answer, and a failed one is as good as none.
     pub(super) async fn open(&self, origin: &Origin, url: &Url) -> io::Result<Connection> {
-        let new = async { self.link(url).await.map(Connection::new) };
+        let (client, to) = (self.clone(), url.clone());
+        // A task of its own, because a handshake needs much of the stack and so do those who wait
+        // for it.
+        let new = async move {
+            let mut task = task::spawn(async move { client.link(&to).await });
+            let _stop = Stop(task.abort_handle());
+            let link = (&mut task).await;
+            let link = link.unwrap_or_else(|stopped| Err(stopped.into()));
+            link.map(Connection::new)
+        };
         let Some(mut opening) = self.0.take_opening(origin) else {
             return new.await;
         };
