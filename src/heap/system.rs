@@ -17,12 +17,22 @@ fn full() -> bool {
     false
 }
 
+/// Runs `call` and leaves `errno` as it was, whatever `call` does to it.
+pub fn keep_errno<T>(call: impl FnOnce() -> T) -> T {
+    // SAFETY: it is this thread's own, for as long as the thread lives.
+    let errno = unsafe { libc::__errno_location() };
+    let before = unsafe { *errno };
+    let result = call();
+    unsafe { *errno = before };
+    result
+}
+
 #[cfg(not(miri))]
 mod calls {
     use std::ptr::null_mut;
 
     use super::super::{CHUNK, PAGE};
-    use super::full;
+    use super::{full, keep_errno};
 
     /// Maps zeroed memory at a multiple of `align`, or returns null.
     pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
@@ -34,7 +44,7 @@ mod calls {
         if full() {
             return null_mut();
         }
-        unsafe {
+        keep_errno(|| unsafe {
             let start = libc::mmap(
                 null_mut(),
                 size + extra,
@@ -55,7 +65,7 @@ mod calls {
                 libc::munmap(start.add(before + size).cast(), extra - before);
             }
             start.add(before)
-        }
+        })
     }
 
     /// Maps a zeroed chunk, or returns null.
@@ -64,14 +74,14 @@ mod calls {
             let chunk = map(CHUNK, CHUNK);
             if !chunk.is_null() {
                 // Where Linux uses huge pages on its own, 1 byte would take 2 MiB.
-                libc::madvise(chunk.cast(), CHUNK, libc::MADV_NOHUGEPAGE);
+                keep_errno(|| libc::madvise(chunk.cast(), CHUNK, libc::MADV_NOHUGEPAGE));
             }
             chunk
         }
     }
 
     pub unsafe fn unmap(start: *mut u8, size: usize, _align: usize) {
-        unsafe { libc::munmap(start.cast(), size.next_multiple_of(PAGE)) };
+        keep_errno(|| unsafe { libc::munmap(start.cast(), size.next_multiple_of(PAGE)) });
     }
 
     /// Resizes a mapping that may move, or returns null and leaves it as it is.
@@ -80,7 +90,8 @@ mod calls {
         if full() {
             return null_mut();
         }
-        let moved = unsafe { libc::mremap(start.cast(), old, new, libc::MREMAP_MAYMOVE) };
+        let moved =
+            keep_errno(|| unsafe { libc::mremap(start.cast(), old, new, libc::MREMAP_MAYMOVE) });
         if moved == libc::MAP_FAILED {
             return null_mut();
         }
@@ -94,7 +105,7 @@ mod calls {
         if super::LOCKED.get() {
             return false;
         }
-        unsafe { libc::madvise(start.cast(), size, libc::MADV_DONTNEED) == 0 }
+        keep_errno(|| unsafe { libc::madvise(start.cast(), size, libc::MADV_DONTNEED) == 0 })
     }
 }
 
