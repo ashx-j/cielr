@@ -256,6 +256,40 @@ impl Socket {
         }
     }
 
+    /// Sends a ping.
+    pub async fn ping(&mut self) -> io::Result<()> {
+        queue_frame(&mut self.connection, &mut Vec::new(), PING | LAST, b"cielr")?;
+        poll_fn(|cx| self.connection.link.poll_flush(cx)).await
+    }
+
+    /// The kind and the length of the next frame, `None` when the server closed the connection.
+    /// It answers a ping.
+    pub async fn frame(&mut self) -> io::Result<Option<(&'static str, usize)>> {
+        loop {
+            let unread = self.connection.unread();
+            let frame = parse(unread).map_err(io::Error::other)?;
+            let Some(frame) = frame.filter(|frame| unread.len() >= frame.head + frame.len) else {
+                match poll_fn(|cx| self.connection.poll_fill(cx)).await? {
+                    0 => return Ok(None),
+                    _ => continue,
+                }
+            };
+            let content = self.connection.take(frame.head, frame.len);
+            let kind = match frame.first & !LAST {
+                PING => {
+                    let said = self.connection.taken(content).to_vec();
+                    queue_frame(&mut self.connection, &mut Vec::new(), PONG | LAST, &said)?;
+                    poll_fn(|cx| self.connection.link.poll_flush(cx)).await?;
+                    "ping"
+                }
+                PONG => "pong",
+                CLOSE => "close frame",
+                _ => "message",
+            };
+            return Ok(Some((kind, frame.len)));
+        }
+    }
+
     /// Whether another message can go out on it.
     pub fn is_idle(&mut self) -> bool {
         (self.poll_unusable(&mut Context::from_waker(Waker::noop()))).is_pending()

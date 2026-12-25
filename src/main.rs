@@ -29,6 +29,7 @@ mod status;
 mod tls;
 mod tools;
 mod unread;
+mod ws_ping;
 
 use std::process::ExitCode;
 
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         ["run", rest @ ..] => run::main(rest),
         ["skills", rest @ ..] => prompt::catalog::main(rest),
         ["status", rest @ ..] => status::main(rest),
+        ["ws-ping"] => ws_ping::main(),
         ["sessions", "delete", id] => delete_session(id),
         ["sessions", "delete", ..] => {
             eprintln!("usage: {NAME} sessions delete <id>");
