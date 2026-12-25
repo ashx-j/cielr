@@ -19,10 +19,12 @@ case $part in
     IFS=- read -r _ seed turns pages <<<"$part"; huge "$pages"; soak life --seed "$seed" --turns "$turns" ;;
   heavy-*) # heavy-<seed>-<turns>, with a compaction, a fork or a resume in every 3rd turn
     IFS=- read -r _ seed turns <<<"$part"; soak life --heavy --seed "$seed" --turns "$turns" ;;
-  t-*) # t-<scenario of trouble.py>[-<seed>]
-    IFS=- read -r _ scenario seed <<<"$part"; who=()
-    case $scenario in network|cold|disk|sleep|clock) who=(sudo) ;; esac
-    timeout 3300 "${who[@]}" python3 climb/trouble.py "$scenario" "${all[@]}" --out "$out" --seed "${seed:-1}" --root "$RUNNER_TEMP" || echo "FAILED: $part ($?)" | tee -a "failed-$part.txt"
+  t-*) # t-<scenario of trouble.py>[+<another>...][-<seed>]
+    IFS=- read -r _ scenarios seed <<<"$part"
+    for scenario in ${scenarios//+/ }; do
+      who=(); case $scenario in network|cold|disk|sleep|clock) who=(sudo) ;; esac
+      timeout 3300 "${who[@]}" python3 climb/trouble.py "$scenario" "${all[@]}" --out "$out" --seed "${seed:-1}" --root "$RUNNER_TEMP" || echo "FAILED: $scenario ($?)" | tee -a "failed-$part.txt"
+    done
     python3 climb/trouble.py table "$out" | tee "out-$part.txt"; [ ! -e "failed-$part.txt" ]; exit ;;
   peak) sudo apt-get install -y strace >/dev/null
     for kind in images text blocks edits; do soak peak --kind $kind; soak peak --kind $kind --leave; done
