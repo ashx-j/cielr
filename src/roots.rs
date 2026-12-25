@@ -29,16 +29,18 @@ const OPEN_FILES: usize = 64;
 
 /// The TLS settings reqwest makes when it is given none. `None` when the system has no
 /// certificates, which reqwest finds out again and reports.
-pub fn client_config() -> Option<ClientConfig> {
+pub fn client_config() -> Result<Option<ClientConfig>, rustls::Error> {
     let roots = system_roots();
     if roots.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut config = ClientConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Some(config)
+    Ok(Some(config))
 }
 
 /// The certificates of the file and the folders that `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or

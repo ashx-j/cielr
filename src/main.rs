@@ -10,6 +10,7 @@ mod endpoints;
 mod engine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod heap;
+mod http;
 mod identity;
 mod limits;
 mod mcp;
@@ -21,6 +22,7 @@ mod roots;
 mod run;
 mod session;
 mod status;
+mod tls;
 mod tools;
 
 use std::process::ExitCode;
@@ -45,13 +47,6 @@ const SUBCOMMANDS: [&str; 7] = [
 fn main() -> ExitCode {
     #[cfg(all(target_env = "musl", not(test)))]
     code::read_ahead();
-
-    // reqwest is built with `rustls-no-provider`, which keeps aws-lc (and cmake) out of the
-    // build. rustls then has no crypto provider until this installs ring as the default, and
-    // building the first HTTP client would panic without it.
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("no crypto provider is installed before main");
 
     // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
     let args: Vec<String> = std::env::args_os()

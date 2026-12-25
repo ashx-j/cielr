@@ -287,6 +287,33 @@ pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
 /// costs a request. Past them the turn fails.
 pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 
+/// The head of an answer. A longer one fails the request.
+pub const HTTP_HEAD_MAX_BYTES: usize = 408 * KIB;
+
+/// Header lines of an answer, and lines after its last chunk. More fail the request.
+pub const HTTP_HEADERS_MAX: usize = 100;
+
+/// What a server may write around the chunks of 1 answer: their extensions, and as much again
+/// after the last one. More fails the request.
+pub const HTTP_CHUNK_EXTRA_MAX_BYTES: usize = 16 * KIB;
+
+/// The answer of a proxy to `CONNECT`. A longer one fails the request.
+pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
+
+/// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
+pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
+
+/// The system asks a silent peer whether it is still there after this long, and again after the
+/// same time while it hears nothing. `HTTP_KEEPALIVE_PROBES` unanswered questions end the
+/// connection.
+pub const HTTP_KEEPALIVE: Duration = Duration::from_secs(15);
+#[cfg(not(windows))]
+pub const HTTP_KEEPALIVE_PROBES: u32 = 3;
+
+/// How long sent bytes may go unacknowledged before the system ends the connection.
+#[cfg(target_os = "linux")]
+pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -294,7 +321,7 @@ pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
 /// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
-pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+pub const ERROR_BODY_MAX_BYTES: usize = 128 * KIB;
 
 /// Characters of a provider's or MCP server's own words kept in an error message. Longer words
 /// are cut.
