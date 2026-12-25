@@ -835,6 +835,35 @@ fn a_failed_sync_refuses_appends_also_after_the_log_was_read_again() {
 }
 
 #[test]
+fn what_something_else_adds_to_an_open_log_is_cut_off() {
+    within(LIMIT, || {
+        let long = format!("{}\n", "junk ".repeat(2000));
+        for (added, read_again) in [
+            ("\n", false),
+            ("no whole line", false),
+            (&long, false),
+            (&long, true),
+        ] {
+            let home = TempHome::new();
+            let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+            let log = Paths::new(&home, "s1").unwrap().log();
+            let mut expected = fs::read(&log).unwrap();
+            append_raw(&log, added.as_bytes());
+            if read_again {
+                writer = history.read_again(writer).unwrap();
+                assert_eq!(fs::read(&log).unwrap(), expected);
+            }
+
+            writer.append(&mut history, user("two")).unwrap();
+            drop(writer);
+            expected.extend_from_slice(&Line::encode(2, &mut user("two")).0);
+            assert_eq!(fs::read(&log).unwrap(), expected);
+            assert_eq!(summary(&load(&home, "s1").unwrap()), ["one", "two"]);
+        }
+    });
+}
+
+#[test]
 fn a_log_of_another_format_version_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();

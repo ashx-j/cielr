@@ -518,7 +518,7 @@ impl<B: Body> History<B> {
     }
 
     /// Reads the log again under the lock that `writer` holds. When something else wrote what is no
-    /// record, but left alone what the history has, both stay as they are and `writer` writes over it.
+    /// record, but left alone what the history has, both stay as they are and `writer` cuts it off.
     /// They also stay when an older copy took the log's place, such as an editor's, and `writer` goes
     /// on in the file it has.
     ///
@@ -531,10 +531,14 @@ impl<B: Body> History<B> {
             .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
         match read {
             Ok(history) if history.next_seq < self.next_seq && self.is_whole(&writer)? => {
+                writer.cut();
                 return Ok(writer);
             }
             Ok(history) => *self = history,
-            Err(_) if self.is_unchanged() => return Ok(writer),
+            Err(_) if self.is_whole(&writer)? => {
+                writer.cut();
+                return Ok(writer);
+            }
             Err(error) => {
                 (self.log, self.seen) = (None, None);
                 return Err(error);
@@ -841,6 +845,7 @@ impl LogWriter {
                 "an earlier write or sync of the session log failed",
             ));
         }
+        let len = self.log.file.metadata()?.len();
         let lines = encode(history.next_seq, &mut records);
         if let Err(error) = write(&self.log, &lines, self.committed) {
             self.broken = self.log.file.set_len(self.committed).is_err();
@@ -848,7 +853,16 @@ impl LogWriter {
         }
         history.push(records, &lines, self.committed);
         self.committed += lines.len() as u64;
+        if len > self.committed {
+            self.cut();
+        }
         Ok(())
+    }
+
+    /// Cuts off what something else wrote behind the lines of this writer. The next `append` tries
+    /// again when that fails.
+    fn cut(&self) {
+        let _ = self.log.file.set_len(self.committed);
     }
 
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
