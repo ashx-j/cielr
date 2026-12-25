@@ -19,12 +19,21 @@ pub enum Framing {
     UntilClose,
 }
 
-/// What comes next in a chunked body.
+/// What comes next in a chunked body. The line before a chunk is read byte by byte, so none of it
+/// has to stay in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chunk {
-    Size,
+    /// Digits of the size. Those so far give this much, `None` before the first one.
+    Size(Option<u64>),
+    /// Blanks after the size.
+    Blank(u64),
+    /// Extensions, up to the end of the line.
+    Extension(u64),
+    /// The second byte of the line's end.
+    SizeEnd(u64),
+    /// This much data, and then the line end after it.
     Data(u64),
-    /// The line end after a chunk's data.
+    /// The second byte of that line end.
     DataEnd,
     Trailers,
 }
@@ -48,7 +57,7 @@ pub enum Step {
 impl Framing {
     pub fn chunked() -> Framing {
         Framing::Chunked {
-            next: Chunk::Size,
+            next: Chunk::Size(None),
             extra: 0,
         }
     }
@@ -67,37 +76,21 @@ impl Framing {
                 let mut skip = 0;
                 loop {
                     let bytes = &bytes[skip..];
-                    let taken = match next {
-                        Chunk::Size => size(bytes, extra)?.map(|(taken, size)| {
-                            *next = match size {
-                                0 => Chunk::Trailers,
-                                size => Chunk::Data(size),
-                            };
-                            taken
-                        }),
-                        Chunk::Data(0) => {
-                            *next = Chunk::DataEnd;
-                            Some(0)
+                    match next {
+                        Chunk::Data(rest @ 1..) => return Ok(take(rest, bytes, skip)),
+                        Chunk::Trailers => {
+                            return Ok(match trailers(bytes)? {
+                                Some(len) => Step::End { skip: skip + len },
+                                None => Step::More { skip },
+                            });
                         }
-                        Chunk::Data(rest) => return Ok(take(rest, bytes, skip)),
-                        Chunk::DataEnd => match bytes {
-                            [b'\r', b'\n', ..] => {
-                                *next = Chunk::Size;
-                                Some(2)
-                            }
-                            [] | [b'\r'] => None,
-                            [b'\r', ..] => return Err("Invalid chunk body LF"),
-                            _ => return Err("Invalid chunk body CR"),
-                        },
-                        Chunk::Trailers => match trailers(bytes)? {
-                            Some(taken) => return Ok(Step::End { skip: skip + taken }),
-                            None => None,
-                        },
-                    };
-                    match taken {
-                        Some(taken) => skip += taken,
-                        None => return Ok(Step::More { skip }),
+                        _ => {}
                     }
+                    let Some(&byte) = bytes.first() else {
+                        return Ok(Step::More { skip });
+                    };
+                    *next = next.after(byte, extra)?;
+                    skip += 1;
                 }
             }
         }
@@ -109,7 +102,7 @@ impl Framing {
             Framing::UntilClose => Ok(()),
             Framing::Length(_)
             | Framing::Chunked {
-                next: Chunk::Data(_),
+                next: Chunk::Data(1..),
                 ..
             } => Err("end of file before message length reached"),
             Framing::Chunked { .. } => Err("unexpected EOF during chunk size line"),
@@ -153,66 +146,79 @@ fn take(rest: &mut u64, bytes: &[u8], skip: usize) -> Step {
     }
 }
 
-/// The line before a chunk: its length, and the chunk's size in it. `None` while it is not whole.
-/// `extra` counts the extensions of all chunks.
-fn size(bytes: &[u8], extra: &mut usize) -> Result<Option<(usize, u64)>, &'static str> {
-    let end = bytes.iter().position(|&b| b == b'\n');
-    let line = &bytes[..end.unwrap_or(bytes.len())];
-    let digits = (line.iter()).take_while(|b| b.is_ascii_hexdigit()).count();
-    if digits == 0 && !(line.is_empty() && end.is_none()) {
-        return Err("Invalid chunk size line: missing size digit");
+impl Chunk {
+    /// What follows `byte`, which is part of the framing. `extra` counts the bytes of all
+    /// extensions.
+    fn after(self, byte: u8, extra: &mut usize) -> Result<Chunk, &'static str> {
+        Ok(match (self, byte) {
+            (Chunk::Size(size), b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F') => {
+                let digit = char::from(byte).to_digit(16).unwrap_or_default();
+                let size = size.unwrap_or(0).checked_mul(16);
+                let size = size.ok_or("invalid chunk size: overflow")?;
+                Chunk::Size(Some(size + u64::from(digit)))
+            }
+            (Chunk::Size(None), _) => return Err("Invalid chunk size line: missing size digit"),
+            (Chunk::Size(Some(size)) | Chunk::Blank(size), b' ' | b'\t') => Chunk::Blank(size),
+            (Chunk::Size(Some(size)) | Chunk::Blank(size), b';') => Chunk::Extension(size),
+            (Chunk::Size(Some(size)) | Chunk::Blank(size) | Chunk::Extension(size), b'\r') => {
+                Chunk::SizeEnd(size)
+            }
+            (Chunk::Size(Some(_)), _) => return Err("Invalid chunk size line: Invalid Size"),
+            (Chunk::Blank(_), _) => return Err("Invalid chunk size linear white space"),
+            (Chunk::Extension(_), b'\n') => {
+                return Err("invalid chunk extension contains newline");
+            }
+            (Chunk::Extension(size), _) => {
+                *extra += 1;
+                if *extra >= HTTP_CHUNK_EXTRA_MAX_BYTES {
+                    return Err("chunk extensions over limit");
+                }
+                Chunk::Extension(size)
+            }
+            (Chunk::SizeEnd(0), b'\n') => Chunk::Trailers,
+            (Chunk::SizeEnd(size), b'\n') => Chunk::Data(size),
+            (Chunk::SizeEnd(_), _) => return Err("Invalid chunk size LF"),
+            (Chunk::Data(_), b'\r') => Chunk::DataEnd,
+            (Chunk::Data(_), _) => return Err("Invalid chunk body CR"),
+            (Chunk::DataEnd, b'\n') => Chunk::Size(None),
+            (Chunk::DataEnd, _) => return Err("Invalid chunk body LF"),
+            (Chunk::Trailers, _) => Chunk::Trailers,
+        })
     }
-    let rest = &line[digits..];
-    let blank = rest
-        .iter()
-        .take_while(|&&b| b == b' ' || b == b'\t')
-        .count();
-    let rest = &rest[blank..];
-    if !matches!(rest.first(), None | Some(b';' | b'\r')) {
-        return Err("Invalid chunk size line: Invalid Size");
-    }
-    if *extra + blank + rest.len() > HTTP_CHUNK_EXTRA_MAX_BYTES || digits > MAX_DIGITS {
-        return Err("chunk extensions over limit");
-    }
-    let Some(end) = end else {
-        return match rest.iter().position(|&b| b == b'\r') {
-            Some(at) if at + 1 < rest.len() => Err("Invalid chunk size LF"),
-            _ => Ok(None),
-        };
-    };
-    let Some(extension) = rest
-        .strip_suffix(b"\r")
-        .filter(|rest| !rest.contains(&b'\r'))
-    else {
-        return Err("Invalid chunk size LF");
-    };
-    *extra += extension.len();
-    let text = std::str::from_utf8(&line[..digits]).unwrap_or_default();
-    let size = u64::from_str_radix(text, 16).map_err(|_| "invalid chunk size: overflow")?;
-    Ok(Some((end + 1, size)))
 }
 
-/// Digits of a chunk's size, zeros at its front included.
-const MAX_DIGITS: usize = 64;
-
-/// The length of the lines after the last chunk, the empty one at their end included. cielR has
-/// no use for what they say.
+/// The length of the lines after the last chunk, the empty one at their end included. `None` while
+/// they are not whole. cielR has no use for what they say.
 fn trailers(bytes: &[u8]) -> Result<Option<usize>, &'static str> {
-    let mut lines = [httparse::EMPTY_HEADER; HTTP_HEADERS_MAX];
-    let end = match httparse::parse_headers(bytes, &mut lines) {
-        Ok(httparse::Status::Complete((end, _))) => Some(end),
-        Ok(httparse::Status::Partial) => None,
-        Err(httparse::Error::TooManyHeaders) => return Err("chunk trailers count overflow"),
-        Err(_) => return Err("Invalid trailer"),
-    };
-    let lines = &bytes[..end.unwrap_or(bytes.len())];
-    if lines.len() > HTTP_CHUNK_EXTRA_MAX_BYTES {
-        return Err("chunk trailers bytes over limit");
+    let (mut at, mut lines) = (0, 0);
+    let known = &bytes[..bytes.len().min(HTTP_CHUNK_EXTRA_MAX_BYTES - 1)];
+    while let Some(length) = known[at..].iter().position(|b| matches!(b, b'\r' | b'\n')) {
+        let end = at + length;
+        match (known[end], known.get(end + 1), length) {
+            (b'\n', ..) => return Err("Invalid trailer line ending"),
+            (_, None, _) => break,
+            (_, Some(b'\n'), 0) => return check(&bytes[..end + 2]).map(|()| Some(end + 2)),
+            (_, Some(b'\n'), _) if lines == HTTP_HEADERS_MAX => {
+                return Err("chunk trailers count overflow");
+            }
+            (_, Some(b'\n'), _) => (at, lines) = (end + 2, lines + 1),
+            (_, _, 0) => return Err("Invalid chunk end LF"),
+            _ => return Err("Invalid trailer end LF"),
+        }
     }
-    let is_bare = |at: usize| lines[at] == b'\n' && (at == 0 || lines[at - 1] != b'\r');
-    match (0..lines.len()).any(is_bare) {
-        true => Err("Invalid trailer line ending"),
-        false => Ok(end),
+    match known.len() < bytes.len() {
+        true => Err("chunk trailers bytes over limit"),
+        false => Ok(None),
+    }
+}
+
+/// Whether `trailers`, which are whole, are lines as in a head.
+fn check(trailers: &[u8]) -> Result<(), &'static str> {
+    let mut lines = [httparse::EMPTY_HEADER; HTTP_HEADERS_MAX];
+    match httparse::parse_headers(trailers, &mut lines) {
+        Ok(_) => Ok(()),
+        Err(httparse::Error::HeaderValue) => Err("invalid header value"),
+        Err(_) => Err("invalid header name"),
     }
 }
 
@@ -252,6 +258,7 @@ mod tests {
     #[test]
     fn bodies_end_where_their_framing_says_however_they_arrive() {
         let chunked = Framing::chunked;
+        let zeros = "0".repeat(20_000);
         for (framing, bytes, body, after) in [
             (Framing::Length(5), "helloHTTP", "hello", 4),
             (Framing::Length(0), "HTTP", "", 4),
@@ -271,6 +278,12 @@ mod tests {
                 2,
             ),
             (chunked(), "5\r\na\r\nb\n\r\n0\r\n\r\n", "a\r\nb\n", 0),
+            (
+                chunked(),
+                &format!("{zeros}5\r\nhello\r\n{zeros}\r\n\r\n"),
+                "hello",
+                0,
+            ),
         ] {
             for piece in [1, 2, 3, 100] {
                 let read = read(framing.clone(), bytes.as_bytes(), piece);
@@ -281,33 +294,54 @@ mod tests {
 
     #[test]
     fn broken_framing_fails_however_it_arrives() {
-        for bytes in [
-            "",
-            "5",
-            "5\r\nhel",
-            "5\r\nhello",
-            "5\r\nhello\r\n",
-            "5\r\nhello\r\n0\r\n",
-            "x\r\n",
-            "\r\n",
-            "-5\r\nhello\r\n0\r\n\r\n",
-            "+5\r\nhello\r\n0\r\n\r\n",
-            "0x5\r\nhello\r\n0\r\n\r\n",
-            "5\nhello\r\n0\r\n\r\n",
-            "5 5\r\nhello\r\n0\r\n\r\n",
-            "5;a\nb\r\nhello\r\n0\r\n\r\n",
-            "5;a\rb\r\nhello\r\n0\r\n\r\n",
-            "5\r\nhello0\r\n\r\n",
-            "5\r\nhello\n0\r\n\r\n",
-            "5\r\nhello\r0\r\n\r\n",
-            "5\r\nhello\r\n0\r\n\n",
-            "5\r\nhello\r\n0\r\na: b\n\r\n",
-            "5\r\nhello\r\n0\r\na b\r\n\r\n",
-            "10000000000000000\r\nhello",
+        const EOF: &str = "unexpected EOF during chunk size line";
+        const SHORT: &str = "end of file before message length reached";
+        const DIGIT: &str = "Invalid chunk size line: missing size digit";
+        for (bytes, why) in [
+            ("", EOF),
+            ("5", EOF),
+            ("5\r\nhel", SHORT),
+            ("5\r\nhello", EOF),
+            ("5\r\nhello\r\n", EOF),
+            ("5\r\nhello\r\n0\r\n", EOF),
+            ("x\r\n", DIGIT),
+            ("\r\n", DIGIT),
+            ("-5\r\nhello\r\n0\r\n\r\n", DIGIT),
+            ("+5\r\nhello\r\n0\r\n\r\n", DIGIT),
+            (
+                "0x5\r\nhello\r\n0\r\n\r\n",
+                "Invalid chunk size line: Invalid Size",
+            ),
+            (
+                "5\nhello\r\n0\r\n\r\n",
+                "Invalid chunk size line: Invalid Size",
+            ),
+            (
+                "5 5\r\nhello\r\n0\r\n\r\n",
+                "Invalid chunk size linear white space",
+            ),
+            (
+                "5;a\nb\r\nhello\r\n0\r\n\r\n",
+                "invalid chunk extension contains newline",
+            ),
+            ("5;a\rb\r\nhello\r\n0\r\n\r\n", "Invalid chunk size LF"),
+            ("5\r\nhello0\r\n\r\n", "Invalid chunk body CR"),
+            ("5\r\nhello\n0\r\n\r\n", "Invalid chunk body CR"),
+            ("5\r\nhello\r0\r\n\r\n", "Invalid chunk body LF"),
+            ("5\r\nhello\r\n0\r\n\n", "Invalid trailer line ending"),
+            (
+                "5\r\nhello\r\n0\r\na: b\n\r\n",
+                "Invalid trailer line ending",
+            ),
+            ("0\r\na: b\rc: d\r\n\r\n", "Invalid trailer end LF"),
+            ("0\r\na: b\r\n\rc", "Invalid chunk end LF"),
+            ("5\r\nhello\r\n0\r\na b\r\n\r\n", "invalid header name"),
+            ("0\r\na: \x01\r\n\r\n", "invalid header value"),
+            ("10000000000000000\r\nhello", "invalid chunk size: overflow"),
         ] {
             for piece in [1, 2, 100] {
                 let read = read(Framing::chunked(), bytes.as_bytes(), piece);
-                assert!(read.is_err(), "{bytes:?} by {piece}: {read:?}");
+                assert_eq!(read, Err(why), "{bytes:?} by {piece}");
             }
         }
         assert!(read(Framing::Length(5), b"hell", 2).is_err());
@@ -322,7 +356,6 @@ mod tests {
             many,
             format!("0\r\na: {long}"),
             format!("0\r\n{}", "a: b\r\n".repeat(HTTP_HEADERS_MAX + 1)),
-            "0".repeat(MAX_DIGITS + 1),
         ] {
             let failed = read(Framing::chunked(), bytes.as_bytes(), 1000);
             let start = &bytes[..20];
