@@ -264,7 +264,7 @@ impl<E: Engine + 'static> Agent<E> {
         cwd: PathBuf,
         servers: Vec<HttpServer>,
     ) {
-        let (models, catalog) = self.read_route(cwd.clone()).await;
+        let (models, catalog, registration) = self.read_route(cwd.clone()).await;
         let Some(model) = models.default_model() else {
             let failure = Failure::internal(format!(
                 "cielR knows no models of route {route} yet; run `{NAME} status --json --route {route} --refresh`.",
@@ -283,7 +283,7 @@ impl<E: Engine + 'static> Agent<E> {
         let thread = NewThread {
             id: new_id(),
             cwd: cwd.to_string_lossy().into_owned(),
-            registration: self.registration().await,
+            registration,
             settings,
         };
         match self.engine.create(thread).await {
@@ -303,11 +303,11 @@ impl<E: Engine + 'static> Agent<E> {
     /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
         let replaced = self.unprompted.borrow().clone();
-        let (models, catalog) = self.read_route(fork.cwd.clone()).await;
+        let (models, catalog, registration) = self.read_route(fork.cwd.clone()).await;
         let thread = NewThread {
             id: new_id(),
             cwd: fork.cwd.to_string_lossy().into_owned(),
-            registration: self.registration().await,
+            registration,
             settings: fallback_settings(&models),
         };
         let turn = fork.turn_id().map(|turn| turn.0.as_ref());
@@ -364,6 +364,7 @@ impl<E: Engine + 'static> Agent<E> {
     ) {
         if let Some(session) = self.sessions.borrow().get(id.0.as_ref()).cloned() {
             session.forget_allows();
+            session.thread.resumed();
             session.thread.set_mcp_servers(servers);
             let config_options = session.config_options();
             self.peer
@@ -408,18 +409,16 @@ impl<E: Engine + 'static> Agent<E> {
         self.peer.answer(request, Empty {});
     }
 
-    /// The registration a new thread uses. A thread made while the route is signed out has none
-    /// and fails its prompts with class `auth`.
-    async fn registration(&self) -> Option<String> {
-        self.sign_in.as_ref()?.registration().await.ok()?
-    }
-
-    /// The route's models and the catalog of a thread in `cwd`.
-    async fn read_route(&self, cwd: PathBuf) -> (Models, Arc<Catalog>) {
+    /// The route's models, and the catalog and the registration of a new thread in `cwd`. A thread
+    /// made while the route is signed out has no registration and fails its prompts with class
+    /// `auth`.
+    async fn read_route(&self, cwd: PathBuf) -> (Models, Arc<Catalog>, Option<String>) {
         let (home, homes, route) = (self.home.clone(), self.homes.clone(), self.route);
+        let sign_in = self.sign_in.clone();
         blocking(move || {
             let catalog = Catalog::read(&cwd, &homes);
-            (Models::read(&home, route), Arc::new(catalog))
+            let registration = sign_in.and_then(|sign_in| sign_in.current());
+            (Models::read(&home, route), Arc::new(catalog), registration)
         })
         .await
     }
