@@ -2072,12 +2072,17 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(1);
             let mut writer = BodyWriter {
                 tx,
-                buf: Vec::new(),
+                buffer: Buffer::default(),
+                sent: None,
+                piece: BODY_PIECE,
             };
             let write = async {
                 for _ in 0..20 {
                     signal.write_all(b"1").unwrap();
-                    writer.buf.extend_from_slice(b"a piece");
+                    let Ok(buffer) = writer.buffer().await else {
+                        panic!("the connection is there");
+                    };
+                    buffer.write_all(b"a piece").unwrap();
                     assert!(writer.flush().await.is_ok());
                 }
             };
