@@ -363,6 +363,29 @@ fn a_request_connects_again_after_a_connection_opened_ahead_failed() {
 }
 
 #[test]
+fn a_tls_connection_opened_ahead_serves_the_first_request() {
+    // It accepts 1 connection only.
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        let head = read_head(&mut stream);
+        assert!(head.starts_with("GET /first HTTP/1.1\r\n"), "{head}");
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/first"));
+        let _ahead = client.open_ahead(url.clone(), || true);
+        while !client.0.opening()[0].is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
 fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
     let (port, server) = serve(|listener| {
         let mut silent = accept(&listener);
