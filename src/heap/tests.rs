@@ -499,10 +499,10 @@ fn locked_memory_is_asked_back_once_and_goes_with_its_chunk() {
     let blocks: Vec<Block> = (0..6)
         .map(|at| Block::new(&heap, layout, false, at + 1))
         .collect();
-    let kept = blocks.into_iter().map(|block| {
-        system::LOCKED.set(true);
+    let kept = blocks.into_iter().enumerate().map(|(at, block)| {
+        // The 2nd free is the first with too many kept pages. Later Linux would take them.
+        system::LOCKED.set(at == 1);
         block.free(&heap);
-        // From the first refusal on, no page goes back although Linux would take it.
         system::LOCKED.set(false);
         heap.lock(0).kept / LARGEST_RUN
     });
