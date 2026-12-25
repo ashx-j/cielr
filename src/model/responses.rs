@@ -97,8 +97,8 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
 /// Bytes of request body handed to the connection at a time. With the 8 bytes that frame a chunk they
-/// fill 4 TLS records, which go out in 1 write. A longer piece needs a second write, and the
-/// connection does not look for an early answer between the two.
+/// fill 4 TLS records, which hyper and rustls send in 1 write today. That is no promise of theirs. With
+/// more writes per piece, more refusals would come between 2 of them and lose their words.
 const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
 /// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
@@ -421,10 +421,13 @@ impl BodyWriter {
     /// Hands the connection a piece, and returns what ends when the connection wrote it. The
     /// runtime looks at the socket right before, except for the first piece: the provider cannot
     /// refuse what it has no part of, and the look would send the request's head on its own.
+    ///
+    /// A refusal can still come after the look. When the write then fails, its words are lost.
     async fn hand_over(&mut self, bytes: Bytes) -> Result<oneshot::Receiver<()>, Stop> {
         if std::mem::replace(&mut self.begun, true) {
-            // tokio looks at the sockets in the first one. It then polls this before the connection's
-            // task, which reads the answer in the second one.
+            // Today tokio looks at the sockets in the first one. It then polls this before the
+            // connection's task, which reads the answer in the second one. tokio does not promise that
+            // order, and in another one more refusals would lose their words.
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         }
@@ -481,9 +484,10 @@ impl BodyWriter {
 
     /// Streams an image file as base64, read in pieces, so a large image never sits in memory
     /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool.
+    /// take it, so a slow upload holds no thread of the pool. The first one is read before what
+    /// comes in front of the image goes out, so a missing image fails also when the connection
+    /// takes nothing.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        self.flush().await?;
         let fail = |error| Stop::Io(path.to_owned(), error);
         let from = path.to_owned();
         let mut file = pooled(move || std::fs::File::open(from))
@@ -498,6 +502,7 @@ impl BodyWriter {
             });
             let (rest, encoded, last) = read.await.map_err(fail)?;
             file = rest;
+            self.flush().await?;
             if !encoded.is_empty() {
                 self.send(encoded.into()).await?;
             }
@@ -954,6 +959,13 @@ impl Stream {
             error: internal(sentence(lead, detail, self.request_id.as_deref())),
             next: Next::Stop,
         }
+    }
+
+    /// A request whose image file cannot be read. It never gets whole, also when an answer started,
+    /// and a retry would fail the same way.
+    fn unreadable(&self, path: &Path, error: &io::Error) -> Failure {
+        let lead = format!("Could not read {}", path.display());
+        self.fatal(&lead, Some(error.to_string()))
     }
 }
 
@@ -1491,7 +1503,9 @@ impl<C: Credentials> Client<C> {
                     let lead = "The stream ended before the response finished";
                     return Err(stream.broken(lead, None));
                 }
-                Ok(Err(BrokeOff::Body(path, error))) => return Err(unreadable(&path, &error)),
+                Ok(Err(BrokeOff::Body(path, error))) => {
+                    return Err(stream.unreadable(&path, &error));
+                }
                 Ok(Err(BrokeOff::Http(error))) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
@@ -1600,7 +1614,7 @@ impl<C: Credentials> Client<C> {
         };
         let mut response = match answer {
             Ok(response) => response,
-            Err(NoAnswer::Body(path, error)) => return Err(unreadable(&path, &error)),
+            Err(NoAnswer::Body(path, error)) => return Err(stream.unreadable(&path, &error)),
             // A bad URL or header: a retry would fail the same way.
             Err(NoAnswer::Http(error)) if error.is_builder() => {
                 let lead = "The request to the provider could not be built";
@@ -1632,12 +1646,16 @@ impl<C: Credentials> Client<C> {
                     };
                     match chunk {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                        _ => break,
+                        Err(BrokeOff::Body(path, error)) => {
+                            return Err(stream.unreadable(&path, &error));
+                        }
+                        Ok(None) | Err(BrokeOff::Http(_)) => break,
                     }
                 }
+                Ok(())
             };
             // A body that stops coming is classified with what arrived.
-            let _ = timeout_at(first_event, read).await;
+            timeout_at(first_event, read).await.unwrap_or(Ok(()))?;
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut failure = classify(
@@ -1654,15 +1672,6 @@ impl<C: Credentials> Client<C> {
         }
         Ok((response, upload, stream))
     }
-}
-
-/// A request whose image file cannot be read. It never gets whole, so the provider has no prompt to
-/// answer, also when an answer started. A retry would fail the same way.
-fn unreadable(path: &Path, error: &io::Error) -> Failure {
-    let lead = format!("Could not read {}", path.display());
-    let mut failure = Stream::default().fatal(&lead, Some(error.to_string()));
-    failure.error.before_stream = true;
-    failure
 }
 
 /// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
@@ -1827,6 +1836,17 @@ mod tests {
         body
     }
 
+    fn missing_image() -> InputItem {
+        let name = format!("cielr-gone-{}.png", std::process::id());
+        InputItem::Message {
+            role: Role::User,
+            content: vec![Content::Image {
+                path: std::env::temp_dir().join(name),
+                mime: "image/png",
+            }],
+        }
+    }
+
     #[test]
     fn a_long_text_goes_over_in_pieces() {
         run(LIMIT, async {
@@ -1884,9 +1904,11 @@ mod tests {
                 prefix: b"{",
                 items: &items,
             };
-            // Nobody reads the body until the other work ran.
+            // The connection takes what is in front of the image, and nothing of it until the other
+            // work ran.
             let (tx, mut rx) = mpsc::channel(1);
             let other = async {
+                drop(rx.recv().await);
                 while rx.len() < rx.max_capacity() {
                     tokio::task::yield_now().await;
                 }
@@ -1899,6 +1921,20 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    #[test]
+    fn a_missing_image_fails_though_the_connection_takes_nothing() {
+        run(LIMIT, async {
+            let items = [missing_image()];
+            let request = Request {
+                prefix: b"{",
+                items: &items,
+            };
+            let (tx, _rx) = mpsc::channel(1);
+            let written = write_body(tx, Api::ChatGpt, &request).await;
+            assert!(matches!(written, Err(Stop::Io(..))));
+        });
     }
 
     /// Whatever arrived until a piece was made is read before the connection writes the piece. The
@@ -2410,8 +2446,13 @@ mod tests {
     #[test]
     fn an_unreadable_image_fails_the_request_though_the_answer_started() {
         run(LIMIT, async {
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
-            for early in [head.to_owned(), format!("{head}data: {CREATED}\n\n")] {
+            let head = |status| format!("HTTP/1.1 {status}\r\nx-request-id: req_1\r\n\r\n");
+            for (early, before_stream) in [
+                (head("200 OK"), false),
+                (format!("{}data: {CREATED}\n\n", head("200 OK")), false),
+                (head("429 Too Many Requests"), true),
+                (head("503 Service Unavailable") + "{\"error\":", true),
+            ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
                 let requests = Cell::new(0);
@@ -2424,17 +2465,9 @@ mod tests {
                         while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
                     }
                 };
-                let missing =
-                    std::env::temp_dir().join(format!("cielr-gone-{}.png", std::process::id()));
                 let mut items: Vec<InputItem> =
                     (0..400).map(|_| user(&"a".repeat(10_000))).collect();
-                items.push(InputItem::Message {
-                    role: Role::User,
-                    content: vec![Content::Image {
-                        path: missing,
-                        mime: "image/png",
-                    }],
-                });
+                items.push(missing_image());
                 let client = client(url, fast());
                 let sent = tokio::select! {
                     (sent, _) = send_text(&client, &items) => sent,
@@ -2442,12 +2475,12 @@ mod tests {
                 };
                 let error = sent.expect_err("an image that cannot be read fails");
                 assert!(
-                    error.message.starts_with("Could not read"),
-                    "{}",
+                    error.message.starts_with("Could not read") && error.message.contains("req_1"),
+                    "{early}: {}",
                     error.message
                 );
-                assert!(!error.retryable && error.before_stream);
-                assert_eq!(requests.get(), 1);
+                assert_eq!((error.retryable, requests.get()), (false, 1), "{early}");
+                assert_eq!(error.before_stream, before_stream, "{early}");
             }
         });
     }
