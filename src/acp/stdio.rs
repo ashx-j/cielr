@@ -1,8 +1,8 @@
-//! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a pipe or a
-//! socket itself, and never waits for data or for room. What stdout has no room for, every other
-//! kind of stream and Windows use a thread per stream, so a client that does not read or write
-//! never holds the runtime or one of its blocking threads, unless it joins the pipe to a socket with
-//! `splice` (`nonblocking`). An idle process sleeps in 1 system call per thread.
+//! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a socket
+//! itself, and never waits for data or for room (`nonblocking`). What stdout has no room for, every
+//! other kind of stream and Windows use a thread per stream, so a client that does not read or
+//! write never holds the runtime or one of its blocking threads. An idle process sleeps in 1
+//! system call per thread.
 //!
 //! - `Input` reads stdin and hands on every complete line one read returned, as one batch. A
 //!   batch keeps lines the client wrote together together, so a `session/cancel` written right
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use memchr::memchr;
 #[cfg(target_os = "linux")]
@@ -27,11 +27,8 @@ use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[cfg(target_os = "linux")]
-use super::nonblocking::NonBlocking;
+use super::nonblocking::Socket;
 use crate::limits::THREAD_STACK;
-
-/// A write that takes this long waited for something else than room.
-const DIRECT_WRITE_MAX: Duration = Duration::from_millis(100);
 
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +42,7 @@ pub enum Line {
 /// Stdin, as batches of the lines one read completed.
 pub enum Input {
     #[cfg(target_os = "linux")]
-    Polled(AsyncFd<Lines<BufReader<NonBlocking>>>),
+    Polled(AsyncFd<Lines<BufReader<Socket>>>),
     Thread(UnboundedReceiver<Vec<Line>>),
 }
 
@@ -62,7 +59,7 @@ impl Input {
     /// `None` when the runtime cannot wait for `fd`.
     #[cfg(target_os = "linux")]
     fn polled(fd: BorrowedFd<'_>, max: usize) -> Option<Input> {
-        let lines = Lines::new(BufReader::new(NonBlocking::read_end(fd)?), max);
+        let lines = Lines::new(BufReader::new(Socket::of(fd)?), max);
         // SAFETY: `lines` owns its descriptor and keeps the same one until it is dropped.
         let polled = unsafe { AsyncFd::register_with_interest(lines, Interest::READABLE) };
         polled.ok().map(Input::Polled)
@@ -166,7 +163,7 @@ impl<R: BufRead> Lines<R> {
 }
 
 #[cfg(target_os = "linux")]
-impl AsRawFd for Lines<BufReader<NonBlocking>> {
+impl AsRawFd for Lines<BufReader<Socket>> {
     fn as_raw_fd(&self) -> RawFd {
         self.reader.get_ref().as_raw_fd()
     }
@@ -176,7 +173,7 @@ impl AsRawFd for Lines<BufReader<NonBlocking>> {
 /// to a thread of its own, and so does every line after it until that thread wrote them all.
 pub struct Out {
     /// Stdout, where a write returns at once when there is no room. `None` when only the thread
-    /// writes, as it does for good once a write took `DIRECT_WRITE_MAX`.
+    /// writes.
     direct: RefCell<Option<Box<dyn Write>>>,
     /// To the writer thread. `None` once `finish` ran.
     sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
@@ -189,8 +186,8 @@ pub struct Out {
 impl Out {
     pub fn start() -> Out {
         #[cfg(target_os = "linux")]
-        let direct = NonBlocking::write_end(io::stdout().as_fd())
-            .map(|stdout| Box::new(stdout) as Box<dyn Write>);
+        let direct =
+            Socket::of(io::stdout().as_fd()).map(|stdout| Box::new(stdout) as Box<dyn Write>);
         #[cfg(not(target_os = "linux"))]
         let direct = None;
         Out::new(direct, Box::new(io::stdout()))
@@ -238,16 +235,11 @@ impl Out {
         let Some(sender) = &*sender else {
             return;
         };
-        let mut direct = self.direct.borrow_mut();
-        if let Some(stdout) = &mut *direct
+        if let Some(stdout) = &mut *self.direct.borrow_mut()
             && self.queued.load(Ordering::Acquire) == 0
         {
-            let start = Instant::now();
             // The thread writes the rest, or meets the error again and ends.
             let written = stdout.write(&line).unwrap_or(0);
-            if start.elapsed() >= DIRECT_WRITE_MAX {
-                *direct = None;
-            }
             if written == line.len() {
                 return;
             }
@@ -321,17 +313,17 @@ mod tests {
         assert_eq!(batches, [vec![text("{\"a\":1}"), text("{\"b\":2}")]]);
     }
 
-    /// On the 2 kinds of streams the runtime's thread writes and reads itself.
     #[cfg(target_os = "linux")]
     mod polled {
         use std::fs::File;
         use std::io::{self, Read, Write};
+        use std::net::{TcpListener, TcpStream};
         use std::os::fd::{AsFd, AsRawFd, OwnedFd};
         use std::os::unix::net::UnixStream;
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-        use super::super::{DIRECT_WRITE_MAX, Input, Line, NonBlocking, Out};
+        use super::super::{Input, Line, Out, Socket};
         use super::text;
 
         const LIMIT: Duration = Duration::from_secs(30);
@@ -348,9 +340,9 @@ mod tests {
         }
 
         fn out(stdout: &OwnedFd) -> Out {
-            let direct = NonBlocking::write_end(stdout.as_fd()).unwrap();
-            let waiting = File::from(stdout.try_clone().unwrap());
-            Out::new(Some(Box::new(direct)), Box::new(waiting))
+            let direct =
+                Socket::of(stdout.as_fd()).map(|stdout| Box::new(stdout) as Box<dyn Write>);
+            Out::new(direct, Box::new(File::from(stdout.try_clone().unwrap())))
         }
 
         fn wait_until_written(out: &Out) {
@@ -383,15 +375,14 @@ mod tests {
 
         #[test]
         fn a_line_with_room_is_written_at_once() {
-            for (reader, stdout) in streams() {
-                let out = out(&stdout);
-                out.send(b"{}\n".to_vec());
-                let mut read = [0; 8];
-                let mut reader = NonBlocking::read_end(reader.as_fd()).unwrap();
-                assert_eq!(reader.read(&mut read).unwrap(), 3);
-                assert_eq!(out.queued.load(Ordering::Acquire), 0);
-                assert!(blocks(&stdout), "the client's flags are untouched");
-            }
+            let [_, (reader, stdout)] = streams();
+            let out = out(&stdout);
+            out.send(b"{}\n".to_vec());
+            let mut read = [0; 8];
+            let mut reader = Socket::of(reader.as_fd()).unwrap();
+            assert_eq!(reader.read(&mut read).unwrap(), 3);
+            assert_eq!(out.queued.load(Ordering::Acquire), 0);
+            assert!(blocks(&stdout), "the client's flags are untouched");
         }
 
         #[test]
@@ -409,10 +400,12 @@ mod tests {
                 reader.read_exact(&mut read).unwrap();
                 assert!(read == expected);
 
-                // With room again, the runtime's thread writes itself.
                 wait_until_written(&out);
                 out.send(b"{}\n".to_vec());
-                assert_eq!(out.queued.load(Ordering::Acquire), 0);
+                if out.direct.borrow().is_some() {
+                    // With room again, the runtime's thread writes itself.
+                    assert_eq!(out.queued.load(Ordering::Acquire), 0);
+                }
                 let mut last = [0; 3];
                 reader.read_exact(&mut last).unwrap();
                 assert_eq!(&last, b"{}\n");
@@ -505,38 +498,60 @@ mod tests {
             }
         }
 
-        #[test]
-        fn after_a_write_that_waited_the_thread_writes_every_line() {
-            struct Waits(File);
-            impl Write for Waits {
-                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                    std::thread::sleep(DIRECT_WRITE_MAX);
-                    self.0.write(&bytes[..2])
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-            }
-            let [(reader, stdout), _] = streams();
-            let direct = Waits(File::from(stdout.try_clone().unwrap()));
-            let out = Out::new(Some(Box::new(direct)), Box::new(File::from(stdout)));
-            out.send(b"first\n".to_vec());
-            assert!(out.direct.borrow().is_none());
-            out.send(b"second\n".to_vec());
-            out.finish(LIMIT);
-            drop(out);
-            assert_eq!(
-                io::read_to_string(File::from(reader)).unwrap(),
-                "first\nsecond\n"
-            );
+        /// Copies `from` to `to` in the kernel until `from` ends.
+        fn relay(from: OwnedFd, to: OwnedFd) {
+            let (from, to, null) = (from.as_raw_fd(), to.as_raw_fd(), std::ptr::null_mut());
+            // SAFETY: both descriptors are open, and the kernel uses their own offsets.
+            while unsafe { libc::splice(from, null, to, null, MIB, 0) } > 0 {}
         }
 
         #[test]
-        fn a_file_is_left_to_the_threads() {
+        fn a_client_that_relays_with_splice_into_a_full_stream_holds_no_line() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let far = listener.accept().unwrap().0;
+            near.set_nonblocking(true).unwrap();
+            while (&near).write(&[0; 65_536]).is_ok() {}
+            near.set_nonblocking(false).unwrap();
+            let (pipe_end, mut pipe) = io::pipe().unwrap();
+            pipe.write_all(&[0; 65_536]).unwrap();
+
+            // `splice` needs a pipe at 1 of its 2 ends.
+            let targets: [(OwnedFd, OwnedFd); 2] =
+                [(far.into(), near.into()), (pipe_end.into(), pipe.into())];
+            for ((reader, stdout), (target, full)) in streams().into_iter().zip(targets) {
+                let out = out(&stdout);
+                let relay = std::thread::spawn(move || relay(reader, full));
+                out.send(b"first\n".to_vec());
+                std::thread::sleep(Duration::from_millis(200));
+                let read = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let mut all = Vec::new();
+                    File::from(target).read_to_end(&mut all).unwrap();
+                    all
+                });
+                for _ in 0..100 {
+                    let start = Instant::now();
+                    out.send(b"second\n".to_vec());
+                    let took = start.elapsed();
+                    assert!(took < Duration::from_millis(50), "{took:?}");
+                }
+                out.finish(LIMIT);
+                drop((out, stdout));
+                relay.join().unwrap();
+                let expected = [b"first\n".to_vec(), b"second\n".repeat(100)].concat();
+                assert!(read.join().unwrap().ends_with(&expected));
+            }
+        }
+
+        #[test]
+        fn a_file_and_a_pipe_are_left_to_the_threads() {
             let path = std::env::temp_dir().join(format!("cielr-stdio-{}", std::process::id()));
             let file = File::create(&path).unwrap();
-            assert!(NonBlocking::write_end(file.as_fd()).is_none());
-            assert!(NonBlocking::read_end(file.as_fd()).is_none());
+            let [(reader, stdout), _] = streams();
+            for stream in [file.as_fd(), reader.as_fd(), stdout.as_fd()] {
+                assert!(Socket::of(stream).is_none());
+            }
             let out = Out::new(None, Box::new(file));
             for line in lines() {
                 out.send(line);
@@ -547,64 +562,44 @@ mod tests {
             assert!(written == lines().concat());
         }
 
-        #[test]
-        fn a_pipe_in_an_unusual_mode_is_left_to_the_threads() {
-            let (reader, writer) = io::pipe().unwrap();
-            let both = format!("/proc/self/fd/{}", reader.as_raw_fd());
-            let both = File::options().read(true).write(true).open(both).unwrap();
-            for write_end in [reader.as_fd(), both.as_fd()] {
-                assert!(NonBlocking::write_end(write_end).is_none());
-            }
-            for read_end in [writer.as_fd(), both.as_fd()] {
-                assert!(NonBlocking::read_end(read_end).is_none());
-            }
-            assert!(NonBlocking::write_end(writer.as_fd()).is_some());
-            // SAFETY: this only sets a flag of an open descriptor.
-            let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT) };
-            assert_eq!(set, 0);
-            assert!(NonBlocking::write_end(writer.as_fd()).is_none());
-        }
-
         #[tokio::test]
         async fn stdin_arrives_in_batches_of_1_read_and_ends_with_the_client() {
-            for (stdin, client) in streams() {
-                let mut input = Input::polled(stdin.as_fd(), 4 * MIB).unwrap();
-                assert!(blocks(&stdin), "the client's flags are untouched");
-                let mut client = File::from(client);
-                client.write_all(b"{\"a\":1}\n{\"b\":2}\n{\"c\"").unwrap();
-                let batch = input.next().await;
-                assert_eq!(batch, Some(vec![text("{\"a\":1}"), text("{\"b\":2}")]));
-                let nothing = tokio::time::timeout(Duration::from_millis(20), input.next());
-                assert!(nothing.await.is_err(), "half a line is no batch");
+            let [_, (stdin, client)] = streams();
+            let mut input = Input::polled(stdin.as_fd(), 4 * MIB).unwrap();
+            assert!(blocks(&stdin), "the client's flags are untouched");
+            let mut client = File::from(client);
+            client.write_all(b"{\"a\":1}\n{\"b\":2}\n{\"c\"").unwrap();
+            let batch = input.next().await;
+            assert_eq!(batch, Some(vec![text("{\"a\":1}"), text("{\"b\":2}")]));
+            let nothing = tokio::time::timeout(Duration::from_millis(20), input.next());
+            assert!(nothing.await.is_err(), "half a line is no batch");
 
-                let long = vec![b'x'; 3 * MIB];
-                let rest = [b":3}\n", &long[..], b"\n", &[b'y'; 5 * MIB], b"\ncut off"].concat();
-                let writes = std::thread::spawn(move || client.write_all(&rest).unwrap());
-                let mut lines = Vec::new();
-                while let Some(batch) = input.next().await {
-                    assert!(!batch.is_empty());
-                    lines.extend(batch);
-                }
-                writes.join().unwrap();
-                assert!(lines == [text("{\"c\":3}"), Line::Text(long), Line::TooLong]);
+            let long = vec![b'x'; 3 * MIB];
+            let rest = [b":3}\n", &long[..], b"\n", &[b'y'; 5 * MIB], b"\ncut off"].concat();
+            let writes = std::thread::spawn(move || client.write_all(&rest).unwrap());
+            let mut lines = Vec::new();
+            while let Some(batch) = input.next().await {
+                assert!(!batch.is_empty());
+                lines.extend(batch);
             }
+            writes.join().unwrap();
+            assert!(lines == [text("{\"c\":3}"), Line::Text(long), Line::TooLong]);
         }
 
         #[tokio::test]
         async fn a_client_that_writes_without_end_does_not_hold_the_runtime() {
-            for (stdin, client) in streams() {
-                let mut input = Input::polled(stdin.as_fd(), MIB).unwrap();
-                let writes = std::thread::spawn(move || {
-                    let mut client = File::from(client);
-                    while client.write_all(&[b'x'; 65_536]).is_ok() {}
-                });
-                let start = Instant::now();
-                let endless = tokio::time::timeout(Duration::from_millis(50), input.next());
-                assert!(endless.await.is_err());
-                assert!(start.elapsed() < LIMIT);
-                drop((input, stdin));
-                writes.join().unwrap();
-            }
+            let [_, (stdin, client)] = streams();
+            let mut input = Input::polled(stdin.as_fd(), MIB).unwrap();
+            let writes = std::thread::spawn(move || {
+                let mut client = File::from(client);
+                while client.write_all(&[b'x'; 65_536]).is_ok() {}
+            });
+            let start = Instant::now();
+            let endless = tokio::time::timeout(Duration::from_millis(50), input.next());
+            assert!(endless.await.is_err());
+            assert!(start.elapsed() < LIMIT);
+            drop((input, stdin));
+            writes.join().unwrap();
         }
     }
 }
