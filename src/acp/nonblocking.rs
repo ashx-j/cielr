@@ -1,8 +1,11 @@
 //! Stdin or stdout of `cielr acp` when it is a pipe or a socket: reads and writes that end with
 //! `WouldBlock` when there is no data or no room, so the runtime's thread can make them.
 //!
-//! On a pipe they can still wait for its lock, which the client holds while it copies, page faults
-//! on its own buffer included. Sockets, which Node gives its children, have no such wait.
+//! On a pipe they can still wait for its lock, which the other end holds while it copies. That is
+//! short, but for a client that joins the pipe to a socket with `splice`, as `pv` and Rust's
+//! `io::copy` do: it holds the lock while the socket has no room, or no data for stdin. A write then
+//! holds the runtime until there is room, and `Out` leaves the later ones to its thread. A read
+//! holds it until the client sends more. Sockets, which Node gives its children, have no such lock.
 //!
 //! `O_NONBLOCK` belongs to the open file description, which the client and every process that
 //! inherited the stream share, so cielR never sets it there. It opens a pipe a second time, for
