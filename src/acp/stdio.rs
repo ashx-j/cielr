@@ -511,6 +511,24 @@ mod tests {
             assert!(written == lines().concat());
         }
 
+        #[test]
+        fn a_pipe_in_an_unusual_mode_is_left_to_the_threads() {
+            let (reader, writer) = io::pipe().unwrap();
+            let both = format!("/proc/self/fd/{}", reader.as_raw_fd());
+            let both = File::options().read(true).write(true).open(both).unwrap();
+            for write_end in [reader.as_fd(), both.as_fd()] {
+                assert!(NonBlocking::write_end(write_end).is_none());
+            }
+            for read_end in [writer.as_fd(), both.as_fd()] {
+                assert!(NonBlocking::read_end(read_end).is_none());
+            }
+            assert!(NonBlocking::write_end(writer.as_fd()).is_some());
+            // SAFETY: this only sets a flag of an open descriptor.
+            let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT) };
+            assert_eq!(set, 0);
+            assert!(NonBlocking::write_end(writer.as_fd()).is_none());
+        }
+
         #[tokio::test]
         async fn stdin_arrives_in_batches_of_1_read_and_ends_with_the_client() {
             for (stdin, client) in streams() {
