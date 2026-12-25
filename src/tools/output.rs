@@ -296,7 +296,7 @@ mod tests {
                 ),
             ];
             for (order, expected) in cases {
-                let mut command = tokio::process::Command::new("sh");
+                let mut command = std::process::Command::new("sh");
                 let script =
                     "head -c 40960 /dev/zero | tr '\\0' o; head -c 1024 /dev/zero | tr '\\0' e >&2";
                 command.args(["-c", script]);
