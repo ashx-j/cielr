@@ -695,10 +695,14 @@ struct StoredPart<'a> {
 /// `image_names` looks for. Without such a string they find nothing.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn is_telling(string: &[u8]) -> bool {
-    matches!(string, [b'<' | b'\\', ..])
-        || string.ends_with(b"blob")
-        || string.ends_with(b"server_tool_use")
-        || string.ends_with(b"tool_search_tool_result")
+    let ends_as = |name: &[u8]| string.ends_with(name);
+    match string {
+        [b'<' | b'\\', ..] => true,
+        [.., b'b'] => ends_as(b"blob"),
+        [.., b'e'] => ends_as(b"server_tool_use"),
+        [.., b't'] => ends_as(b"tool_search_tool_result"),
+        _ => false,
+    }
 }
 
 /// The image files a message or a tool result names, in order.
@@ -889,24 +893,32 @@ pub(super) enum Kind {
     Other,
 }
 
+/// The kind of a line from its start alone, which leaves the body unchecked. `None` when the line
+/// does not start as `Line::encode` writes it.
+pub(super) fn start_kind(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"seq\":")?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit());
+    let kind = rest[digits.count()..].strip_prefix(b",\"")?;
+    let end = (kind.iter()).position(|byte| matches!(byte, b'"' | b'\\'))?;
+    (kind[end] == b'"').then(|| &kind[..end])
+}
+
 impl Peek {
-    /// Reads only the start of a line that `Line::encode` wrote, which leaves the body unchecked.
-    /// `None` for a line that starts in another way.
-    pub(super) fn of_start(line: &[u8]) -> Option<Peek> {
-        let rest = line.strip_prefix(b"{\"seq\":")?;
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let (seq, rest) = rest.split_at(digits);
-        let kind = rest.strip_prefix(b",\"")?;
-        let kind = &kind[..kind.iter().position(|byte| *byte == b'"')?];
-        Some(Peek {
-            seq: str::from_utf8(seq).ok()?.parse().ok()?,
-            kind: Kind::of(str::from_utf8(kind).ok()?),
-        })
+    /// What the line at the start of `log` is, and its length, if there is a faster way than
+    /// `serde_json` to read it.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn scanned(log: &[u8]) -> Option<(Peek, usize)> {
+        scan::peek(log)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(super) fn scanned(_log: &[u8]) -> Option<(Peek, usize)> {
+        None
     }
 }
 
 impl Kind {
-    fn of(key: &str) -> Kind {
+    pub(super) fn of(key: &str) -> Kind {
         match key {
             "compaction" => Kind::Compaction,
             "turn_end" => Kind::TurnEnd,

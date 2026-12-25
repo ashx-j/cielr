@@ -12,7 +12,7 @@ use std::arch::x86_64::{
     _mm_set1_epi8,
 };
 
-use super::record::{Entry, Record, ToolCall, ToolResult, is_telling};
+use super::record::{Entry, Kind, Peek, Record, ToolCall, ToolResult, is_telling};
 
 /// A request item of a line.
 pub(super) struct Item<'l> {
@@ -25,17 +25,7 @@ pub(super) struct Item<'l> {
 /// The entry of the line at the start of `log`, and the line's length. `None` for any other line,
 /// also one that is not valid or whose end `log` does not have.
 pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
-    let mut scan = Scan {
-        bytes: log,
-        at: 0,
-        ascii: true,
-        telling: false,
-    };
-    scan.skip("{\"seq\":")?;
-    let seq = str::from_utf8(scan.integer()?).ok()?.parse().ok()?;
-    scan.skip(",")?;
-    let kind = scan.plain_string()?;
-    scan.skip(":")?;
+    let (mut scan, seq, kind) = Scan::start(log)?;
     let record = match kind {
         b"user" => Record::User(scan.item()?),
         b"assistant" => Record::Assistant(scan.item()?),
@@ -69,14 +59,30 @@ pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
         }
         _ => return None,
     };
-    scan.skip("}\n")?;
-    let line = &log[..scan.at];
-    (scan.ascii || str::from_utf8(line).is_ok()).then_some((Entry { seq, record }, line.len()))
+    Some((Entry { seq, record }, scan.end()?))
+}
+
+/// What the line at the start of `log` is, and its length. `None` as from `entry`, except that the
+/// line may have any kind.
+pub(super) fn peek(log: &[u8]) -> Option<(Peek, usize)> {
+    let (mut scan, seq, kind) = Scan::start(log)?;
+    let kind = Kind::of(str::from_utf8(kind).ok()?);
+    scan.item()?;
+    Some((Peek { seq, kind }, scan.end()?))
+}
+
+/// Which bytes of `block` are newlines, a bit for each and the first byte's lowest.
+pub(super) fn newlines(block: &[u8; BLOCK]) -> u64 {
+    // SAFETY: every x86_64 processor has SSE2.
+    unsafe { places(equal(sixteens(block), b'\n')) }
 }
 
 struct Scan<'l> {
     bytes: &'l [u8],
     at: usize,
+    /// The last block a string was in, by where it starts, and what is in it.
+    block: usize,
+    marks: Marks,
     /// No block so far has a character that is not ASCII. Nothing outside of strings has one.
     ascii: bool,
     /// `is_telling` for a string so far.
@@ -84,6 +90,31 @@ struct Scan<'l> {
 }
 
 impl<'l> Scan<'l> {
+    /// Reads the start of a line, up to its body. Returns its number and its kind.
+    fn start(log: &'l [u8]) -> Option<(Self, u64, &'l [u8])> {
+        let mut scan = Scan {
+            bytes: log,
+            at: 0,
+            block: usize::MAX,
+            marks: Marks::default(),
+            ascii: true,
+            telling: false,
+        };
+        scan.skip("{\"seq\":")?;
+        let seq = str::from_utf8(scan.integer()?).ok()?.parse().ok()?;
+        scan.skip(",")?;
+        let kind = scan.plain_string()?;
+        scan.skip(":")?;
+        Some((scan, seq, kind))
+    }
+
+    /// Reads the end of a line after its body. Returns the line's length.
+    fn end(mut self) -> Option<usize> {
+        self.skip("}\n")?;
+        let line = &self.bytes[..self.at];
+        (self.ascii || str::from_utf8(line).is_ok()).then_some(line.len())
+    }
+
     fn rest(&self) -> &'l [u8] {
         &self.bytes[self.at..]
     }
@@ -132,29 +163,28 @@ impl<'l> Scan<'l> {
     fn string(&mut self) -> Option<&'l [u8]> {
         self.skip("\"")?;
         let (bytes, start) = (self.bytes, self.at);
-        // Whether the byte before `at` is a backslash that escapes the one there.
+        // Which bytes of the block are not before the string.
+        let mut from = !0 << (start % BLOCK);
+        // Whether the byte before the block is a backslash that escapes its first one.
         let mut escaping = false;
-        while self.at < bytes.len() {
-            let last;
-            let block = match bytes[self.at..].first_chunk() {
-                Some(block) => block,
-                None => {
-                    last = padded(&bytes[self.at..]);
-                    &last
-                }
-            };
-            let marks = Marks::of(block);
-            let escaped = escaped(marks.backslashes, &mut escaping);
-            let ends = marks.quotes & !escaped;
-            let inside = !ends & ends.wrapping_sub(1);
+        loop {
+            let block = self.at / BLOCK * BLOCK;
+            if block != self.block {
+                self.marks = Marks::of(bytes.get(block..)?)?;
+                self.block = block;
+                self.ascii &= self.marks.ascii;
+            }
+            let marks = &self.marks;
+            let escaped = escaped(marks.backslashes & from, &mut escaping);
+            let ends = marks.quotes & from & !escaped;
+            let inside = from & !ends & ends.wrapping_sub(1);
             if marks.controls & inside != 0 {
                 return None;
             }
-            self.ascii &= marks.ascii;
             // Nearly all escapes are one of these 3.
             let mut left = escaped & inside & !(marks.quotes | marks.backslashes | marks.newlines);
             while left != 0 {
-                let after = &bytes[self.at + left.trailing_zeros() as usize..];
+                let after = &bytes[block + left.trailing_zeros() as usize..];
                 match after.first()? {
                     b'/' | b'b' | b'f' | b'r' | b't' => {}
                     b'u' if after.get(1..5)?.iter().all(u8::is_ascii_hexdigit) => {}
@@ -163,13 +193,13 @@ impl<'l> Scan<'l> {
                 left &= left - 1;
             }
             if ends != 0 {
-                let end = self.at + ends.trailing_zeros() as usize;
+                let end = block + ends.trailing_zeros() as usize;
                 self.at = end + 1;
                 return Some(&bytes[start..end]);
             }
-            self.at += block.len();
+            self.at = block + BLOCK;
+            from = !0;
         }
-        None
     }
 
     /// A JSON object.
@@ -251,15 +281,12 @@ impl<'l> Scan<'l> {
     }
 }
 
-#[cold]
-fn padded(end: &[u8]) -> [u8; 64] {
-    let mut block = [b' '; 64];
-    block[..end.len()].copy_from_slice(end);
-    block
-}
+/// Bytes that are looked at together.
+const BLOCK: usize = 64;
 
-/// Where a block of 64 bytes has a character that means something in a string, a bit for each byte
-/// and the first byte's lowest.
+/// Where a block has a character that means something in a string, a bit for each byte and the first
+/// byte's lowest.
+#[derive(Default)]
 struct Marks {
     quotes: u64,
     backslashes: u64,
@@ -272,39 +299,62 @@ struct Marks {
 }
 
 impl Marks {
-    fn of(block: &[u8; 64]) -> Marks {
+    /// The marks of the first block in `bytes`, which spaces fill up. `None` without a byte.
+    fn of(bytes: &[u8]) -> Option<Marks> {
+        let end;
+        let block = match bytes.first_chunk() {
+            Some(block) => block,
+            None if bytes.is_empty() => return None,
+            None => {
+                let mut padded = [b' '; BLOCK];
+                padded[..bytes.len()].copy_from_slice(bytes);
+                end = padded;
+                &end
+            }
+        };
         // SAFETY: every x86_64 processor has SSE2.
-        unsafe { Marks::with_sse2(block) }
+        Some(unsafe { Marks::with_sse2(block) })
     }
 
     #[target_feature(enable = "sse2")]
-    fn with_sse2(block: &[u8; 64]) -> Marks {
-        let (sixteens, _) = block.as_chunks::<16>();
-        // SAFETY: a chunk has the 16 bytes this reads, which need no alignment.
-        let load = |at: usize| unsafe { _mm_loadu_si128(sixteens[at].as_ptr().cast()) };
-        let sixteens = [load(0), load(1), load(2), load(3)];
-        let places = |found: [__m128i; 4]| {
-            let bits = found.map(|found| u64::from(_mm_movemask_epi8(found) as u16));
-            bits[0] | bits[1] << 16 | bits[2] << 32 | bits[3] << 48
-        };
+    fn with_sse2(block: &[u8; BLOCK]) -> Marks {
+        let block = sixteens(block);
         let any = |[a, b, c, d]: [__m128i; 4]| {
             _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0
         };
-        let are = |byte: u8| {
-            let byte = _mm_set1_epi8(byte as i8);
-            sixteens.map(|sixteen| _mm_cmpeq_epi8(sixteen, byte))
-        };
         let last_control = _mm_set1_epi8(0x1f);
         let controls =
-            sixteens.map(|sixteen| _mm_cmpeq_epi8(sixteen, _mm_min_epu8(sixteen, last_control)));
+            block.map(|sixteen| _mm_cmpeq_epi8(sixteen, _mm_min_epu8(sixteen, last_control)));
         Marks {
-            quotes: places(are(b'"')),
-            backslashes: places(are(b'\\')),
-            newlines: places(are(b'n')),
+            quotes: places(equal(block, b'"')),
+            backslashes: places(equal(block, b'\\')),
+            newlines: places(equal(block, b'n')),
             controls: if any(controls) { places(controls) } else { 0 },
-            ascii: !any(sixteens),
+            ascii: !any(block),
         }
     }
+}
+
+#[target_feature(enable = "sse2")]
+fn sixteens(block: &[u8; BLOCK]) -> [__m128i; 4] {
+    let (sixteens, _) = block.as_chunks::<16>();
+    // SAFETY: a chunk has the 16 bytes this reads, which need no alignment.
+    let load = |at: usize| unsafe { _mm_loadu_si128(sixteens[at].as_ptr().cast()) };
+    [load(0), load(1), load(2), load(3)]
+}
+
+/// Each byte of the result has all bits where that of `block` is `byte`, and none elsewhere.
+#[target_feature(enable = "sse2")]
+fn equal(block: [__m128i; 4], byte: u8) -> [__m128i; 4] {
+    let byte = _mm_set1_epi8(byte as i8);
+    block.map(|sixteen| _mm_cmpeq_epi8(sixteen, byte))
+}
+
+/// The highest bit of each byte.
+#[target_feature(enable = "sse2")]
+fn places(found: [__m128i; 4]) -> u64 {
+    let bits = found.map(|found| u64::from(_mm_movemask_epi8(found) as u16));
+    bits[0] | bits[1] << 16 | bits[2] << 32 | bits[3] << 48
 }
 
 /// The bytes of a block that a backslash before them escapes. In a run of backslashes every second
