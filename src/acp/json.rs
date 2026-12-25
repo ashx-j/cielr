@@ -22,8 +22,10 @@ impl Serialize for LongText<'_> {
     }
 }
 
-pub fn to_vec(message: &impl Serialize) -> Vec<u8> {
-    let mut json = Vec::with_capacity(128);
+/// `long_texts` is the length of all `LongText`s in `message`, so that the JSON rarely has to move
+/// while it grows.
+pub fn to_vec(message: &impl Serialize, long_texts: usize) -> Vec<u8> {
+    let mut json = Vec::with_capacity(128 + long_texts + long_texts / 8);
     let mut serializer = serde_json::Serializer::with_formatter(&mut json, LongTexts);
     (message.serialize(&mut serializer)).expect("cielR's messages serialize");
     json
@@ -147,7 +149,7 @@ mod tests {
         }));
         for text in texts {
             assert_eq!(
-                String::from_utf8(to_vec(&LongText(text.as_str().into()))).unwrap(),
+                String::from_utf8(to_vec(&LongText(text.as_str().into()), 0)).unwrap(),
                 serde_json::to_string(&text).unwrap()
             );
         }
