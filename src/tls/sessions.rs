@@ -99,3 +99,22 @@ impl fmt::Debug for Sessions {
         f.debug_struct("Sessions").finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_past_the_limit_takes_the_place_of_the_oldest() {
+        let sessions = Sessions::default();
+        let name = |at: usize| ServerName::try_from(format!("server{at}.test")).unwrap();
+        for at in 0..=TLS_SERVERS_REMEMBERED {
+            sessions.set_kx_hint(name(at), NamedGroup::X25519);
+            sessions.set_kx_hint(name(0), NamedGroup::secp256r1);
+        }
+        let known = |at: &usize| sessions.kx_hint(&name(*at)).is_some();
+        // The last one pushed out server 0, which came back and pushed out server 1.
+        assert_eq!((0..=TLS_SERVERS_REMEMBERED).find(|at| !known(at)), Some(1));
+        assert_eq!(sessions.kx_hint(&name(0)), Some(NamedGroup::secp256r1));
+    }
+}
