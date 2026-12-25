@@ -1,8 +1,8 @@
 //! Stdin and stdout of `cielr acp`. On Linux the runtime's thread reads and writes a pipe or a
-//! socket itself, and never waits for data or for room (`nonblocking` names the wait a pipe still
-//! has). What stdout has no room for, every other kind of stream and Windows use a thread per
-//! stream, so a client that does not read or write never holds the runtime or one of its blocking
-//! threads. An idle process sleeps in 1 system call per thread.
+//! socket itself, and never waits for data or for room. What stdout has no room for, every other
+//! kind of stream and Windows use a thread per stream, so a client that does not read or write
+//! never holds the runtime or one of its blocking threads, unless it joins the pipe to a socket with
+//! `splice` (`nonblocking`). An idle process sleeps in 1 system call per thread.
 //!
 //! - `Input` reads stdin and hands on every complete line one read returned, as one batch. A
 //!   batch keeps lines the client wrote together together, so a `session/cancel` written right
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use memchr::memchr;
 #[cfg(target_os = "linux")]
@@ -28,6 +28,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[cfg(target_os = "linux")]
 use super::nonblocking::NonBlocking;
+
+/// A write that takes this long waited for something else than room.
+const DIRECT_WRITE_MAX: Duration = Duration::from_millis(100);
 
 /// One line of stdin.
 #[derive(Debug, PartialEq, Eq)]
@@ -171,7 +174,7 @@ impl AsRawFd for Lines<BufReader<NonBlocking>> {
 /// to a thread of its own, and so does every line after it until that thread wrote them all.
 pub struct Out {
     /// Stdout, where a write returns at once when there is no room. `None` when only the thread
-    /// writes.
+    /// writes, as it does for good once a write took `DIRECT_WRITE_MAX`.
     direct: RefCell<Option<Box<dyn Write>>>,
     /// To the writer thread. `None` once `finish` ran.
     sender: RefCell<Option<mpsc::Sender<Vec<u8>>>>,
@@ -232,11 +235,16 @@ impl Out {
         let Some(sender) = &*sender else {
             return;
         };
-        if let Some(stdout) = &mut *self.direct.borrow_mut()
+        let mut direct = self.direct.borrow_mut();
+        if let Some(stdout) = &mut *direct
             && self.queued.load(Ordering::Acquire) == 0
         {
+            let start = Instant::now();
             // The thread writes the rest, or meets the error again and ends.
             let written = stdout.write(&line).unwrap_or(0);
+            if start.elapsed() >= DIRECT_WRITE_MAX {
+                *direct = None;
+            }
             if written == line.len() {
                 return;
             }
@@ -320,7 +328,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-        use super::super::{Input, Line, NonBlocking, Out};
+        use super::super::{DIRECT_WRITE_MAX, Input, Line, NonBlocking, Out};
         use super::text;
 
         const LIMIT: Duration = Duration::from_secs(30);
@@ -492,6 +500,32 @@ mod tests {
                 out.finish(Duration::from_millis(50));
                 assert!(start.elapsed() < LIMIT);
             }
+        }
+
+        #[test]
+        fn after_a_write_that_waited_the_thread_writes_every_line() {
+            struct Waits(File);
+            impl Write for Waits {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    std::thread::sleep(DIRECT_WRITE_MAX);
+                    self.0.write(&bytes[..2])
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let [(reader, stdout), _] = streams();
+            let direct = Waits(File::from(stdout.try_clone().unwrap()));
+            let out = Out::new(Some(Box::new(direct)), Box::new(File::from(stdout)));
+            out.send(b"first\n".to_vec());
+            assert!(out.direct.borrow().is_none());
+            out.send(b"second\n".to_vec());
+            out.finish(LIMIT);
+            drop(out);
+            assert_eq!(
+                io::read_to_string(File::from(reader)).unwrap(),
+                "first\nsecond\n"
+            );
         }
 
         #[test]

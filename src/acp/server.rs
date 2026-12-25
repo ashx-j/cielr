@@ -4,6 +4,8 @@
 //! The main loop reads one batch of lines at a time (`stdio::Input`) and handles every line
 //! of it before it waits again. A request that does file or network work runs as a task of its
 //! own, so a `session/cancel` or an answer to a permission request is read while a prompt runs.
+//! Only a client that joins cielR's pipes to a socket with `splice` can hold the loop
+//! (`nonblocking`).
 //! When stdin closes, or at a SIGTERM, every turn is cancelled, which kills the commands its tools run, every
 //! session is closed, which kills its background commands, a token refresh still running is
 //! awaited so a rotated token is saved, and the process exits. Without such a refresh it is gone
