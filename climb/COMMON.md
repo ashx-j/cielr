@@ -48,6 +48,7 @@ release's, also not by a little.
   waited in 1 queue. The repo is public, so its runners cost nothing and many run at once. On a laptop run only
   `nice -n 19 ionice -c 3 agent-build cargo check`, 1 at a time and only when it saves you a push. Everything else goes to the
   runners: tests, clippy, `--all-targets`, release and LTO builds, measuring, fuzzing, Miri, callgrind and stress runs.
+- Never `pkill` or `killall` by a pattern: 2 agents ended other agents' work with it. Kill by process id, only what you started.
 - Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
   agent. Delete the ones you no longer need in your own worktree and scratchpad.
 - **2 Boat sandboxes build fast and count exactly.** `bx_skbenmcz` is a cloud machine with 4 cores that all agents share, reached
