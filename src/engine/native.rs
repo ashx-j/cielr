@@ -72,6 +72,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
+use tokio::time::timeout;
 
 use self::bodies::{
     ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front,
@@ -90,6 +91,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
+use crate::http::{self, Url};
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -161,7 +163,7 @@ type CredentialsFor<C> = Box<dyn Fn(Option<&str>) -> C>;
 
 struct Shared<C> {
     config: Config,
-    http: reqwest::Client,
+    http: http::Client,
     mcp: HttpClients,
     credentials: CredentialsFor<C>,
     scheduler: Scheduler,
@@ -174,7 +176,7 @@ impl<C: Credentials> Native<C> {
     /// another one becomes current.
     pub fn new(
         config: Config,
-        http: reqwest::Client,
+        http: http::Client,
         credentials: impl Fn(Option<&str>) -> C + 'static,
     ) -> Native<C> {
         Native {
@@ -980,14 +982,14 @@ impl<C: Credentials> Thread for NativeThread<C> {
             return;
         }
         let config = &self.shared.config;
-        let head = (self.shared.http.head(&config.url))
-            .timeout(config.timing.connect)
-            .send();
+        let Ok(url) = Url::parse(&config.url) else {
+            return;
+        };
+        let (http, limit) = (self.shared.http.clone(), config.timing.connect);
         *warming = Some(tokio::spawn(async move {
-            // The connection goes back to the pool once its answer is read to the end.
-            if let Ok(answer) = head.await {
-                let _ = answer.bytes().await;
-            }
+            // The answer has no body, so its end gives the connection back.
+            let head = http::Request::new("HEAD", url);
+            let _ = timeout(limit, http.send(head, b"")).await;
         }));
     }
 
