@@ -649,16 +649,16 @@ fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
 
 #[test]
 fn an_early_good_answer_that_breaks_off_says_why() {
-    fn start(stream: &mut impl Write) {
-        let start = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc";
-        stream.write_all(start).unwrap();
-        stream.flush().unwrap();
+    const START: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc";
+    // More than the sockets hold, so the client has read the start when this returns. As much is
+    // still to come.
+    fn read_on(stream: &mut TcpStream) {
+        stream.read_exact(&mut vec![0; 20_000_000]).unwrap();
     }
-    let body = Parts(vec![Part::Bytes(numbers(20_000_000))]);
     let failed = |client: Client, url: Url| {
         run(LIMIT, async {
             let connected = client.connect(Request::new("POST", url)).await.unwrap();
-            let Ok(mut answer) = connected.stream(&body).await else {
+            let Ok(mut answer) = connected.stream(&Large::new(40)).await else {
                 panic!("no answer");
             };
             body_of(&mut answer).await.unwrap_err().cause()
@@ -668,9 +668,9 @@ fn an_early_good_answer_that_breaks_off_says_why() {
     let (port, server) = serve(|listener| {
         let mut stream = accept(&listener);
         read_head(&mut stream);
-        start(&mut stream);
+        stream.write_all(START).unwrap();
         // Closing with something unread resets the connection.
-        std::thread::sleep(Duration::from_millis(50));
+        read_on(&mut stream);
     });
     let why = failed(plain(), get(port).url);
     assert_ne!(why, "end of file before message length reached");
@@ -679,7 +679,9 @@ fn an_early_good_answer_that_breaks_off_says_why() {
     let (port, server) = serve(|listener| {
         let mut stream = secured(accept(&listener));
         read_head(&mut stream);
-        start(&mut stream);
+        stream.write_all(START).unwrap();
+        stream.flush().unwrap();
+        read_on(&mut stream.sock);
         stream.sock.write_all(&[b'x'; 100]).unwrap();
         let _ = std::io::copy(&mut stream.sock, &mut std::io::sink());
     });
@@ -692,20 +694,12 @@ fn an_early_good_answer_that_breaks_off_says_why() {
 /// A read of them all would hold up everything else.
 #[test]
 fn a_server_that_says_much_between_2_requests_loses_the_connection() {
-    for (updates, is_idle) in [(1, true), (2000, false)] {
+    for (tickets, is_idle) in [(2, true), (1000, false)] {
         let (port, server) = serve(move |listener| {
-            let mut stream = secured(accept(&listener));
-            while stream.conn.is_handshaking() {
-                stream.conn.complete_io(&mut stream.sock).unwrap();
-            }
-            let mut said = Vec::new();
-            for _ in 0..updates {
-                stream.conn.refresh_traffic_keys().unwrap();
-                while stream.conn.wants_write() {
-                    stream.conn.write_tls(&mut said).unwrap();
-                }
-            }
-            stream.sock.write_all(&said).unwrap();
+            let mut config = server_config();
+            config.send_tls13_tickets = tickets;
+            let mut stream = secured_with(config, accept(&listener));
+            stream.flush().unwrap();
             stream.sock
         });
         run(LIMIT, async {
@@ -715,7 +709,7 @@ fn a_server_that_says_much_between_2_requests_loses_the_connection() {
             let mut connection = Connection::new(link);
             let _open = server.join().unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
-            assert_eq!(connection.is_idle(), is_idle, "{updates}");
+            assert_eq!(connection.is_idle(), is_idle, "{tickets}");
         });
     }
 }
@@ -909,7 +903,7 @@ fn trusting() -> ClientConfig {
     config
 }
 
-fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
+fn server_config() -> ServerConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key = PrivatePkcs8KeyDer::from(include_bytes!("testdata/key.der").as_slice());
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -919,6 +913,17 @@ fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
         .with_single_cert(vec![certificate()], PrivateKeyDer::Pkcs8(key))
         .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+fn secured<S: Read + Write>(stream: S) -> StreamOwned<ServerConnection, S> {
+    secured_with(server_config(), stream)
+}
+
+fn secured_with<S: Read + Write>(
+    config: ServerConfig,
+    stream: S,
+) -> StreamOwned<ServerConnection, S> {
     StreamOwned::new(ServerConnection::new(Arc::new(config)).unwrap(), stream)
 }
 
