@@ -24,7 +24,7 @@ const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
 /// The first pages of the heap that a thread on a direct route takes before it is ready.
-const START: usize = 56;
+const START: usize = 53;
 /// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
 /// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
 /// back and fault them in again.
