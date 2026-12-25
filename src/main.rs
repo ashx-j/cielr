@@ -10,6 +10,7 @@ mod engine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod heap;
 mod identity;
+mod image;
 mod limits;
 mod mcp;
 mod model;
