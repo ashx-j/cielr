@@ -100,10 +100,6 @@ impl ImageFile {
         let mut len = 0;
         while len < buffer.len() {
             match file.read(&mut buffer[len..]) {
-                Ok(0) if self.at < self.size => {
-                    let error = "the file was cut short while it was read";
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
-                }
                 Ok(0) => break,
                 Ok(read) => {
                     len += read;
@@ -206,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_and_one_cut_short_fail() {
+    fn a_missing_file_fails_and_one_cut_short_goes_as_far_as_it_goes() {
         let scratch = Scratch::new();
         let path = scratch.path("image.png");
         let missing = read_whole(&path, 4096).unwrap_err();
@@ -214,10 +210,10 @@ mod tests {
 
         fs::write(&path, bytes(10_000)).unwrap();
         let mut image = ImageFile::open(&path).unwrap();
-        assert_eq!(image.fill(&mut [0; 3072]).unwrap(), 3072);
         fs::write(&path, bytes(4000)).unwrap();
-        let cut = read_on(&mut image, 4096, &mut Vec::new()).unwrap_err();
-        assert_eq!(cut.kind(), io::ErrorKind::UnexpectedEof);
+        let mut text = Vec::new();
+        read_on(&mut image, 4096, &mut text).unwrap();
+        assert!(text == STANDARD.encode(bytes(4000)).as_bytes());
     }
 
     /// As the release did, which read until the file ended.
