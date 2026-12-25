@@ -13,7 +13,9 @@
     )
 )]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -24,6 +26,7 @@ use serde_json::value::RawValue;
 
 use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
+use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
 /// A request from the client, read by its method with `parse`.
 #[cfg_attr(test, derive(Serialize))]
@@ -305,7 +308,133 @@ pub enum Sender {
     Other,
 }
 
+/// The data of a prompt's image, cut out of the prompt's line.
+pub struct CutImage {
+    /// Where it was in the line, counted without the images.
+    at: usize,
+    data: String,
+}
+
+/// Cuts the data of a prompt's images out of its line, so that no step after it copies them.
+/// `PromptRequest::put_images` gives them to the prompt, and `uncut` makes the line whole again.
+pub fn take_images(line: &mut Vec<u8>) -> Vec<CutImage> {
+    let places = image_places(line);
+    if places.is_empty() {
+        return Vec::new();
+    }
+    let size: usize = places.iter().map(Range::len).sum();
+    let ends = (places.iter().skip(1).map(|next| next.start)).chain([line.len()]);
+    let texts = places.iter().zip(ends).map(|(place, end)| place.end..end);
+    let datas: Vec<Vec<u8>> = if size < line.len() - size {
+        let datas = places.iter().map(|place| line[place.clone()].to_vec());
+        let datas = datas.collect();
+        let mut kept = places[0].start;
+        for text in texts {
+            let len = text.len();
+            line.copy_within(text, kept);
+            kept += len;
+        }
+        line.truncate(kept);
+        line.shrink_to_fit();
+        datas
+    } else {
+        // The images are most of the line, so the first one keeps its memory.
+        let mut rest = Vec::with_capacity(line.len() - size);
+        rest.extend_from_slice(&line[..places[0].start]);
+        texts.for_each(|text| rest.extend_from_slice(&line[text]));
+        let mut line = std::mem::replace(line, rest);
+        let mut cut = |place: &Range<usize>| {
+            line.truncate(place.end);
+            let data = line.split_off(place.start);
+            line.shrink_to_fit();
+            data
+        };
+        let mut datas: Vec<_> = places[1..].iter().rev().map(&mut cut).collect();
+        line.truncate(places[0].end);
+        line.drain(..places[0].start);
+        line.shrink_to_fit();
+        datas.push(line);
+        datas.reverse();
+        datas
+    };
+    let mut before = 0;
+    let images = places.into_iter().zip(datas).map(|(place, data)| {
+        let at = place.start - before;
+        before += place.len();
+        let data = String::from_utf8(data).expect("it was a string in the line");
+        CutImage { at, data }
+    });
+    images.collect()
+}
+
+/// Puts the images back into the line they were cut out of.
+pub fn uncut(line: &mut Vec<u8>, images: Vec<CutImage>) {
+    let size: usize = images.iter().map(|image| image.data.len()).sum();
+    let mut whole = Vec::with_capacity(line.len() + size);
+    let mut from = 0;
+    for CutImage { at, data } in images {
+        whole.extend_from_slice(&line[from..at]);
+        whole.extend_from_slice(data.as_bytes());
+        from = at;
+    }
+    whole.extend_from_slice(&line[from..]);
+    *line = whole;
+}
+
+/// Where the data of each image is in the line of a prompt. None for any other line, nor for one
+/// with an image that is empty or written with escapes.
+fn image_places(line: &[u8]) -> Vec<Range<usize>> {
+    #[derive(Deserialize)]
+    struct Prompt<'a> {
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        prompt: Vec<Block<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Block<'a> {
+        #[serde(borrow, rename = "type")]
+        kind: Cow<'a, str>,
+        #[serde(borrow, default)]
+        data: Cow<'a, str>,
+    }
+    if line.len() < ACP_IMAGES_CUT_FROM_BYTES {
+        return Vec::new();
+    }
+    // A text in a prompt has its quotes escaped, so only an image has this.
+    let text = str::from_utf8(line).unwrap_or_default();
+    if !text.contains("\"image\"") {
+        return Vec::new();
+    }
+    let Ok(prompt) = serde_json::from_str::<Prompt>(text) else {
+        return Vec::new();
+    };
+    let images = (prompt.params.prompt.into_iter()).filter(|block| block.kind == "image");
+    let places = images.map(|image| match image.data {
+        Cow::Borrowed(data) if !data.is_empty() => {
+            let start = data.as_ptr() as usize - line.as_ptr() as usize;
+            Some(start..start + data.len())
+        }
+        _ => None,
+    });
+    places.collect::<Option<_>>().unwrap_or_default()
+}
+
 impl PromptRequest {
+    /// Puts back what `take_images` cut out of this prompt's line.
+    pub fn put_images(&mut self, images: Vec<CutImage>) {
+        let empty = self.prompt.iter_mut().filter_map(|block| match block {
+            ContentBlock::Image { data, .. } => Some(data),
+            _ => None,
+        });
+        for (data, image) in empty.zip(images) {
+            *data = Cow::Owned(image.data);
+        }
+    }
+
     pub fn into_parts(self) -> (Vec<ContentBlock<'static>>, Option<Request>) {
         let request = (self.meta.and_then(|meta| meta.cielr)).and_then(|cielr| cielr.request);
         (self.prompt, request)
@@ -410,7 +539,67 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::McpServer;
+    use super::{McpServer, PromptRequest, take_images, uncut};
+    use crate::acp::jsonrpc::Envelope;
+    use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
+
+    /// The params of a prompt line, read as the server reads them, and how many images were cut.
+    fn read(line: &str) -> (serde_json::Value, usize) {
+        let whole = line.as_bytes();
+        let mut line = whole.to_vec();
+        let images = take_images(&mut line);
+        uncut(&mut line, images);
+        assert!(line == whole, "the line is whole again");
+        let images = take_images(&mut line);
+        let count = images.len();
+        let envelope: Envelope = serde_json::from_slice(&line).unwrap();
+        let mut prompt: PromptRequest =
+            serde_json::from_str(envelope.params.unwrap().get()).unwrap();
+        prompt.put_images(images);
+        (serde_json::to_value(prompt).unwrap(), count)
+    }
+
+    #[test]
+    fn images_cut_out_of_a_line_come_back_in_their_places() {
+        let long = "QUJD".repeat(ACP_IMAGES_CUT_FROM_BYTES / 4);
+        let text = r#"{"type":"text","text":"\"data\":\"x\" ü"}"#;
+        let image =
+            |data: &str| format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#);
+        for (blocks, cut) in [
+            (vec![image(&long)], 1),
+            (vec![text.into(), image(&long), text.into()], 1),
+            (
+                vec![image("QQ=="), text.into(), image(&long), image("Qg==")],
+                3,
+            ),
+            // The images are the smaller part of the line.
+            (vec![text.replace("ü", &long), image("QQ==")], 1),
+            (
+                vec![
+                    image("QQ=="),
+                    text.replace("ü", &long),
+                    image("Qg=="),
+                    image("QUI="),
+                    text.into(),
+                ],
+                3,
+            ),
+            // An empty image and one with an escape go the slow way.
+            (vec![image(""), image(&long)], 0),
+            (vec![image(&long.replacen("QUJD", r"\/UJD", 1))], 0),
+            (vec![text.replace("ü", &long)], 0),
+        ] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{{"sessionId":"s","prompt":[{}]}}}}"#,
+                blocks.join(",")
+            );
+            let whole: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(
+                read(&line) == (whole["params"].clone(), cut),
+                "{cut} images"
+            );
+        }
+    }
 
     #[test]
     fn mcp_servers_other_than_http_are_kept_by_name_and_a_bad_http_entry_fails() {

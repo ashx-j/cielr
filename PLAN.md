@@ -115,6 +115,8 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | Images in one request of a thread, as base64 | 20 MiB | The oldest images become a line of text, down to 10 MiB, which costs one request without a cache hit. Images the model has not seen yet and those of the running turn's prompts stay. |
 | One tool result in the history | 50 KB | Cut, with the file path of the full output. |
 | One command's output file | 50 MiB | cielR keeps reading the command's output and drops it, so the command can finish. |
+| Lines to the client that are not written when a model request goes out | 0 | The request waits until they are, up to 100 ms. After a wait that ran out there is no other until the client reads a line. |
+| Lines to the client that are unread when a `write` or `edit` starts | 256 KiB | The call waits until fewer are unread, up to 1 s. After a wait that ran out there is no other until the client reads a line. |
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |
 | Background commands per thread | 8 | The 9th call fails with a tool error. |
 | Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
@@ -125,6 +127,11 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | The form about a project's MCP server | 2,000 characters | The server is left out with a warning. |
 | Answers to an HTTP MCP server's own requests at once | 8 | Further requests get no answer. |
 | Warm Claude Code processes per machine | 2 | A further one stops 5 s after its turn. |
+| The head of an HTTP answer | 408 KiB and 100 header lines, 8 KiB from a proxy | The request fails. |
+| What an HTTP server writes around the chunks of 1 answer | 16 KiB | The request fails. |
+| An HTTP answer that comes while cielR still sends the request | 256 KiB | cielR leaves the rest of the request unsent. |
+| A provider's error answer | 64 KiB, or 128 KiB of it when they are here already | The rest is ignored. |
+| Reads at once from an HTTP connection between 2 requests | 8 | cielR closes the connection. |
 | Session data on disk | 30 days since last use | Pruned, see "Session log". |
 
 ## Architecture
@@ -137,14 +144,20 @@ src/
   identity.rs        the name, in one place
   limits.rs          every limit above
   heap.rs            cielR's own heap on Linux
+  cached.rs          reads of a file that never wait for a disk
+  image.rs           an image file as base64, piece by piece
+  roots.rs           the root certificates of a Linux system
+  unread.rs          the lines that wait until the client reads them
   acp/               ACP agent on stdio
   session/           one thread: state, log, turn control, steering queue, lock
   engine/
     mod.rs           the Engine trait: start a turn, steer, interrupt, compact, fork, prewarm, close
     native.rs        cielr runs the model loop (routes chatgpt, openai, anthropic)
     claude_code.rs   Claude Code runs the model loop (route claude)
-  model/             responses.rs, responses_ws.rs, anthropic.rs, sse.rs
+  model/             responses.rs, anthropic.rs, sse.rs
   auth/              store.rs, chatgpt.rs
+  tls.rs, roots.rs   the TLS settings, and the certificates of a Linux system
+  http/              the HTTP/1.1 client of everything above: url, proxy, connect, link, upload, answer
   tools/             read, grep, find, ls, write, edit, bash, background, ask_user, todo, plan, truncate, registry
   mcp/
     client.rs        cielr as client of Ciel's MCP server and the user's, over HTTP and stdio
@@ -182,16 +195,16 @@ src/
 - **The lock** is `~/.cielr/sessions/<session id>.lock`, taken with `File::try_lock` at a thread's first prompt and held until the session closes. If another process holds it, cielR waits up to 3 s, then fails the prompt with class `session_busy`.
 - **A fork reads its source without the lock.** It copies the source's lines up to the `turn end` it forks from, or up to the last `turn end` when none is named, so a half-written turn of a running source never enters the fork. Images are hard-linked into the fork's folder. On the Claude route the `config` lines after that point stay out, and a compaction after it fails the fork.
 - On native routes the log is the model's history. An item is kept as the provider's finished JSON, bytes as they came, where a replay needs it (reasoning items, call ids, namespaces, thinking signatures).
-- In memory, a native thread keeps the items since the last compaction once, as raw JSON bytes (`Box<RawValue>`) and not as parsed trees. A request is written from them straight to the connection.
+- Memory does not hold the history. A native thread keeps of each item since the last compaction where it is in the log, how long it is, a checksum, and the names of its images. A request reads the items from the log in pieces while it is written to the connection, from the page cache without another thread where that never waits for a disk, and otherwise on the blocking pool. It never waits on Linux from 6.5 on, for a log that cielR's user owns, on a file system that has such reads (ext4, xfs and btrfs do, tmpfs and NFS do not), and without a filter of system calls. The Claude route keeps its own short records in memory. A read that fails, ends early or finds an item with another checksum breaks the request off and fails the turn, so half a request never counts as one.
 - **Pruning.** At most once a day, when an `cielr acp` process starts, cielR deletes the log, images and output of every session not opened for 30 days, taking each session's lock first and skipping the ones it cannot take. `cielr sessions delete <id>` deletes one now. Claude Code's own transcripts are Claude Code's to clean up. A thread whose data is gone fails its resume with `session_missing`, and Ciel carries on with its own handoff.
 
 **Instructions are read at thread start and again at each compaction**, on every route. Claude Code freezes its system prompt the same way.
 
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
-- `tokio`, current-thread runtime, with only the features in use. Shell, file, DNS and lock work stays off the reactor, on at most 4 blocking threads.
-- `reqwest` with `default-features = false` and `rustls-no-provider`, no `http2`. `rustls` with `ring`, installed as the provider at startup. Without this, reqwest pulls in aws-lc, which needs cmake. One client per process, kept, with `pool_idle_timeout(None)`.
-- `tokio-tungstenite` on the same `rustls`, for WebSocket turns.
+- `tokio`, current-thread runtime, with only the features in use. Shell, DNS and lock work stays off the reactor, on at most 4 blocking threads, and so does file work, except for a request's reads of what the page cache of Linux holds.
+- HTTP/1.1 by hand in `src/http`, over tokio's `TcpStream` and `rustls` with `ring`. An HTTP crate brings a megabyte of code for what cielR never asks of it. `httparse` reads the heads of answers, `url` the addresses, and `socket2` sets the keepalive options. One client per process, kept, without an idle timer.
+- `rustls-platform-verifier` trusts what the system trusts. On Linux `src/roots.rs` reads those certificates faster, at the paths that `openssl-probe` finds. Where the binary has the same bytes, which `build.rs` packs from `webpki-roots`, it keeps no own copy. The files alone say what is trusted.
 - `serde_json` with `raw_value`.
 - ACP: write the JSON-RPC line reader and the message types by hand with serde, against `reference/wire/`. The `agent-client-protocol` crate is the reference for field names. Its `stdio` feature brings a second thread pool, and Ciel's `initialize` request is a hybrid of 2 protocol versions that a strict parser may refuse.
 - MCP by hand. As a client over HTTP: Streamable HTTP with `initialize`, `notifications/initialized`, `tools/list` with pagination, `tools/call`, JSON and SSE answers, the session and protocol-version headers, a new session when the server answers 404 for an expired one, and a timeout per call. cielR sends the headers Ciel gave it unchanged and adds none: Ciel puts its own header there when it wants the short tool list (`packages/provider-acp/src/server/adapter.ts:1140-1141`). Only the protocol headers and the shared HTTP client's `User-Agent` go out besides them, and a header of Ciel's with a protocol header's name is dropped. As a client over stdio: the same methods on a child's pipes. As Claude Code's server: the methods in `reference/claude-route.md`.

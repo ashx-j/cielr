@@ -114,6 +114,7 @@ impl Private {
         real(path).is_none_or(|path| self.holds(&path))
     }
 
+    /// The same as `denies` for a path from `real`.
     fn holds(&self, real: &Path) -> bool {
         let of_process = |file: &Path| PROCESS_FILES.iter().any(|name| file == Path::new(name));
         in_process(real).is_some_and(of_process)
@@ -162,6 +163,7 @@ fn private_paths() -> Vec<PathBuf> {
     }
     paths.extend(env(identity::CLAUDE_CONFIG_DIR_ENV).map(|dir| dir.join(".credentials.json")));
     paths.extend(env(CODEX_HOME_ENV).map(|dir| dir.join("auth.json")));
+    paths.dedup();
     paths
 }
 
@@ -205,8 +207,9 @@ pub fn real(path: &Path) -> Option<PathBuf> {
             Path::new(&part).components().next(),
             Some(Component::Prefix(_))
         );
-        real.push(part);
-        if prefix {
+        real.push(&part);
+        let is_root = cfg!(unix) && part == "/";
+        if prefix || is_root {
             continue;
         }
         if too_long(&real) {
@@ -288,7 +291,10 @@ pub fn file_key(real: &Path) -> PathBuf {
 
 /// Whether 2 file names name the same file, as the OS matches names.
 fn same_name(a: &OsStr, b: &OsStr) -> bool {
-    same_path(Path::new(a), Path::new(b))
+    match cfg!(windows) {
+        true => same_path(Path::new(a), Path::new(b)),
+        false => a == b,
+    }
 }
 
 /// The parts of a resolved Windows path as Windows matches them: lowercase, without the dots

@@ -6,17 +6,18 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
-use std::path::Path;
 
 use base64::Engine;
+use memchr::{memchr, memchr_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::format_size;
 use super::{
-    CancelSignal, Content, Private, ToolContext, ToolOutput, blocking, count, refuse_special,
-    resolve, text_output,
+    CancelSignal, Content, Private, ToolContext, ToolOutput, count, refuse_special, resolve,
+    text_output,
 };
+use crate::image::BASE64;
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -28,35 +29,35 @@ pub struct Args {
     pub limit: Option<Number>,
 }
 
-pub async fn run(
-    args: Args,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
-    let path = resolve(&ctx.cwd, &args.path);
-    let private = Private::of_reader(ctx);
-    let cancel = cancel.clone();
-    blocking(move || {
-        private.check(&path, &args.path)?;
-        read(&path, &args, &cancel)
-    })
-    .await
+pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let path = &resolve(&ctx.cwd, &args.path);
+    Private::of_reader(ctx).check(path, &args.path)?;
+    refuse_special(path, &args.path)?;
+    let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(fail)?);
+    let mime_type = start_type(&mut reader).map_err(fail)?;
+    if let Some(mime_type) = mime_type {
+        return read_image(reader.into_inner(), mime_type, &args.path);
+    }
+    read_text(reader, args, cancel)
 }
 
-fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
-    refuse_special(path, &args.path)?;
-    let mut file = File::open(path).map_err(|e| format!("Could not read {}: {e}", args.path))?;
-    let mut magic = Vec::with_capacity(12);
-    (&mut file)
-        .take(12)
-        .read_to_end(&mut magic)
-        .map_err(|e| format!("Could not read {}: {e}", args.path))?;
-    if let Some(mime_type) = image_type(&magic) {
-        return read_image(file, mime_type, &args.path);
+/// `image_type` of a file, whose reader stays at the start.
+fn start_type(reader: &mut BufReader<impl Read + Seek>) -> std::io::Result<Option<&'static str>> {
+    let start = reader.fill_buf()?;
+    if start.len() >= IMAGE_TYPE_BYTES {
+        return Ok(image_type(start));
     }
-    file.rewind().map_err(|e| e.to_string())?;
-    read_text(file, args, cancel)
+    // The file ends here, or its file system gave less than there is.
+    let mut start = Vec::with_capacity(IMAGE_TYPE_BYTES);
+    let mut first = reader.by_ref().take(IMAGE_TYPE_BYTES as u64);
+    first.read_to_end(&mut start)?;
+    reader.rewind()?;
+    Ok(image_type(&start))
 }
+
+/// How many bytes `image_type` looks at.
+const IMAGE_TYPE_BYTES: usize = 12;
 
 /// The type of an image file by its first bytes, if a provider takes that type.
 pub fn image_type(magic: &[u8]) -> Option<&'static str> {
@@ -123,7 +124,7 @@ fn read_image(
             Content::Text(format!("Read image file [{mime_type}]")),
             Content::Image {
                 mime_type,
-                data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                data: BASE64.encode(&bytes),
             },
         ],
         ..ToolOutput::default()
@@ -139,10 +140,14 @@ enum Stop {
     Bytes,
 }
 
-fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+fn read_text(
+    reader: BufReader<File>,
+    args: &Args,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
     let start = count(args.offset.as_ref()).unwrap_or(1).max(1);
     let user_limit = count(args.limit.as_ref()).unwrap_or(usize::MAX);
-    let mut lines = Lines::new(file, cancel);
+    let mut lines = Lines::new(reader, cancel);
     while lines.at < start && lines.next(None).map_err(|e| e.to_string())?.is_some() {}
 
     let mut shown_text = Vec::new();
@@ -172,7 +177,9 @@ fn read_text(file: File, args: &Args, cancel: &CancelSignal) -> Result<ToolOutpu
         shown_text.extend_from_slice(&line);
         shown += 1;
     }
-    while lines.next(None).map_err(|e| e.to_string())?.is_some() {}
+    if stop != Stop::End {
+        lines.count_rest().map_err(|e| e.to_string())?;
+    }
     let total = lines.total();
     if start > total.max(1) {
         return Err(format!(
@@ -226,9 +233,9 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(file: File, cancel: &'a CancelSignal) -> Self {
+    fn new(reader: BufReader<File>, cancel: &'a CancelSignal) -> Self {
         Lines {
-            reader: BufReader::with_capacity(64 * 1024, file),
+            reader,
             cancel,
             at: 1,
             ended_line: true,
@@ -240,15 +247,11 @@ impl<'a> Lines<'a> {
     fn next(&mut self, mut keep: Option<&mut Vec<u8>>) -> std::io::Result<Option<usize>> {
         let mut length = 0;
         loop {
-            // Checked once per 64 KiB read from the file, not once per line.
-            if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
-                return Err(std::io::Error::other("Operation aborted"));
-            }
-            let buffer = self.reader.fill_buf()?;
+            let buffer = self.buffer()?;
             if buffer.is_empty() {
                 return Ok((length > 0).then_some(length));
             }
-            let newline = buffer.iter().position(|&b| b == b'\n');
+            let newline = memchr(b'\n', buffer);
             let piece = &buffer[..newline.unwrap_or(buffer.len())];
             if let Some(keep) = keep.as_deref_mut() {
                 let room = (TOOL_RESULT_MAX_BYTES + 1).saturating_sub(keep.len());
@@ -265,6 +268,29 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Reads the rest of the file.
+    fn count_rest(&mut self) -> std::io::Result<()> {
+        loop {
+            let buffer = self.buffer()?;
+            let Some(last) = buffer.last() else {
+                return Ok(());
+            };
+            let (used, ended_line) = (buffer.len(), *last == b'\n');
+            self.at += memchr_iter(b'\n', buffer).count();
+            self.ended_line = ended_line;
+            self.reader.consume(used);
+        }
+    }
+
+    /// What was read and not used yet, empty at the end of the file.
+    fn buffer(&mut self) -> std::io::Result<&[u8]> {
+        // Checked once per 64 KiB read from the file, not once per line.
+        if self.reader.buffer().is_empty() && self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("Operation aborted"));
+        }
+        self.reader.fill_buf()
+    }
+
     /// Lines in the file, once it was read to the end.
     fn total(&self) -> usize {
         self.at - usize::from(self.ended_line)
@@ -273,6 +299,7 @@ impl<'a> Lines<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
     use std::time::Duration;
 
     use serde_json::json;
@@ -343,7 +370,7 @@ mod tests {
         };
         let cancel = CancelSignal::default();
         cancel.cancel();
-        let result = super::read(&scratch.path("a.txt"), &args, &cancel);
+        let result = super::run(&args, &scratch.context(), &cancel);
         assert_eq!(result.err().as_deref(), Some("Operation aborted"));
     }
 
@@ -377,6 +404,34 @@ mod tests {
                 assert_eq!((out.is_error, text(&out)), (true, expected.as_str()));
             }
         });
+    }
+
+    #[test]
+    fn an_image_is_known_when_its_start_comes_in_pieces() {
+        struct Pieces(Cursor<&'static [u8]>);
+        impl Read for Pieces {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let size = buffer.len().min(5);
+                self.0.read(&mut buffer[..size])
+            }
+        }
+        impl Seek for Pieces {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let files: [(&[u8], _); 3] = [
+            (b"RIFF\x04\0\0\0WEBPmore", Some("image/webp")),
+            (b"GIF89a", Some("image/gif")),
+            (b"RIFF, a text", None),
+        ];
+        for (file, expected) in files {
+            let mut reader = BufReader::new(Pieces(Cursor::new(file)));
+            assert_eq!(super::start_type(&mut reader).unwrap(), expected);
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest, file);
+        }
     }
 
     #[test]

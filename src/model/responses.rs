@@ -6,10 +6,10 @@
 //! 1. At a thread's start (and after a compaction) it encodes the front of every request once
 //!    with `encode_prefix`: settings, tools in namespaces, and the system prompt as the first
 //!    input item, with role `developer`. It keeps those bytes and reuses them on resume.
-//! 2. It keeps the thread's history as `InputItem`s: the provider's finished items as raw JSON,
-//!    and its own messages and tool results, whose images stay in files.
+//! 2. It keeps the thread's history in the session log: the provider's finished items as raw JSON,
+//!    and its own messages and tool results, whose images stay in files of their own.
 //! 3. For each model request it calls `Client::send` with the prefix and the items. The body is
-//!    written to the connection as it is built, images read from their files in pieces. Stream
+//!    written to the connection as it is built, log and images read in pieces. Stream
 //!    events come back through a callback, and `send` returns the finished items and the usage.
 //!
 //! The request and stream rules are "Request and stream rules for every Responses route" in
@@ -18,34 +18,33 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::Engine as _;
-use bytes::Bytes;
-use http_body::Frame;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, Usage};
-use crate::identity;
+use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
+use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
+use crate::image::{self, ImageFile};
 use crate::limits::{
-    ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
-    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS,
+    RETRY_AFTER_MAX,
 };
+use crate::session::history::{LogFile, LogSlice};
+use crate::session::sum::Sum;
+use crate::unread;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -96,14 +95,16 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
-/// Bytes of request body handed to the connection at a time. With the 8 bytes that frame a chunk they
-/// fill 4 TLS records, which hyper and rustls send in 1 write today. That is no promise of theirs. With
-/// more writes per piece, more refusals would come between 2 of them and lose their words.
-const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
+/// Bytes of request body handed to the connection at a time: whole chunks, as many as go to the
+/// socket in 1 write.
+const BODY_PIECE: usize = PIECES_AT_ONCE * PIECE;
 
-/// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
-/// on its own.
-const IMAGE_PIECE: usize = BODY_PIECE / 4 * 3;
+/// How much is read at a time once the body needed a file read on the blocking pool, since each such
+/// read costs a trip to another thread. The connection still gets a `BODY_PIECE` at a time.
+const POOLED_PIECE: usize = 4 * BODY_PIECE;
+
+/// A log read into less free space than this waits for the next piece.
+const LOG_READ_MIN: usize = 4 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -286,6 +287,12 @@ pub enum InputItem {
     /// Sent byte for byte: a finished item from `Finished::items` (reasoning items replay whole
     /// this way), or one made by `configuration_update` or `additional_tools`.
     Raw(Box<RawValue>),
+    /// The same in the session log, read when the request is sent. Route `anthropic` sends an item
+    /// by its `kind`, and reads one without a `kind` twice to find it.
+    Logged {
+        slice: LogSlice,
+        kind: Option<anthropic::Kind>,
+    },
     /// A user message, or a developer one such as the environment item.
     Message { role: Role, content: Vec<Content> },
     /// A tool's result. It carries the call's `call_id`, `namespace` and `name`.
@@ -333,53 +340,219 @@ pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
 
 /// Why writing a body stopped early.
 pub(super) enum Stop {
-    /// The connection stopped reading. `send` reports why.
+    /// The connection takes no more of it. `send` reports why.
     Closed,
-    /// An image file could not be read. The request fails.
+    /// The session log or an image file could not be read. The request fails.
     Io(PathBuf, io::Error),
 }
 
-/// What still writes the body of a request.
-type Upload<'r> = Pin<Box<dyn Future<Output = Result<(), Stop>> + Send + 'r>>;
+/// Held by the file read of a request that runs on the blocking pool, until the read ends. Nothing
+/// can stop a read that an attempt left, so the next attempt waits for it instead of hanging 1 more
+/// thread on the same disk.
+#[derive(Default)]
+struct Reading(Arc<Mutex<()>>);
 
-/// What `write_body` hands the HTTP body.
-enum Piece {
-    Data(Bytes),
-    /// The body is whole. A channel that closes without it aborts the request, so a body cut
-    /// short is never sent as if it were complete.
-    End,
-}
+impl Reading {
+    /// Runs `work` on the file at `path` on the blocking pool.
+    async fn pooled<T: Send + 'static>(
+        &self,
+        path: &Path,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> Result<T, Stop> {
+        let done = self.run(work).await;
+        done.map_err(|error| Stop::Io(path.to_owned(), error))
+    }
 
-/// The bytes of a piece, which say when the connection dropped them.
-struct Written {
-    bytes: Bytes,
-    _written: oneshot::Sender<()>,
-}
-
-impl AsRef<[u8]> for Written {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let running = self.0.clone().lock_owned().await;
+        let done = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            work()
+        });
+        done.await
+            .unwrap_or_else(|join| Err(io::Error::other(join)))
     }
 }
 
-/// Writes a request body into a channel the HTTP body reads from, in pieces of at most
-/// `BODY_PIECE` bytes, so the body is never whole in memory.
-pub(super) struct BodyWriter {
-    tx: mpsc::Sender<Piece>,
-    buf: Vec<u8>,
-    /// Whether the connection got a piece.
-    begun: bool,
+/// A part of the session log that a request goes on with.
+struct Wanted<'l> {
+    log: &'l Arc<LogFile>,
+    at: u64,
+    need: usize,
+    /// How many bytes the request takes from the log before anything else, `need` included.
+    ahead: usize,
 }
 
-impl BodyWriter {
+/// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
+/// the end of a `piece`. Returns how many bytes. What the page cache holds is read right here, and
+/// the rest on the blocking pool, where `piece` grows.
+///
+/// `loaded` is where Linux last got to load what is ahead, all of it the first time. A request then
+/// waits about once for a slow disk each time the log leaves the page cache, and not once per piece.
+/// Later it loads twice as much as the request took since, so that a log which the page cache cannot
+/// keep is not loaded over and over.
+async fn read_log(
+    wanted: Wanted<'_>,
+    buffer: &mut Buffer,
+    piece: &mut usize,
+    loaded: &mut Option<u64>,
+    reading: &Reading,
+) -> Result<usize, Stop> {
+    let Wanted {
+        log,
+        at,
+        need,
+        ahead,
+    } = wanted;
+    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
+    let len = most(*piece, buffer.filled);
+    let cached = log.read_cached(buffer.free(len), at);
+    if cached >= need {
+        return Ok(cached);
+    }
+    *piece = POOLED_PIECE;
+    let len = most(*piece, buffer.filled);
+    let first = loaded.is_none();
+    let load = loaded.map_or(ahead, |last| {
+        (2 * at.saturating_sub(last) as usize).clamp(len, ahead)
+    });
+    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
+    let read = reading.pooled(log.path(), move || {
+        let missing = from.read_ahead(taken.free(len), at, load, first)?;
+        Ok((taken, missing))
+    });
+    let missing;
+    (*buffer, missing) = read.await?;
+    if missing {
+        *loaded = Some(at);
+    }
+    Ok(len)
+}
+
+/// Fails unless `sum`, of the bytes that came from the log, is the item's. A log that something else
+/// changed must not go out.
+fn check(slice: &LogSlice, sum: u64) -> Result<(), Stop> {
+    let checked = slice.log.check(sum, slice.sum);
+    checked.map_err(|error| Stop::Io(slice.log.path().to_owned(), error))
+}
+
+/// The part of the session log the `anthropic` route read last. Items mostly follow each other in
+/// the log, so a read brings the next ones along.
+pub(super) struct LogWindow<'r> {
+    start: u64,
+    /// How many bytes of `buffer` are the log's from `start` on.
+    len: usize,
+    buffer: Buffer,
+    piece: usize,
+    loaded: Option<u64>,
+    /// Where the request's last item ends. Nothing past it is read ahead.
+    end: u64,
+    reading: &'r Reading,
+}
+
+impl<'r> LogWindow<'r> {
+    fn over(items: &[InputItem], reading: &'r Reading) -> LogWindow<'r> {
+        let ends = items.iter().filter_map(|item| match item {
+            InputItem::Logged { slice, .. } => Some(slice.at + slice.len as u64),
+            _ => None,
+        });
+        LogWindow {
+            start: 0,
+            len: 0,
+            buffer: Buffer::default(),
+            piece: BODY_PIECE,
+            loaded: None,
+            end: ends.max().unwrap_or(0),
+            reading,
+        }
+    }
+
+    /// The JSON of a stored item, `None` for one with `Content`.
+    pub(super) async fn json<'w>(
+        &'w mut self,
+        item: &'w InputItem,
+    ) -> Result<Option<&'w [u8]>, Stop> {
+        let slice = match item {
+            InputItem::Raw(raw) => return Ok(Some(raw.get().as_bytes())),
+            InputItem::Logged { slice, .. } => slice,
+            InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
+        };
+        if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
+            let wanted = Wanted {
+                log: &slice.log,
+                at: slice.at,
+                need: slice.len,
+                ahead: (self.end - slice.at) as usize,
+            };
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut self.loaded, self.reading);
+            self.len = read.await?;
+            self.start = slice.at;
+        }
+        let from = (slice.at - self.start) as usize;
+        let json = &self.buffer.bytes[from..from + slice.len];
+        check(slice, Sum::of(json))?;
+        Ok(Some(json))
+    }
+}
+
+impl From<Halted> for Stop {
+    fn from(_: Halted) -> Stop {
+        Stop::Closed
+    }
+}
+
+/// Bytes on their way out. Those past `filled` are free, and hold what an earlier piece left there,
+/// so nothing clears them again.
+#[derive(Default)]
+struct Buffer {
+    bytes: Vec<u8>,
+    filled: usize,
+}
+
+impl Buffer {
+    /// The next `len` free bytes.
+    fn free(&mut self, len: usize) -> &mut [u8] {
+        let end = self.filled + len;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        &mut self.bytes[self.filled..end]
+    }
+}
+
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.free(bytes.len()).copy_from_slice(bytes);
+        self.filled += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the parts of a request body into the request that is going out. `buffer` collects them, so
+/// the body is never whole in memory.
+pub(super) struct BodyWriter<'a, 'b> {
+    upload: &'a mut Upload<'b>,
+    buffer: Buffer,
+    /// How much `buffer` takes before its chunks go out.
+    piece: usize,
+    reading: &'a Reading,
+}
+
+impl BodyWriter<'_, '_> {
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
-            let take = (BODY_PIECE - self.buf.len()).min(bytes.len());
-            self.buf.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-            if self.buf.len() >= BODY_PIECE {
-                self.flush().await?;
-            }
+            let (now, later) = bytes.split_at(bytes.len().min(self.piece - self.buffer.filled));
+            self.buffer.write_all(now).expect("memory takes it");
+            bytes = later;
+            self.flush_full().await?;
         }
         Ok(())
     }
@@ -388,70 +561,24 @@ impl BodyWriter {
         &mut self,
         value: &T,
     ) -> Result<(), Stop> {
-        serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
-        if self.buf.len() < BODY_PIECE {
-            return Ok(());
-        }
-        let mut whole = Bytes::from(std::mem::take(&mut self.buf));
-        while whole.len() >= BODY_PIECE {
-            self.send(whole.split_to(BODY_PIECE)).await?;
-        }
-        self.buf.reserve_exact(BODY_PIECE);
-        self.buf.extend_from_slice(&whole);
-        Ok(())
+        serde_json::to_writer(&mut self.buffer, value).expect("the value has only string keys");
+        self.flush_full().await
     }
 
+    async fn flush_full(&mut self) -> Result<(), Stop> {
+        match self.buffer.filled >= self.piece {
+            true => self.flush().await,
+            false => Ok(()),
+        }
+    }
+
+    /// Hands on the whole chunks that the buffer holds, and keeps the rest.
     async fn flush(&mut self) -> Result<(), Stop> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        self.send(piece.into()).await
-    }
-
-    /// Has the connection write a piece. The next one is made only after that. hyper drops an
-    /// answer it has read when it then fails to write a piece it still holds, as it does when a
-    /// provider refuses the request and closes the connection.
-    async fn send(&mut self, bytes: Bytes) -> Result<(), Stop> {
-        let written = self.hand_over(bytes).await?;
-        let _ = written.await;
-        Ok(())
-    }
-
-    /// Hands the connection a piece, and returns what ends when the connection wrote it. The
-    /// runtime looks at the socket right before, except for the first piece: the provider cannot
-    /// refuse what it has no part of, and the look would send the request's head on its own.
-    ///
-    /// A refusal can still come after the look. When the write then fails, its words are lost.
-    async fn hand_over(&mut self, bytes: Bytes) -> Result<oneshot::Receiver<()>, Stop> {
-        if std::mem::replace(&mut self.begun, true) {
-            // Today tokio looks at the sockets in the first one. It then polls this before the
-            // connection's task, which reads the answer in the second one. tokio does not promise that
-            // order, and in another one more refusals would lose their words.
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-        }
-        let (written, done) = oneshot::channel();
-        let piece = Bytes::from_owner(Written {
-            bytes,
-            _written: written,
-        });
-        let sent = self.tx.send(Piece::Data(piece)).await;
-        sent.map_err(|_| Stop::Closed)?;
-        Ok(done)
-    }
-
-    /// Sends what is left together with the end, so both go out in 1 write.
-    async fn end(mut self) -> Result<(), Stop> {
-        let rest = std::mem::take(&mut self.buf);
-        let written = match rest.is_empty() {
-            true => None,
-            false => Some(self.hand_over(rest.into()).await?),
-        };
-        self.tx.send(Piece::End).await.map_err(|_| Stop::Closed)?;
-        if let Some(written) = written {
-            let _ = written.await;
-        }
+        let Buffer { bytes, filled } = &mut self.buffer;
+        let whole = *filled - *filled % PIECE;
+        self.upload.write(&bytes[..whole]).await?;
+        bytes.copy_within(whole..*filled, 0);
+        *filled -= whole;
         Ok(())
     }
 
@@ -482,38 +609,121 @@ impl BodyWriter {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
-    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool. The first one is read before what
-    /// comes in front of the image goes out, so a missing image fails also when the connection
-    /// takes nothing.
+    /// Writes an image file as base64, read in pieces, so a large image never sits in memory whole.
+    /// What the page cache lacks comes from the blocking pool, but no piece waits there for the
+    /// connection to take it, so a slow upload holds no thread of the pool. The file is opened
+    /// before what comes in front of the image goes out, so a missing image fails also when the
+    /// connection takes nothing.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
-        loop {
-            let read = pooled(move || {
-                let mut piece = Vec::with_capacity(IMAGE_PIECE);
-                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
-                Ok((file, encoded, piece.len() < IMAGE_PIECE))
-            });
-            let (rest, encoded, last) = read.await.map_err(fail)?;
-            file = rest;
-            self.flush().await?;
-            if !encoded.is_empty() {
-                self.send(encoded.into()).await?;
+        let mut open: Option<ImageFile> = None;
+        while !open.as_ref().is_some_and(ImageFile::ended) {
+            // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
+            if self.piece - self.buffer.filled < 4 {
+                self.flush().await?;
             }
-            if last {
-                return Ok(());
-            }
+            let mut room = (self.piece - self.buffer.filled) / 4 * 4;
+            let free = self.buffer.free(room);
+            let len = match open.as_mut().and_then(|image| image.read_cached(free)) {
+                Some(len) => len,
+                None => {
+                    if open.is_some() {
+                        self.piece = POOLED_PIECE;
+                        room = (self.piece - self.buffer.filled) / 4 * 4;
+                    }
+                    let (from, image) = (path.to_owned(), open.take());
+                    let mut taken = std::mem::take(&mut self.buffer);
+                    let read = self.reading.pooled(path, move || {
+                        let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
+                        let len = image.read(taken.free(room))?;
+                        Ok((image, taken, len))
+                    });
+                    let (image, buffer, len) = read.await?;
+                    (open, self.buffer) = (Some(image), buffer);
+                    len
+                }
+            };
+            self.buffer.filled += image::encode(self.buffer.free(room), len);
+            self.flush_full().await?;
         }
+        Ok(())
+    }
+
+    /// Writes `,` and an item for each of `slices`, which are in the order of the log. A read fills
+    /// the rest of the buffer with the log as it is, and the items then move together over what the
+    /// log has between them.
+    async fn write_logged(&mut self, slices: &[&LogSlice]) -> Result<(), Stop> {
+        let Some(end) = slices.last().map(|last| last.at + last.len as u64) else {
+            return Ok(());
+        };
+        // The item to write next, how many of its bytes are written, and their sum.
+        let (mut index, mut written, mut sum) = (0, 0, Sum::default());
+        let mut loaded = None;
+        while let Some(slice) = slices.get(index) {
+            if written == 0 {
+                self.write(b",").await?;
+            }
+            let at = slice.at + written as u64;
+            let ahead = (end - at) as usize;
+            if self.piece - self.buffer.filled < LOG_READ_MIN.min(ahead) {
+                self.flush().await?;
+            }
+            let wanted = Wanted {
+                log: &slice.log,
+                at,
+                need: 1,
+                ahead,
+            };
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut loaded, self.reading).await?;
+
+            let Buffer { bytes, filled } = &mut self.buffer;
+            let (start, end) = (*filled, *filled + read);
+            while let Some(slice) = slices.get(index) {
+                let place = slice.at + written as u64;
+                if place >= at + read as u64 {
+                    break;
+                }
+                let from = start + (place - at) as usize;
+                let len = (slice.len - written).min(end - from);
+                sum.add(&bytes[from..from + len]);
+                if from > start {
+                    // The log has more than this 1 byte between two items.
+                    bytes[*filled] = b',';
+                    *filled += 1;
+                }
+                bytes.copy_within(from..from + len, *filled);
+                *filled += len;
+                written += len;
+                if written < slice.len {
+                    break;
+                }
+                check(slice, std::mem::take(&mut sum).finish())?;
+                (index, written) = (index + 1, 0);
+            }
+            self.flush_full().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `,` and an item for each of `items`.
+    async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
+        let mut logged = Vec::new();
+        for item in items {
+            if let InputItem::Logged { slice, .. } = item {
+                logged.push(slice);
+                continue;
+            }
+            self.write_logged(&logged).await?;
+            logged.clear();
+            self.write(b",").await?;
+            self.write_item(item).await?;
+        }
+        self.write_logged(&logged).await
     }
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
         match item {
+            InputItem::Logged { .. } => unreachable!("`write_items` writes them"),
             InputItem::Raw(raw) => self.write(raw.get().as_bytes()).await,
             InputItem::Message { role, content } => {
                 self.write(match role {
@@ -552,18 +762,10 @@ impl BodyWriter {
     }
 }
 
-/// Runs file work on the blocking pool.
-async fn pooled<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.unwrap_or_else(|join| Err(io::Error::other(join)))
-}
-
 /// The first image of a request that cannot be read.
-async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
+async fn unreadable_image(items: &[InputItem], reading: &Reading) -> Option<(PathBuf, io::Error)> {
     let contents = items.iter().flat_map(|item| match item {
-        InputItem::Raw(_) => &[],
+        InputItem::Raw(_) | InputItem::Logged { .. } => &[],
         InputItem::Message { content, .. } => content.as_slice(),
         InputItem::ToolOutput { output, .. } => output,
     });
@@ -581,56 +783,45 @@ async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
             Some((path, read.err()?))
         }))
     };
-    pooled(look).await.ok()?
+    reading.run(look).await.ok()?
 }
 
-/// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
-/// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
-async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
-    let mut writer = BodyWriter {
-        tx,
-        buf: Vec::with_capacity(BODY_PIECE),
-        begun: false,
-    };
-    writer.write(request.prefix).await?;
-    if api == Api::Anthropic {
-        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
-    } else {
-        for item in request.items {
-            writer.write(b",").await?;
-            writer.write_item(item).await?;
-        }
-    }
-    writer.write(b"]}").await?;
-    writer.end().await
-}
-
-/// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the
-/// connection first asks for body bytes, which is how `send` knows it connected. `whole` turns true
-/// when it takes the end.
-struct ChannelBody {
-    rx: mpsc::Receiver<Piece>,
-    polled: Arc<AtomicBool>,
+/// The body of `request`: the prefix, `,` and each item (or on route `anthropic` its messages),
+/// then `]}`.
+struct RequestBody<'a> {
+    api: Api,
+    request: &'a Request<'a>,
+    /// Set once every byte was handed over, so the provider may have the whole request.
     whole: Arc<AtomicBool>,
+    reading: &'a Reading,
 }
 
-impl http_body::Body for ChannelBody {
-    type Data = Bytes;
-    type Error = io::Error;
+impl http::Body for RequestBody<'_> {
+    type Error = Stop;
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        self.polled.store(true, Ordering::Relaxed);
-        self.rx.poll_recv(cx).map(|piece| match piece {
-            Some(Piece::Data(bytes)) => Some(Ok(Frame::data(bytes))),
-            Some(Piece::End) => {
-                self.whole.store(true, Ordering::Relaxed);
-                None
-            }
-            None => Some(Err(io::Error::other("the request body was cut short"))),
-        })
+    async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Stop> {
+        let mut writer = BodyWriter {
+            upload,
+            buffer: Buffer {
+                bytes: Vec::with_capacity(BODY_PIECE),
+                filled: 0,
+            },
+            piece: BODY_PIECE,
+            reading: self.reading,
+        };
+        let Request { prefix, items } = self.request;
+        writer.write(prefix).await?;
+        if self.api == Api::Anthropic {
+            let mut log = LogWindow::over(items, self.reading);
+            anthropic::write_messages(&mut writer, &mut log, prefix, items).await?;
+        } else {
+            writer.write_items(items).await?;
+        }
+        writer.write(b"]}").await?;
+        let Buffer { bytes, filled } = &writer.buffer;
+        writer.upload.write_last(&bytes[..*filled]).await?;
+        self.whole.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -845,7 +1036,7 @@ impl From<WireUsage> for Usage {
 /// The state of one attempt's stream.
 #[derive(Default)]
 struct Stream {
-    /// The connection took the whole request, as `ChannelBody::whole` says.
+    /// The connection took the whole request, as `RequestBody::whole` says.
     whole: Arc<AtomicBool>,
     items: Vec<Box<RawValue>>,
     /// An output event arrived, so the attempt can no longer be retried.
@@ -963,6 +1154,15 @@ impl Stream {
         failure
     }
 
+    /// No event came before the deadline.
+    fn silent(&self) -> Failure {
+        let lead = match self.last_event {
+            Some(_) => "The provider went silent mid-stream",
+            None => "The provider sent no event in time",
+        };
+        self.broken(lead, None)
+    }
+
     /// The connection broke off or went silent after the provider had the request. Retried only
     /// before any output.
     fn broken(&self, lead: &str, detail: Option<String>) -> Failure {
@@ -992,8 +1192,8 @@ impl Stream {
         }
     }
 
-    /// A request whose image file cannot be read. It never gets whole, also when an answer started,
-    /// and a retry would fail the same way.
+    /// A request whose image file or part of the session log cannot be read. It never gets whole, also
+    /// when an answer started, and a retry would fail the same way.
     fn unreadable(&self, path: &Path, error: &io::Error) -> Failure {
         let lead = format!("Could not read {}", path.display());
         self.fatal(&lead, Some(error.to_string()))
@@ -1208,22 +1408,19 @@ fn before_stream(mut error: ModelError, reached: bool) -> ModelError {
 }
 
 /// The id the provider gave a request, for its support.
-pub(super) fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let id = headers
-        .get("x-request-id")
-        .or_else(|| headers.get("request-id"))?;
-    id.to_str().ok().map(str::to_owned)
+pub(super) fn request_id(headers: &Headers) -> Option<String> {
+    let id = headers.get("x-request-id").is_some();
+    let id = headers.text(if id { "x-request-id" } else { "request-id" });
+    id.map(str::to_owned)
 }
 
 /// The wait an answer asks for in `retry-after-ms` or `retry-after` (seconds), at most
 /// `RETRY_AFTER_MAX`. The cap applies to the number before it becomes a `Duration`, which a
 /// huge number would overflow.
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+fn retry_after(headers: &Headers) -> Option<Duration> {
     let number = |name: &str| {
         headers
-            .get(name)?
-            .to_str()
-            .ok()?
+            .text(name)?
             .trim()
             .parse::<f64>()
             .ok()
@@ -1242,29 +1439,16 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 // ---------------------------------------------------------------------------------------------
 
 /// The process's one HTTP client, for every model request and the model list. It is made at
-/// the first request and kept. It has no idle timer (`pool_idle_timeout(None)`), so an idle
-/// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
-/// request carries `User-Agent: cielr/<version>`.
-pub fn http_client() -> reqwest::Result<reqwest::Client> {
-    // No route answers with a redirect. A followed one would take another host's words as the
-    // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
-    http_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-}
-
-/// What `http_client` and MCP's clients (`mcp::client::HttpClients`) have in common.
-pub fn http_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .pool_idle_timeout(None)
-        .user_agent(format!("{}/{}", identity::NAME, identity::VERSION))
+/// the first request and kept.
+pub fn http_client() -> Result<http::Client, http::Error> {
+    http::Client::new()
 }
 
 /// Deadlines and retry pacing of a `Client`. Each deadline belongs to one attempt; the client
 /// itself has no timer.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// From the start of an attempt until the connection asks for the body.
+    /// From the start of an attempt until the connection is there.
     pub connect: Duration,
     /// From the start of an attempt until its first event. It covers the answer's head, and
     /// reading the body of an error answer.
@@ -1306,7 +1490,7 @@ impl Timing {
 /// Sends model requests. The engine makes one per thread, from the process's one
 /// `http_client()`, the route's URL and the `Credentials` of the thread's sign-in registration.
 pub struct Client<C> {
-    http: reqwest::Client,
+    http: http::Client,
     url: String,
     credentials: C,
     /// Held during a token refresh, so 401s that arrive together cause 1 refresh.
@@ -1321,7 +1505,7 @@ pub struct Client<C> {
 /// What an attempt of a request goes out on.
 #[derive(Clone, Copy)]
 struct Way<'a> {
-    http: &'a reqwest::Client,
+    http: &'a http::Client,
     /// `Client::session`.
     session: Option<&'a str>,
     /// Another request may use the connection after this one.
@@ -1330,28 +1514,25 @@ struct Way<'a> {
     limited: Option<&'a Cell<bool>>,
 }
 
+/// What 1 attempt of a request has besides its way.
+#[derive(Clone, Copy)]
+struct With<'a> {
+    token: &'a str,
+    /// The deadline of its first event.
+    first_event: Instant,
+    reading: &'a Reading,
+}
+
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
-    /// An image file could not be read.
+    /// The session log or an image file could not be read.
     Body(PathBuf, io::Error),
-    Http(reqwest::Error),
+    Http(http::Error),
     Deadline(&'static str),
 }
 
-/// Why an answer that started ends early.
-enum BrokeOff {
-    /// An image file of the request, which still went out, could not be read.
-    Body(PathBuf, io::Error),
-    Http(reqwest::Error),
-}
-
 impl<C: Credentials> Client<C> {
-    pub fn new(
-        http: reqwest::Client,
-        url: impl Into<String>,
-        credentials: C,
-        timing: Timing,
-    ) -> Self {
+    pub fn new(http: http::Client, url: impl Into<String>, credentials: C, timing: Timing) -> Self {
         Self {
             http,
             url: url.into(),
@@ -1402,7 +1583,33 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), request, on_event).await
+        self.send_signed(None, request, on_event).await
+    }
+
+    /// Like `send`, with the sign-in that `Credentials::stored` read, unless that is too old.
+    pub async fn send_signed(
+        &self,
+        stored: Option<Stored>,
+        request: &Request<'_>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<Finished, ModelError> {
+        self.send_on(self.way(), stored, request, on_event).await
+    }
+
+    /// What `read` gives, which a request needs before it goes out. It gets as long as all tries of a
+    /// request have for their answers, and then fails like the last of them.
+    pub async fn in_time<T>(&self, read: impl Future<Output = T>) -> Result<T, ModelError> {
+        let tries = self.timing.max_retries + 1;
+        let read = timeout(self.timing.first_event * tries, read).await;
+        read.map_err(|_| {
+            let late = Stream::default().broken("The provider did not answer in time", None);
+            before_stream(late.error, false)
+        })
+    }
+
+    /// `Credentials::stored`.
+    pub fn stored_sign_in(&self) -> ReadStored {
+        self.credentials.stored()
     }
 
     /// Like `send`. Sets `limited` when the provider's rate limit was hit or it asked for a wait,
@@ -1417,7 +1624,7 @@ impl<C: Credentials> Client<C> {
             limited: Some(limited),
             ..self.way()
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, None, request, on_event).await
     }
 
     fn way(&self) -> Way<'_> {
@@ -1437,31 +1644,42 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let http = http_client().map_err(|error| internal(error.to_string()))?;
+        let http = self.http.apart();
         let way = Way {
             http: &http,
             session: None,
             kept: false,
             limited: None,
         };
-        self.send_on(way, request, on_event).await
+        self.send_on(way, None, request, on_event).await
     }
 
     async fn send_on(
         &self,
         way: Way<'_>,
+        stored: Option<Stored>,
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let mut token = self
-            .credentials
-            .token()
-            .await
-            .map_err(|error| before_stream(error, false))?;
+        let mut token = match stored.filter(Stored::is_fresh) {
+            Some(stored) => stored.token,
+            None => {
+                let token = self.credentials.token().await;
+                token.map_err(|error| before_stream(error, false))?
+            }
+        };
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
+        let reading = Reading::default();
         loop {
-            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
+            let first_event = Instant::now() + self.timing.first_event;
+            let with = With {
+                token: &token,
+                first_event,
+                reading: &reading,
+            };
+            let attempt = self.attempt(way, request, with, &mut on_event);
+            let mut failure = match attempt.await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
@@ -1513,15 +1731,14 @@ impl<C: Credentials> Client<C> {
         &self,
         way: Way<'_>,
         request: &Request<'_>,
-        token: &str,
+        with: With<'_>,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let mut stream = Stream {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        let first_event = Instant::now() + self.timing.first_event;
-        let answer = self.exchange(way, request, token, first_event, on_event, &mut stream);
+        let answer = self.exchange(way, request, with, on_event, &mut stream);
         let mut failure = match answer.await {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
@@ -1531,9 +1748,11 @@ impl<C: Credentials> Client<C> {
             Next::Refresh => self.credentials.renews(),
             Next::Stop => false,
         };
+        // A refusal that stalled in the middle of its words took all the time there was.
+        let deadline = with.first_event.max(Instant::now() + MODEL_REFUSAL_PAUSE);
         if again
             && !stream.whole.load(Ordering::Relaxed)
-            && let look = timeout_at(first_event, unreadable_image(request.items))
+            && let look = timeout_at(deadline, unreadable_image(request.items, with.reading))
             && let Ok(Some((path, error))) = look.await
         {
             let before_stream = failure.error.before_stream;
@@ -1547,13 +1766,12 @@ impl<C: Credentials> Client<C> {
         &self,
         way: Way<'_>,
         request: &Request<'_>,
-        token: &str,
-        first_event: Instant,
+        with: With<'_>,
         on_event: &mut impl FnMut(StreamEvent<'_>),
         stream: &mut Stream,
     ) -> Result<Finished, Failure> {
-        let (mut response, mut upload) = self
-            .open(way, request, token, first_event, stream)
+        let mut response = self
+            .open(way, request, with, stream)
             .await
             .map_err(|mut failure| {
                 failure.error.before_stream = true;
@@ -1564,26 +1782,19 @@ impl<C: Credentials> Client<C> {
         loop {
             let deadline = stream
                 .last_event
-                .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = next_chunk(&mut response, &mut upload);
-            let chunk = match timeout_at(deadline, chunk).await {
+                .map_or(with.first_event, |at| at + self.timing.between_events);
+            let chunk = match timeout_at(deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
                     return Err(stream.broken(lead, None));
                 }
-                Ok(Err(BrokeOff::Body(path, error))) => {
-                    return Err(stream.unreadable(&path, &error));
-                }
-                Ok(Err(BrokeOff::Http(error))) => {
+                Ok(Err(error)) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
-                Err(_) if stream.last_event.is_some() => {
-                    return Err(stream.broken("The provider went silent mid-stream", None));
-                }
-                Err(_) => return Err(stream.broken("The provider sent no event in time", None)),
+                Err(_) => return Err(stream.silent()),
             };
-            if decoder.push(&chunk).is_err() {
+            if decoder.push(chunk).is_err() {
                 let lead = "The provider sent an event past the size limit";
                 return Err(stream.fatal(lead, None));
             }
@@ -1593,80 +1804,74 @@ impl<C: Credentials> Client<C> {
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     if way.kept {
-                        drain(response, self.timing.between_events);
+                        response.finish(self.timing.between_events);
                     }
                     return Ok(finished);
                 }
             }
             if got_event {
                 stream.last_event = Some(Instant::now());
+            } else if Instant::now() >= deadline {
+                // `timeout_at` never looks at its timer while comments come without a pause.
+                return Err(stream.silent());
             }
         }
     }
 
+    /// The request without its body.
+    fn head(&self, way: Way<'_>, token: &str) -> Result<http::Request, http::Error> {
+        let post = http::Request::new("POST", Url::parse(&self.url)?);
+        let post = (self.api.sign(post, token))
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream");
+        Ok(match way.session {
+            _ if self.api == Api::Anthropic => post.header("anthropic-beta", anthropic::BETAS),
+            Some(session) => post.header("session-id", session),
+            None => post,
+        })
+    }
+
     /// Sends the request and waits for a successful answer's head, which starts the stream.
-    /// Every failure here comes before the stream started. Also returns what still writes the
-    /// request, for `next_chunk`, when the answer came before its end.
-    async fn open<'r>(
+    /// Every failure here comes before the stream started.
+    async fn open(
         &self,
         way: Way<'_>,
-        request: &'r Request<'_>,
-        token: &str,
-        first_event: Instant,
+        request: &Request<'_>,
+        with: With<'_>,
         stream: &mut Stream,
-    ) -> Result<(reqwest::Response, Option<Upload<'r>>), Failure> {
-        // This attempt's connect and answer deadlines live only until the answer arrives, so no
-        // timer of theirs fires while the stream runs.
-        let mut upload: Option<Upload<'r>>;
-        let polled = Arc::new(AtomicBool::new(false));
-        let answer = {
-            let (tx, rx) = mpsc::channel(2);
-            let body = ChannelBody {
-                rx,
-                polled: polled.clone(),
-                whole: stream.whole.clone(),
-            };
-            let mut post = (self.api)
-                .sign(way.http.post(&self.url), token)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::ACCEPT, "text/event-stream");
-            if self.api == Api::Anthropic {
-                post = post.header("anthropic-beta", anthropic::BETAS);
-            } else if let Some(session) = way.session {
-                post = post.header("session-id", session);
-            }
-            let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            upload = Some(Box::pin(write_body(tx, self.api, request)));
-            let mut connect = pin!(sleep(self.timing.connect));
-            let mut first = pin!(sleep_until(first_event));
-            // The answer comes first: a further piece could fail and take the answer with it.
-            poll_fn(|cx| {
-                let answer = send.as_mut().poll(cx).map_err(NoAnswer::Http);
-                if let Poll::Ready(Ok(_)) = answer {
-                    return answer;
-                }
-                if let Some(rest) = &mut upload {
-                    match rest.as_mut().poll(cx) {
-                        Poll::Ready(Err(Stop::Io(path, error))) => {
-                            return Poll::Ready(Err(NoAnswer::Body(path, error)));
-                        }
-                        Poll::Ready(_) => upload = None,
-                        Poll::Pending => {}
-                    }
-                }
-                if answer.is_ready() {
-                    return answer;
-                }
-                if !polled.load(Ordering::Relaxed) && connect.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Err(NoAnswer::Deadline("connect")));
-                }
-                if first.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Err(NoAnswer::Deadline("answer")));
-                }
-                Poll::Pending
-            })
-            .await
+    ) -> Result<Answer, Failure> {
+        let With {
+            token,
+            first_event,
+            reading,
+        } = with;
+        let body = RequestBody {
+            api: self.api,
+            request,
+            whole: stream.whole.clone(),
+            reading,
         };
+        // The connect and answer deadlines live only until the answer arrives, so no timer of
+        // theirs fires while the stream runs. Neither does the memory of sending, on the heap.
+        let answer = Box::pin(async {
+            let connected = timeout(self.timing.connect, async {
+                way.http.connect(self.head(way, token)?).await
+            });
+            let connected = (connected.await)
+                .map_err(|_| NoAnswer::Deadline("connect"))?
+                .map_err(NoAnswer::Http)?;
+            // The end of a refused upload leaves time to classify what the provider said so far.
+            let refused_until = first_event - MODEL_REFUSAL_PAUSE;
+            unread::CLIENT.before_request().await;
+            let answer = connected.stream(&body, refused_until).await;
+            answer.map_err(|why| match why {
+                Unanswered::Http(error) => NoAnswer::Http(error),
+                Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
+                Unanswered::Body(Stop::Closed) => unreachable!("only a broken upload is closed"),
+            })
+        });
+        let answer = (timeout_at(first_event, answer).await)
+            .unwrap_or_else(|_| Err(NoAnswer::Deadline("answer")));
 
         // Without the whole request the provider did no work, so sending it again costs nothing.
         let whole = stream.whole.load(Ordering::Relaxed);
@@ -1681,7 +1886,7 @@ impl<C: Credentials> Client<C> {
             Ok(response) => response,
             Err(NoAnswer::Body(path, error)) => return Err(stream.unreadable(&path, &error)),
             // A bad URL or header: a retry would fail the same way.
-            Err(NoAnswer::Http(error)) if error.is_builder() => {
+            Err(NoAnswer::Http(error @ http::Error::Unusable(..))) => {
                 let lead = "The request to the provider could not be built";
                 return Err(stream.fatal(lead, Some(error.to_string())));
             }
@@ -1696,31 +1901,29 @@ impl<C: Credentials> Client<C> {
         };
         stream.request_id = request_id(response.headers());
 
-        let status = response.status();
-        if !status.is_success() {
+        if !response.is_success() {
             let asked = retry_after(response.headers());
-            let final_answer = (response.headers().get("x-should-retry"))
-                .is_some_and(|value| value.as_bytes() == b"false");
+            let final_answer =
+                (response.headers().get("x-should-retry")).is_some_and(|value| value == b"false");
             let mut body = Vec::new();
-            let read = async {
-                while body.len() < ERROR_BODY_MAX_BYTES {
-                    // A write to a connection the provider closed would lose the words not read yet.
-                    let chunk = match timeout(MODEL_REFUSAL_PAUSE, response.chunk()).await {
-                        Ok(chunk) => chunk.map_err(BrokeOff::Http),
-                        Err(_) => next_chunk(&mut response, &mut upload).await,
-                    };
-                    match chunk {
-                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                        _ => break,
-                    }
-                }
-            };
             // A body that stops coming is classified with what arrived.
-            let _ = timeout_at(first_event, read).await;
+            while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
+                let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
+                    Instant::now()
+                } else if response.is_request_cut() {
+                    first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
+                } else {
+                    first_event
+                };
+                match timeout_at(deadline, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
+                    _ => break,
+                }
+            }
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut failure = classify(
-                Some(status.as_u16()),
+                Some(response.status()),
                 &json,
                 asked,
                 stream.request_id.as_deref(),
@@ -1731,57 +1934,23 @@ impl<C: Credentials> Client<C> {
             }
             return Err(failure);
         }
-        Ok((response, upload))
-    }
-}
-
-/// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
-/// the whole request, and to stop there would close the connection before the answer is here.
-async fn next_chunk(
-    response: &mut reqwest::Response,
-    upload: &mut Option<Upload<'_>>,
-) -> Result<Option<Bytes>, BrokeOff> {
-    let mut chunk = pin!(response.chunk());
-    poll_fn(|cx| {
-        let next = chunk.as_mut().poll(cx).map_err(BrokeOff::Http);
-        if next.is_pending()
-            && let Some(rest) = upload
-            && let Poll::Ready(ended) = rest.as_mut().poll(cx)
-        {
-            *upload = None;
-            if let Err(Stop::Io(path, error)) = ended {
-                return Poll::Ready(Err(BrokeOff::Body(path, error)));
-            }
-        }
-        next
-    })
-    .await
-}
-
-/// Reads what is left of a finished stream, so its connection goes back to the pool. It is
-/// usually only the body's end, already received; otherwise a task reads it, up to `limit`.
-fn drain(mut response: reqwest::Response, limit: Duration) {
-    let done = {
-        let mut next = pin!(response.chunk());
-        let waker = std::task::Waker::noop();
-        matches!(
-            next.as_mut().poll(&mut Context::from_waker(waker)),
-            Poll::Ready(Ok(None) | Err(_))
-        )
-    };
-    if !done {
-        tokio::spawn(timeout(limit, async move {
-            while let Ok(Some(_)) = response.chunk().await {}
-        }));
+        Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
+    use crate::identity;
+    use crate::model::testkit::{
+        FakeCredentials, FakeServer, Part, Reply, join2, run, send_comments, sse_body,
+    };
+    use crate::session::record::Record;
+    use crate::session::tests::history_of;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -1882,19 +2051,15 @@ mod tests {
         (result, text)
     }
 
-    /// The body `write_body` writes for `request`, collected from its channel.
+    /// The body a server gets for `request`.
     async fn collect_body(request: &Request<'_>) -> Vec<u8> {
-        let (tx, mut rx) = mpsc::channel(1);
-        let collect = async {
-            let mut body = Vec::new();
-            while let Some(Piece::Data(piece)) = rx.recv().await {
-                body.extend_from_slice(&piece);
-            }
-            body
-        };
-        let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
-        assert!(written.is_ok(), "the body was written");
-        body
+        let server = FakeServer::start(vec![hello()]).await;
+        let client = client(server.url(), fast());
+        client
+            .send(request, |_| {})
+            .await
+            .expect("the answer finished");
+        server.seen().remove(0).body
     }
 
     fn missing_image() -> InputItem {
@@ -1909,43 +2074,11 @@ mod tests {
     }
 
     #[test]
-    fn a_long_text_goes_over_in_pieces() {
-        run(LIMIT, async {
-            let text = "a \"line\"\n".repeat(50_000);
-            let (tx, mut rx) = mpsc::channel(1);
-            let write = async {
-                let mut writer = BodyWriter {
-                    tx,
-                    buf: Vec::new(),
-                    begun: false,
-                };
-                writer.write(b"[").await?;
-                writer.write_json(&*text).await?;
-                writer.write(b"]").await?;
-                writer.end().await
-            };
-            let read = async {
-                let mut body = Vec::new();
-                while let Some(Piece::Data(piece)) = rx.recv().await {
-                    assert!(piece.len() <= BODY_PIECE, "{} bytes", piece.len());
-                    body.extend_from_slice(&piece);
-                }
-                body
-            };
-            let (written, body) = join2(write, read).await;
-            assert!(written.is_ok(), "the body was written");
-            assert_eq!(
-                serde_json::from_slice::<[String; 1]>(&body).unwrap(),
-                [text]
-            );
-        });
-    }
-
-    #[test]
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
-        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        // More than the sockets hold.
+        std::fs::write(&path, vec![1; 16 << 20]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -1965,37 +2098,23 @@ mod tests {
                 prefix: b"{",
                 items: &items,
             };
-            // The connection takes what is in front of the image, and nothing of it until the other
-            // work ran.
-            let (tx, mut rx) = mpsc::channel(1);
+            // The server takes the connection and never reads.
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let client = client(url, fast());
             let other = async {
-                drop(rx.recv().await);
-                while rx.len() < rx.max_capacity() {
-                    tokio::task::yield_now().await;
-                }
+                let _connection = server.accept().await.unwrap();
+                sleep(Duration::from_millis(500)).await;
                 let work = tokio::task::spawn_blocking(|| ());
-                let ran = timeout(Duration::from_secs(2), work).await;
-                while rx.recv().await.is_some() {}
-                ran
+                timeout(Duration::from_secs(1), work).await
             };
-            join2(write_body(tx, Api::ChatGpt, &request), other).await.1
+            tokio::select! {
+                sent = client.send(&request, |_| {}) => panic!("nobody answered: {sent:?}"),
+                ran = other => ran,
+            }
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
-    }
-
-    #[test]
-    fn a_missing_image_fails_though_the_connection_takes_nothing() {
-        run(LIMIT, async {
-            let items = [missing_image()];
-            let request = Request {
-                prefix: b"{",
-                items: &items,
-            };
-            let (tx, _rx) = mpsc::channel(1);
-            let written = write_body(tx, Api::ChatGpt, &request).await;
-            assert!(matches!(written, Err(Stop::Io(..))));
-        });
     }
 
     /// The writer never gets to this image, because the connection takes no part of the text.
@@ -2073,63 +2192,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Whatever arrived until a piece was made is read before the connection writes the piece. The
-    /// first one goes out at once, together with the request's head.
-    #[cfg(unix)]
-    #[test]
-    fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
-        use std::io::Write;
-        use std::sync::atomic::AtomicUsize;
-
-        run(LIMIT, async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let mut signal = std::net::TcpStream::connect(address).unwrap();
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let seen = Arc::new(AtomicUsize::new(0));
-            let counted = seen.clone();
-            tokio::spawn(async move {
-                while let Ok(1..) = socket.read(&mut [0]).await {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-            let (tx, mut rx) = mpsc::channel(1);
-            let mut writer = BodyWriter {
-                tx,
-                buf: Vec::new(),
-                begun: false,
-            };
-            let first = poll_fn(|cx| {
-                let first = pin!(writer.hand_over(Bytes::from_static(b"a piece")));
-                Poll::Ready(first.poll(cx).is_ready())
-            });
-            assert!(first.await, "the first piece waits for nothing");
-            let write = async {
-                for _ in 0..20 {
-                    signal.write_all(b"1").unwrap();
-                    writer.buf.extend_from_slice(b"a piece");
-                    assert!(writer.flush().await.is_ok());
-                }
-            };
-            // The connection is a task of its own, which the piece wakes.
-            let take = tokio::spawn(async move {
-                let mut pieces = 0;
-                rx.recv().await;
-                while rx.recv().await.is_some() {
-                    pieces += 1;
-                    assert_eq!(seen.load(Ordering::Relaxed), pieces);
-                }
-                pieces
-            });
-            write.await;
-            drop(writer);
-            assert_eq!(take.await.unwrap(), 20);
-        });
-    }
-
     /// A provider may refuse a large request, or start its answer, before it has read the end, and
-    /// the words after the answer's head may come later, also right before the connection closes or
-    /// only after the whole request.
+    /// the words after the answer's head may come later, also only after the whole request.
     #[test]
     fn an_answer_before_the_end_of_the_request_is_read_whole() {
         let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
@@ -2139,18 +2203,12 @@ mod tests {
         run(LIMIT, async {
             for (status, body) in &answers {
                 for (size, gap, then) in [
-                    (300_000, 1, "read"),
+                    (300_000, 1, "close"),
                     (300_000, 40, "read"),
                     (4_000_000, 1, "read"),
-                    (4_000_000, 40, "read"),
                     (4_000_000, 40, "close"),
                     (4_000_000, 0, "read first"),
                 ] {
-                    // Nobody can send the rest of a request to a closed connection. Windows then also
-                    // drops what it received and cielR has not read.
-                    if then == "close" && (cfg!(windows) || *status == "200 OK") {
-                        continue;
-                    }
                     let case = format!("{status}, {size} bytes, {gap} ms, {then}");
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -2175,6 +2233,10 @@ mod tests {
                                 last.extend_from_slice(&rest[..read]);
                             }
                             let _ = socket.write_all(body.as_bytes()).await;
+                            if cfg!(windows) && then == "close" {
+                                // Windows drops what nobody read yet when the server closes.
+                                sleep(Duration::from_millis(50)).await;
+                            }
                             while then != "close" && matches!(socket.read(&mut rest).await, Ok(1..))
                             {
                             }
@@ -2198,6 +2260,119 @@ mod tests {
                     assert_eq!(requests.get(), 1, "{case}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_long_error_answer_counts_if_it_is_here_and_an_endless_one_holds_nothing_up() {
+        let words = "a".repeat(ERROR_BODY_MAX_BYTES);
+        let whole = format!(r#"{{"error":{{"type":"usage_limit_reached","message":"{words}"}}}}"#);
+        let head = "HTTP/1.1 429 No\r\n";
+        let long = format!("{head}content-length: {}\r\n\r\n{whole}", whole.len());
+        let endless = format!("{head}\r\n{words}");
+        for (answer, class) in [
+            (long, ErrorClass::UsageLimit),
+            (endless, ErrorClass::RateLimit),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 5000]);
+                socket.write_all(answer.as_bytes()).unwrap();
+                while class == ErrorClass::RateLimit && socket.write_all(&[b'a'; 1000]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            run(LIMIT, async {
+                let timing = Timing {
+                    first_event: Duration::from_secs(5),
+                    max_retries: 0,
+                    ..fast()
+                };
+                let started = Instant::now();
+                let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
+                assert_eq!(sent.expect_err("it is an error").class, class);
+                assert!(started.elapsed() < Duration::from_secs(1));
+            });
+            server.join().unwrap();
+        }
+    }
+
+    /// The limit of the plan ends the turn. Taken for a rate limit, it would be asked for 3 more times.
+    #[test]
+    fn an_early_refusal_may_pause_in_the_middle_of_its_words() {
+        for until_the_request_ends in [false, true] {
+            refuse_with_a_pause(until_the_request_ends);
+        }
+    }
+
+    fn refuse_with_a_pause(until_the_request_ends: bool) {
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let requests = Cell::new(0);
+            let serve = async {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    requests.set(requests.get() + 1);
+                    let _ = socket.read(&mut [0; 5000]).await;
+                    let words = [r#"{"error":{"type":"usage_"#, r#"limit_reached"}}"#];
+                    let length = words.concat().len();
+                    let head = format!("HTTP/1.1 429 No\r\ncontent-length: {length}\r\n\r\n");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(words[0].as_bytes()).await.unwrap();
+                    if until_the_request_ends {
+                        let mut got = Vec::new();
+                        while !got.ends_with(b"\r\n0\r\n\r\n") {
+                            assert_ne!(socket.read_buf(&mut got).await.unwrap(), 0);
+                        }
+                    } else {
+                        sleep(MODEL_REFUSAL_PAUSE * 3 / 2).await;
+                    }
+                    socket.write_all(words[1].as_bytes()).await.unwrap();
+                    while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                }
+            };
+            let client = client(url, fast());
+            let items: Vec<InputItem> = (0..400).map(|_| user(&"a".repeat(10_000))).collect();
+            let sent = tokio::select! {
+                (sent, _) = send_text(&client, &items) => sent,
+                () = serve => unreachable!("the server goes on"),
+            };
+            assert_eq!(sent.unwrap_err().class, ErrorClass::UsageLimit);
+            assert_eq!(requests.get(), 1);
+        });
+    }
+
+    #[test]
+    fn a_refusal_whose_words_never_end_counts_with_its_status() {
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 5000]).await;
+                let start = b"HTTP/1.1 429 No\r\ncontent-length: 50\r\n\r\n{\"error\":";
+                socket.write_all(start).await.unwrap();
+                // It keeps the connection and reads no more of the request.
+                std::future::pending::<()>().await;
+            };
+            let timing = Timing {
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(url, timing);
+            let items: Vec<InputItem> = (0..2000).map(|_| user(&"a".repeat(10_000))).collect();
+            let started = Instant::now();
+            let sent = tokio::select! {
+                (sent, _) = send_text(&client, &items) => sent,
+                () = serve => unreachable!("the server goes on"),
+            };
+            assert_eq!(sent.unwrap_err().class, ErrorClass::RateLimit);
+            let elapsed = started.elapsed();
+            assert!(within(elapsed, 1000, 3000), "{elapsed:?}");
         });
     }
 
@@ -2464,6 +2639,35 @@ mod tests {
     }
 
     #[test]
+    fn keep_alives_without_a_pause_do_not_hold_the_deadline_up() {
+        let first = format!("data: {CREATED}\n\n");
+        for (start, says) in [("", "no event in time"), (&*first, "mid-stream")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let start = start.to_owned();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = std::io::Read::read(&mut socket, &mut [0; 5000]);
+                send_comments(socket, &start);
+            });
+            run(LIMIT, async {
+                let timing = Timing {
+                    first_event: Duration::from_millis(300),
+                    between_events: Duration::from_millis(300),
+                    max_retries: 0,
+                    ..fast()
+                };
+                let started = Instant::now();
+                let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
+                let error = sent.expect_err("no event comes");
+                assert!(error.message.contains(says), "{}", error.message);
+                assert!(within(started.elapsed(), 300, 2000));
+            });
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn no_retry_once_output_began() {
         let unavailable = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_unavailable","message":"busy"}}}"#;
         let arguments =
@@ -2596,7 +2800,7 @@ mod tests {
             let (ok, limited) = ("200 OK", "429 Too Many Requests");
             let spent = r#"{"error":{"type":"usage_limit_reached","message":"The limit is reached","resets_at":4102444800}}"#;
             let (image, limit) = (ErrorClass::Internal, ErrorClass::UsageLimit);
-            for (early, before_stream, class) in [
+            for (early, names_answer, class) in [
                 (head(ok) + "\r\n", false, image),
                 (format!("{}\r\ndata: {CREATED}\n\n", head(ok)), false, image),
                 (head(limited) + "\r\n", true, image),
@@ -2633,9 +2837,9 @@ mod tests {
                 let error = sent.expect_err("an image that cannot be read fails");
                 let lead = error.message.starts_with("Could not read");
                 assert_eq!((error.class, lead), (class, class == image), "{early}");
-                assert!(error.message.contains("req_1"), "{}", error.message);
+                assert_eq!(error.message.contains("req_1"), names_answer, "{early}");
                 assert_eq!((error.retryable, requests.get()), (false, 1), "{early}");
-                assert_eq!(error.before_stream, before_stream, "{early}");
+                assert!(error.before_stream, "{early}");
             }
         });
     }
@@ -2738,29 +2942,6 @@ mod tests {
     }
 
     #[test]
-    fn a_body_cut_short_is_never_sent_whole() {
-        run(LIMIT, async {
-            let (tx, rx) = mpsc::channel(1);
-            let mut body = pin!(ChannelBody {
-                rx,
-                polled: Arc::default(),
-                whole: Arc::default(),
-            });
-            let piece = Piece::Data(Bytes::from_static(b"{\"model\""));
-            tx.send(piece).await.expect("the body is open");
-            // The writer stops without `Piece::End`, as when an image cannot be read.
-            drop(tx);
-            let first = poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
-            assert!(matches!(first, Some(Ok(_))), "the piece goes out");
-            let second = poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
-            assert!(
-                matches!(second, Some(Err(_))),
-                "the body fails, so the connection never ends it as whole"
-            );
-        });
-    }
-
-    #[test]
     fn an_unreadable_image_fails_without_a_retry() {
         run(LIMIT, async {
             let server = FakeServer::start(vec![hello()]).await;
@@ -2821,8 +3002,8 @@ mod tests {
             ("retry-after", "99999999999999999999", RETRY_AFTER_MAX),
             ("retry-after-ms", "1e300", RETRY_AFTER_MAX),
         ] {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(name, value.parse().expect("a valid header value"));
+            let mut headers = Headers::default();
+            headers.add(name, value).expect("a valid header");
             assert_eq!(retry_after(&headers), Some(wait), "{name}: {value}");
         }
     }
@@ -3012,6 +3193,27 @@ mod tests {
                 started.elapsed()
             );
             drop(listener);
+        });
+    }
+
+    #[test]
+    fn a_sign_in_read_ahead_is_used_until_it_is_too_old() {
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![hello(), hello()]).await;
+            let client = client(server.url(), fast());
+            let old = crate::limits::STORED_SIGN_IN_MAX_AGE;
+            for (age, token) in [(Duration::ZERO, "Bearer ahead"), (old, "Bearer old")] {
+                let stored = Stored {
+                    token: "ahead".into(),
+                    read_at: std::time::Instant::now() - age,
+                };
+                let prefix = &prefix();
+                let request = Request { prefix, items: &[] };
+                let sent = client.send_signed(Some(stored), &request, |_| {}).await;
+                sent.expect("the request finished");
+                let seen = server.seen();
+                assert_eq!(seen[seen.len() - 1].header("authorization"), Some(token));
+            }
         });
     }
 
@@ -3252,40 +3454,212 @@ mod tests {
         });
     }
 
+    /// The pool's only thread is taken until `release` drops, so a read hangs as on a dead disk.
+    fn with_a_hanging_disk<F: Future>(test: impl FnOnce(std::sync::mpsc::Sender<()>) -> F) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, hangs) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || hangs.recv());
+        runtime
+            .block_on(async { timeout_at(Instant::now() + LIMIT, test(release)).await })
+            .unwrap();
+    }
+
+    /// Sends an image over a disk that hangs, with `first_event` as the answer's deadline.
+    async fn send_from_a_hanging_disk(
+        first_event: Duration,
+        name: &str,
+    ) -> Result<Finished, ModelError> {
+        let server = FakeServer::start(vec![hello()]).await;
+        let timing = Timing {
+            first_event,
+            ..fast()
+        };
+        let path = std::env::temp_dir().join(format!("cielr-{name}-{}.png", std::process::id()));
+        std::fs::write(&path, b"image").unwrap();
+        let content = vec![Content::Image {
+            path: path.clone(),
+            mime: "image/png",
+        }];
+        let items = [InputItem::Message {
+            role: Role::User,
+            content,
+        }];
+        let request = Request {
+            prefix: b"{\"input\":[1",
+            items: &items,
+        };
+        let sent = client(server.url(), timing).send(&request, |_| {}).await;
+        std::fs::remove_file(&path).unwrap();
+        sent
+    }
+
+    #[test]
+    fn a_file_read_that_hangs_runs_into_the_answers_deadline_in_every_try() {
+        with_a_hanging_disk(|release| async move {
+            let first_event = Duration::from_millis(100);
+            let started = Instant::now();
+            let sent = send_from_a_hanging_disk(first_event, "read-hangs").await;
+            let error = sent.unwrap_err();
+            assert_eq!(error.message, "The provider did not answer in time.");
+            assert!(started.elapsed() >= 4 * first_event);
+            drop(release);
+        });
+    }
+
+    #[test]
+    fn a_read_before_the_request_that_hangs_fails_like_every_try_of_it() {
+        run(LIMIT, async {
+            let first_event = Duration::from_millis(20);
+            let timing = Timing {
+                first_event,
+                ..fast()
+            };
+            let client = client("http://127.0.0.1:9".to_owned(), timing);
+            let started = Instant::now();
+            let read = client.in_time(std::future::pending::<()>()).await;
+            let error = read.unwrap_err();
+            assert_eq!(error.message, "The provider did not answer in time.");
+            assert!(error.retryable && error.before_stream);
+            assert!(started.elapsed() >= 4 * first_event);
+        });
+    }
+
+    #[test]
+    fn a_later_try_succeeds_once_the_disk_answers() {
+        with_a_hanging_disk(|release| async move {
+            let first_event = Duration::from_millis(500);
+            let answer = async {
+                sleep(first_event * 3 / 2).await;
+                drop(release);
+            };
+            let send = send_from_a_hanging_disk(first_event, "answers");
+            assert!(join2(send, answer).await.0.is_ok());
+        });
+    }
+
+    #[test]
+    fn the_head_waits_for_a_first_piece_that_comes_from_the_disk() {
+        with_a_hanging_disk(|release| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let path = std::env::temp_dir().join(format!("cielr-head-{}.png", std::process::id()));
+            std::fs::write(&path, b"image").unwrap();
+            let items = [InputItem::Message {
+                role: Role::User,
+                content: vec![Content::Image {
+                    path: path.clone(),
+                    mime: "image/png",
+                }],
+            }];
+            let request = Request {
+                prefix: b"{\"input\":[1",
+                items: &items,
+            };
+            let client = client(format!("http://{}", listener.local_addr().unwrap()), fast());
+            let arrived = async {
+                sleep(Duration::from_millis(50)).await;
+                drop(release);
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut first = vec![0; 1 << 16];
+                let len = socket.read(&mut first).await.unwrap();
+                String::from_utf8_lossy(&first[..len]).into_owned()
+            };
+            let first = tokio::select! {
+                sent = client.send(&request, |_| {}) => panic!("{sent:?} without an answer"),
+                first = arrived => first,
+            };
+            std::fs::remove_file(&path).unwrap();
+            assert!(first.contains("{\"input\":[1"), "only {first:?}");
+        });
+    }
+
+    #[test]
+    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
+        run(LIMIT, async {
+            let reading = Reading::default();
+            let (release, hangs) = std::sync::mpsc::channel::<()>();
+            let soon = || Instant::now() + Duration::from_millis(20);
+            let left = reading.run(move || {
+                let _ = hangs.recv();
+                Ok(())
+            });
+            assert!(timeout_at(soon(), left).await.is_err());
+            let (ran, runs) = std::sync::mpsc::channel();
+            let next = reading.run(move || Ok(ran.send(())));
+            assert!(timeout_at(soon(), next).await.is_err());
+            assert!(runs.recv().is_err(), "a second read ran next to the first");
+            drop(release);
+            assert!(reading.run(|| Ok(())).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn items_of_the_log_go_out_whole_wherever_a_piece_ends() {
+        let item = |len: usize| {
+            let json = format!("{{\"text\":\"{}\"}}", "ab".repeat(len / 2));
+            RawValue::from_string(json).expect("valid JSON")
+        };
+        let bodies = [2, 2 * BODY_PIECE, 40, 2, 6000, POOLED_PIECE + 9, 300].map(item);
+        let records = bodies.iter().cloned().map(Record::Assistant).collect();
+        let (_home, history) = history_of(records);
+        let logged: Vec<InputItem> = (history.entries().iter())
+            .filter_map(|entry| entry.record.item())
+            .map(|item| InputItem::Logged {
+                slice: history.slice(item),
+                kind: None,
+            })
+            .collect();
+        let raw: Vec<InputItem> = bodies.into_iter().map(InputItem::Raw).collect();
+        run(LIMIT, async {
+            for left in (0..40).chain(LOG_READ_MIN - 8..LOG_READ_MIN + 8) {
+                let prefix = vec![b'p'; BODY_PIECE - left];
+                let [read, held] = [&logged, &raw].map(|items| Request {
+                    prefix: &prefix,
+                    items,
+                });
+                let same = collect_body(&read).await == collect_body(&held).await;
+                assert!(same, "{left} bytes left in the first piece");
+            }
+        });
+    }
+
+    /// Images with and without padding, of 1 piece and more, that begin anywhere before a piece's end.
     #[test]
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
-        // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..IMAGE_PIECE * 2 + 1000)
-            .map(|i| (i * 7 % 251) as u8)
-            .collect();
-        std::fs::write(&path, &image).expect("the image is written");
         run(LIMIT, async {
             let prefix = prefix();
-            let items = [InputItem::Message {
-                role: Role::User,
-                content: vec![
-                    Content::Text("look".into()),
-                    Content::Image {
-                        path: path.clone(),
-                        mime: "image/png",
-                    },
-                ],
-            }];
-            let body = collect_body(&Request {
-                prefix: &prefix,
-                items: &items,
-            })
-            .await;
-            let body: Value = serde_json::from_slice(&body).expect("the body is JSON");
-            let expected = format!(
-                "data:image/png;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(&image)
-            );
-            assert_eq!(
-                body["input"][1]["content"][1]["image_url"],
-                expected.as_str()
-            );
+            for size in [0, 1, 2, 3, 48_000, POOLED_PIECE * 2 + 1000] {
+                let image: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+                std::fs::write(&path, &image).expect("the image is written");
+                let expected = format!("data:image/png;base64,{}", STANDARD.encode(&image));
+                for text in [4]
+                    .into_iter()
+                    .chain((BODY_PIECE - 400..BODY_PIECE).step_by(57))
+                {
+                    let items = [InputItem::Message {
+                        role: Role::User,
+                        content: vec![
+                            Content::Text("a".repeat(text).into()),
+                            Content::Image {
+                                path: path.clone(),
+                                mime: "image/png",
+                            },
+                        ],
+                    }];
+                    let body = collect_body(&Request {
+                        prefix: &prefix,
+                        items: &items,
+                    })
+                    .await;
+                    let body: Value = serde_json::from_slice(&body).expect("the body is JSON");
+                    let url = &body["input"][1]["content"][1]["image_url"];
+                    assert!(*url == expected.as_str(), "{size} bytes after {text}");
+                }
+            }
         });
         let _ = std::fs::remove_file(&path);
     }

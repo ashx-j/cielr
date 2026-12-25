@@ -19,22 +19,19 @@
 //! command the user stops ([`Commands::stop_for_user`]) never wakes it.
 
 use std::collections::VecDeque;
-use std::future::{pending, poll_fn};
+use std::future::pending;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio::time::Instant;
 
 use super::bash::{self, PIPE_GRACE};
-use super::output::{Counts, OutputFile, TAIL_BYTES, last_bytes, push_tail};
+use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, last_bytes, push_tail};
 use super::saved::output_path;
 use super::{Background, CancelSignal, ToolContext, ToolOutput, text_output};
 use crate::limits::{
@@ -506,11 +503,7 @@ async fn follow(
     timeout: Option<Duration>,
     stop: &CancelSignal,
 ) -> (Option<i32>, ExitReason) {
-    let mut pipes = Pipes {
-        stdout: child.stdout.take(),
-        stderr: child.stderr.take(),
-        buffer: vec![0; READ_BYTES],
-    };
+    let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::StdoutFirst);
     let reason = {
         let deadline = async {
             match timeout {
@@ -553,52 +546,6 @@ async fn save(file: &mut OutputFile, written: &Mutex<Written>, bytes: &[u8]) {
     written.counts.add(bytes);
     written.saved = file.saved;
     push_tail(&mut written.unsaved, rest);
-}
-
-/// A command's output pipes, read with 1 buffer.
-struct Pipes {
-    stdout: Option<proc::Stdout>,
-    stderr: Option<proc::Stderr>,
-    buffer: Vec<u8>,
-}
-
-impl Pipes {
-    /// The next bytes of either pipe. `None` once both are closed. Cancel-safe.
-    async fn next(&mut self) -> Option<&[u8]> {
-        let read = poll_fn(|cx| {
-            let mut buffer = ReadBuf::new(&mut self.buffer);
-            if poll_pipe(&mut self.stdout, cx, &mut buffer)
-                || poll_pipe(&mut self.stderr, cx, &mut buffer)
-            {
-                return Poll::Ready(buffer.filled().len());
-            }
-            match (&self.stdout, &self.stderr) {
-                (None, None) => Poll::Ready(0),
-                _ => Poll::Pending,
-            }
-        })
-        .await;
-        (read > 0).then(|| &self.buffer[..read])
-    }
-}
-
-/// Whether `pipe` gave bytes. Drops it at its end or on an error.
-fn poll_pipe(
-    pipe: &mut Option<impl AsyncRead + Unpin>,
-    cx: &mut std::task::Context<'_>,
-    buffer: &mut ReadBuf<'_>,
-) -> bool {
-    let Some(open) = pipe else {
-        return false;
-    };
-    match Pin::new(open).poll_read(cx, buffer) {
-        Poll::Ready(Ok(())) if !buffer.filled().is_empty() => true,
-        Poll::Ready(_) => {
-            *pipe = None;
-            false
-        }
-        Poll::Pending => false,
-    }
 }
 
 /// The end of an output as text, without the rest of a character the cut split.

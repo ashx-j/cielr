@@ -33,6 +33,7 @@ mod saved;
 mod shell;
 mod truncate;
 pub mod user;
+mod walk;
 mod write;
 
 use std::borrow::Cow;
@@ -154,16 +155,17 @@ pub async fn run(
         Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_) | Input::BashOutput(_)
     );
     let work = async {
+        let (ctx, cancel) = (ctx.clone(), cancel.clone());
         match input {
-            Input::Read(args) => read::run(args, ctx, cancel).await,
-            Input::Grep(args) => grep::run(args, ctx, cancel).await,
-            Input::Find(args) => find::run(args, ctx, cancel).await,
-            Input::Ls(args) => ls::run(args, ctx, cancel).await,
-            Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
+            Input::Read(args) => blocking(move || read::run(&args, &ctx, &cancel)).await,
+            Input::Grep(args) => blocking(move || grep::run(&args, &ctx, &cancel)).await,
+            Input::Find(args) => blocking(move || find::run(&args, &ctx, &cancel)).await,
+            Input::Ls(args) => blocking(move || ls::run(&args, &ctx, &cancel)).await,
+            Input::Bash(args) => bash::run(args, call_id, &ctx, &cancel).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
-            Input::Write(args) => write::run(args, ctx).await,
-            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Write(args) => blocking(move || write::run(args, &ctx)).await,
+            Input::Edit(args) => blocking(move || edit::run(args, &ctx)).await,
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
                 Err("This tool does not run here".into())
@@ -246,21 +248,6 @@ pub fn from_git_bash(path: &str) -> Option<PathBuf> {
         b"tmp" => Some(std::env::temp_dir().join(rest)),
         _ => None,
     }
-}
-
-/// A walk of `root` that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
-/// keeps dotfiles, and visits entries sorted by name. As in ripgrep, `.gitignore` applies only
-/// inside a git repository, so a `~/.gitignore` of a dotfiles setup does not hide other folders.
-/// It leaves out the `private` paths, and `.git` folders when `skip_git` is set.
-fn walk(root: &Path, private: Private, skip_git: bool) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |entry| {
-            !(skip_git && entry.file_name() == ".git") && !private.hides(entry.path())
-        });
-    builder
 }
 
 /// A path under `root` as the search tools print it: relative, with `/` between parts.

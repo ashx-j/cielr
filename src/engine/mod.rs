@@ -73,6 +73,20 @@ pub trait Engine {
     /// at its first prompt.
     async fn create(&self, thread: NewThread) -> Result<Self::Thread, Failure>;
 
+    /// `create`, for the thread that `plan` names after it read what that takes. `plan` blocks.
+    /// Nothing is created when it names none. Also returns what else it read.
+    async fn create_planned<R: Send + 'static>(
+        &self,
+        plan: impl FnOnce() -> (Option<NewThread>, R) + Send + 'static,
+    ) -> Result<(Option<Self::Thread>, R), Failure> {
+        let (thread, read) = log::blocking(move || Ok(plan())).await?;
+        let thread = match thread {
+            Some(thread) => Some(self.create(thread).await?),
+            None => None,
+        };
+        Ok((thread, read))
+    }
+
     /// A released thread read back from its log (`session/resume`). It keeps its frozen system
     /// prompt, model and thinking level, and the sign-in registration it was made under.
     /// `fallback` gives the settings of a thread that never had a prompt, whose log holds none.
@@ -97,6 +111,10 @@ pub trait Thread {
 
     /// The folder the thread works in, as its header holds it.
     fn cwd(&self) -> &Path;
+
+    /// The client resumed the thread again while it is open here. A native thread reads its log
+    /// again before its next turn, because something else may have changed it.
+    fn resumed(&self) {}
 
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
     /// message waits, the user interrupts, or a request fails. At most one turn runs at a time.

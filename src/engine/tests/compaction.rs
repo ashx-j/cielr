@@ -368,6 +368,40 @@ fn a_failed_compaction_leaves_the_history() {
 }
 
 #[test]
+fn a_compaction_that_finds_the_log_changed_says_that_it_cannot_read_it() {
+    // In what the summary request holds, and in the tail that is kept. No summary is paid for.
+    for text in ["One.", "Two."] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let server = FakeServer::start(vec![
+                answer("One.", 100),
+                answer("Two.", 100),
+                answer("SUMMARY", 100),
+            ])
+            .await;
+            let engine = engine(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = Recorder::new(272_000);
+            assert_eq!(say(&thread, "first", &sink).await, Ok(Stop::EndTurn));
+            assert_eq!(say(&thread, "second", &sink).await, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, thread.id());
+            let before = fs::read_to_string(&log).unwrap();
+            assert_eq!(before.matches(text).count(), 1);
+            fs::write(&log, before.replace(text, "Six.")).unwrap();
+
+            let failure = thread.compact(None, &sink).await.result.unwrap_err();
+            assert_eq!(
+                failure.message,
+                "cannot read the session log: something else changed it, resume the thread to \
+                 read it again"
+            );
+            assert_eq!(server.seen().len(), 2, "{text}");
+            assert!(!fs::read_to_string(&log).unwrap().contains("SUMMARY"));
+        });
+    }
+}
+
+#[test]
 fn an_overflowing_summary_request_summarizes_the_older_half_first() {
     let scratch = Scratch::new();
     run(LIMIT, async {

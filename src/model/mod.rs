@@ -11,20 +11,18 @@
 
 use std::fmt;
 use std::ops::Add;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use reqwest::RequestBuilder;
-use reqwest::header::HeaderValue;
-
 use crate::acp::ErrorClass;
+use crate::http::Request;
 use crate::limits;
 use crate::status::Route;
 
-mod anthropic;
+pub mod anthropic;
 pub mod catalog;
 pub mod responses;
-mod responses_ws;
 pub mod schema;
 pub mod sse;
 #[cfg(test)]
@@ -42,6 +40,10 @@ pub trait Credentials {
     /// 60 s. Fails with class `auth` when the route or the thread's registration is signed out.
     async fn token(&self) -> Result<String, ModelError>;
 
+    /// Reads the token that `token` would give now. A caller with other file work can do both in 1
+    /// trip to the blocking pool.
+    fn stored(&self) -> ReadStored;
+
     /// A token to retry with after `failed` got a 401. If the stored token is no longer
     /// `failed`, another process refreshed, and the stored one is returned without a refresh.
     /// Fails with class `auth` when no new token can be had (a key route, a revoked sign-in).
@@ -55,6 +57,28 @@ pub trait Credentials {
     /// What signs this route in again, such as "run `cielr login chatgpt`". `auth` errors end
     /// with it.
     fn remedy(&self) -> &str;
+}
+
+/// Blocks. `None` when `token` would fail or ask the provider first.
+pub type ReadStored = Box<dyn FnOnce() -> Option<Stored> + Send>;
+
+/// A token as the sign-in file held it.
+pub struct Stored {
+    token: String,
+    read_at: Instant,
+}
+
+impl Stored {
+    pub fn new(token: String) -> Stored {
+        Stored {
+            token,
+            read_at: Instant::now(),
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.read_at.elapsed() < limits::STORED_SIGN_IN_MAX_AGE
+    }
 }
 
 /// A provider API as one route uses it. Every route shares the client. The routes on the
@@ -102,20 +126,14 @@ impl Api {
     }
 
     /// Adds the headers every request to the API carries, `token` among them.
-    fn sign(self, request: RequestBuilder, token: &str) -> RequestBuilder {
+    fn sign(self, request: Request, token: &str) -> Request {
         match self {
-            Api::ChatGpt | Api::OpenAi => request.bearer_auth(token),
-            Api::Anthropic => {
-                let request = request.header("anthropic-version", anthropic::VERSION);
-                match HeaderValue::from_str(token) {
-                    Ok(mut key) => {
-                        key.set_sensitive(true);
-                        request.header("x-api-key", key)
-                    }
-                    // Fails the request before it is sent.
-                    Err(_) => request.header("x-api-key", token),
-                }
+            Api::ChatGpt | Api::OpenAi => {
+                request.header("authorization", format!("Bearer {token}"))
             }
+            Api::Anthropic => request
+                .header("anthropic-version", anthropic::VERSION)
+                .header("x-api-key", token),
         }
     }
 

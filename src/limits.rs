@@ -10,6 +10,22 @@ const MIB: usize = 1024 * KIB;
 /// One ACP line, read or written. Past it the request fails with class `internal`.
 pub const ACP_LINE_MAX_BYTES: usize = 32 * MIB;
 
+/// A line of this many bytes is read without the images in it, which are taken out before. A
+/// shorter one has no image worth that.
+pub const ACP_IMAGES_CUT_FROM_BYTES: usize = 64 * KIB;
+
+/// Bytes of the lines to the client that may still be unread when a `write` or `edit` starts. Its
+/// own line holds the whole file twice, and without the wait those of several calls pile up.
+pub const UNREAD_MAX_BYTES: usize = 256 * KIB;
+
+/// How long a `write` or `edit` waits for that, in case the client stopped reading.
+/// After such a wait there is no other until the client reads a line.
+pub const UNREAD_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a model request waits until the lines before it are written, in case the client stopped
+/// reading. After such a wait there is no other until the client reads a line.
+pub const TOLD_WAIT: Duration = Duration::from_millis(100);
+
 /// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to
 /// close, then for its last lines to be written, then for blocking work still running. A
 /// cancelled turn kills its commands at once, so the process is gone within 1 s.
@@ -130,12 +146,9 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const BLOCKING_THREADS: usize = 4;
 
 /// The stack of each thread that `cielr acp` starts. A mapping of 2 MiB, the usual size, can get a huge
-/// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own.
-pub const THREAD_STACK: usize = 2 * MIB - 64 * KIB;
-
-/// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
-/// size in memory, and the system holds further events for the next poll.
-pub const IO_EVENTS: usize = 64;
+/// page, and then its first byte takes 2 MiB of memory where Linux uses huge pages on its own. Linux
+/// joins a stack with a large block of the heap right above it, so it is smaller by more than a page.
+pub const THREAD_STACK: usize = 1536 * KIB;
 
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
 /// of `TOOL_RESULT_MAX_BYTES`, whichever is hit first.
@@ -171,12 +184,20 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a read of the session log waits on Windows while another program has the bytes locked.
+#[cfg(windows)]
+pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
+
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A ChatGPT token is refreshed when it expires within this long, but never before the
 /// `earliest_refresh_at` OpenAI gave with it.
 pub const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
+/// A request reads the sign-in file again when it was read longer ago than this, since another
+/// process may have changed it.
+pub const STORED_SIGN_IN_MAX_AGE: Duration = Duration::from_millis(10);
 
 /// The prompt `cielr run` reads from stdin. Past it the run fails before it sends anything.
 pub const RUN_PROMPT_MAX_BYTES: usize = 8 * MIB;
@@ -263,6 +284,9 @@ pub const NOT_LOADED_MAX: usize = 20;
 /// shorter tagged text, such as one a user types, always reaches the model.
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 
+/// How much of a file of root certificates is read at once, a few certificates.
+pub const ROOTS_READ_BYTES: usize = 32 * KIB;
+
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
 /// connection, which is retried.
 pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
@@ -291,18 +315,71 @@ pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
 /// costs a request. Past them the turn fails.
 pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 
+/// The head of an answer. A longer one fails the request.
+pub const HTTP_HEAD_MAX_BYTES: usize = 408 * KIB;
+
+/// What cielR keeps of an answer that comes while it still sends the request. More, and it leaves
+/// the rest of the request unsent.
+pub const HTTP_EARLY_ANSWER_MAX_BYTES: usize = 256 * KIB;
+
+/// Reads that cielR does at once from a connection between 2 requests. A server has nothing to say
+/// then but a few TLS session tickets, so cielR closes a connection with more to read.
+pub const HTTP_IDLE_READS_MAX: usize = 8;
+
+/// Header lines of an answer, and lines after its last chunk. More fail the request.
+pub const HTTP_HEADERS_MAX: usize = 100;
+
+/// What a server may write around the chunks of 1 answer: their extensions, and as much again
+/// after the last one. More fails the request.
+pub const HTTP_CHUNK_EXTRA_MAX_BYTES: usize = 16 * KIB;
+
+/// The answer of a proxy to `CONNECT`. A longer one fails the request.
+pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
+
+/// Reads for the rest of an answer that nobody wants. A server that sends without a pause must not
+/// hold up whoever drops it.
+pub const HTTP_READS_AT_DROP_MAX: usize = 4;
+
+/// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
+pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
+
+/// How old a connection that was opened before its request may get without an answer until the
+/// request opens another one beside it.
+pub const HTTP_AHEAD_ALONE: Duration = Duration::from_millis(200);
+
+/// The system asks a silent peer whether it is still there after this long, and again after the
+/// same time while it hears nothing. `HTTP_KEEPALIVE_PROBES` unanswered questions end the
+/// connection.
+pub const HTTP_KEEPALIVE: Duration = Duration::from_secs(15);
+#[cfg(not(windows))]
+pub const HTTP_KEEPALIVE_PROBES: u32 = 3;
+
+/// How long sent bytes may go unacknowledged before the system ends the connection.
+#[cfg(target_os = "linux")]
+pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
+
+/// Servers a client can resume TLS sessions with. A further one takes the place of the oldest.
+pub const TLS_SERVERS_REMEMBERED: usize = 32;
+
+/// Sessions a client can resume with 1 server. A further one takes the place of the oldest.
+pub const TLS_TICKETS_PER_SERVER: usize = 8;
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The longest wait a provider's `retry-after` header can ask for. A longer ask waits this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 
-/// Time a request's upload stops after each part of the answer that refuses it. When no more comes
-/// in it the upload goes on, for a provider that reads the whole request before it says why.
+/// How long a request's upload stops after each part of an early answer that refuses it. When no
+/// more comes meanwhile it goes on, for a provider that reads the whole request before it says why.
 pub const MODEL_REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
-/// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
+/// Bytes of a provider's or MCP server's error answer that are waited for. The rest is ignored.
 pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+
+/// Bytes of a provider's error answer that are read when they are here already, so the words of one
+/// a little over `ERROR_BODY_MAX_BYTES` count, and an endless one holds nothing up.
+pub const ERROR_BODY_ARRIVED_MAX_BYTES: usize = 128 * KIB;
 
 /// Characters of a provider's or MCP server's own words kept in an error message. Longer words
 /// are cut.
@@ -475,6 +552,9 @@ pub const REVIEW_FILE_PART_MIN_CHARS: usize = 1000;
 /// Bytes of a changed file that cielR reads for the Auto reviewer. A longer one is not shown.
 pub const REVIEW_FILE_MAX_BYTES: u64 = MIB as u64;
 
+/// A changed file is hashed in pieces of this size, which fit in a processor's first cache.
+pub const FILE_HASH_PIECE_BYTES: usize = 16 * KIB;
+
 /// Characters of the project's instruction files the Auto reviewer sees. Longer text keeps its
 /// start and end.
 pub const REVIEW_INSTRUCTIONS_MAX_CHARS: usize = 4000;
@@ -544,6 +624,16 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// The fewest characters a summary request that overflows on one item shortens the item to. An
 /// overflow past that fails the compaction.
 pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
+
+/// How much of a session log is read at once, while no line is longer.
+pub const LOG_READ_BYTES: usize = 64 * KIB;
+
+/// The entries of a native thread's history that may take memory in vain, for a compaction that
+/// follows in the log.
+pub const LOG_ENTRIES_IN_VAIN: usize = 2048;
+
+/// How much of the session log a compaction reads at once, while no item is longer.
+pub const LOG_READ_AHEAD_BYTES: u64 = 256 * KIB as u64;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and
 /// last `COMPACTION_SUMMARY_RESULT_MAX_CHARS / 2` characters of each text.

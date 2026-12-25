@@ -11,7 +11,7 @@ use super::store::{AuthFile, KeyEntry, Secret, Store};
 use crate::acp::ErrorClass;
 use crate::identity::NAME;
 use crate::limits::API_KEY_MAX_BYTES;
-use crate::model::{Api, Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 
 /// A route that signs in with an API key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,28 +137,20 @@ impl ApiKey {
         }
         Ok(deleted)
     }
-}
 
-impl Credentials for ApiKey {
-    async fn token(&self) -> Result<String, ModelError> {
+    /// The key to send: the one the process was given, or the one saved in `file`.
+    fn usable(&self, file: Option<AuthFile>) -> Result<String, ModelError> {
         let provider = self.route.provider();
         let auth_error = |message| ModelError::new(ErrorClass::Auth, false, message);
-        let key = match &self.given {
-            Some(key) => key.clone(),
-            None => {
-                let store = self.store.clone();
-                let mut file = blocking(move || store.read()).await?;
-                let entry = self.route.entry(&mut file).take();
-                let missing = || {
-                    auth_error(format!(
-                        "There is no {provider} API key; run `{}` or set {}",
-                        self.route.login_command(),
-                        self.route.variable()
-                    ))
-                };
-                entry.ok_or_else(missing)?.key
-            }
-        };
+        let saved = file.and_then(|mut file| self.route.entry(&mut file).take());
+        let key = self.given.clone().or(saved.map(|entry| entry.key));
+        let key = key.ok_or_else(|| {
+            auth_error(format!(
+                "There is no {provider} API key; run `{}` or set {}",
+                self.route.login_command(),
+                self.route.variable()
+            ))
+        })?;
         match problem(key.expose()) {
             None => Ok(key.expose().to_owned()),
             Some(problem) => Err(auth_error(format!(
@@ -166,6 +158,30 @@ impl Credentials for ApiKey {
                 self.remedy
             ))),
         }
+    }
+}
+
+impl Credentials for ApiKey {
+    async fn token(&self) -> Result<String, ModelError> {
+        let file = match self.given {
+            Some(_) => None,
+            None => {
+                let store = self.store.clone();
+                Some(blocking(move || store.read()).await?)
+            }
+        };
+        self.usable(file)
+    }
+
+    fn stored(&self) -> ReadStored {
+        let key = self.clone();
+        Box::new(move || {
+            let file = match key.given {
+                Some(_) => None,
+                None => key.store.read().ok(),
+            };
+            key.usable(file).ok().map(Stored::new)
+        })
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {

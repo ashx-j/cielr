@@ -50,7 +50,8 @@ CHAINS = {
 }
 MODELS = {"chatgpt": "gpt-6-astra", "openai": "gpt-6-sol", "anthropic": "claude-opus-5-6", "claude": "claude-opus-5-6"}
 KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
-PICTURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+# As large as a screenshot. cielR cuts images out of a prompt only from 64 KB on.
+PICTURE = base64.b64encode(b"\x89PNG\r\n\x1a\n" + random.Random(1).randbytes(300_000)).decode()
 CLAUDE = Path(os.environ.get("CIELR_CLAUDE_PATH") or Path.home() / ".local/bin/claude").resolve()
 # Under valgrind an answer can take minutes.
 PATIENCE = 900
@@ -155,7 +156,7 @@ class Provider(BaseHTTPRequestHandler):
             if isinstance(event, threading.Event):
                 event.wait(PATIENCE)
                 continue
-            time.sleep(0.003)
+            time.sleep(self.server.pause)
             self.piece(event)
         self.wfile.write(b"0\r\n\r\n")
 
@@ -241,7 +242,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port, tls=None):
         super().__init__(("127.0.0.1", port), Provider)
         # What the model says to the next requests, each a list of items or the status of a refusal.
-        self.tls, self.script, self.open, self.answers, self.searched = tls, queue.Queue(), [], 0, False
+        self.tls, self.script, self.open, self.answers, self.searched, self.pause = tls, queue.Queue(), [], 0, False, 0.003
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def handle_error(self, *_):
@@ -260,15 +261,15 @@ def pieces(text, size=5):
 
 
 def responses(items, number):
-    """An answer of OpenAI's. An item is a text, a call `(tool, arguments, ...)`, or a mark that goes
-    through as it is. Each answer starts with a thought."""
+    """An answer of OpenAI's. An item is a text, a call `(tool, arguments, ...)`, a thought `[text]`, or
+    a mark that goes through as it is. Each answer starts with a thought."""
     yield {"type": "response.created", "response": {"id": f"resp_{number}", "status": "in_progress"}}
     done = []
-    for index, item in enumerate([None, *items]):
+    for index, item in enumerate([["I look at the files first."], *items]):
         at = {"output_index": index, "item_id": f"item_{number}_{index}"}
-        if item is None:
+        if isinstance(item, list):
             whole = {"type": "reasoning", "id": at["item_id"], "encrypted_content": "c2VjcmV0" * 100,
-                     "summary": [{"type": "summary_text", "text": "I look at the files first."}]}
+                     "summary": [{"type": "summary_text", "text": item[0]}]}
             empty, kind, text = {"summary": []}, "reasoning_summary_text", whole["summary"][0]["text"]
             place = {"summary_index": 0}
         elif isinstance(item, tuple):
@@ -355,20 +356,22 @@ def proxy():
 class Ciel:
     """Ciel's side of a running `cielr acp`. Its messages are those of `reference/wire/`."""
 
-    def __init__(self, scratch, provider, work, route, **env):
+    def __init__(self, scratch, provider, work, route, pipes=False, program="cielr", **env):
         self.scratch, self.provider, self.work, self.route = scratch, provider, work, route
         env = {"HOME": f"{scratch}/user", "CIELR_HOME": f"{scratch}/home", "PATH": f"{scratch}/user/.local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                "CIEL_THREAD_ID": "thread-1", **({KEYS[route]: "sk-layout"} if route in KEYS else {}), **env}
         self.errors = open(scratch / "stderr", "w+")
-        # Sockets, because Ciel runs on Node, which gives a child those and not pipes.
-        ours, theirs = zip(socket.socketpair(), socket.socketpair())
-        self.process = subprocess.Popen([scratch / "cielr", "acp", "--route", route], env=env, cwd=work.folder,
+        # Ciel runs on Node, which gives a child sockets. Most other clients give it pipes.
+        ours, theirs = ((), (subprocess.PIPE,) * 2) if pipes else zip(socket.socketpair(), socket.socketpair())
+        self.process = subprocess.Popen([scratch / program, "acp", "--route", route], env=env, cwd=work.folder,
                                         stdin=theirs[0], stdout=theirs[1], stderr=self.errors)
-        self.process.stdin, self.process.stdout = ours[0].makefile("wb"), ours[1].makefile("rb")
-        for end in ours + theirs:
-            end.close()
-        self.heard, self.news, self.number = [], threading.Condition(), 1 << 30
-        threading.Thread(target=self.read, daemon=True).start()
+        if not pipes:
+            self.process.stdin, self.process.stdout = ours[0].makefile("wb"), ours[1].makefile("rb")
+            for end in ours + theirs:
+                end.close()
+        self.heard, self.news, self.number, self.choice = [], threading.Condition(), 1 << 30, "allow_once"
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         lines = (json.loads(line)["message"] for line in open(WIRE / "close-and-resume.ndjson") if '"from":"client"' in line)
         self.fixture = {line["method"]: line["params"] for line in lines}
         self.call("initialize", self.fixture["initialize"])
@@ -386,8 +389,8 @@ class Ciel:
             self.news.notify_all()
 
     def reply(self, asked):
-        """Allows a tool once, or answers each question with its first choice."""
-        result = {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+        """Answers whether a tool may run with `choice`, and each question with its first choice."""
+        result = {"outcome": {"outcome": "selected", "optionId": self.choice}}
         if asked["method"] == "elicitation/create":
             questions = asked["params"]["requestedSchema"]["properties"]
             result = {"action": "accept", "content": {name: question["oneOf"][0]["const"] for name, question in questions.items()},
@@ -446,11 +449,11 @@ class Ciel:
         params = {**self.fixture["session/resume"], "cwd": str(self.work.folder), **more}
         if method == "session/new":
             del params["sessionId"]
-        server = params["mcpServers"][0]
-        server["url"] = f"http://127.0.0.1:{CIEL}/mcp"
-        # Only the routes that load a tool late in a way of their own get the second header.
-        server["headers"] = [{**header, "value": "Bearer ciel" if header["value"] == "<any>" else header["value"]}
-                             for header in server["headers"][:2 if self.route in ("chatgpt", "openai") else 1]]
+        for server in params["mcpServers"]:
+            server["url"] = f"http://127.0.0.1:{CIEL}/mcp"
+            # Only the routes that load a tool late in a way of their own get the second header.
+            server["headers"] = [{**header, "value": "Bearer ciel" if header["value"] == "<any>" else header["value"]}
+                                 for header in server["headers"][:2 if self.route in ("chatgpt", "openai") else 1]]
         result = self.call(method, params)
         self.session = result.get("sessionId", params.get("sessionId"))
         for option, value in ("model", MODELS[self.route]), ("reasoningEffort", "high"), ("mode", mode):
@@ -500,6 +503,13 @@ class Ciel:
         self.prompt("Build it.")()
         self.turns_end(since, 2)
 
+    def server(self):
+        """Has the model start a command that runs on, and returns its id."""
+        since = len(self.heard)
+        self.turn("Start the server.", [("bash", {"command": "echo ready; sleep 300", "background": True})], ["It runs."])
+        started = self.wait(lambda message: "taskId" in (message.get("params", {}).get("update", {}).get("rawOutput") or {}), since)
+        return started["params"]["update"]["rawOutput"]["taskId"]
+
     def show(self, what):
         time.sleep(0.5)
         held = tree.file_pages(self.process.pid, self.scratch / "cielr")
@@ -511,12 +521,72 @@ class Ciel:
         if self.process.wait(PATIENCE):
             raise SystemExit(f"cielr exited with {self.process.returncode}")
 
+    def kill(self):
+        """Ends cielR before it runs what a thread runs at its end."""
+        self.process.kill()
+        self.process.wait()
+        self.process.stdin.close()
+        # What reads its constants with valgrind lives on until here.
+        self.reader.join(PATIENCE)
+
+
+def bare(start, work, write):
+    """The least that a thread runs while it is open, with a client that has no MCP server, as its user has none."""
+    home = work.folder.parent / "home"
+    (home / "mcp.json").unlink()
+    for folder in "skills", "commands":
+        shutil.rmtree(home / folder)
+    for pipes in False, True:
+        ciel = start("chatgpt", pipes=pipes)
+        ciel.activate("session/new", mcpServers=[])
+        if pipes:
+            ciel.show("bare thread")
+        ciel.kill()
+
 
 def empty(start, work, write):
-    """What every thread runs, before its first prompt."""
     ciel = start("chatgpt")
     ciel.activate("session/new")
     ciel.show("empty thread")
+    ciel.end()
+
+
+def reopened(start, work, write):
+    """A long thread that the user only looks at."""
+    session, *_ = chatgpt.thread_150k(work.folder.parent / "home", work.folder, work.rng, write)
+    ciel = start("chatgpt")
+    ciel.activate("session/resume", sessionId=session)
+    ciel.show("reopened thread")
+    ciel.end()
+
+
+def answered(start, work, write):
+    """The least that a turn runs."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn("Hello.", [write(150)], told=write(5000))
+    ciel.show("first answer")
+    ciel.end()
+
+
+def uses(tool, start, work, write):
+    """A turn that calls 1 tool."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn("Go on.", [TOOLS[tool](work)], [write(300)], told=write(5000))
+    ciel.end()
+
+
+def returned(start, work, write):
+    """The user goes on in a thread that cielR wrote itself. What it runs to write it does not count."""
+    first = start("chatgpt", program="other")
+    first.activate("session/new")
+    first.script([work.grep(), work.read(8000)], [work.edit(), work.bash()], [write(800)])
+    first.ended(first.prompt("Repair the parser.", {"type": "image", "data": PICTURE, "mimeType": "image/png"}, told=write(5000)))
+    first.end()
+    ciel = start("chatgpt")
+    ciel.activate("session/resume", sessionId=first.session)
+    ciel.turn("Read it again.", [work.read(10000), work.grep()], [write(800)], told=write(5000))
     ciel.end()
 
 
@@ -577,6 +647,33 @@ def resumed(start, work, write):
     ciel.end()
 
 
+def varied(start, work, write):
+    """The other options of the tools, what fails in them, and a command of the user's."""
+    path, text = next((path, text) for path, text in work.files.items() if path.startswith("src/"))
+    first, second, *_, last = text.splitlines()
+    (work.folder / "screen.png").write_bytes(base64.b64decode(PICTURE))
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn(
+        "Look around.",
+        [("grep", {"pattern": "TOKEN|store", "ignoreCase": True, "glob": "*.rs", "context": 2, "limit": 5}), ("grep", {"pattern": "no such text"}),
+         ("find", {"pattern": "src/**/*.rs"}), ("ls", {"path": "src"})],
+        [("read", {"path": path, "offset": 20, "limit": 30}), ("read", {"path": "screen.png"}), ("read", {"path": "missing.rs"})],
+        [("edit", {"path": path, "edits": [{"oldText": "no such text", "newText": ""}]}),
+         ("edit", {"path": path, "edits": [{"oldText": first, "newText": second}, {"oldText": last, "newText": ""}]})],
+        [("bash", {"command": "echo broken >&2; exit 3"}), ("bash", {"command": "seq 3000"}), ("bash", {"command": "sleep 60", "timeout": 1})],
+        [write(800)],
+        told=write(5000))
+    task = ciel.server()
+    ciel.turn("Does it run?", [("bash_output", {"taskId": task})], [("bash_stop", {"taskId": task})], ["It did."])
+    ciel.call("_cielr/background_stop", {"sessionId": ciel.session, "taskId": ciel.server()})
+    ciel.turn("/fix the parser", ["It is fixed."])
+    ciel.option("mode", "ask")
+    ciel.choice = "reject_once"
+    ciel.turn("Tidy up.", [work.write(), work.bash()], ["Then not."])
+    ciel.end()
+
+
 def careful(start, work, write):
     """Threads that ask before they act, and a fork."""
     ciel = start("chatgpt")
@@ -607,18 +704,47 @@ def other_route(route, start, work, write):
     ciel.end()
 
 
-def claude(start, work, write):
-    """A thread on the Claude route. Claude Code trusts the made-up authorities only when it is told to."""
+def signed_in(start, work):
+    """Starts threads on the Claude route. Claude Code trusts the made-up authorities only when it is told to."""
     user = work.folder.parent / "user"
     (user / ".local/bin").mkdir(parents=True)
     (user / ".local/bin/claude").symlink_to(CLAUDE)
     chatgpt.write(user / ".claude/.credentials.json", json.dumps({"claudeAiOauth": {
         "accessToken": "sk-ant-oat01-layout", "refreshToken": "sk-ant-ort01-layout", "expiresAt": int(time.time() + 6 * 3600) * 1000,
         "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}}))
-    trusted = {"NODE_EXTRA_CA_CERTS": str(work.folder.parent / "tls/authorities.pem")}
-    ciel, told = start("claude", **trusted), write(5000)
+    return functools.partial(start, "claude", NODE_EXTRA_CA_CERTS=str(work.folder.parent / "tls/authorities.pem"))
+
+
+def streamed(start, work, write):
+    """An answer with as many pieces of a thought, of a tool's arguments and of text. They come so far
+    apart that cielR sleeps between them, also under Valgrind."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.provider.pause = 0.05
+    call = work.write()
+    size = len(json.dumps(call[1]))
+    ciel.turn("Describe the parser.", [[write(size)], call], [write(size)], told=write(5000))
+    ciel.end()
+
+
+def claude_empty(start, work, write):
+    """What every thread on the Claude route runs before a prompt, first as a new one and then reopened."""
+    start = signed_in(start, work)
+    ciel = start()
     ciel.activate("session/new")
     ciel.show("empty Claude thread")
+    ciel.end()
+
+    again = start()
+    again.activate("session/resume", sessionId=ciel.session)
+    again.show("reopened Claude thread")
+    again.end()
+
+
+def claude(start, work, write):
+    start = signed_in(start, work)
+    ciel, told = start(), write(5000)
+    ciel.activate("session/new")
     ciel.turn(
         "Repair the parser.",
         [work.grep(), ("grep", {"pattern": r"let \w+_\d+ = (parse|store)"}), ("find", {"pattern": "*.rs"}), ("ls", {})],
@@ -638,17 +764,33 @@ def claude(start, work, write):
     ciel.turn("Which file was it?", ["The parser."], told=told)
     ciel.end()
 
-    again = start("claude", **trusted)
+    again = start()
     again.activate("session/resume", sessionId=ciel.session)
     again.turn("Read it again.", [work.read(10000)], [write(800)], told=told)
     again.end()
 
 
+# The tools of cielR that coding work calls, the most common first. The list keeps this order.
+TOOLS = {
+    "bash": lambda work: work.bash(),
+    "read": lambda work: work.read(8000),
+    "edit": lambda work: work.edit(),
+    "grep": lambda work: work.grep(),
+    "write": lambda work: work.write(),
+    "find": lambda work: ("find", {"pattern": "*.rs"}),
+    "ls": lambda work: ("ls", {}),
+    "todo_write": lambda work: ("todo_write", {"todos": [{"content": "Test it", "status": "in_progress"}]}),
+}
+# What threads do before their first prompt, the simplest first.
+STARTS = {"bare": bare, "empty": empty, "reopened": reopened, "claude_empty": claude_empty}
 # From what most threads do to what few do, because the list keeps this order.
 PLAYS = {
-    "empty": empty,
+    **STARTS,
+    "answered": answered,
+    "returned": returned,
     "everyday": everyday,
     "resumed": resumed,
+    "varied": varied,
     "careful": careful,
     "openai": functools.partial(other_route, "openai"),
     "anthropic": functools.partial(other_route, "anthropic"),
@@ -657,12 +799,14 @@ PLAYS = {
 
 
 def sign_in(home, version):
-    """The sign-in and the settings of the user, who has 2 MCP servers."""
+    """The sign-in and the settings of the user, who has 2 MCP servers, a skill and a command."""
     chatgpt.sign_in(home, version)
     status = json.loads((home / "status/chatgpt.json").read_text())
     for route, model in MODELS.items():
         models = [{**status["models"][0], "id": model}]
         chatgpt.write(home / f"status/{route}.json", json.dumps({**status, "route": route, "models": models}))
+    chatgpt.write(home / "skills/tidy/SKILL.md", "---\nname: tidy\ndescription: How to tidy a file.\n---\n\nRemove what nothing uses.\n")
+    chatgpt.write(home / "commands/fix.md", "---\ndescription: Repair something\n---\n\nRepair $ARGUMENTS and test it.\n")
     chatgpt.write(home / "notes.py", NOTES)
     chatgpt.write(home / "mcp.json", json.dumps({"mcpServers": {
         "tracker": {"type": "http", "url": "https://tools.example.com/mcp", "headers": {"Authorization": "Bearer tracker"}},
@@ -690,7 +834,12 @@ def main(binary, what):
         for folder in "home", "user", "work/.git", "tls":
             (scratch / folder).mkdir(parents=True)
         (scratch / "work/.git/HEAD").write_text("ref: refs/heads/main\n")
+        (scratch / "work/.gitignore").write_text("/target\n*.log\n")
         shutil.copy(binary, scratch / "cielr")
+        # The recorder knows the binary by its bytes, so it does not see what this one runs.
+        shutil.copy(binary, scratch / "other")
+        with open(scratch / "other", "ab") as other:
+            other.write(b"\n")
         version = subprocess.run([scratch / "cielr", "--version"], capture_output=True, text=True, check=True)
         sign_in(scratch / "home", version.stdout.split()[1])
         certificates(scratch / "tls")
@@ -703,7 +852,8 @@ def main(binary, what):
         write = prose(rng)
         work = Workspace(scratch / "work", rng, write)
         start = functools.partial(Ciel, scratch, provider, work)
-        PLAYS[what](start, work, write)
+        play = functools.partial(uses, what) if what in TOOLS else {**PLAYS, "streamed": streamed}[what]
+        play(start, work, write)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

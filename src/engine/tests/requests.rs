@@ -1,14 +1,20 @@
 //! The exact requests of the native routes, against the fake model server.
 
-use std::time::SystemTime;
+use std::net::TcpListener;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    LIMIT, Scratch, answer, body, call_in, engine_on, message, new_thread_with, settings, turn,
+    Accounts, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine_on, engine_with, message,
+    new_thread, new_thread_with, settings, turn,
 };
-use crate::engine::{Listen, Settings, Stop, Thread, ToolSet};
+use crate::acp::ErrorClass;
+use crate::engine::native::History;
+use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
@@ -76,6 +82,159 @@ fn a_key_sends_the_plans_requests_and_leaves_its_summary_out_of_the_cache() {
         let before = pair[0].strip_suffix("]}").unwrap();
         assert!(pair[1].starts_with(before), "{}", pair[1]);
     }
+}
+
+#[test]
+fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
+    fn cut(bytes: &[u8]) -> Vec<u8> {
+        bytes[..bytes.len() / 2].to_vec()
+    }
+    fn moved(bytes: &[u8]) -> Vec<u8> {
+        [b"    ", bytes].concat()
+    }
+    // In the middle of an item, of the same length, and no UTF-8.
+    fn overwritten(bytes: &[u8]) -> Vec<u8> {
+        let at = bytes.windows(3).position(|text| text == b"Hi.").unwrap();
+        [&bytes[..at], b"ab\xff", &bytes[at + 3..]].concat()
+    }
+    let damages = [cut as fn(&[u8]) -> Vec<u8>, moved, overwritten];
+    let cases = [Api::ChatGpt, Api::Anthropic].map(|api| damages.map(|damage| (api, damage)));
+    for (api, damage) in cases.into_iter().flatten() {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let (first, settings) = match api {
+                Api::Anthropic => (Reply::blocks(&[text("Hi.")], "end_turn"), claude("medium")),
+                _ => (answer(&[message("Hi.")]), settings(None)),
+            };
+            let server = FakeServer::start(vec![first]).await;
+            let engine = engine_on(&scratch, server.url(), api);
+            let thread = new_thread_with(&engine, &scratch, None, settings).await;
+            assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, thread.id());
+            let bytes = std::fs::read(&log).unwrap();
+            std::fs::write(&log, damage(&bytes)).unwrap();
+
+            let failure = turn(&thread, "go on").await.0.unwrap_err();
+            assert_eq!(failure.class, ErrorClass::Internal);
+            assert!(!failure.retryable);
+            let named = format!("Could not read {}", log.display());
+            assert!(failure.message.contains(&named), "{failure:?}");
+            let why = "something else changed it, resume the thread to read it again";
+            assert!(failure.message.contains(why), "{failure:?}");
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+}
+
+#[test]
+fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn() {
+    let edited = |log: String| log.replace("Hi.", "Ho.");
+    let appended = |log: String| {
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let line = json!({"seq": last["seq"].as_u64().unwrap() + 1, "user": message("Ho.")});
+        format!("{log}{line}\n")
+    };
+    // The turns that fail before the resume, or `None` for a thread that is not open.
+    for (change, failing) in [
+        (&edited as &dyn Fn(String) -> String, Some(2)),
+        (&edited, Some(0)),
+        (&edited, None),
+        (&appended, Some(0)),
+        (&appended, None),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let made = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            assert_eq!(turn(&made, "hello").await.0, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, made.id());
+            let thread = match failing {
+                Some(_) => made,
+                None => {
+                    made.close().await.unwrap();
+                    engine.resume(made.id(), settings(None)).await.unwrap()
+                }
+            };
+            let changed = change(std::fs::read_to_string(&log).unwrap());
+            std::fs::write(&log, &changed).unwrap();
+
+            if let Some(turns) = failing {
+                for _ in 0..turns {
+                    assert!(turn(&thread, "go on").await.0.is_err());
+                }
+                thread.resumed();
+            }
+            assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+            let sent = String::from_utf8(body(&server, 1)).unwrap();
+            assert!(sent.contains("Ho."), "{sent}");
+            assert_eq!(sent.contains("Hi."), changed.contains("Hi."), "{sent}");
+            assert!(std::fs::read_to_string(&log).unwrap().starts_with(&changed));
+        });
+    }
+}
+
+/// An editor saves a file by replacing it. The turns after that are only in the old file, which the
+/// thread still has open.
+#[cfg(unix)]
+#[test]
+fn a_resume_keeps_the_turns_that_a_replaced_log_lacks() {
+    let edit = |log: &str| log.replace("Hi.", "Ho.");
+    for (replaced, turns) in [
+        (str::to_owned as fn(&str) -> String, 1),
+        (edit, 1),
+        (edit, 0),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes.", "Bye."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, thread.id());
+            let copy = log.with_extension("copy");
+            std::fs::write(&copy, replaced(&std::fs::read_to_string(&log).unwrap())).unwrap();
+            std::fs::rename(&copy, &log).unwrap();
+            for _ in 0..turns {
+                assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+            }
+
+            thread.resumed();
+            assert_eq!(turn(&thread, "and on").await.0, Ok(Stop::EndTurn));
+            let sent = String::from_utf8(body(&server, 1 + turns)).unwrap();
+            let has = ["Hi.", "Ho.", "go on", "Yes."].map(|text| sent.contains(text));
+            assert_eq!(
+                has,
+                [turns == 1, turns == 0, turns == 1, turns == 1],
+                "{sent}"
+            );
+        });
+    }
+}
+
+/// As in the release, which never read the log of an open thread again.
+#[test]
+fn an_open_thread_goes_on_after_a_resume_when_something_added_a_broken_line_to_its_log() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["Hi.", "Yes."].map(|text| answer(&[message(text)]));
+        let server = FakeServer::start(replies.into()).await;
+        let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+        let log = log_path(&scratch, thread.id());
+        let whole = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, format!("{whole}no record\n")).unwrap();
+
+        thread.resumed();
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(sent.contains("Hi."), "{sent}");
+        let after = std::fs::read_to_string(&log).unwrap();
+        assert!(after.starts_with(&whole) && !after.contains("no record"));
+    });
 }
 
 fn text(text: &str) -> Value {
@@ -369,5 +528,63 @@ fn an_answer_that_does_not_fit_a_strict_tool_is_asked_for_once_more() {
         assert!(failure.message.contains("does not fit"), "{failure:?}");
         assert_eq!(server.seen().len(), 4);
         assert!(!scratch.file("a.txt").exists());
+    });
+}
+
+/// The connection of a first request opens while the turn still prepares it.
+#[test]
+fn a_turn_connects_only_with_its_log_locked_and_a_usable_sign_in() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", provider.local_addr().unwrap());
+        let accounts = Accounts::default();
+        let engine = engine_with(&scratch, url, Rc::clone(&accounts));
+        let failure = async |thread| turn(thread, "hi").await.0.unwrap_err();
+
+        let thread = new_thread(&engine, &scratch, Some("1")).await;
+        let signed_out = failure(&thread).await;
+        assert_eq!(signed_out.class, ErrorClass::Auth);
+        let message = "1 is signed out. Run cielr login chatgpt.";
+        assert_eq!(signed_out.message, message);
+        assert!(provider.accept().is_err(), "connected without a sign-in");
+
+        accounts.borrow_mut().insert("1".into(), "token".into());
+        let thread = new_thread(&engine, &scratch, Some("1")).await;
+        let other = History::load(&scratch.home(), thread.id(), |_| unreachable!());
+        let lock = other.unwrap().lock().unwrap();
+        let busy = failure(&thread).await;
+        assert_eq!(busy.class, ErrorClass::SessionBusy);
+        assert_eq!(busy.message, "another cielr process holds the session");
+        assert!(provider.accept().is_err(), "connected without the lock");
+
+        drop(lock);
+        // It goes on without the user's MCP servers when it cannot read their files.
+        std::fs::write(scratch.home().join("mcp.json"), "{").unwrap();
+        std::fs::create_dir_all(scratch.file(".cielr")).unwrap();
+        std::fs::write(scratch.file(".cielr/mcp.json"), "{").unwrap();
+        let connected = async {
+            while provider.accept().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = turn(&thread, "hi") => panic!("the turn ended: {ended:?}"),
+            () = connected => {}
+        }
+    });
+}
+
+#[test]
+fn a_turn_does_not_wait_for_a_look_at_the_sign_in_that_hangs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let accounts = Accounts::default();
+        (accounts.borrow_mut()).insert(SLOW_SIGN_IN.into(), "token".into());
+        let engine = engine_with(&scratch, server.url(), accounts);
+        let thread = new_thread(&engine, &scratch, Some(SLOW_SIGN_IN)).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
     });
 }

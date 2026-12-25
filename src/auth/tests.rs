@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::Url;
 use serde_json::json;
 
 use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use super::testkit::{FakeOAuth, TempHome};
 use crate::acp::ErrorClass;
+use crate::http::Url;
 use crate::limits::BLOCKING_THREADS;
 use crate::model::Credentials;
 use crate::model::responses::http_client;
@@ -211,7 +211,6 @@ fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
     fake.set_token_delay(Duration::from_millis(200));
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(BLOCKING_THREADS)
@@ -520,6 +519,24 @@ fn a_failed_refresh_request_keeps_the_sign_in_and_is_retryable() {
 }
 
 #[test]
+fn a_sign_in_is_ready_only_with_a_token_that_needs_no_refresh() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    let fresh = registration(1, "a1", now() + 3000);
+    let expiring = registration(2, "b1", now() + 30);
+    let mut signed_out = registration(3, "c1", now() + 3000);
+    signed_out.tokens = None;
+    seed(&home, vec![fresh, expiring, signed_out], 1);
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        assert!(chatgpt.credentials(1).stored()().is_some());
+        for id in [2, 3, 4] {
+            assert!(chatgpt.credentials(id).stored()().is_none());
+        }
+    });
+    assert!(fake.token_forms().is_empty());
+}
+
+#[test]
 fn a_401_before_earliest_refresh_at_is_auth_without_a_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     let mut early = registration(1, "a1", now() + 30);
@@ -574,6 +591,9 @@ fn a_pasted_redirect_is_checked_for_origin_path_and_state() {
                 "{wrong}"
             );
         }
+        let without_scheme = sign_in.callback(&format!("localhost:1455/auth/callback?{tail}"));
+        let why = "That is not the address of this sign-in's callback";
+        assert_eq!(without_scheme.unwrap_err(), CallbackError::NotOurs(why));
         let declined =
             format!("http://127.0.0.1:1455/auth/callback?error=access_denied&state={state}");
         assert!(matches!(

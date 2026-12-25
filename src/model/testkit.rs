@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -30,7 +30,17 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{Credentials, ErrorClass, ModelError};
+use super::{Credentials, ErrorClass, ModelError, ReadStored, Stored};
+
+/// Answers with an event stream of `start` and then comments, until the client goes away. Windows
+/// has the next ones ready at each read. On Linux a client finds short pauses.
+pub fn send_comments(mut stream: std::net::TcpStream, start: &str) {
+    use std::io::Write;
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+    let _ = write!(stream, "{head}{start}");
+    let comments = ":\n".repeat(50_000);
+    while stream.write_all(comments.as_bytes()).is_ok() {}
+}
 
 /// What the server answers to one request.
 pub enum Reply {
@@ -452,6 +462,12 @@ impl Credentials for FakeCredentials {
         Ok(self.token.borrow().clone())
     }
 
+    fn stored(&self) -> ReadStored {
+        let signed_in = self.signed_out != SignedOut::Always;
+        let token = signed_in.then(|| self.token.borrow().clone());
+        Box::new(move || token.map(Stored::new))
+    }
+
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if self.signed_out == SignedOut::AtRefresh {
@@ -471,10 +487,6 @@ impl Credentials for FakeCredentials {
 
 /// Runs a test on a current-thread runtime, as cielR runs, and fails it after `limit`.
 pub fn run<F: Future>(limit: Duration, test: F) -> F::Output {
-    static CRYPTO: Once = Once::new();
-    CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

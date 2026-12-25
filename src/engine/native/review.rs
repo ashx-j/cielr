@@ -2,25 +2,26 @@
 //! line about its decision.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::io;
 use std::time::Instant;
 
 use super::bodies::PrefixBody;
 use super::{
-    CHANGED_MEANWHILE, Call, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, blocking, lock, named,
+    CHANGED_MEANWHILE, Call, Entry, History, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
+    blocking, lock, named,
 };
-use crate::approvals::files::{ChangedFiles, Content, Pending};
+use crate::approvals::files::{ChangedFiles, Content, FileHash, Pending};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
     Verdict, needs_review,
 };
+use crate::engine::Sink;
 use crate::engine::changed::Changes;
-use crate::engine::{Prompt, Sink};
 use crate::limits::{REVIEW_OTHER_ACTIONS, REVIEW_REJECTIONS};
 use crate::model::Credentials;
 use crate::model::responses::{self, ItemView};
 use crate::prompt;
-use crate::session::record::{Acted, Asked, Entry, Record, Subject};
+use crate::session::record::{Acted, Asked, LogItem, Record};
 use crate::tools::{self, Input, Private};
 
 /// What `Turn::review` made of a call.
@@ -29,7 +30,7 @@ pub(super) struct Reviewed {
     /// The changed files the block is about, which `Verdict::Block` names.
     pub cited: Vec<Content>,
     /// The hash of the content the call would give its file, when any command may run that.
-    pub judged: Option<String>,
+    pub judged: Option<FileHash>,
     /// The result of an `edit` that does not fit its file, which must not run: the file may change
     /// so that it fits.
     pub unfit: Option<String>,
@@ -48,14 +49,24 @@ impl Reviewed {
             unfit,
         }
     }
+
+    fn blocked(reason: &str) -> Reviewed {
+        Reviewed {
+            verdict: Verdict::block(reason),
+            cited: Vec::new(),
+            judged: None,
+            unfit: None,
+        }
+    }
 }
 
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
     /// that needs no review is allowed, but a `write` or `edit` always gets one while a background
     /// command runs that may load the file later. A steering message that arrives while a review runs may
-    /// change what the user wants, so the call is reviewed again with it. Each decision is
-    /// logged with the time its review took.
+    /// change what the user wants, so the call is reviewed again with it. Each decision of
+    /// the reviewer is logged with the time it took. A call is blocked without one when the log cannot
+    /// be read.
     pub(super) async fn review(
         &self,
         call: &Call,
@@ -90,21 +101,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         loop {
             self.sink.delivered().await;
-            let (seen, waiting) = {
-                let (state, log) = (thread.state.borrow(), lock(&thread.log));
+            let (queued, waiting, rejections) = {
+                let state = thread.state.borrow();
                 let turn = state.turn.as_ref().expect("a running turn has its slot");
-                let mut seen = ReviewContext::read(&log, &turn.queue, &call.call_id);
-                seen.rejections = state.rejections.latest(REVIEW_REJECTIONS);
-                if let (Input::BashStop(args), Some(command)) = (&call.input, self.stopped_by(call))
-                {
-                    seen.actions.push(Action {
-                        name: format!("bash (background command {})", args.task_id),
-                        arguments: approvals::shown_arguments(&command),
-                        state: ActionState::Ran,
-                    });
-                }
-                (seen, turn.queue.len())
+                let queued = turn.queue.iter().filter_map(|prompt| prompt.asked.clone());
+                let rejections = state.rejections.latest(REVIEW_REJECTIONS);
+                (queued.collect::<Vec<_>>(), turn.queue.len(), rejections)
             };
+            let id = call.call_id.clone();
+            let order_base = lock(&thread.log).order_base;
+            let read =
+                move |history: &History| ReviewContext::read(history, order_base, &queued, &id);
+            let Ok(mut seen) = thread.read_log(read).await else {
+                return Reviewed::blocked(UNREADABLE_LOG);
+            };
+            if let (Input::BashStop(args), Some(command)) = (&call.input, self.stopped_by(call)) {
+                seen.actions.push(Action {
+                    name: format!("bash (background command {})", args.task_id),
+                    arguments: approvals::shown_arguments(&command),
+                    state: ActionState::Ran,
+                });
+            }
             let files = match &command {
                 None => ChangedFiles::default(),
                 Some(command) => self.changed_files(command).await,
@@ -122,7 +139,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 description: description.as_deref(),
                 target,
                 rerunning: &rerunning,
-                rejections: &seen.rejections,
+                rejections: &rejections,
                 files: Some(&files),
                 pending: pending.as_ref(),
             };
@@ -231,24 +248,27 @@ struct ReviewContext {
     instructions: Option<String>,
     asked: Vec<Asked>,
     actions: Vec<Action>,
-    rejections: Vec<Subject>,
 }
 
 impl ReviewContext {
-    /// Reads the log and the steering messages in `queue` for a review of call `call_id`.
-    /// Tool results are never read, and of a prompt only its `Asked`.
-    fn read(log: &Log, queue: &VecDeque<Prompt>, call_id: &str) -> ReviewContext {
-        let instructions = (log.history.prefix())
+    /// Reads the log for a review of call `call_id`, with `queue`, the user's words in the waiting
+    /// steering messages, which come after `order_base`. Of the request items it reads only the calls
+    /// it shows.
+    fn read(
+        history: &History,
+        order_base: u64,
+        queue: &[Asked],
+        call_id: &str,
+    ) -> io::Result<ReviewContext> {
+        let instructions = (history.prefix())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = log.history.entries();
+        let entries = history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some((asked.order, asked)),
             _ => None,
         });
-        let queued = (queue.iter())
-            .filter_map(|prompt| prompt.asked.as_ref())
-            .map(|asked| (log.order_base + asked.order, asked));
+        let queued = (queue.iter()).map(|asked| (order_base + asked.order, asked));
         let mut asked: Vec<(u64, &Asked)> = logged.chain(queued).collect();
         asked.sort_by_key(|(order, _)| *order);
         let mut last = LastAsked::default();
@@ -259,51 +279,68 @@ impl ReviewContext {
             .collect();
         asked.reverse();
 
-        let calls = turn_actions(entries);
-        let pending = (calls.iter()).position(|(_, acted)| acted.call_id == call_id);
+        let calls = turn_calls(entries);
+        let pending = (calls.iter()).position(|call| call.call_id == call_id);
         let pending = pending.unwrap_or(calls.len());
-        let from = pending.saturating_sub(REVIEW_OTHER_ACTIONS);
-        let actions = (calls.into_iter().enumerate())
-            .filter(|(index, _)| *index != pending)
-            .skip(from)
+        let read = |call: &TurnCall<'_>| call.read(history).transpose();
+        let mut before = (calls[..pending].iter().rev())
+            .filter_map(read)
             .take(REVIEW_OTHER_ACTIONS)
-            .map(|(index, (_, acted))| Action {
-                name: acted.name,
-                arguments: acted.arguments,
-                state: match acted.rejected {
-                    true => ActionState::Rejected,
-                    false if index > pending => ActionState::Waiting,
-                    false => ActionState::Ran,
-                },
-            })
-            .collect();
-        ReviewContext {
+            .collect::<io::Result<Vec<Acted>>>()?;
+        before.reverse();
+        let after = (calls.iter().skip(pending + 1))
+            .filter_map(read)
+            .take(REVIEW_OTHER_ACTIONS - before.len())
+            .collect::<io::Result<Vec<Acted>>>()?;
+        let action = |acted: Acted, state| Action {
+            name: acted.name,
+            arguments: acted.arguments,
+            state: match acted.rejected {
+                true => ActionState::Rejected,
+                false => state,
+            },
+        };
+        let before = (before.into_iter()).map(|acted| action(acted, ActionState::Ran));
+        let after = (after.into_iter()).map(|acted| action(acted, ActionState::Waiting));
+        let actions = before.chain(after).collect();
+        Ok(ReviewContext {
             instructions,
             asked,
             actions,
-            rejections: Vec::new(),
-        }
+        })
     }
 }
 
-/// The calls since the last `turn_end` with the index of each one's entry, also the ones that
-/// compactions cut away, oldest first.
-fn turn_actions(entries: &[Entry]) -> Vec<(usize, Acted)> {
-    let start = (entries.iter())
-        .rposition(|entry| matches!(entry.record, Record::TurnEnd(_)))
-        .map_or(0, |end| end + 1);
-    let mut actions: Vec<(usize, Acted)> = Vec::new();
-    for (index, entry) in entries.iter().enumerate().skip(start) {
-        match &entry.record {
-            Record::ToolCall(call) => {
+/// A call of the running turn.
+struct TurnCall<'e> {
+    /// Its entry in the history.
+    index: usize,
+    call_id: &'e str,
+    rejected: bool,
+    source: CallSource<'e>,
+}
+
+enum CallSource<'e> {
+    Item(&'e LogItem),
+    /// A compaction cut the call away.
+    Cut(&'e Acted),
+}
+
+impl TurnCall<'_> {
+    /// `None` for an item that is no call, which cielR never logs as one.
+    fn read(&self, history: &History) -> io::Result<Option<Acted>> {
+        let acted = match self.source {
+            CallSource::Cut(acted) => acted.clone(),
+            CallSource::Item(item) => {
+                let item = history.read(item)?;
                 let Ok(ItemView::FunctionCall {
                     call_id,
                     namespace,
                     name,
                     arguments,
-                }) = responses::view(&call.item)
+                }) = responses::view(&item)
                 else {
-                    continue;
+                    return Ok(None);
                 };
                 let call = Call {
                     input: Input::parse(named(namespace.as_deref(), &name), &arguments),
@@ -311,29 +348,56 @@ fn turn_actions(entries: &[Entry]) -> Vec<(usize, Acted)> {
                     namespace: namespace.map(Cow::into_owned),
                     name: name.into_owned(),
                 };
-                actions.push((index, self::acted(&call, false)));
+                self::acted(&call, false)
             }
-            Record::Acted(acted) => {
-                let mut known = actions.iter_mut();
-                match known.find(|(_, known)| known.call_id == acted.call_id) {
-                    Some((_, known)) => known.rejected = acted.rejected,
-                    None => actions.push((index, acted.clone())),
-                }
-            }
-            _ => {}
-        }
+        };
+        Ok(Some(Acted {
+            rejected: self.rejected,
+            ..acted
+        }))
     }
-    actions
+}
+
+/// The calls since the last `turn_end`, also the ones that compactions cut away, oldest first.
+fn turn_calls(entries: &[Entry]) -> Vec<TurnCall<'_>> {
+    let start = (entries.iter())
+        .rposition(|entry| matches!(entry.record, Record::TurnEnd(_)))
+        .map_or(0, |end| end + 1);
+    let mut calls: Vec<TurnCall> = Vec::new();
+    for (index, entry) in entries.iter().enumerate().skip(start) {
+        let (call_id, rejected, source) = match &entry.record {
+            Record::ToolCall(call) => (&call.call_id, false, CallSource::Item(&call.item)),
+            Record::Acted(acted) => {
+                let mut known = calls.iter_mut();
+                if let Some(known) = known.find(|known| known.call_id == acted.call_id) {
+                    known.rejected = acted.rejected;
+                    continue;
+                }
+                (&acted.call_id, acted.rejected, CallSource::Cut(acted))
+            }
+            _ => continue,
+        };
+        calls.push(TurnCall {
+            index,
+            call_id,
+            rejected,
+            source,
+        });
+    }
+    calls
 }
 
 /// What the reviewer still sees of the running turn's calls before `cut`, for a compaction.
-pub(super) fn acted_before(entries: &[Entry], cut: usize) -> Vec<Record> {
-    let actions = turn_actions(entries);
-    let from = actions.len().saturating_sub(REVIEW_OTHER_ACTIONS);
-    (actions.into_iter().skip(from))
+pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Record>> {
+    let calls = turn_calls(history.entries());
+    let mut acted = (calls.iter().rev())
+        .filter_map(|call| Some((call.index, call.read(history).transpose()?)))
+        .take(REVIEW_OTHER_ACTIONS)
         .filter(|(index, _)| *index < cut)
-        .map(|(_, acted)| Record::Acted(acted))
-        .collect()
+        .map(|(_, acted)| acted.map(Record::Acted))
+        .collect::<io::Result<Vec<Record>>>()?;
+    acted.reverse();
+    Ok(acted)
 }
 
 /// A call as the reviews of later calls show it.
@@ -344,5 +408,42 @@ pub(super) fn acted(call: &Call, rejected: bool) -> Acted {
         name,
         arguments: approvals::action_arguments(&call.input),
         rejected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use serde_json::value::to_raw_value;
+
+    use super::*;
+    use crate::session::record::ToolCall;
+    use crate::session::tests::history_of;
+
+    /// Only a log that something damaged has such a call.
+    #[test]
+    fn a_logged_call_that_does_not_parse_is_left_out_of_reviews() {
+        let call = |id: &str, item| {
+            Record::ToolCall(ToolCall {
+                call_id: id.to_owned(),
+                name: "read".to_owned(),
+                item: to_raw_value(&item).unwrap(),
+            })
+        };
+        let whole =
+            json!({"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"});
+        let (_home, history) = history_of(vec![
+            call(
+                "a",
+                json!({"type": "function_call", "call_id": "a", "name": 1}),
+            ),
+            call("b", whole),
+            call("c", json!({"type": "unheard_of", "call_id": "c"})),
+        ]);
+
+        let kept = acted_before(&history, history.entries().len()).unwrap();
+        assert!(matches!(&*kept, [Record::Acted(acted)] if acted.call_id == "b"));
+        let seen = ReviewContext::read(&history, 0, &[], "d").unwrap();
+        assert_eq!(seen.actions.len(), 1);
     }
 }

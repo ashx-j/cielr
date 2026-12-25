@@ -5,7 +5,7 @@
 //! are ignored), because Ciel's `initialize` mixes 2 protocol versions. What cielR sends is
 //! exact.
 //!
-//! - `stdio` reads stdin and writes stdout, each on a thread of its own.
+//! - `stdio` reads stdin and writes stdout, a socket on Linux through `nonblocking`.
 //! - `server` reads each line and runs its request. `session` keeps one session's options and
 //!   applies the contract's turn rules to its engine thread. `peer` sends cielR's lines and
 //!   matches the client's answers to cielR's own requests.
@@ -18,8 +18,11 @@ mod agent;
 mod cards;
 mod client;
 mod common;
+mod json;
 mod jsonrpc;
 mod models;
+#[cfg(target_os = "linux")]
+mod nonblocking;
 mod peer;
 mod prompt;
 mod questions;
@@ -90,7 +93,6 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
         .thread_stack_size(limits::THREAD_STACK)
-        .max_io_events_per_tick(limits::IO_EVENTS)
         .build()
         .map_err(|error| error.to_string())?;
     let local = tokio::task::LocalSet::new();

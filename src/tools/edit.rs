@@ -7,12 +7,16 @@
 //! text changes: `newText` gets the file's first line ending, and every byte outside the
 //! replaced text, BOM included, stays as it was. lunR's fuzzy matching is left out (`PLAN.md`
 //! phase 1).
+//!
+//! Memory holds the file as it was and as it becomes, and for a while a third copy when the file has
+//! a CR or a BOM.
 
+use std::borrow::Cow;
+
+use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    FileDiff, Private, ToolContext, ToolOutput, blocking, refuse_special, resolve, text_output,
-};
+use super::{FileDiff, Private, ToolContext, ToolOutput, refuse_special, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -59,37 +63,39 @@ fn edits_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<R
     }
 }
 
-pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
     if args.edits.is_empty() {
         return Err(
             "Edit tool input is invalid. edits must contain at least one replacement.".into(),
         );
     }
     let path = resolve(&ctx.cwd, &args.path);
-    let private = Private::of(ctx);
-    blocking(move || {
-        let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
-        private.check(&path, &args.path)?;
-        refuse_special(&path, &args.path)?;
-        let bytes = std::fs::read(&path).map_err(fail)?;
-        let raw = String::from_utf8(bytes)
-            .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
-        let (bom, old_text) = split_bom(&raw);
-        let new_text = apply(old_text, &args.edits, &args.path)?;
-        std::fs::write(&path, format!("{bom}{new_text}")).map_err(fail)?;
-        let mut output = text_output(format!(
-            "Successfully replaced {} block(s) in {}.",
-            args.edits.len(),
-            args.path
-        ));
-        output.diff = Some(FileDiff {
-            path,
-            old_text: Some(old_text.to_owned()),
-            new_text,
-        });
-        Ok(output)
-    })
-    .await
+    let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
+    Private::of(ctx).check(&path, &args.path)?;
+    refuse_special(&path, &args.path)?;
+    let bytes = std::fs::read(&path).map_err(fail)?;
+    let mut raw = String::from_utf8(bytes)
+        .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
+    let (bom, old_text) = split_bom(&raw);
+    let new_text = apply(old_text, &args.edits, &args.path)?;
+    let written = match bom {
+        "" => std::fs::write(&path, &new_text),
+        _ => std::fs::write(&path, format!("{bom}{new_text}")),
+    };
+    written.map_err(fail)?;
+    let bom = bom.len();
+    raw.drain(..bom);
+    let mut output = text_output(format!(
+        "Successfully replaced {} block(s) in {}.",
+        args.edits.len(),
+        args.path
+    ));
+    output.diff = Some(FileDiff {
+        path,
+        old_text: Some(raw),
+        new_text,
+    });
+    Ok(output)
 }
 
 /// Applies every replacement to `content`, each matched against the original, or returns why
@@ -108,7 +114,8 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
                 format!("edits[{i}].oldText must not be empty in {path}.")
             });
         }
-        let Some(start) = file.text.find(&old) else {
+        let finder = Finder::new(&*old);
+        let Some(start) = finder.find(file.text.as_bytes()) else {
             return Err(if one {
                 format!(
                     "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines."
@@ -119,7 +126,8 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
                 )
             });
         };
-        let occurrences = file.text.matches(&old).count();
+        let rest = &file.text.as_bytes()[start + old.len()..];
+        let occurrences = 1 + finder.find_iter(rest).count();
         if occurrences > 1 {
             return Err(if one {
                 format!(
@@ -148,7 +156,8 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
             ));
         }
     }
-    let mut result = String::with_capacity(content.len());
+    let added: usize = matches.iter().map(|(.., new, _)| new.len()).sum();
+    let mut result = String::with_capacity(content.len() + added);
     let mut copied = 0;
     for (start, end, new, _) in &matches {
         result.push_str(&content[copied..*start]);
@@ -169,20 +178,29 @@ fn apply(content: &str, edits: &[Replace], path: &str) -> Result<String, String>
 }
 
 /// `text` with CRLF and CR turned into LF, as lunR's `normalizeToLF`.
-fn to_lf(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+fn to_lf(text: &str) -> Cow<'_, str> {
+    match text.contains('\r') {
+        true => text.replace("\r\n", "\n").replace('\r', "\n").into(),
+        false => text.into(),
+    }
 }
 
 /// A file's text with its line endings turned into LF, and the way back to the original's byte
 /// offsets. Only a CRLF shortens the text; a lone CR becomes LF in place.
-struct Normalized {
-    text: String,
+struct Normalized<'a> {
+    text: Cow<'a, str>,
     /// Offsets in `text` of each LF that was a CRLF, ascending.
     shortened: Vec<usize>,
 }
 
-impl Normalized {
-    fn new(content: &str) -> Self {
+impl<'a> Normalized<'a> {
+    fn new(content: &'a str) -> Self {
+        if !content.contains('\r') {
+            return Normalized {
+                text: content.into(),
+                shortened: Vec::new(),
+            };
+        }
         let mut text = String::with_capacity(content.len());
         let mut shortened = Vec::new();
         let mut rest = content;
@@ -197,7 +215,10 @@ impl Normalized {
             text.push('\n');
         }
         text.push_str(rest);
-        Normalized { text, shortened }
+        Normalized {
+            text: text.into(),
+            shortened,
+        }
     }
 
     /// The offset in the original of offset `at` in `text`. A match that starts or ends right

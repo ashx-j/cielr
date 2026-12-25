@@ -31,6 +31,7 @@ use super::wire_match::{Bindings, named};
 use crate::auth::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use crate::engine::new_id;
 use crate::identity::{HOME_ENV, TEST_RESPONSES_URL_ENV};
+use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
@@ -58,8 +59,6 @@ fn acp_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    // What `main` does before it reads its arguments.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     println!("{STDOUT_MARK}");
     let code = super::main(&args);
     std::process::exit(if code == std::process::ExitCode::SUCCESS {
@@ -493,6 +492,106 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
         assert!(closed.elapsed() < Duration::from_secs(1));
         assert!(dead(pid), "the command is gone");
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn requests_that_come_right_before_a_sockets_end_are_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let (mut client, stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        let requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
+                "params": {"sessionId": "none"}}),
+        ];
+        let lines: String = requests.iter().map(|line| format!("{line}\n")).collect();
+        std::io::Write::write_all(&mut client, lines.as_bytes()).unwrap();
+        drop(client);
+        let server = FakeServer::start(Vec::new()).await;
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        let stdin = std::os::fd::OwnedFd::from(stdin).into();
+        let acp = Acp::launch_on(stdin, None, &scratch, "chatgpt", command).await;
+        let answers = acp.rest().await;
+        let closed = |line: &String| serde_json::from_str::<Value>(line).unwrap()["id"] == 3;
+        assert!(answers.iter().any(closed), "{answers:?}");
+    });
+}
+
+/// A socket for cielR's stdout that is full after a few KiB, and our end of it.
+#[cfg(unix)]
+fn small_socket() -> (Stdio, ChildStdout) {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let room: libc::c_int = 8192;
+    // SAFETY: the kernel reads `room`, which is as long as we say.
+    let set = unsafe {
+        libc::setsockopt(
+            theirs.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const room).cast(),
+            size_of_val(&room) as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0);
+    let ours = std::process::ChildStdout::from(OwnedFd::from(ours));
+    (
+        OwnedFd::from(theirs).into(),
+        ChildStdout::from_std(ours).unwrap(),
+    )
+}
+
+#[test]
+fn the_client_hears_how_a_call_ended_before_the_provider_unless_it_does_not_read() {
+    #[cfg(unix)]
+    let streams = [None, Some(small_socket as fn() -> (Stdio, ChildStdout))];
+    #[cfg(not(unix))]
+    let streams = [None::<fn() -> (Stdio, ChildStdout)>];
+    for stdout in streams {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            // More than a pipe holds, so its lines wait for the client.
+            let text = "a".repeat(100_000);
+            let write =
+                |path| json!([{"name": "write", "arguments": {"path": path, "content": text}}]);
+            let server = FakeServer::start(vec![
+                calls_reply(0, write("read")),
+                text_reply("Done."),
+                calls_reply(1, write("unread")),
+                text_reply("Done."),
+            ])
+            .await;
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command.env(TEST_RESPONSES_URL_ENV, server.url());
+            let stdout = stdout.map(|make| make());
+            let mut acp =
+                Acp::launch_on(Stdio::piped(), stdout, &scratch, "chatgpt", command).await;
+            let session = acp.new_session(&scratch).await;
+            acp.set_option(3, &session, "mode", "full").await;
+
+            acp.send(&[prompt_request(4, &session, "Write it.")]).await;
+            let path = scratch.work().join("read");
+            while fs::metadata(&path).map_or(0, |file| file.len()) < 100_000 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(TOLD_WAIT / 3).await;
+            assert_eq!(server.seen().len(), 1, "the provider heard of it first");
+            acp.lines_until(|line| line["id"] == 4).await;
+            assert_eq!(server.seen().len(), 2);
+
+            acp.send(&[prompt_request(5, &session, "Write it.")]).await;
+            while server.seen().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            acp.lines_until(|line| line["id"] == 5).await;
+            acp.end().await;
+        });
+    }
 }
 
 /// The process id a command wrote into `file`, once its line is whole.
@@ -1292,19 +1391,31 @@ fn an_allow_then_a_cancel_and_2_prompts_in_one_batch_end_the_turn() {
 
 #[test]
 #[cfg(unix)]
-fn a_cancel_ends_a_turn_that_waits_for_a_file_of_the_environment() {
+fn a_cancel_ends_a_turn_that_waits_for_a_file_of_the_environment_and_keeps_the_settings() {
     let scratch = Scratch::new();
     scratch.fifo("work/.git/HEAD");
     run(LIMIT, async {
         let server = FakeServer::start(vec![]).await;
         let mut acp = Acp::start(&scratch, &server).await;
         let session = acp.new_session(&scratch).await;
+        for (id, option, value) in [(3, "model", "gpt-6-luna"), (4, "mode", "full")] {
+            acp.set_option(id, &session, option, value).await;
+        }
         acp.send(&[prompt_request(2, &session, "Go.")]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         acp.send(&[cancel(&session)]).await;
         let answer = acp.next_where(|line| line["id"] == 2).await;
         assert_eq!(answer["result"]["stopReason"], "cancelled");
         scratch.release("work/.git/HEAD").await;
+        acp.end().await;
+
+        let mut acp = Acp::start(&scratch, &server).await;
+        let resumed = acp.resume(5, &session).await;
+        let options = resumed["result"]["configOptions"].as_array().unwrap();
+        for (option, value) in [("model", "gpt-6-luna"), ("mode", "full")] {
+            let current = options.iter().find(|entry| entry["id"] == option);
+            assert_eq!(current.unwrap()["currentValue"], value, "{resumed}");
+        }
         acp.end().await;
     });
 }
@@ -1375,6 +1486,39 @@ fn a_write_out_of_the_workspace_past_a_missing_folder_is_reviewed() {
         acp.next_where(|line| line["id"] == 3).await;
         acp.end().await;
         assert!(!scratch.dir.join("user/new").exists());
+    });
+}
+
+#[test]
+fn a_write_whose_folder_changes_while_it_waits_for_the_client_is_reviewed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let (user, folder) = (scratch.dir.join("user"), scratch.work().join("d"));
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let link = scratch.work().join("link");
+        link_folder(&user, &link);
+        // The text is so long that the call waits until it is read.
+        let answer = json!({"text": ["x".repeat(2 * UNREAD_MAX_BYTES)],
+            "calls": [write_call("d/f.txt")]});
+        let replies = vec![
+            reply(&serde_json::from_value(answer).unwrap(), 0),
+            block_reply(),
+            text_reply("Stopped."),
+        ];
+        let (server, mut acp, session) = auto_session(&scratch, replies).await;
+        acp.send(&[prompt_request(3, &session, "Go.")]).await;
+        wait_for_requests(&server, 1).await;
+        tokio::time::sleep(UNREAD_WAIT / 4).await;
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&link, &folder).unwrap();
+        let asked = acp.next_where(asks_permission).await;
+        let title = asked["params"]["toolCall"]["title"].as_str().unwrap();
+        assert!(title.contains("outside the project"), "{title}");
+        acp.send(&[permission_answer(&asked, "reject_once")]).await;
+        acp.next_where(|line| line["id"] == 3).await;
+        acp.end().await;
+        assert!(!user.join("f.txt").exists());
     });
 }
 
@@ -3623,7 +3767,21 @@ impl Acp {
     }
 
     /// Runs `command`, this test binary with the environment of `route`, as `cielr acp`.
-    async fn launch(scratch: &Scratch, route: &str, mut command: tokio::process::Command) -> Acp {
+    async fn launch(scratch: &Scratch, route: &str, command: tokio::process::Command) -> Acp {
+        Acp::launch_on(Stdio::piped(), None, scratch, route, command).await
+    }
+
+    /// `stdout` is cielR's end and ours, or else a pipe.
+    async fn launch_on(
+        stdin: Stdio,
+        stdout: Option<(Stdio, ChildStdout)>,
+        scratch: &Scratch,
+        route: &str,
+        mut command: tokio::process::Command,
+    ) -> Acp {
+        let (theirs, ours) = stdout.map_or((Stdio::piped(), None), |(theirs, ours)| {
+            (theirs, Some(ours))
+        });
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
@@ -3644,14 +3802,15 @@ impl Acp {
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
             .current_dir(scratch.work())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(stdin)
+            .stdout(theirs)
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         let stdin = child.stdin.take();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        let stdout = ours.or_else(|| child.stdout.take()).unwrap();
+        let mut stdout = BufReader::new(stdout).lines();
         loop {
             let line = stdout.next_line().await.unwrap();
             match line {

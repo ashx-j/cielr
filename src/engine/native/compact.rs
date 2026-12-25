@@ -3,23 +3,24 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::time::SystemTime;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::bodies::{
-    ConfigBody, Front, PartBody, encode_front, has_images, message_body, output_body, prefix_body,
+    ConfigBody, Front, PartBody, encode_front, message_body, output_body, prefix_body,
     prefix_offers, stored_offers, tools_offered,
 };
-use super::images::{left_out, names};
+use super::images::{images_of, left_out};
 use super::review::acted_before;
-use super::{Logged, State, Turn, blocking, held_blocks, last_seq, lock, log_failure, raw};
+use super::{Entry, History, Logged, State, Turn, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
-use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, ToolSet, new_id};
+use crate::engine::log::read_failure;
+use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, new_id};
 use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
     COMPACTION_TAIL_RESULT_MAX_BYTES,
@@ -27,12 +28,9 @@ use crate::limits::{
 use crate::mcp::toolbox::Offers;
 use crate::model::responses::{self, Content, Finished, InputItem, ItemView, Request, Status};
 use crate::model::{Credentials, ModelError, Usage};
-use crate::prompt::SystemPrompt;
-use crate::prompt::environment::environment;
 use crate::prompt::repeats::hash;
-use crate::session::history::History;
-use crate::session::record::{self, Entry, Record, Recovery, ToolResult, TurnEnd};
-use crate::tools;
+use crate::session::history::Ahead;
+use crate::session::record::{self, Body, Record, Recovery, ToolResult, TurnEnd};
 
 /// What takes the place of an image a compaction takes out of a tool result.
 const IMAGE_REMOVED: &str = "[An image was here. A compaction removed it.]";
@@ -88,6 +86,35 @@ enum Unreplaced {
     Log(Failure),
 }
 
+/// What a compaction keeps of the history from its cut on. It is read before the summary request,
+/// so a log that cannot be read costs no request.
+struct Rest {
+    tail: Vec<Record>,
+    /// `acted_before`.
+    acted: Vec<Record>,
+    /// How many entries the history had then.
+    read: usize,
+}
+
+impl Rest {
+    fn read(history: &History, cut: usize, all_images: bool) -> io::Result<Rest> {
+        let entries = history.entries();
+        let last_round = match all_images {
+            true => entries.len(),
+            false => last_round(entries),
+        };
+        let mut items = history.ahead(&entries[cut..]);
+        let tail = (entries.iter().enumerate().skip(cut))
+            .filter_map(|(index, entry)| kept(&mut items, entry, index >= last_round).transpose())
+            .collect::<io::Result<Vec<Record>>>()?;
+        Ok(Rest {
+            tail,
+            acted: acted_before(history, cut)?,
+            read: entries.len(),
+        })
+    }
+}
+
 /// The engine's own JSON about a compaction, in its record's `info`.
 #[derive(Serialize)]
 struct CompactionInfo<'a> {
@@ -101,10 +128,13 @@ struct CompactionInfo<'a> {
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
-    /// later request too.
-    pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
-        let refused = failure.class == ErrorClass::Internal && !failure.retryable;
-        if !refused || !has_result_images(lock(&self.thread.log).history.entries()) {
+    /// later request too. A log that cannot be read stops `/compact` as well.
+    pub(super) fn name_way_out(&self, error: ModelError) -> Failure {
+        let refused = error.class == ErrorClass::Internal && !error.retryable;
+        let log = self.thread.paths.log();
+        let in_log = error.message.contains(&*log.to_string_lossy());
+        let failure = Failure::from(error);
+        if !refused || in_log || !has_result_images(lock(&self.thread.log).history.entries()) {
             return failure;
         }
         let message = format!(
@@ -122,7 +152,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Err(nothing_to_compact());
         }
         self.show_exits().await?;
-        self.repair_history().await?;
+        if !self.catch_up().await? {
+            return Ok(Stop::Cancelled);
+        }
         self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
@@ -225,14 +257,23 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         instructions: Option<&str>,
     ) -> Result<Compacted, Failure> {
         let keep = compaction::budget(self.window()).keep;
-        let plan = {
-            let log = lock(&self.thread.log);
-            let entries = log.history.entries();
-            let images = || reason == "request" && has_result_images(entries);
-            compaction::plan(entries, keep)
-                .or_else(|| images().then(|| compaction::keep_all(entries)))
+        let asked = reason == "request";
+        let cancel = self.cancel.clone();
+        let plan = move |history: &History| {
+            let plan = match compaction::plan(history, keep, &cancel)? {
+                None if asked && has_result_images(history.entries()) => {
+                    compaction::keep_all(history).map(Some)
+                }
+                plan => Ok(plan),
+            }?;
+            plan.map(|plan| Ok((Rest::read(history, plan.cut, asked)?, plan)))
+                .transpose()
         };
-        let Some(plan) = plan else {
+        let plan = self.uninterrupted(self.thread.read_log(plan)).await;
+        if self.cancel.is_cancelled() {
+            return Ok(Compacted::Cancelled);
+        }
+        let Some((rest, plan)) = plan.transpose()?.flatten() else {
             return Ok(Compacted::Failed(nothing_to_compact()));
         };
         let id = new_id();
@@ -242,7 +283,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             reason,
             instructions,
         };
-        let result = self.replace_history(plan, info, &requests).await;
+        let result = self.replace_history(plan, rest, info, &requests).await;
         if let Some(usage) = requests.usage.get() {
             let used = self.thread.state.borrow().used;
             self.emit(Event::Usage {
@@ -290,6 +331,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn replace_history(
         &self,
         plan: Plan,
+        rest: Rest,
         info: CompactionInfo<'_>,
         requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
@@ -306,21 +348,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let Some(summary) = summary else {
             return Ok(None);
         };
-        let (cwd, homes) = (
-            thread.context.cwd.clone(),
-            thread.shared.config.homes.clone(),
-        );
-        let read = blocking(move || {
-            let prompt = match tools {
-                ToolSet::None => SystemPrompt::plain(),
-                ToolSet::All | ToolSet::ReadOnly => SystemPrompt::read(&cwd, &homes),
-            };
-            Ok((prompt, environment(&cwd, tools::shell(), SystemTime::now())))
-        });
-        let Some(read) = self.uninterrupted(read).await else {
+        let (system_prompt, environment) = thread.read_front(tools);
+        let Some(environment) = self.uninterrupted(environment).await else {
             return Ok(None);
         };
-        let (system_prompt, environment) = read.map_err(Unreplaced::NoSummary)?;
+        let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
             let old = prefix_offers(&lock(&thread.log).history);
@@ -335,7 +367,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let summary_text = compaction::summary_message(&summary);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
-        let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
         let window = {
@@ -349,13 +380,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
-                let last_round = match all_images {
-                    true => entries.len(),
-                    false => last_round(entries),
-                };
-                let tail: Vec<Record> = (entries.iter().enumerate().skip(cut))
-                    .filter_map(|(index, entry)| kept(&entry.record, index >= last_round))
-                    .collect();
+                let Rest {
+                    mut tail,
+                    acted,
+                    read,
+                } = rest;
+                // What the thread logged since has no request items, so this reads no file.
+                let mut items = log.history.ahead(&entries[read..]);
+                for entry in &entries[read..] {
+                    tail.extend(kept(&mut items, entry, true).map_err(read_failure)?);
+                }
                 // The turn does not know of a change `log_settings` wrote since it started.
                 let logged = Logged::read(&log.history);
                 let mut around = vec![Record::User(environment_item)];
@@ -389,16 +423,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     names.sort();
                     start.push(Record::ImagesLeftOut(names));
                 }
-                start.extend(acted_before(entries, cut));
+                start.extend(acted);
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
                 start.extend(tail);
                 let compaction = record::Compaction { info, start };
-                log.append(vec![Record::Compaction(compaction)], false)?;
-                Ok(log.writer()?.sync())
+                log.append(vec![Record::Compaction(compaction)], false)
+                    .and_then(|()| Ok(log.writer()?.sync()))
+                    .map_err(log_failure)
             })
             .await
-            .map_err(|error| Unreplaced::Log(log_failure(error)))?;
+            .map_err(Unreplaced::Log)?;
         self.wrote.set(true);
 
         let (logged, latest) = {
@@ -575,7 +610,7 @@ pub(super) fn estimated(history: &History, front: &Front) -> u64 {
 fn has_result_images(entries: &[Entry]) -> bool {
     let left_out = left_out(entries);
     let results = (entries.iter()).filter(|e| matches!(e.record, Record::ToolResult(_)));
-    (results.flat_map(|entry| names(&entry.record))).any(|name| !left_out.contains(&name))
+    (results.flat_map(images_of)).any(|name| !left_out.contains(name))
 }
 
 /// Where the results of the last round of tool calls start. The model may not have seen them yet.
@@ -589,8 +624,8 @@ fn last_round(entries: &[Entry]) -> usize {
 /// without `images` holds a line of text for each image. So an image the provider refuses does
 /// not stay in the thread. The prefix environment item, offered tools and images left out are
 /// written anew in front of the tail.
-fn kept(record: &Record, images: bool) -> Option<Record> {
-    match record {
+fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Record>> {
+    Ok(match &entry.record {
         Record::Prefix(_)
         | Record::Compaction(_)
         | Record::ToolsOffered(_)
@@ -603,21 +638,22 @@ fn kept(record: &Record, images: bool) -> Option<Record> {
             used_seq: None,
             ..end.clone()
         })),
-        Record::User(body) if compaction::is_environment(body) => None,
+        Record::User(item) if item.environment => None,
         Record::ToolResult(result) => {
-            let long = result.item.get().len() > COMPACTION_TAIL_RESULT_MAX_BYTES;
-            if !long && (images || !has_images(record)) {
-                return Some(record.clone());
-            }
-            let item = shortened(&result.item, long, images);
-            let item = item.unwrap_or_else(|| result.item.clone());
+            let long = result.item.bytes() > COMPACTION_TAIL_RESULT_MAX_BYTES;
+            let item = log.item(&result.item)?;
+            let short = match long || !(images || result.item.images.is_empty()) {
+                true => shortened(&item, long, images),
+                false => None,
+            };
             Some(Record::ToolResult(ToolResult {
-                item,
-                ..result.clone()
+                call_id: result.call_id.clone(),
+                item: short.unwrap_or(item),
+                interrupted: result.interrupted,
             }))
         }
-        record => Some(record.clone()),
-    }
+        _ => Some(log.record(entry)?),
+    })
 }
 
 /// A stored tool result whose texts keep only their first and last

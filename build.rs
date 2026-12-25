@@ -2,14 +2,24 @@
 //! binary, which it ships for. Linux maps the binary in pieces of 64 KiB, so a thread also holds what
 //! lies around the code it runs. In this order an empty thread holds about 1.4 MiB of the binary, and
 //! one after a turn about 3.6. See `scripts/layout/layout.py`.
+//! It also packs the root certificates that `src/roots.rs` keeps in the binary.
 
 use std::path::Path;
-use std::{env, fs};
+use std::{env, fs, io};
+
+use webpki_roots::TLS_SERVER_ROOTS;
 
 const ORDER: &str = "scripts/layout/order.txt";
+const ONE_MALLOC: &str = "scripts/one-malloc.ld";
 
 fn main() {
     println!("cargo::rerun-if-changed={ORDER}");
+    println!("cargo::rerun-if-changed={ONE_MALLOC}");
+    let out = env::var_os("OUT_DIR").expect("cargo sets it");
+    let out = Path::new(&out);
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        write_known_roots(out).expect("the folder is writable");
+    }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         return;
     }
@@ -33,10 +43,10 @@ fn main() {
     // runs ring's, so all of it is in front of the listed functions.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
-    // After a turn a thread has written to 3 pages of `.data` and `.bss`, 2 of them the state of zig's
-    // malloc. The large things it leaves alone, or rarely needs, are at their ends. The constants
-    // before them end with a page, because Linux would take a private one to clear the rest of it.
-    let script = format!(
+    // A thread writes to few of its statics. The large ones it leaves alone, or rarely needs, are at the
+    // ends of `.data` and `.bss`. The constants before them end with a page, because Linux would take a
+    // private one to clear the rest of it.
+    let order = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
@@ -50,7 +60,30 @@ SECTIONS {{ .data.rel.ro : {{
 SECTIONS {{ .data.large : {{ *(.data.*MAPPINGS_CACHE) . = ALIGN(4096); }} }} INSERT BEFORE .data;
 SECTIONS {{ .bss.large : {{ *(.bss.__pthread_tsd_main) *(.bss._ZN*) }} }} INSERT AFTER .bss;\n"
     );
-    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
-    fs::write(&path, script).expect("the linker script is writable");
+    // zig reads only the last script it gets, so both are in 1 file.
+    let one_malloc = fs::read_to_string(ONE_MALLOC).expect("the script is readable");
+    let path = out.join("bin.ld");
+    fs::write(&path, one_malloc + &order).expect("the linker script is writable");
     println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
+}
+
+/// Writes the bytes of the roots Mozilla trusts one after the other, for `src/roots.rs`. The crate's
+/// own list would have a table of pointers, and its bytes are in unnamed constants, which the linker
+/// cannot put next to what a thread reads.
+fn write_known_roots(out: &Path) -> io::Result<()> {
+    let (mut bytes, mut lengths) = (Vec::new(), Vec::new());
+    for root in TLS_SERVER_ROOTS {
+        let constraints = root.name_constraints.as_deref().unwrap_or_default();
+        let parts: [&[u8]; 3] = [&root.subject, &root.subject_public_key_info, constraints];
+        bytes.extend(parts.concat());
+        lengths.push(parts.map(<[u8]>::len));
+    }
+    fs::write(out.join("known_roots.bin"), &bytes)?;
+    let source = format!(
+        "static KNOWN: [u8; {}] = *include_bytes!(\"known_roots.bin\");
+static KNOWN_LENGTHS: [[u16; 3]; {}] = {lengths:?};\n",
+        bytes.len(),
+        lengths.len(),
+    );
+    fs::write(out.join("known_roots.rs"), source)
 }
