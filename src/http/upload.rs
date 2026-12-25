@@ -15,7 +15,7 @@ pub const PIECE: usize = 16 * 1024 - 8;
 
 /// Chunks that go to the socket in 1 write. Fewer, larger writes cost less, and the queued ones
 /// are all that a request holds of its body.
-const PIECES_AT_ONCE: usize = 4;
+pub const PIECES_AT_ONCE: usize = 4;
 
 /// A source of body bytes.
 pub trait Body {
@@ -43,6 +43,8 @@ pub struct Upload<'a> {
     came: Option<io::Result<Head>>,
     /// The body of an early answer that the rest of the request may still matter for.
     answer: Option<Arriving>,
+    /// Whether the source was told to stop.
+    halted: bool,
 }
 
 impl<'a> Upload<'a> {
@@ -55,6 +57,7 @@ impl<'a> Upload<'a> {
             queued: 0,
             came: None,
             answer: None,
+            halted: false,
         }
     }
 
@@ -92,6 +95,12 @@ impl<'a> Upload<'a> {
     /// all. A server that starts a good answer may want the whole request before it goes on, so an
     /// early head ends the body only when it says that the request failed.
     async fn send(&mut self, start: &[u8], rest: &[u8]) -> Result<(), Halted> {
+        self.halted = !self.goes_on(start, rest).await;
+        if self.halted { Err(Halted) } else { Ok(()) }
+    }
+
+    /// `send`, `false` when it is no use to go on.
+    async fn goes_on(&mut self, start: &[u8], rest: &[u8]) -> bool {
         let size = format!("{:X}\r\n", start.len() + rest.len());
         self.front.extend_from_slice(size.as_bytes());
         let queued = (self.connection.link).queue(&[&self.front, start, rest].map(IoSlice::new));
@@ -99,11 +108,11 @@ impl<'a> Upload<'a> {
         self.front.extend_from_slice(b"\r\n");
         if let Err(error) = queued {
             self.came = Some(Err(error));
-            return Err(Halted);
+            return false;
         }
         self.queued += 1;
         if self.queued < PIECES_AT_ONCE {
-            return Ok(());
+            return true;
         }
         self.queued = 0;
         // Lets the runtime see an answer first, which Windows drops when a write fails.
@@ -112,16 +121,15 @@ impl<'a> Upload<'a> {
         if self.came.is_none() {
             self.came = poll_fn(|cx| connection.poll_send(cx)).await;
             self.answer = match &self.came {
-                None => return Ok(()),
+                None => return true,
                 Some(Ok(head)) if head.is_success() => head.framing(false).ok().map(Arriving::new),
                 Some(_) => None,
             };
         }
-        let goes_on = match &mut self.answer {
+        match &mut self.answer {
             Some(answer) => poll_fn(|cx| connection.poll_send_on(cx, answer)).await,
             None => false,
-        };
-        if goes_on { Ok(()) } else { Err(Halted) }
+        }
     }
 
     #[cfg(test)]
@@ -129,8 +137,10 @@ impl<'a> Upload<'a> {
         self.connection.link.waiting_bytes()
     }
 
-    pub(super) fn came(self) -> Option<io::Result<Head>> {
-        self.came
+    /// What made the source stop, `None` if it failed by itself. An answer counts only in the
+    /// first case, since a good one to a request that never gets whole would hide the failure.
+    pub(super) fn halt(self) -> Option<io::Result<Head>> {
+        self.came.filter(|_| self.halted)
     }
 
     /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the

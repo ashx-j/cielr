@@ -412,7 +412,7 @@ impl Connected {
         let written = body.write_to(&mut upload).await;
         let came = match written {
             Ok(()) => upload.end(),
-            Err(error) => match upload.came() {
+            Err(error) => match upload.halt() {
                 Some(Ok(head)) => return self.answered(head, false).map_err(Unanswered::Http),
                 Some(Err(cause)) => Err(cause),
                 None => return Err(Unanswered::Body(error)),

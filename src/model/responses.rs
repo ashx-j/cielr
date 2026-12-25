@@ -2215,6 +2215,53 @@ mod tests {
         });
     }
 
+    /// The answer to a request that never gets whole would never end, and asking again would fail
+    /// the same way.
+    #[test]
+    fn an_unreadable_image_fails_the_request_though_the_answer_started() {
+        run(LIMIT, async {
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            for early in [head.to_owned(), format!("{head}data: {CREATED}\n\n")] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let requests = Cell::new(0);
+                let serve = async {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        requests.set(requests.get() + 1);
+                        let _ = socket.read(&mut [0; 5000]).await;
+                        socket.write_all(early.as_bytes()).await.unwrap();
+                        while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                    }
+                };
+                let missing =
+                    std::env::temp_dir().join(format!("cielr-gone-{}.png", std::process::id()));
+                let mut items: Vec<InputItem> =
+                    (0..400).map(|_| user(&"a".repeat(10_000))).collect();
+                items.push(InputItem::Message {
+                    role: Role::User,
+                    content: vec![Content::Image {
+                        path: missing,
+                        mime: "image/png",
+                    }],
+                });
+                let client = client(url, fast());
+                let sent = tokio::select! {
+                    (sent, _) = send_text(&client, &items) => sent,
+                    () = serve => unreachable!("the server goes on"),
+                };
+                let error = sent.expect_err("an image that cannot be read fails");
+                assert!(
+                    error.message.starts_with("Could not read"),
+                    "{}",
+                    error.message
+                );
+                assert!(!error.retryable);
+                assert_eq!(requests.get(), 1);
+            }
+        });
+    }
+
     #[test]
     fn only_sign_in_codes_name_the_login_command() {
         let login = "run `cielr login chatgpt`";

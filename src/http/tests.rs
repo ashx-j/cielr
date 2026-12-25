@@ -645,6 +645,7 @@ fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
     server.join().unwrap();
 }
 
+/// Also after a good answer started, which no longer counts for a request that never gets whole.
 #[test]
 fn a_source_that_fails_ends_the_request() {
     struct Broken;
@@ -658,26 +659,96 @@ fn a_source_that_fails_ends_the_request() {
     impl Body for Broken {
         type Error = NoFile;
         async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), NoFile> {
-            upload.write(&numbers(20 * upload::PIECE)).await?;
+            for _ in 0..3 {
+                upload.write(&numbers(20 * upload::PIECE)).await?;
+                // An early answer is here before the rest goes out.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             Err(NoFile)
         }
     }
-    let (port, server) = serve(|listener| {
-        let mut stream = accept(&listener);
-        read_head(&mut stream);
-        let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest);
-        rest
-    });
+    for early in [
+        "",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        "HTTP/1.1 200 OK\r\n\r\nhello",
+    ] {
+        let (port, server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(early.as_bytes()).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            rest
+        });
+        run(LIMIT, async {
+            let connected = plain().connect(get(port)).await.unwrap();
+            let failed = connected.stream(&Broken).await;
+            assert!(matches!(failed, Err(Unanswered::Body(NoFile))), "{early}");
+        });
+        // The server cannot take it for a whole one.
+        assert!(!server.join().unwrap().ends_with(b"0\r\n\r\n"));
+    }
+}
+
+/// The `yield_now` in `Upload` has the runtime read whatever arrived before each write goes out.
+/// Without it an answer that is here already gets lost on Windows when the write fails.
+#[cfg(unix)]
+#[test]
+fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::AsyncReadExt;
+
+    const WRITES: usize = 20;
+    struct Signalling {
+        signal: TcpStream,
+        /// What the server had got at each look.
+        looks: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Body for Signalling {
+        type Error = Halted;
+        async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
+            let part = numbers(upload::PIECES_AT_ONCE * upload::PIECE);
+            for write in 1..=WRITES {
+                (&self.signal).write_all(b"1").unwrap();
+                upload.write(&part).await?;
+                assert_eq!(self.looks.lock().unwrap().len(), write);
+            }
+            Err(Halted)
+        }
+    }
     run(LIMIT, async {
-        let connected = plain().connect(get(port)).await.unwrap();
-        assert!(matches!(
-            connected.stream(&Broken).await,
-            Err(Unanswered::Body(NoFile))
-        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let signal = TcpStream::connect(address).unwrap();
+        let (mut signalled, _) = listener.accept().await.unwrap();
+        let connected = plain().connect(get(address.port())).await.unwrap();
+        let mut server = listener.accept().await.unwrap().0.into_std().unwrap();
+        let looks = Arc::new(Mutex::new(Vec::new()));
+        let looked = looks.clone();
+        tokio::spawn(async move {
+            let (mut got, mut buffer) = (0, vec![0; 1 << 20]);
+            while let Ok(1..) = signalled.read(&mut [0]).await {
+                while let Ok(read @ 1..) = server.read(&mut buffer) {
+                    got += read;
+                }
+                looked.lock().unwrap().push(got);
+            }
+        });
+        let body = Signalling {
+            signal,
+            looks: looks.clone(),
+        };
+        assert!(connected.stream(&body).await.is_err());
+        for (writes, got) in looks.lock().unwrap().iter().enumerate() {
+            let sent = writes * upload::PIECES_AT_ONCE * upload::PIECE;
+            assert!(
+                (sent..sent + upload::PIECE).contains(got),
+                "{got} bytes after {writes} writes"
+            );
+        }
     });
-    // The server cannot take it for a whole one.
-    assert!(!server.join().unwrap().ends_with(b"0\r\n\r\n"));
 }
 
 #[test]
