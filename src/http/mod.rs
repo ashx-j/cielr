@@ -32,12 +32,11 @@ mod url;
 use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
-use tokio::net::lookup_host;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
@@ -200,9 +199,8 @@ impl Client {
     }
 
     async fn link(&self, url: &Url) -> io::Result<Link> {
-        let hop = connect::first_hop(url, self.proxy(url))?;
-        let addresses = async { Ok(lookup_host(hop).await?.collect()) };
-        self.link_to(url, addresses).await
+        let (host, port) = connect::first_hop(url, self.proxy(url))?;
+        self.link_to(url, look_up(host, port)).await
     }
 
     /// `addresses` are those of `connect::first_hop`.
@@ -228,6 +226,19 @@ impl Client {
             }
         }
     }
+}
+
+/// The addresses of `host`. A lookup that nobody waits for any more does not start, so while a name
+/// server is silent the threads stay free for files.
+async fn look_up(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![(address, port).into()]);
+    }
+    let host = host.to_owned();
+    let look = move || (host.as_str(), port).to_socket_addrs().map(Vec::from_iter);
+    let looking = task::spawn_blocking(look);
+    let _stop = Stop(looking.abort_handle());
+    looking.await?
 }
 
 impl Shared {
