@@ -1,10 +1,10 @@
 //! The certificates cielR trusts, which are the system's. `client_config` reads every file that
 //! `rustls-native-certs` would read for reqwest, at the same moment, and decodes them faster.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -74,8 +74,10 @@ fn read(file: Option<&Path>, dirs: &[PathBuf]) -> Roots {
 
 struct Roots {
     store: RootCertStore,
-    /// The place in `store` of the first root with a name, by the name's hash.
-    named: HashMap<u64, usize>,
+    /// The hash of each root's name, in the order of `store`. A map would leave an idle thread with
+    /// 2 pages more.
+    names: Vec<u64>,
+    hasher: RandomState,
     /// 2 different roots have the same name.
     share_a_name: bool,
     decoder: Simd,
@@ -87,7 +89,8 @@ impl Default for Roots {
     fn default() -> Roots {
         Roots {
             store: RootCertStore::empty(),
-            named: HashMap::new(),
+            names: Vec::new(),
+            hasher: RandomState::new(),
             share_a_name: false,
             decoder: Simd::standard(PAD),
             text: vec![0; TEXT],
@@ -169,14 +172,16 @@ impl Roots {
         let Some((new, others)) = self.store.roots.split_last() else {
             return;
         };
-        let name = self.named.hasher().hash_one(&new.subject);
-        let first = *self.named.entry(name).or_insert(others.len());
-        match others.get(first) {
+        let name = self.hasher.hash_one(&new.subject);
+        if let Some(first) = self.names.iter().position(|other| *other == name) {
             // A folder holds the certificates of the file again.
-            Some(first) if first == new => drop(self.store.roots.pop()),
-            Some(_) => self.share_a_name = true,
-            None => {}
+            if others[first] == *new {
+                self.store.roots.pop();
+                return;
+            }
+            self.share_a_name = true;
         }
+        self.names.push(name);
     }
 }
 
