@@ -69,20 +69,29 @@ impl OutputFile {
     }
 }
 
+/// Which pipe gives the next bytes when both have some.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order {
+    StdoutFirst,
+    InTurns,
+}
+
 /// A command's output pipes, read with 1 buffer.
 pub struct Pipes {
     stdout: Option<proc::Stdout>,
     stderr: Option<proc::Stderr>,
+    order: Order,
     stderr_first: bool,
     buffer: Vec<u8>,
 }
 
 impl Pipes {
     /// The pipes of `child`, read up to `size` bytes at once.
-    pub fn of(child: &mut proc::Child, size: usize) -> Pipes {
+    pub fn of(child: &mut proc::Child, size: usize, order: Order) -> Pipes {
         Pipes {
             stdout: child.stdout.take(),
             stderr: child.stderr.take(),
+            order,
             stderr_first: false,
             buffer: vec![0; size],
         }
@@ -92,8 +101,7 @@ impl Pipes {
         self.stdout.is_none() && self.stderr.is_none()
     }
 
-    /// The next bytes of either pipe, in turns when both have some. `None` once both are closed.
-    /// Cancel-safe.
+    /// The next bytes of either pipe. `None` once both are closed. Cancel-safe.
     pub async fn next(&mut self) -> Option<&[u8]> {
         let read = poll_fn(|cx| {
             let mut buffer = ReadBuf::new(&mut self.buffer);
@@ -107,7 +115,7 @@ impl Pipes {
             }
         })
         .await;
-        self.stderr_first = !self.stderr_first;
+        self.stderr_first = self.order == Order::InTurns && !self.stderr_first;
         (read > 0).then(|| &self.buffer[..read])
     }
 }
@@ -243,8 +251,13 @@ impl Counts {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::{process::Stdio, time::Duration};
+
     use super::*;
     use crate::tools::test_support::Scratch;
+    #[cfg(unix)]
+    use crate::tools::test_support::run_test;
 
     #[test]
     fn a_write_that_gets_no_thread_keeps_the_output() {
@@ -265,6 +278,38 @@ mod tests {
                 assert_eq!(output.save(bytes).await, bytes);
             }
             assert_eq!(output.saved, 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipes_that_both_have_bytes_are_read_in_the_order_asked_for() {
+        run_test(Duration::from_secs(10), async {
+            let cases = [
+                (
+                    Order::StdoutFirst,
+                    [(b'o', 16), (b'o', 16), (b'o', 8), (b'e', 1)],
+                ),
+                (
+                    Order::InTurns,
+                    [(b'o', 16), (b'e', 1), (b'o', 16), (b'o', 8)],
+                ),
+            ];
+            for (order, expected) in cases {
+                let mut command = tokio::process::Command::new("sh");
+                let script =
+                    "head -c 40960 /dev/zero | tr '\\0' o; head -c 1024 /dev/zero | tr '\\0' e >&2";
+                command.args(["-c", script]);
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = proc::spawn(command).unwrap();
+                child.exited().await.unwrap();
+                let mut pipes = Pipes::of(&mut child, 16 * 1024, order);
+                let mut read = Vec::new();
+                while let Some(bytes) = pipes.next().await {
+                    read.push((bytes[0], bytes.len() / 1024));
+                }
+                assert_eq!(read, expected);
+            }
         });
     }
 

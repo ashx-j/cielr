@@ -31,7 +31,7 @@ use tokio::sync::futures::Notified;
 use tokio::time::Instant;
 
 use super::bash::{self, PIPE_GRACE};
-use super::output::{Counts, OutputFile, Pipes, TAIL_BYTES, last_bytes, push_tail};
+use super::output::{Counts, Order, OutputFile, Pipes, TAIL_BYTES, last_bytes, push_tail};
 use super::saved::output_path;
 use super::{Background, CancelSignal, ToolContext, ToolOutput, text_output};
 use crate::limits::{
@@ -503,7 +503,7 @@ async fn follow(
     timeout: Option<Duration>,
     stop: &CancelSignal,
 ) -> (Option<i32>, ExitReason) {
-    let mut pipes = Pipes::of(&mut child, READ_BYTES);
+    let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::StdoutFirst);
     let reason = {
         let deadline = async {
             match timeout {

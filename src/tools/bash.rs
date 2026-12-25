@@ -25,7 +25,7 @@ use serde_json::Number;
 use tokio::process::Command;
 use tokio::time::Instant;
 
-use super::output::{Counts, OutputFile, Pipes, push_tail};
+use super::output::{Counts, Order, OutputFile, Pipes, push_tail};
 use super::saved::output_path;
 use super::shell::{self, CommandFile};
 use super::{CancelSignal, Content, ToolContext, ToolOutput};
@@ -77,7 +77,7 @@ pub async fn run(
     };
     let mut child = proc::spawn(command).map_err(could_not_start)?;
     let group = child.id();
-    let mut pipes = Pipes::of(&mut child, READ_BYTES);
+    let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::InTurns);
     let deadline = tokio::time::sleep(timeout);
     let grace = tokio::time::sleep(PIPE_GRACE);
     tokio::pin!(deadline, grace);
