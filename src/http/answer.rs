@@ -13,6 +13,8 @@ use super::{Error, Home};
 
 pub struct Answer {
     head: Head,
+    /// The answer came early, and the rest of the request does not go out.
+    is_request_cut: bool,
     framing: Framing,
     /// `None` once the body ended or broke off.
     connection: Option<Connection>,
@@ -26,9 +28,11 @@ impl Answer {
         asked_for_head: bool,
         connection: Connection,
         home: Option<Home>,
+        is_request_cut: bool,
     ) -> io::Result<Answer> {
         let framing = head.framing(asked_for_head).map_err(io::Error::other)?;
         Ok(Answer {
+            is_request_cut,
             framing,
             connection: Some(connection),
             home: home.filter(|_| head.keeps_the_connection()),
@@ -42,6 +46,11 @@ impl Answer {
 
     pub fn is_success(&self) -> bool {
         self.head.is_success()
+    }
+
+    /// Whether the server never gets the whole request, so it may keep the rest of its answer back.
+    pub fn is_request_cut(&self) -> bool {
+        self.is_request_cut
     }
 
     pub fn headers(&self) -> &Headers {

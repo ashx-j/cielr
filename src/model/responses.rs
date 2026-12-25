@@ -37,7 +37,7 @@ use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::http::{self, Answer, Halted, Headers, Unanswered, Upload, Url};
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
-    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -1456,16 +1456,17 @@ impl<C: Credentials> Client<C> {
             let final_answer =
                 (response.headers().get("x-should-retry")).is_some_and(|value| value == b"false");
             let mut body = Vec::new();
-            let read = async {
-                while body.len() < ERROR_BODY_MAX_BYTES {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) => body.extend_from_slice(chunk),
-                        _ => break,
-                    }
-                }
-            };
             // A body that stops coming is classified with what arrived.
-            let _ = timeout_at(first_event, read).await;
+            while body.len() < ERROR_BODY_MAX_BYTES {
+                let deadline = match response.is_request_cut() {
+                    true => first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE),
+                    false => first_event,
+                };
+                match timeout_at(deadline, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
+                    _ => break,
+                }
+            }
             // A body that is not JSON, such as a proxy's HTML page, gives no words.
             let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut failure = classify(
@@ -1656,13 +1657,18 @@ mod tests {
         let answers = [("429 No", refusal.to_owned()), ("200 OK", stream.unwrap())];
         run(LIMIT, async {
             for (status, body) in &answers {
-                for (size, gap, reads_on) in [
-                    (300_000, 1, false),
-                    (300_000, 40, true),
-                    (4_000_000, 1, true),
-                    (4_000_000, 40, false),
+                for (size, gap, then) in [
+                    (300_000, 1, "close"),
+                    (300_000, 40, "read"),
+                    (4_000_000, 1, "read"),
+                    (4_000_000, 40, "close"),
+                    (4_000_000, 0, "read first"),
                 ] {
-                    let case = format!("{status}, {size} bytes, {gap} ms, reads on: {reads_on}");
+                    // The test below has the refusal that comes only after the whole request.
+                    if then == "read first" && *status != "200 OK" {
+                        continue;
+                    }
+                    let case = format!("{status}, {size} bytes, {gap} ms, {then}");
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let url = format!("http://{}/", listener.local_addr().unwrap());
                     let requests = Cell::new(0);
@@ -1677,13 +1683,22 @@ mod tests {
                             );
                             let _ = socket.write_all(head.as_bytes()).await;
                             sleep(Duration::from_millis(gap)).await;
+                            let mut rest = [0; 5000];
+                            let mut last = Vec::new();
+                            while then == "read first" && !last.ends_with(b"0\r\n\r\n") {
+                                let read = socket.read(&mut rest).await.unwrap();
+                                assert_ne!(read, 0, "{case}: the request ends");
+                                last.drain(..last.len().saturating_sub(5));
+                                last.extend_from_slice(&rest[..read]);
+                            }
                             let _ = socket.write_all(body.as_bytes()).await;
-                            if cfg!(windows) && !reads_on {
+                            if cfg!(windows) && then == "close" {
                                 // Windows drops what nobody read yet when the server closes.
                                 sleep(Duration::from_millis(50)).await;
                             }
-                            let mut rest = [0; 5000];
-                            while reads_on && let Ok(1..) = socket.read(&mut rest).await {}
+                            while then != "close" && matches!(socket.read(&mut rest).await, Ok(1..))
+                            {
+                            }
                         }
                     };
                     let client = client(url, fast());
@@ -1704,6 +1719,38 @@ mod tests {
                     assert_eq!(requests.get(), 1, "{case}");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn a_refusal_that_waits_for_the_whole_request_counts_with_its_status() {
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 5000]).await;
+                let head = b"HTTP/1.1 429 No\r\ncontent-length: 50\r\n\r\n";
+                socket.write_all(head).await.unwrap();
+                // It reads on, and the end of the request never comes.
+                while let Ok(1..) = socket.read(&mut [0; 5000]).await {}
+                std::future::pending::<()>().await;
+            };
+            let timing = Timing {
+                first_event: Duration::from_secs(8),
+                max_retries: 0,
+                ..fast()
+            };
+            let client = client(url, timing);
+            let items: Vec<InputItem> = (0..2000).map(|_| user(&"a".repeat(10_000))).collect();
+            let started = Instant::now();
+            let sent = tokio::select! {
+                (sent, _) = send_text(&client, &items) => sent,
+                () = serve => unreachable!("the server goes on"),
+            };
+            assert_eq!(sent.unwrap_err().class, ErrorClass::RateLimit);
+            let elapsed = started.elapsed();
+            assert!(within(elapsed, 500, 3000), "{elapsed:?}");
         });
     }
 

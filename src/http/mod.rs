@@ -443,7 +443,7 @@ impl Connected {
     fn answered(self, head: Head, whole: bool) -> Result<Answer, Error> {
         let asked_for_head = self.request.method == "HEAD";
         let home = (whole && !self.request.headers.close_the_connection()).then_some(self.home);
-        Answer::new(head, asked_for_head, self.connection, home)
+        Answer::new(head, asked_for_head, self.connection, home, !whole)
             .map_err(|cause| Error::Send(self.request.url.to_string(), cause))
     }
 
