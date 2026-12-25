@@ -527,6 +527,15 @@ def empty(start, work, write):
     ciel.end()
 
 
+def reopened(start, work, write):
+    """A long thread that the user only looks at."""
+    session, *_ = chatgpt.thread_150k(work.folder.parent / "home", work.folder, work.rng, write)
+    ciel = start("chatgpt")
+    ciel.activate("session/resume", sessionId=session)
+    ciel.show("reopened thread")
+    ciel.end()
+
+
 def everyday(start, work, write):
     """A new thread with every kind of tool, and then what often happens in one."""
     ciel = start("chatgpt")
@@ -641,18 +650,35 @@ def other_route(route, start, work, write):
     ciel.end()
 
 
-def claude(start, work, write):
-    """A thread on the Claude route. Claude Code trusts the made-up authorities only when it is told to."""
+def signed_in(start, work):
+    """Starts threads on the Claude route. Claude Code trusts the made-up authorities only when it is told to."""
     user = work.folder.parent / "user"
     (user / ".local/bin").mkdir(parents=True)
     (user / ".local/bin/claude").symlink_to(CLAUDE)
     chatgpt.write(user / ".claude/.credentials.json", json.dumps({"claudeAiOauth": {
         "accessToken": "sk-ant-oat01-layout", "refreshToken": "sk-ant-ort01-layout", "expiresAt": int(time.time() + 6 * 3600) * 1000,
         "scopes": ["user:inference", "user:profile"], "subscriptionType": "max"}}))
-    trusted = {"NODE_EXTRA_CA_CERTS": str(work.folder.parent / "tls/authorities.pem")}
-    ciel, told = start("claude", **trusted), write(5000)
+    return functools.partial(start, "claude", NODE_EXTRA_CA_CERTS=str(work.folder.parent / "tls/authorities.pem"))
+
+
+def claude_empty(start, work, write):
+    """What every thread on the Claude route runs before a prompt, first as a new one and then reopened."""
+    start = signed_in(start, work)
+    ciel = start()
     ciel.activate("session/new")
     ciel.show("empty Claude thread")
+    ciel.end()
+
+    again = start()
+    again.activate("session/resume", sessionId=ciel.session)
+    again.show("reopened Claude thread")
+    again.end()
+
+
+def claude(start, work, write):
+    start = signed_in(start, work)
+    ciel, told = start(), write(5000)
+    ciel.activate("session/new")
     ciel.turn(
         "Repair the parser.",
         [work.grep(), ("grep", {"pattern": r"let \w+_\d+ = (parse|store)"}), ("find", {"pattern": "*.rs"}), ("ls", {})],
@@ -672,15 +698,17 @@ def claude(start, work, write):
     ciel.turn("Which file was it?", ["The parser."], told=told)
     ciel.end()
 
-    again = start("claude", **trusted)
+    again = start()
     again.activate("session/resume", sessionId=ciel.session)
     again.turn("Read it again.", [work.read(10000)], [write(800)], told=told)
     again.end()
 
 
+# What threads do before their first prompt.
+STARTS = {"empty": empty, "reopened": reopened, "claude_empty": claude_empty}
 # From what most threads do to what few do, because the list keeps this order.
 PLAYS = {
-    "empty": empty,
+    **STARTS,
     "everyday": everyday,
     "resumed": resumed,
     "varied": varied,
