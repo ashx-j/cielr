@@ -117,7 +117,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("folder"); p.add_argument("--seeds", type=int, default=3); p.add_argument("--seed", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--keep"); p.add_argument("--minutes", type=float, default=300); a = p.parse_args()
     d = world(); print('differ.py is patched', flush=True); prepare(d); faulthandler.cancel_dump_traceback_later(); print('ready', flush=True); sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace"); began = time.monotonic()
     cases = [n[5:] for n, f in d.__dict__.items() if n.startswith("case_") and (any(fnmatch.fnmatch(n[5:], x) for x in a.only.split(",")) if a.only else not hasattr(f, "manual"))]
-    new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set()
+    new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set(); size = collections.defaultdict(collections.Counter)
     def once(exe, case, seed):
         wipe(TMP / "w"); wipe(TMP / "net"); out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
         at = time.monotonic(); r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
@@ -129,6 +129,8 @@ def main():
             if time.monotonic() - began > a.minutes * 60: print("out of time"); break
             if seed != a.seed and not a.only and hasattr(d.__dict__["case_" + case], "slow"): continue
             main_plays = [once(Path(a.folder) / "main.exe", case, seed)]
+            for name, lines in main_plays[0].items(): size[case]["requests" if "requests" in name else "client lines" if name.startswith("messages") else "other lines"] += len(lines)
+            size[case]["sessions"] += 1
             for n in main_plays[0].get("notes", []):
                 if n not in shown: shown.add(n); print(f"NOTE seed {seed}, case {case}: {n}")
             for exe in new:
@@ -146,7 +148,7 @@ def main():
                 print(f"{label} {where} ({len(b)} plays each, {len(odd)} did what main never did)"); print("\n".join("  " + l for l in d.differences(main_plays[0], (odd or [t for t in b if t != main_plays[0]] or b)[0])))
                 if a.keep and odd: Path(a.keep).mkdir(exist_ok=True); [(Path(a.keep) / f"{case}-{seed}-{n}.json").write_text(json.dumps(t, indent=1)) for n, t in (("main", main_plays[0]), (exe.stem, odd[0]))]
         print(f"-- seed {seed} done after {time.monotonic() - began:.0f} s: {dict(count)}")
-    print("cases played: " + ", ".join(cases)); print(f"{sum(count.values())} sessions: {dict(count)}"); print("by case: " + ", ".join(f"{c} {n} {label}" for (c, label), n in sorted(wrong.items())))
+    print("compared, of main: " + "; ".join(f"{c}: " + ", ".join(f"{n} {k}" for k, n in x.items()) for c, x in size.items())); print(f"{sum(count.values())} sessions: {dict(count)}"); print("by case: " + ", ".join(f"{c} {n} {label}" for (c, label), n in sorted(wrong.items())))
 
 if __name__ == "__main__":
     if sys.argv[1] == "--play": play(*sys.argv[2:])

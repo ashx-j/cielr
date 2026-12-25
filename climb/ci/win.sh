@@ -9,7 +9,7 @@ bash climb/ci/fetch.sh "$binaries main2=${first#main=}"
 for f in bin/*; do mv "$f" "$f.exe"; done
 powershell -c '(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_OperatingSystem).Version; (Get-MpComputerStatus).RealTimeProtectionEnabled'
 case $what in
-  tools) rm bin/main2.exe; python climb/win/winplay.py bin tools --seed $((n * 100)) --seeds "${more:-3}" --keep out-kept 2>&1 | tee "out-tools$n.txt" ;;
+  tools) rm bin/main2.exe; python climb/win/winplay.py bin tools --seed $((n * 100)) --seeds "${more:-3}" 2>&1 | tee "out-tools$n.txt" ;;
   files) rm bin/main2.exe; python climb/win/winplay.py bin files --seed "$n" 2>&1 | tee "out-files$n.txt" ;;
   differ) rm bin/main2.exe; python climb/win/windiffer.py bin --seed $((n * 1000)) --seeds "${more%%:*}" --only "$([[ $more = *:* ]] && echo "${more#*:}")" --keep out-kept 2>&1 | tee "out-differ$n.txt" ;;
   *) python climb/win/winlab.py bin --out "out$n.jsonl" --rounds "$what" --seed $((n * 1000)) ${more:+--only "$more"} ;;
