@@ -6,8 +6,11 @@
 //!   `LARGEST_RUN` pages is a mapping of its own.
 //! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
 //!   and the heap never reads or writes free memory.
-//! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
-//!   its last block. Linux gets back what no allocation needed for a while, and never on a timer.
+//! - Blocks stay together. A run takes pages that hold memory before others, then those of the newest
+//!   chunk, and in it the lowest that fit. A small block goes to the first slab of its class with room.
+//!   About the first `MOST_PASSED` of them are in the order of their addresses, the others are not.
+//! - A slab returns to its chunk with its last block. Linux gets back what no allocation needed for a
+//!   while, and never on a timer.
 //! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
 //!   a part of its own until that part rests. A block always goes back to the part its chunk is in.
@@ -202,7 +205,7 @@ struct State {
     frees: usize,
     /// Whether a look found it unused. Its threads go back to the first part.
     rests: bool,
-    /// For each class, its slabs with a free block, the lowest address first.
+    /// For each class, its slabs with a free block, in the order `list` gives them.
     slabs: [*mut Slab; CLASSES.len()],
 }
 

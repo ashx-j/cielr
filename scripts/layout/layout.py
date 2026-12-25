@@ -10,9 +10,9 @@ compiler's order an empty thread held 4.7 of the 7 MiB of code, of which it ran 
 
 `record` traces the shipped binary in sessions of real use with a fake model, and the test suite,
 which covers errors, the commands and what is rare. It needs valgrind, Claude Code and
-user namespaces, and every test has to pass, because the list would miss what does not run. A name
-leaves out what changes without the function: the crate hashes, which `*` stands for, and LLVM's
-numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
+user namespaces, and every test of the binary has to pass, because the list would miss what does not
+run. A name leaves out what changes without the function: the crate hashes, which `*` stands for, and
+LLVM's numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
 What most sessions run comes first, and what only the Claude route runs last, so a thread holds less
 of what others run. The functions of as many sessions are in the order of their first call, because the ones that run together
 are then close to each other. The others are in the order of their names.
