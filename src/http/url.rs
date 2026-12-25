@@ -328,7 +328,7 @@ fn normal_path(path: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Every row was read by the `url` crate first, which cielR used before.
+    /// The `url` crate reads every row the same.
     #[test]
     fn addresses_read_as_the_standard_says() {
         for (text, expected) in [

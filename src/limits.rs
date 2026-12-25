@@ -332,6 +332,10 @@ pub const HTTP_CHUNK_EXTRA_MAX_BYTES: usize = 16 * KIB;
 /// The answer of a proxy to `CONNECT`. A longer one fails the request.
 pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
 
+/// Reads for the rest of an answer that nobody wants. A server that sends without a pause must not
+/// hold up whoever drops it.
+pub const HTTP_READS_AT_DROP_MAX: usize = 4;
+
 /// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
 pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
 
