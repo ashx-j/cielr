@@ -130,6 +130,8 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 ## Architecture
 
 ```
+build.rs             the order of functions and constants in the Linux binary
+scripts/layout/      the list of what threads run, which that order comes from, and what records and checks it
 src/
   main.rs            subcommands: acp, run, login, status, skills, sessions
   identity.rs        the name, in one place

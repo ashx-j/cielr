@@ -15,10 +15,10 @@ fn main() {
     }
     let (mut functions, mut constants, mut pointers) =
         (String::new(), String::new(), String::new());
-    for name in fs::read_to_string(ORDER)
-        .expect("the order is readable")
-        .lines()
-    {
+    let Ok(order) = fs::read_to_string(ORDER) else {
+        return println!("cargo::error={ORDER} is missing, `git restore {ORDER}` gets it back");
+    };
+    for name in order.lines() {
         if name.starts_with(".rodata.") {
             constants += &format!("*({name})\n");
         } else if name.starts_with(".data.rel.ro.") {
