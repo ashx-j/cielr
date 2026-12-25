@@ -279,7 +279,7 @@ impl<'a> Matches<'a> {
         let mut at = 0;
         while self.search.context > 0 && !self.long_lines && at < lines.len() {
             let line = line_at(lines, at);
-            self.long_lines = shown_end(without_ending(line)).is_some();
+            self.long_lines = is_long(without_ending(line));
             at += line.len();
         }
     }
@@ -604,7 +604,7 @@ impl<'a> Pieces<'a> {
 /// `GREP_MAX_LINE_CHARS`.
 fn push_shown(output: &mut String, line: &[u8], long_lines: &mut bool) {
     let text = String::from_utf8_lossy(line);
-    match shown_end(line) {
+    match shown_end(&text) {
         Some(end) => {
             *long_lines = true;
             output.push_str(&text[..end]);
@@ -614,15 +614,20 @@ fn push_shown(output: &mut String, line: &[u8], long_lines: &mut bool) {
     }
 }
 
-/// Where a line is cut, in its text with non-UTF-8 bytes replaced. `None` when it is not.
-fn shown_end(line: &[u8]) -> Option<usize> {
+/// Where the text of a line is cut. `None` when it is not.
+fn shown_end(text: &str) -> Option<usize> {
     // No character takes less than a byte.
-    if line.len() <= GREP_MAX_LINE_CHARS {
+    if text.len() <= GREP_MAX_LINE_CHARS {
         return None;
     }
-    let text = String::from_utf8_lossy(line);
     let (end, _) = text.char_indices().nth(GREP_MAX_LINE_CHARS)?;
     Some(end)
+}
+
+/// Whether `push_shown` cuts a line. A character it puts in place of other bytes stands for at
+/// least 1 of them.
+fn is_long(line: &[u8]) -> bool {
+    line.len() > GREP_MAX_LINE_CHARS && shown_end(&String::from_utf8_lossy(line)).is_some()
 }
 
 #[cfg(test)]
