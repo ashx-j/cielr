@@ -501,6 +501,7 @@ def huge(a):
                 for x in xs: x.end(); x.w.end()
 
 def crowd(a):
+    import resource; most = resource.getrlimit(resource.RLIMIT_NOFILE)[1]; resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))  # The models of all rounds stay open. cielR gets the usual 1,024.
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
     if "memory" not in root.read_text(): root.write_text("+memory")
     for limit in a.limits:
@@ -508,7 +509,7 @@ def crowd(a):
 def crowd_of(a, group, label, binary, limit):
     group.mkdir(); (group / "memory.max").write_text(str(int(limit * MIB))); dead = []; lock = threading.Lock(); left = [a.turns]
     if (group / "memory.swap.max").exists(): (group / "memory.swap.max").write_text("0")
-    def enter(): (group / "cgroup.procs").write_text(str(os.getpid()))
+    def enter(): import resource; resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1])); (group / "cgroup.procs").write_text(str(os.getpid()))
     def number(name, key=None):
         t = (group / name).read_text(); return int(t) if key is None else int(re.search(rf"^{key} (\d+)", t, re.M)[1])
     xs = []
