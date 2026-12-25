@@ -14,8 +14,7 @@
 //!
 //! A request is sent again in these cases only:
 //!
-//! - The server cannot have received it: the connection failed, or never asked for the
-//!   request's body before it failed. It goes again at once.
+//! - The server cannot have received it: there was no connection. It goes again at once.
 //! - An `initialize` or `tools/list` lost its answer. Neither changes anything on the server,
 //!   so it goes again at once, with a new id. A `tools/call` never does.
 //! - A `tools/list` got a 404, which means the session ended. The client starts a new session
@@ -46,37 +45,30 @@
 //! the credentials.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::convert::Infallible;
 use std::fmt;
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body::{Frame, SizeHint};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use reqwest::redirect::Policy;
-use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::secrets::{Secrets, named_arguments};
 use super::stdio::{ServerCommand, Stdio};
+use crate::http::{self, Answer, BadHeader, Headers, Request, Url};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_ANSWERS_AT_ONCE, MCP_CALL_TIMEOUT,
     MCP_ERROR_MAX_CHARS, MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT,
     MCP_REQUEST_TIMEOUT, MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
 };
-use crate::model::responses::http_builder;
 use crate::model::sse::SseDecoder;
 
 /// The MCP version cielR asks for.
@@ -95,13 +87,17 @@ const STDIO_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", PROTOCOL_VERSION]
 /// it, or does not know its method or arguments.
 const REFUSED_CODES: [i64; 4] = [-32700, -32600, -32601, -32602];
 
-const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
-const PROTOCOL_VERSION_HEADER: HeaderName = HeaderName::from_static("mcp-protocol-version");
+const SESSION_ID: &str = "mcp-session-id";
+const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 
 /// Headers the client sets itself. An activation's header with one of these names is dropped,
 /// so each goes out once, with the client's value.
-const PROTOCOL_HEADERS: [HeaderName; 4] =
-    [ACCEPT, CONTENT_TYPE, SESSION_ID, PROTOCOL_VERSION_HEADER];
+const PROTOCOL_HEADERS: [&str; 4] = [
+    "accept",
+    "content-type",
+    SESSION_ID,
+    PROTOCOL_VERSION_HEADER,
+];
 
 /// A tool a server listed.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -234,21 +230,17 @@ impl Default for Timing {
 /// root certificates, which cost about 70 KiB and 3 ms.
 #[derive(Clone, Default)]
 pub struct HttpClients {
-    plain: Rc<OnceCell<reqwest::Client>>,
-    secure: Rc<OnceCell<reqwest::Client>>,
+    plain: Rc<OnceCell<http::Client>>,
+    secure: Rc<OnceCell<http::Client>>,
 }
 
 impl HttpClients {
-    fn of(&self, url: &Url) -> reqwest::Result<reqwest::Client> {
-        let builder = http_builder().no_proxy().redirect(Policy::none());
-        let (made, builder) = match url.scheme() {
-            "http" => (&self.plain, builder.tls_certs_only([])),
-            _ => (&self.secure, builder),
-        };
+    fn of(&self, url: &Url) -> Result<http::Client, http::Error> {
+        let made = if url.https { &self.secure } else { &self.plain };
         if let Some(client) = made.get() {
             return Ok(client.clone());
         }
-        let client = builder.build()?;
+        let client = http::Client::direct(url.https)?;
         Ok(made.get_or_init(|| client).clone())
     }
 }
@@ -283,23 +275,25 @@ impl Client {
         let values = headers.iter().copied().chain([("", url)]);
         let secrets = Rc::new(Secrets::of(values));
         let url = Url::parse(url).map_err(|error| failed(format!("has a bad URL: {error}")))?;
-        let mut map = HeaderMap::new();
+        let mut kept = Headers::default();
         for (header, value) in headers {
-            let header = HeaderName::from_bytes(header.as_bytes())
-                .map_err(|_| failed(format!("has a bad header name {header:?}")))?;
-            if PROTOCOL_HEADERS.contains(&header) {
+            let name = header.to_ascii_lowercase();
+            if PROTOCOL_HEADERS.contains(&&*name) {
                 continue;
             }
-            let value = HeaderValue::from_str(value)
-                .map_err(|_| failed(format!("has a bad value for header {header}")))?;
-            map.append(header, value);
+            kept.add(&name, value).map_err(|bad| {
+                failed(match bad {
+                    BadHeader::Name => format!("has a bad header name {header:?}"),
+                    BadHeader::Value => format!("has a bad value for header {name}"),
+                })
+            })?;
         }
-        let http = (clients.of(&url))
-            .map_err(|error| failed(format!("cannot be used: {}", root_cause(&error))))?;
+        let http =
+            (clients.of(&url)).map_err(|error| failed(format!("cannot be used: {error}")))?;
         let transport = Transport::Http(Http {
             http,
             url,
-            headers: map,
+            headers: kept,
             session_id: RefCell::new(None),
             protocol_version: Cell::new(None),
             secrets: secrets.clone(),
@@ -783,12 +777,12 @@ impl Transport {
 
 /// Streamable HTTP: one POST per message, answered with JSON or an event stream.
 struct Http {
-    http: reqwest::Client,
+    http: http::Client,
     url: Url,
     /// The activation's headers, sent unchanged with every request.
-    headers: HeaderMap,
+    headers: Headers,
     /// `Mcp-Session-Id` from the `initialize` answer, sent with every later request.
-    session_id: RefCell<Option<HeaderValue>>,
+    session_id: RefCell<Option<Vec<u8>>>,
     protocol_version: Cell<Option<&'static str>>,
     secrets: Rc<Secrets>,
     /// Permits to answer the server's own requests.
@@ -807,16 +801,24 @@ impl Http {
     fn end_session(&self) -> Option<JoinHandle<()>> {
         let session = self.session_id.take()?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let mut request = (self.http.delete(self.url.clone()))
-            .headers(self.headers.clone())
-            .header(SESSION_ID, session)
-            .timeout(MCP_REQUEST_TIMEOUT);
-        if let Some(version) = self.protocol_version.get() {
-            request = request.header(PROTOCOL_VERSION_HEADER, version);
-        }
+        let request = self.request("DELETE").header(SESSION_ID, &session);
+        let request = self.in_version(request);
+        let http = self.http.clone();
         Some(runtime.spawn(async move {
-            let _ = request.send().await;
+            let _ = timeout(MCP_REQUEST_TIMEOUT, http.send(request, b"")).await;
         }))
+    }
+
+    /// A request with the activation's headers.
+    fn request(&self, method: &'static str) -> Request {
+        Request::new(method, self.url.clone()).headers(&self.headers)
+    }
+
+    fn in_version(&self, request: Request) -> Request {
+        match self.protocol_version.get() {
+            Some(version) => request.header(PROTOCOL_VERSION_HEADER, version),
+            None => request,
+        }
     }
 
     /// Sends one message with `round_trip`. A request other than `initialize` that the server
@@ -849,22 +851,17 @@ impl Http {
 
     /// A POST with the activation's headers and the protocol headers, and the session's
     /// unless it is an `initialize`.
-    fn post(&self, kind: Kind) -> reqwest::RequestBuilder {
-        let mut request = self
-            .http
-            .post(self.url.clone())
-            .headers(self.headers.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json, text/event-stream");
-        if kind != Kind::Initialize {
-            if let Some(session) = self.session_id.borrow().clone() {
-                request = request.header(SESSION_ID, session);
-            }
-            if let Some(version) = self.protocol_version.get() {
-                request = request.header(PROTOCOL_VERSION_HEADER, version);
-            }
+    fn post(&self, kind: Kind) -> Request {
+        let request = (self.request("POST"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if kind == Kind::Initialize {
+            return request;
         }
-        request
+        self.in_version(match self.session_id.borrow().as_deref() {
+            Some(session) => request.header(SESSION_ID, session),
+            None => request,
+        })
     }
 
     /// Posts `message` without waiting for its answer, for messages whose answer changes
@@ -879,18 +876,15 @@ impl Http {
             return;
         };
         let body = serde_json::to_vec(message).expect("a JSON value serializes");
-        let request = self
-            .post(Kind::Notification)
-            .timeout(MCP_REQUEST_TIMEOUT)
-            .body(body);
+        let (request, http) = (self.post(Kind::Notification), self.http.clone());
         runtime.spawn(async move {
-            let _ = request.send().await;
+            let _ = timeout(MCP_REQUEST_TIMEOUT, http.send(request, &body)).await;
             drop(permit);
         });
     }
 
     /// One POST of `body`, and its answer when the message has an `id`. `asked` turns true
-    /// once the connection asks for the body.
+    /// once a connection is there, right before the request goes out on it.
     async fn round_trip(
         &self,
         body: &Bytes,
@@ -900,27 +894,26 @@ impl Http {
         asked: &Arc<AtomicBool>,
     ) -> Result<Option<Box<RawValue>>, Failure> {
         let in_session = kind != Kind::Initialize && self.session_id.borrow().is_some();
-        let request = self.post(kind).body(reqwest::Body::wrap(WatchedBody {
-            bytes: Some(body.clone()),
-            asked: asked.clone(),
-        }));
+        let request = self.post(kind);
+        let exchange = async {
+            let connected = self.http.connect(request).await?;
+            asked.store(true, Ordering::Relaxed);
+            connected.send(body).await
+        };
 
         let sent = || asked.load(Ordering::Relaxed);
-        let response = match timeout_at(deadline, request.send()).await {
+        let response = match timeout_at(deadline, exchange).await {
             Ok(Ok(response)) => response,
-            Ok(Err(error)) if error.is_builder() => {
+            Ok(Err(http::Error::Unusable(why))) => {
                 return Err(Failure::Refused(format!(
-                    "could not take the request: {}",
-                    root_cause(&error)
+                    "could not take the request: {why}"
                 )));
             }
-            Ok(Err(error)) if error.is_connect() || !sent() => {
-                return Err(Failure::NotSent(root_cause(&error)));
-            }
+            Ok(Err(error)) if !sent() => return Err(Failure::NotSent(error.cause())),
             Ok(Err(error)) => {
                 return Err(Failure::Unknown(format!(
                     "the connection failed: {}",
-                    root_cause(&error)
+                    error.cause()
                 )));
             }
             Err(_) if !sent() => {
@@ -930,19 +923,19 @@ impl Http {
         };
 
         let status = response.status();
-        if status == StatusCode::NOT_FOUND && in_session {
+        if status == 404 && in_session {
             return Err(Failure::SessionEnded);
         }
-        if !status.is_success() {
+        if !response.is_success() {
             let words = error_words(response, deadline, &self.secrets).await;
-            let why = format!("answered HTTP {status}{words}");
-            return Err(match status.is_server_error() {
+            let why = format!("answered HTTP {status} {}{words}", http::reason(status));
+            return Err(match (500..600).contains(&status) {
                 true => Failure::Broke(why),
                 false => Failure::Refused(why),
             });
         }
         if kind == Kind::Initialize {
-            let session = response.headers().get(SESSION_ID).cloned();
+            let session = response.headers().get(SESSION_ID).map(<[u8]>::to_vec);
             self.session_id.replace(session);
         }
         let Some(id) = id else {
@@ -950,8 +943,7 @@ impl Http {
         };
         let stream = response
             .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
+            .text("content-type")
             .and_then(|value| value.split(';').next())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         if stream {
@@ -967,13 +959,13 @@ impl Http {
     /// events before the answer do not count toward its size.
     async fn read_stream(
         &self,
-        mut response: reqwest::Response,
+        mut response: Answer,
         id: u64,
         deadline: Instant,
     ) -> Result<Box<RawValue>, Failure> {
         let mut decoder = SseDecoder::default();
         while let Some(chunk) = next_chunk(&mut response, deadline).await? {
-            if decoder.push(&chunk).is_err() {
+            if decoder.push(chunk).is_err() {
                 return Err(Failure::Unknown(format!(
                     "an event grew past {SSE_EVENT_MAX_BYTES} bytes"
                 )));
@@ -990,6 +982,10 @@ impl Http {
                     }
                     Incoming::Answer(..) | Incoming::Other => {}
                 }
+            }
+            // `timeout_at` never looks at its timer while other events come without a pause.
+            if Instant::now() >= deadline {
+                return Err(late());
             }
         }
         Err(Failure::Unknown(
@@ -1015,7 +1011,7 @@ pub(super) fn cancelled(id: u64) -> serde_json::Value {
 }
 
 /// Sends `notifications/cancelled` for request `id` when dropped while `armed`, if the
-/// connection asked for the request's body. `Http::send` disarms it when the request ended
+/// connection for the request was there. `Http::send` disarms it when the request ended
 /// with a known outcome.
 struct Cancel<'a> {
     http: &'a Http,
@@ -1041,7 +1037,7 @@ impl Drop for Cancel<'_> {
 /// A JSON answer: one JSON-RPC message, the answer to `id`. Its buffer starts at the
 /// `content-length` the server gave, up to `MCP_ANSWER_MAX_BYTES`.
 async fn read_json(
-    mut response: reqwest::Response,
+    mut response: Answer,
     id: u64,
     deadline: Instant,
     secrets: &Secrets,
@@ -1054,7 +1050,7 @@ async fn read_json(
                 "the answer grew past {MCP_ANSWER_MAX_BYTES} bytes"
             )));
         }
-        body.extend_from_slice(&chunk);
+        body.extend_from_slice(chunk);
     }
     let text = std::str::from_utf8(&body)
         .map_err(|_| Failure::Unknown("the answer is not UTF-8".to_owned()))?;
@@ -1066,20 +1062,19 @@ async fn read_json(
     }
 }
 
-async fn next_chunk(
-    response: &mut reqwest::Response,
-    deadline: Instant,
-) -> Result<Option<Bytes>, Failure> {
+async fn next_chunk(response: &mut Answer, deadline: Instant) -> Result<Option<&[u8]>, Failure> {
     match timeout_at(deadline, response.chunk()).await {
         Ok(Ok(chunk)) => Ok(chunk),
         Ok(Err(error)) => Err(Failure::Unknown(format!(
             "the connection dropped during the answer: {}",
-            root_cause(&error)
+            error.cause()
         ))),
-        Err(_) => Err(Failure::Unknown(
-            "the answer did not end in time".to_owned(),
-        )),
+        Err(_) => Err(late()),
     }
+}
+
+fn late() -> Failure {
+    Failure::Unknown("the answer did not end in time".to_owned())
 }
 
 /// One JSON-RPC message from the server, as `incoming` reads it.
@@ -1149,15 +1144,11 @@ pub(super) fn incoming(message: &str) -> Incoming {
 
 /// `": <the start of the body>"` of an error answer, or nothing when it is empty or does
 /// not arrive in time.
-async fn error_words(
-    mut response: reqwest::Response,
-    deadline: Instant,
-    secrets: &Secrets,
-) -> String {
+async fn error_words(mut response: Answer, deadline: Instant, secrets: &Secrets) -> String {
     let mut body = Vec::new();
     while body.len() < ERROR_BODY_MAX_BYTES {
         match timeout_at(deadline, response.chunk()).await {
-            Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
+            Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
             _ => break,
         }
     }
@@ -1174,43 +1165,5 @@ fn words(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
-    }
-}
-
-/// The innermost cause of a reqwest error, such as "Connection refused (os error 111)".
-/// reqwest's own message names only the URL.
-fn root_cause(error: &reqwest::Error) -> String {
-    let mut cause: &dyn std::error::Error = error;
-    while let Some(next) = cause.source() {
-        cause = next;
-    }
-    cause.to_string()
-}
-
-/// A request body that records when the connection first asks for it. Until then the server
-/// cannot have received the whole request, so a failure before it is safe to send again.
-struct WatchedBody {
-    bytes: Option<Bytes>,
-    asked: Arc<AtomicBool>,
-}
-
-impl http_body::Body for WatchedBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.asked.store(true, Ordering::Relaxed);
-        Poll::Ready(self.bytes.take().map(|bytes| Ok(Frame::data(bytes))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.bytes.is_none()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64))
     }
 }
