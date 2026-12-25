@@ -22,9 +22,10 @@ pub async fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(fail)?;
         }
-        let old_text = std::fs::read(&path)
-            .ok()
-            .map(|old| String::from_utf8_lossy(&old).into_owned());
+        let old_text = std::fs::read(&path).ok().map(|old| {
+            String::from_utf8(old)
+                .unwrap_or_else(|old| String::from_utf8_lossy(old.as_bytes()).into_owned())
+        });
         std::fs::write(&path, &args.content).map_err(fail)?;
         let mut output = text_output(format!(
             "Successfully wrote {} bytes to {}",
