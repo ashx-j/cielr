@@ -8,9 +8,17 @@ sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq va
 ln -sf "$(ls /usr/lib/linux-tools-*/perf | head -1)" ~/.local/bin/perf  # Ubuntu's own wrapper refuses the host's newer kernel.
 cat > ~/.local/bin/agent-build <<'X'
 #!/bin/bash
-# 1 heavy command at a time in this sandbox
-exec flock /tmp/build.lock "$@"
+# Runs a heavy command when one of the sandbox's places is free. The builders have 2 (BUILD_PLACES), a machine for measuring has 1.
+places=$(cat ~/.build-places 2>/dev/null || echo 2)
+while :; do
+  for n in $(seq "$places"); do
+    exec 9> "/tmp/build.$n.lock"
+    flock -n 9 && exec "$@"
+  done
+  sleep 1
+done
 X
+echo "${BUILD_PLACES:-2}" > ~/.build-places
 chmod +x ~/.local/bin/agent-build
 [ -d ~/cielr ] || git clone -q https://github.com/ashx-j/cielr ~/cielr
 cd ~/cielr && export PATH=$HOME/.local/bin:/usr/local/cargo/bin:$PATH && (rustup toolchain install >/dev/null 2>&1 || true); rustup show active-toolchain; zig version
