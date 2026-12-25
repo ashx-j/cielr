@@ -155,6 +155,7 @@ src/
     claude_code.rs   Claude Code runs the model loop (route claude)
   model/             responses.rs, anthropic.rs, sse.rs
   auth/              store.rs, chatgpt.rs
+  tls.rs, roots.rs   the TLS settings, and the certificates of a Linux system
   http/              the HTTP/1.1 client of everything above: url, proxy, connect, link, upload, answer
   tools/             read, grep, find, ls, write, edit, bash, background, ask_user, todo, plan, truncate, registry
   mcp/
@@ -201,7 +202,8 @@ src/
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
 - `tokio`, current-thread runtime, with only the features in use. Shell, DNS and lock work stays off the reactor, on at most 4 blocking threads, and so does file work, except for a request's reads of what the page cache of Linux holds.
-- HTTP/1.1 by hand in `src/http`, over tokio's `TcpStream` and `rustls` with `ring`. An HTTP crate brings a megabyte of code for what cielR never asks of it. `httparse` reads the heads of answers. One client per process, kept, without an idle timer.
+- HTTP/1.1 by hand in `src/http`, over tokio's `TcpStream` and `rustls` with `ring`. An HTTP crate brings a megabyte of code for what cielR never asks of it. `httparse` reads the heads of answers, `idna` the host names that are not ASCII, and `socket2` sets the keepalive options. One client per process, kept, without an idle timer.
+- `rustls-platform-verifier` trusts what the system trusts. On Linux `src/roots.rs` reads those certificates faster, at the paths that `openssl-probe` finds.
 - `serde_json` with `raw_value`.
 - ACP: write the JSON-RPC line reader and the message types by hand with serde, against `reference/wire/`. The `agent-client-protocol` crate is the reference for field names. Its `stdio` feature brings a second thread pool, and Ciel's `initialize` request is a hybrid of 2 protocol versions that a strict parser may refuse.
 - MCP by hand. As a client over HTTP: Streamable HTTP with `initialize`, `notifications/initialized`, `tools/list` with pagination, `tools/call`, JSON and SSE answers, the session and protocol-version headers, a new session when the server answers 404 for an expired one, and a timeout per call. cielR sends the headers Ciel gave it unchanged and adds none: Ciel puts its own header there when it wants the short tool list (`packages/provider-acp/src/server/adapter.ts:1140-1141`). Only the protocol headers and the shared HTTP client's `User-Agent` go out besides them, and a header of Ciel's with a protocol header's name is dropped. As a client over stdio: the same methods on a child's pipes. As Claude Code's server: the methods in `reference/claude-route.md`.
