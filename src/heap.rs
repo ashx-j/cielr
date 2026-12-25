@@ -47,6 +47,8 @@ const LEAST_KEPT: usize = 8;
 const CHECK_EVERY: usize = 64;
 /// The first part, and 1 for each thread of tokio's pool.
 const PARTS: usize = 1 + BLOCKING_THREADS;
+// `Chunk::part` holds the number of a part in 1 byte.
+const _: () = assert!(PARTS <= 256);
 /// How often a thread waits for others before it moves. An ordinary turn stays below it, so its
 /// threads share the first part and its free memory.
 const MOST_WAITS: usize = if cfg!(miri) { 2 } else { 64 };
