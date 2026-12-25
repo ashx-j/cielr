@@ -90,63 +90,66 @@ impl<'a> Upload<'a> {
             let (chunk, later) = bytes.split_at(room.min(bytes.len()));
             bytes = later;
             self.ended = last && later.is_empty();
-            self.halted = !self.goes_on(chunk).await;
-            if self.halted {
-                return Err(Halted);
+            let mut sent = self.queue(chunk);
+            if sent.is_ok() && !self.ended && self.queued == PIECES_AT_ONCE * PIECE {
+                sent = self.send().await;
             }
+            self.halted = sent.is_err();
+            sent?;
         }
         Ok(())
     }
 
-    /// Queues `chunk`. With enough queued it waits until the socket took all. A server that starts
-    /// its answer may want the whole request before it goes on, so an early head does not end the
-    /// body. `false` when it is no use to go on.
-    async fn goes_on(&mut self, chunk: &[u8]) -> bool {
+    fn queue(&mut self, chunk: &[u8]) -> Result<(), Halted> {
         let mut front = std::mem::take(&mut self.head);
         front.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
         let end = if self.ended { END } else { b"" };
         // In 1 call, because each one starts a TLS record.
         let parts = [&front, chunk, b"\r\n", end].map(IoSlice::new);
-        if let Err(error) = self.connection.link.queue(&parts) {
-            self.came = Some(Err(error));
-            return false;
-        }
         self.queued += chunk.len();
-        if self.ended || self.queued < PIECES_AT_ONCE * PIECE {
-            return true;
-        }
+        self.connection.link.queue(&parts).map_err(|error| {
+            self.came = Some(Err(error));
+            Halted
+        })
+    }
+
+    /// Waits until the socket took all that is queued. A server that starts its answer may want the
+    /// whole request before it goes on, so an early head does not end the body.
+    async fn send(&mut self) -> Result<(), Halted> {
         self.queued = 0;
         // Lets the runtime see an answer first, which Windows drops when a write fails.
         yield_now().await;
-        let connection = &mut *self.connection;
         if self.came.is_none() {
-            self.came = poll_fn(|cx| connection.poll_send(cx)).await;
+            self.came = poll_fn(|cx| self.connection.poll_send(cx)).await;
             self.answer = match &self.came {
-                None => return true,
+                None => return Ok(()),
                 Some(Ok(head)) => head.framing(false).ok().map(Arriving::new),
                 Some(Err(_)) => None,
             };
         }
-        let Some(answer) = &mut self.answer else {
-            return false;
-        };
-        if !is_refusal(&self.came) {
-            return poll_fn(|cx| connection.poll_send_on(cx, answer)).await;
+        if is_refusal(&self.came) {
+            return self.send_refused().await;
         }
-        // Whoever refuses a request often closes the connection right after the words, and a write
-        // to a closed one would lose those that nobody read yet.
+        let answer = self.answer.as_mut().ok_or(Halted)?;
+        poll_fn(|cx| self.connection.poll_send_on(cx, answer)).await
+    }
+
+    /// `send` after the server refused the request, until `refused_until`. Whoever refuses one often
+    /// closes the connection right after the words, and a write to a closed one would lose those that
+    /// nobody read yet. So it goes on only once a pause brought no more of them.
+    async fn send_refused(&mut self) -> Result<(), Halted> {
+        let answer = self.answer.as_mut().ok_or(Halted)?;
+        let connection = &mut *self.connection;
         while self.heard != Some(connection.unread().len()) {
             self.heard = Some(connection.unread().len());
             let pause = self.refused_until.min(Instant::now() + MODEL_REFUSAL_PAUSE);
-            if let Ok(false) =
-                timeout_at(pause, poll_fn(|cx| connection.poll_more(cx, answer))).await
-            {
-                return false;
-            }
+            let more = poll_fn(|cx| connection.poll_more(cx, answer));
+            timeout_at(pause, more).await.unwrap_or(Ok(()))?;
         }
         let sent = poll_fn(|cx| connection.poll_send_on(cx, answer));
-        let goes_on = timeout_at(self.refused_until, sent).await;
-        goes_on.unwrap_or(false) && Instant::now() < self.refused_until
+        (timeout_at(self.refused_until, sent).await).unwrap_or(Err(Halted))?;
+        let in_time = Instant::now() < self.refused_until;
+        in_time.then_some(()).ok_or(Halted)
     }
 
     #[cfg(test)]

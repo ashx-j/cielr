@@ -151,7 +151,17 @@ impl<'l> Scan<'l> {
         (!text.contains(&b'\\')).then_some(text)
     }
 
-    /// The text of a string, as it is in the line.
+    /// The text of a string, as it is in the line. Each step works on all bytes of a block at once,
+    /// with a bit for each. With blocks of 8 bytes, a string that ends in its first block looks so:
+    ///
+    /// ```text
+    /// block            "a\"b",8
+    /// marks.quotes     1..1.1..
+    /// from             .1111111   what follows the opening quote
+    /// escaped          ...1....   what follows the backslash
+    /// ends             .....1..   the quotes in `from` that are not escaped, the first one ends it
+    /// inside           .1111...   the bytes in `from` before that
+    /// ```
     fn string(&mut self) -> Option<&'l [u8]> {
         self.skip(b"\"")?;
         let (bytes, start) = (self.bytes, self.at);
