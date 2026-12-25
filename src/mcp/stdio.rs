@@ -14,10 +14,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::poll_fn;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio as Pipe;
 use std::rc::Rc;
+use std::task::{Poll, ready};
 
 use bytes::Bytes;
 use serde_json::value::RawValue;
@@ -37,6 +40,9 @@ use crate::proc;
 
 /// Messages that wait for the task to take them.
 const QUEUE: usize = 16;
+
+/// What `read` takes from a child at once.
+const READ_BYTES: usize = 16 * 1024;
 
 /// How a stdio server is started. Its variables come on top of cielR's own (`is_withheld`).
 pub struct ServerCommand {
@@ -305,7 +311,6 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>, r
     let mut waiting = HashMap::new();
     let mut unread = Vec::new();
     let mut reader = Lines::default();
-    let mut chunk = vec![0; 16 * 1024];
     let mut exit = pin!(child.exited());
     // Set once the child exited: a process it left may hold the pipe, and what the child wrote
     // last is still in it.
@@ -327,11 +332,11 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>, r
                 Ok(written) if written > 0 => drop(unread.drain(..written)),
                 _ => return,
             },
-            read = stdout.read(&mut chunk) => {
-                let Ok(read @ 1..) = read else {
+            read = read(&mut stdout) => {
+                let Some(read) = read.ok().filter(|read| !read.is_empty()) else {
                     return;
                 };
-                let fits = reader.push(&chunk[..read], |message| match message {
+                let fits = reader.push(&read, |message| match message {
                     Incoming::Answer(id, answer) => {
                         let Some(waits) = waiting.remove(&id) else {
                             return false;
@@ -361,6 +366,17 @@ async fn talk(child: &mut proc::Child, mut messages: mpsc::Receiver<Outgoing>, r
             }
         }
     }
+}
+
+/// Waits for what the child writes next, which is nothing at the end. It has no buffer while it
+/// waits, since most servers are silent most of the time.
+async fn read(stdout: &mut proc::Stdout) -> io::Result<Vec<u8>> {
+    poll_fn(|cx| {
+        let mut bytes = Vec::with_capacity(READ_BYTES);
+        ready!(pin!(stdout.read_buf(&mut bytes)).poll(cx))?;
+        Poll::Ready(Ok(bytes))
+    })
+    .await
 }
 
 /// Splits what the child writes into messages.
