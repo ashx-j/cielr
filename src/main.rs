@@ -14,7 +14,11 @@ mod mcp;
 mod model;
 mod proc;
 mod prompt;
-#[cfg(target_os = "linux")]
+// base64's decoder for wide registers exists on these.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod roots;
 mod run;
 mod session;

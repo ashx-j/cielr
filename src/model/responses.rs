@@ -1143,7 +1143,10 @@ pub fn http_client() -> reqwest::Result<reqwest::Client> {
     // No route answers with a redirect. A followed one would take another host's words as the
     // model's, and reqwest drops only `authorization` on the way, not a header like `x-api-key`.
     let builder = http_builder().redirect(reqwest::redirect::Policy::none());
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     let builder = match crate::roots::client_config() {
         Some(tls) => builder.tls_backend_preconfigured(tls),
         None => builder,
