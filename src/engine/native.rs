@@ -744,7 +744,8 @@ impl<C: Credentials> NativeThread<C> {
         if warming || self.shared.http.is_connected(&url) {
             return None;
         }
-        self.shared.http.open_ahead(url, self.client.ready_check())
+        let read = self.client.stored_sign_in();
+        (self.shared.http).open_ahead(url, move || read().is_some())
     }
 
     /// The MCP tool a call names, if the thread is offered it.
@@ -1985,7 +1986,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         round.appended.set(start + ended.len());
         let commands = self.thread.context.commands.clone();
         let all = round.appended.get() == round.calls.len();
-        let sign_in = all.then(|| self.thread.client.stored_sign_in()).flatten();
+        let sign_in = all.then(|| self.thread.client.stored_sign_in());
         let sign_in = self
             .thread
             .with_log(move |log| {

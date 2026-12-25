@@ -28,9 +28,6 @@ pub mod sse;
 #[cfg(test)]
 pub mod testkit;
 
-/// Reads a file, so it blocks.
-pub type ReadyCheck = Box<dyn FnOnce() -> bool + Send>;
-
 /// Where a model client gets its bearer token. `auth/` implements it per route; tests use a
 /// fake.
 ///
@@ -43,19 +40,9 @@ pub trait Credentials {
     /// 60 s. Fails with class `auth` when the route or the thread's registration is signed out.
     async fn token(&self) -> Result<String, ModelError>;
 
-    /// Reads the sign-in file for `token_of`, so the request after other file work saves a trip to
-    /// the blocking pool. `None` where that is not worth it.
-    fn stored(&self) -> Option<ReadStored> {
-        None
-    }
-
-    /// What `token` gives when the sign-in file holds `stored`.
-    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
-        Ok(stored.token)
-    }
-
-    /// Tells whether `token` would give one now without asking the provider.
-    fn ready_check(&self) -> ReadyCheck;
+    /// Reads the token that `token` would give now. A caller with other file work can do both in 1
+    /// trip to the blocking pool.
+    fn stored(&self) -> ReadStored;
 
     /// A token to retry with after `failed` got a 401. If the stored token is no longer
     /// `failed`, another process refreshed, and the stored one is returned without a refresh.
@@ -72,18 +59,23 @@ pub trait Credentials {
     fn remedy(&self) -> &str;
 }
 
-/// Blocks. `None` when the file holds no token to send, which `Credentials::token` explains.
+/// Blocks. `None` when `token` would fail or ask the provider first.
 pub type ReadStored = Box<dyn FnOnce() -> Option<Stored> + Send>;
 
-/// A token as the sign-in file holds it.
+/// A token as the sign-in file held it.
 pub struct Stored {
-    pub token: String,
-    /// In Unix seconds.
-    pub expires_at: u64,
-    pub read_at: Instant,
+    token: String,
+    read_at: Instant,
 }
 
 impl Stored {
+    pub fn new(token: String) -> Stored {
+        Stored {
+            token,
+            read_at: Instant::now(),
+        }
+    }
+
     fn is_fresh(&self) -> bool {
         self.read_at.elapsed() < limits::STORED_SIGN_IN_MAX_AGE
     }

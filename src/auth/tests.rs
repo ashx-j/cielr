@@ -528,9 +528,9 @@ fn a_sign_in_is_ready_only_with_a_token_that_needs_no_refresh() {
     seed(&home, vec![fresh, expiring, signed_out], 1);
     run(LIMIT, async {
         let chatgpt = chatgpt(&home, &fake);
-        assert!(chatgpt.credentials(1).ready_check()());
+        assert!(chatgpt.credentials(1).stored()().is_some());
         for id in [2, 3, 4] {
-            assert!(!chatgpt.credentials(id).ready_check()());
+            assert!(chatgpt.credentials(id).stored()().is_none());
         }
     });
     assert!(fake.token_forms().is_empty());
