@@ -18,7 +18,7 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, Der, ServerName, TrustAnchor, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, OtherError, RootCertStore, SignatureScheme};
 
 use crate::limits::ROOTS_READ_BYTES;
@@ -250,7 +250,32 @@ impl Roots {
             self.share_a_name = true;
         }
         self.names.push(name);
+        if let Some(new) = self.store.roots.last_mut()
+            && let Some(known) = known(new)
+        {
+            *new = known;
+        }
     }
+}
+
+// `KNOWN` has the bytes of the roots Mozilla trusts, and `KNOWN_LENGTHS` how many of them each root's
+// name, key and name constraints take.
+include!(concat!(env!("OUT_DIR"), "/known_roots.rs"));
+
+/// The same root in the bytes of the program, which all threads share. It says nothing about trust.
+fn known(root: &TrustAnchor<'_>) -> Option<TrustAnchor<'static>> {
+    let mut rest = &KNOWN[..];
+    let mut next = |length: u16| {
+        let (part, after) = rest.split_at(length.into());
+        rest = after;
+        Der::from_slice(part)
+    };
+    let mut roots = (KNOWN_LENGTHS.iter()).map(|&[name, key, constraints]| TrustAnchor {
+        subject: next(name),
+        subject_public_key_info: next(key),
+        name_constraints: (constraints > 0).then(|| next(constraints)),
+    });
+    roots.find(|known| known == root)
 }
 
 /// Looks at every byte, which the compiler turns into 4 steps.
@@ -266,14 +291,19 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use rustls::client::danger::ServerCertVerifier;
     use rustls::crypto::ring;
     use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::pki_types::{CertificateDer, Der, ServerName, TrustAnchor, UnixTime};
     use rustls::{AlertDescription, Error, RootCertStore};
     use rustls_native_certs::{load_certs_from_paths, load_native_certs};
+    use webpki_roots::TLS_SERVER_ROOTS;
 
-    use super::{ROOTS_READ_BYTES, Roots, Verifier, read, system_roots};
+    use super::{
+        KNOWN, KNOWN_LENGTHS, LINE, ROOTS_READ_BYTES, Roots, Verifier, known, read, system_roots,
+    };
     use crate::tools::test_support::Scratch;
 
     /// Root certificates that OpenSSL made, each after a line with its name. One has name
@@ -407,6 +437,82 @@ mod tests {
             let store = read(Some(&path), &[]).into_store();
             assert_eq!(store.is_some(), ours, "{names:?}");
         }
+    }
+
+    #[test]
+    fn the_program_has_the_bytes_of_each_root_mozilla_trusts() {
+        assert_eq!(KNOWN_LENGTHS.len(), TLS_SERVER_ROOTS.len());
+        for root in TLS_SERVER_ROOTS {
+            let known = known(root).expect("it is one of them");
+            assert!(&known == root && is_in_the_program(&known));
+        }
+    }
+
+    #[test]
+    fn a_root_that_differs_in_any_part_is_not_known() {
+        let change = |part: &[u8]| {
+            let mut part = part.to_vec();
+            *part.last_mut().unwrap() ^= 1;
+            Der::from(part)
+        };
+        for root in TLS_SERVER_ROOTS {
+            let (mut name, mut key, mut constraints) = (root.clone(), root.clone(), root.clone());
+            name.subject = change(&root.subject);
+            key.subject_public_key_info = change(&root.subject_public_key_info);
+            constraints.name_constraints = match &root.name_constraints {
+                Some(_) => None,
+                None => Some(Der::from_slice(&[])),
+            };
+            for root in [name, key, constraints] {
+                assert_eq!(known(&root), None);
+            }
+        }
+    }
+
+    /// `KNOWN` has the bytes of this root. What is trusted still is what the file says.
+    #[test]
+    fn a_root_the_program_has_is_trusted_only_as_the_file_has_it() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("bundle.pem");
+        let x2 = include_str!("roots/isrg-root-x2.pem");
+        let der = CertificateDer::from_pem_slice(x2.as_bytes()).unwrap();
+        let mut trusted = RootCertStore::empty();
+        trusted.add(der.clone()).unwrap();
+        let changed = |part: &[u8]| {
+            let start = der.windows(part.len()).rposition(|bytes| bytes == part);
+            let mut der = der.to_vec();
+            der[start.unwrap() + part.len() - 1] ^= 1;
+            let body = STANDARD.encode(der);
+            let lines: Vec<_> = body.as_bytes().chunks(LINE).collect();
+            let lines = String::from_utf8(lines.join(&b'\n')).unwrap();
+            format!("-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n")
+        };
+        let other_key = changed(&trusted.roots[0].subject_public_key_info);
+        let other_name = changed(&trusted.roots[0].subject);
+        let broken = x2.replacen("MII", "M!I", 1);
+        for (text, roots, shared) in [
+            (x2.to_owned(), 1, 1),
+            (x2.replace('\n', "\r\n"), 1, 1),
+            (format!("{x2}{}{x2}", pem("root-a")), 2, 1),
+            (other_key.clone(), 1, 0),
+            (other_name.clone(), 1, 0),
+            (format!("{x2}{other_key}{other_name}"), 3, 1),
+            (format!("{broken}{}", pem("root-a")), 1, 0),
+            (x2[..x2.len() / 2].to_owned(), 0, 0),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert_eq!(assert_reads_as_the_library(Some(&path), None), roots);
+            let ours = read(Some(&path), &[]).store.roots;
+            let in_the_program = ours.iter().filter(|root| is_in_the_program(root)).count();
+            assert_eq!(in_the_program, shared, "{text}");
+        }
+    }
+
+    fn is_in_the_program(root: &TrustAnchor<'_>) -> bool {
+        KNOWN.as_ptr_range().contains(&root.subject.as_ptr())
+            && KNOWN
+                .as_ptr_range()
+                .contains(&root.subject_public_key_info.as_ptr())
     }
 
     #[test]
