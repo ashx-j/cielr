@@ -10,7 +10,7 @@ names the providers in the machine's hosts file. What is not as on Linux:
   "term" ends a process at once, as Windows has no such signal, and Ctrl+Break stands in for SIGINT.
   No file has a quote or a line end in its name. Modes only know read-only. `SSL_CERT_FILE` is not for Windows, where cielR asks the system.
 """
-import argparse, collections, ctypes, ctypes.wintypes as wt, fnmatch, json, msvcrt, os, pickle, re, shutil, signal, socket, struct, subprocess, sys, threading, time, types
+import argparse, collections, ctypes, ctypes.wintypes as wt, faulthandler, fnmatch, json, msvcrt, os, pickle, re, shutil, signal, socket, struct, subprocess, sys, threading, time, types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -101,9 +101,9 @@ def wipe(folder):
     raise SystemExit(f"cannot remove {folder}")
 
 def play(exe, case, seed, out):
+    faulthandler.dump_traceback_later(200, exit=True)  # says where it hangs
     d = world(); (TMP / "net/tmp").mkdir(parents=True)
     for name, data in pickle.loads((HERE / "certs.pickle").read_bytes()).items(): (TMP / "net" / name).write_bytes(data)
-    threading.Timer(d.PLAY_LIMIT, lambda: os._exit(3)).start()
     trace = d.play(getattr(d, "case_" + case), int(seed), Path(exe).read_bytes()); Path(out).write_bytes(pickle.dumps(trace)); d.kill_all(); sys.stdout.flush(); os._exit(0)
 
 def prepare(d):
@@ -115,13 +115,15 @@ def prepare(d):
     TMP.mkdir(exist_ok=True); (TMP / "ca.pem").write_bytes(files["ca.pem"]); subprocess.run(["certutil", "-addstore", "-f", "Root", str(TMP / "ca.pem")], check=True, capture_output=True)
 
 def main():
+    faulthandler.dump_traceback_later(200, exit=True)
     p = argparse.ArgumentParser(); p.add_argument("folder"); p.add_argument("--seeds", type=int, default=3); p.add_argument("--seed", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--keep"); p.add_argument("--minutes", type=float, default=300); a = p.parse_args()
-    d = world(); prepare(d); sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace"); began = time.monotonic()
+    d = world(); print('differ.py is patched', flush=True); prepare(d); faulthandler.cancel_dump_traceback_later(); print('ready', flush=True); sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace"); began = time.monotonic()
     cases = [n[5:] for n, f in d.__dict__.items() if n.startswith("case_") and (any(fnmatch.fnmatch(n[5:], x) for x in a.only.split(",")) if a.only else not hasattr(f, "manual"))]
     new = sorted(f for f in Path(a.folder).glob("*.exe") if f.stem != "main"); count = collections.Counter(); wrong = collections.Counter(); shown = set()
     def once(exe, case, seed):
         wipe(TMP / "w"); wipe(TMP / "net"); out = TMP / "trace.pickle"; out.unlink(missing_ok=True)
-        r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
+        at = time.monotonic(); r = subprocess.run([sys.executable, __file__, "--play", str(exe), case, str(seed), str(out)], capture_output=True, text=True, errors="replace")
+        if (took := time.monotonic() - at) > 60: print(f"   {case} {seed} with {exe.stem} took {took:.0f} s")
         return pickle.loads(out.read_bytes()) if out.exists() else {"broken": [f"the play ended without a trace: exit {r.returncode} {r.stderr[-1500:]}"]}
     def problems(t): return t.get("broken", []) + [n for n in t.get("notes", []) if "broke" in n]
     for seed in range(a.seed, a.seed + a.seeds):
