@@ -400,7 +400,7 @@ impl Request {
         if let Some(credentials) = proxy.and_then(|proxy| proxy.credentials.as_deref()) {
             default("proxy-authorization", credentials);
         }
-        default("host", &url.authority());
+        default("host", url.authority());
         match length {
             Length::NoBody => {}
             Length::Known(bytes) => line("content-length", bytes.to_string().as_bytes()),
