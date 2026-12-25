@@ -171,8 +171,6 @@ struct Slab {
 
 /// The head of a chunk, at its start.
 struct Chunk {
-    /// The part of the heap it belongs to, as long as it exists.
-    part: usize,
     next: *mut Chunk,
     free_pages: usize,
     free: Bits,
@@ -182,6 +180,8 @@ struct Chunk {
     slab_of: [u8; PAGES],
     /// For each first page of a slab.
     slabs: [Slab; PAGES],
+    /// The part of the heap it belongs to, as long as it exists.
+    part: u8,
 }
 
 /// A part of the heap.
@@ -446,7 +446,7 @@ impl State {
                     if self.part == 0 && self.chunks.is_null() {
                         let _ = FIRST.compare_exchange(0, here(), Relaxed, Relaxed);
                     }
-                    (*chunk).part = self.part;
+                    (*chunk).part = self.part as u8;
                     (*chunk).next = self.chunks;
                     (*chunk).free_pages = PAGES - HEAD;
                     (*chunk).free.set(HEAD, PAGES - HEAD);
@@ -596,7 +596,7 @@ impl Heap {
                 return system::unmap(block, size, align);
             }
             let (chunk, offset) = chunk_of(block);
-            let mut state = self.lock((*chunk).part);
+            let mut state = self.lock((*chunk).part.into());
             if let Some(class) = class {
                 state.free_block(block, class);
             } else if let Some(pages) = run {
@@ -667,7 +667,7 @@ unsafe impl GlobalAlloc for Heap {
                         }
                         let (chunk, offset) = chunk_of(block);
                         let first = offset / PAGE;
-                        let mut state = self.lock((*chunk).part);
+                        let mut state = self.lock((*chunk).part.into());
                         if new < old {
                             state.free_pages(chunk, first + new, old - new);
                             return ptr::with_exposed_provenance_mut(block.addr());
