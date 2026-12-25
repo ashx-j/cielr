@@ -6,7 +6,6 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek};
-use std::path::Path;
 
 use base64::Engine;
 use memchr::{memchr, memchr_iter};
@@ -15,8 +14,8 @@ use serde_json::Number;
 
 use super::truncate::format_size;
 use super::{
-    CancelSignal, Content, Private, ToolContext, ToolOutput, blocking, count, refuse_special,
-    resolve, text_output,
+    CancelSignal, Content, Private, ToolContext, ToolOutput, count, refuse_special, resolve,
+    text_output,
 };
 use crate::image::BASE64;
 use crate::limits::{IMAGE_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
@@ -30,22 +29,9 @@ pub struct Args {
     pub limit: Option<Number>,
 }
 
-pub async fn run(
-    args: Args,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
-    let path = resolve(&ctx.cwd, &args.path);
-    let private = Private::of_reader(ctx);
-    let cancel = cancel.clone();
-    blocking(move || {
-        private.check(&path, &args.path)?;
-        read(&path, &args, &cancel)
-    })
-    .await
-}
-
-fn read(path: &Path, args: &Args, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let path = &resolve(&ctx.cwd, &args.path);
+    Private::of_reader(ctx).check(path, &args.path)?;
     refuse_special(path, &args.path)?;
     let fail = |e: std::io::Error| format!("Could not read {}: {e}", args.path);
     let mut reader = BufReader::with_capacity(64 * 1024, File::open(path).map_err(fail)?);
@@ -384,7 +370,7 @@ mod tests {
         };
         let cancel = CancelSignal::default();
         cancel.cancel();
-        let result = super::read(&scratch.path("a.txt"), &args, &cancel);
+        let result = super::run(&args, &scratch.context(), &cancel);
         assert_eq!(result.err().as_deref(), Some("Operation aborted"));
     }
 
