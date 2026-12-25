@@ -96,12 +96,14 @@ const SERVER_ERROR_CODES: [&str; 6] = [
 /// The codes and types of a failure inside the stream that is retried like a plain 429.
 const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_limit_error"];
 
-/// Bytes of request body handed to the connection at a time.
-const BODY_PIECE: usize = 64 * 1024;
+/// Bytes of request body handed to the connection at a time. With the 8 bytes that frame a chunk they
+/// fill 4 TLS records, which go out in 1 write. A longer piece needs a second write, and the
+/// connection does not look for an early answer between the two.
+const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
 /// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
 /// on its own.
-const IMAGE_PIECE: usize = 48 * 1024;
+const IMAGE_PIECE: usize = BODY_PIECE / 4 * 3;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
