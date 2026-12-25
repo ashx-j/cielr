@@ -96,8 +96,8 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// socket in 1 write.
 const BODY_PIECE: usize = PIECES_AT_ONCE * PIECE;
 
-/// The same for a run of the log, since each read of it costs a trip to another thread. Images stay
-/// with the small piece, as an image is most of a short thread's peak.
+/// The same for a run of the log, and once an image needed the blocking pool, since each such read
+/// costs a trip to another thread.
 const POOLED_PIECE: usize = 4 * BODY_PIECE;
 
 /// A log read into less free space than this waits for the next piece.
@@ -601,6 +601,9 @@ impl BodyWriter<'_, '_> {
                 // Without a cached read the size may have to come from a server, as with NFS.
                 let at_end = if len > 0 { image.at_end() } else { Ok(false) };
                 ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
+                if !ended && len < room / 4 * 3 {
+                    self.piece = POOLED_PIECE;
+                }
             }
             if !ended && len < room / 4 * 3 {
                 let (from, image) = (path.to_owned(), open.take());
