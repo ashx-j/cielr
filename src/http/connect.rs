@@ -11,19 +11,14 @@ use tokio::io::ReadBuf;
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio::time::timeout;
 
-use super::link::{Greeting, Link, tls_session};
+use super::link::{Link, tls_session};
 use super::proxy::{Proxy, Scheme};
 use super::url::{Url, bare};
 use super::{Tls, head, user_agent};
 use crate::limits::{HTTP_KEEPALIVE, HTTP_OTHER_FAMILY_AFTER, HTTP_TUNNEL_HEAD_MAX_BYTES};
 
 /// Opens a link to the server of `url`, or to the proxy that takes requests for it in plain text.
-pub async fn open(
-    url: &Url,
-    proxy: Option<&Proxy>,
-    tls: Option<&Tls>,
-    greeting: Greeting,
-) -> io::Result<Link> {
+pub async fn open(url: &Url, proxy: Option<&Proxy>, tls: Option<&Tls>) -> io::Result<Link> {
     let tls = || tls.ok_or_else(|| io::Error::other("this client speaks no TLS"));
     let session = || tls_session(&tls()?.to_servers, url.host());
     let Some(proxy) = proxy else {
@@ -32,7 +27,7 @@ pub async fn open(
             return Ok(Link::tcp(connected.await?));
         }
         let (stream, session) = beside(connected, session).await?;
-        return Link::tcp(stream).secured(session?, greeting).await;
+        return Link::tcp(stream).secured(session?).await;
     };
     if let Scheme::Socks(scheme) = &proxy.scheme {
         return Err(io::Error::other(format!("unsupported scheme {scheme}")));
@@ -47,7 +42,7 @@ pub async fn open(
             tls_session(config, &proxy.host)
         };
         let (stream, session) = beside(connected, session).await?;
-        Link::tcp(stream).secured(session?, None).await?
+        Link::tcp(stream).secured(session?).await?
     } else {
         Link::tcp(connected.await?)
     };
@@ -56,7 +51,7 @@ pub async fn open(
     }
     let tunnel = tunnel(&mut link, url, proxy.credentials.as_deref());
     let ((), session) = beside(tunnel, session).await?;
-    link.secured(session?, greeting).await
+    link.secured(session?).await
 }
 
 /// Waits for `other`, the other side of a connection, and does `work` meanwhile. When `other`

@@ -341,8 +341,7 @@ fn a_request_fails_with_the_connection_opened_ahead() {
     server.join().unwrap();
     run(LIMIT, async {
         let client = plain();
-        let mut ahead = client.open_ahead(get(port).url);
-        assert!((&mut ahead.greeted).await.is_err());
+        let _ahead = client.open_ahead(get(port).url);
         let failed = client.send(get(port), b"").await;
         assert!(matches!(failed, Err(Error::Connect(..))));
         assert!(client.0.opening().is_empty());
@@ -356,9 +355,7 @@ fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
         read_head(&mut accept(&listener));
     });
     run(LIMIT, async {
-        let mut open = connect::open(&get(port).url, None, None, None)
-            .await
-            .unwrap();
+        let mut open = connect::open(&get(port).url, None, None).await.unwrap();
         open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
             .unwrap();
         poll_fn(|cx| open.poll_flush(cx)).await.unwrap();
@@ -1049,37 +1046,6 @@ fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
         });
         let client = through(scheme, port);
         run(LIMIT, ask_twice(&client, url("https://model.test/"), &body));
-        server.join().unwrap();
-    }
-}
-
-#[test]
-fn a_connection_opened_ahead_greets_a_server_that_says_nothing() {
-    for tunnel in [false, true] {
-        let (port, server) = serve(move |listener| {
-            let mut stream = accept(&listener);
-            if tunnel {
-                read_head(&mut stream);
-                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-            }
-            let mut message = [0; 6];
-            stream.read_exact(&mut message).unwrap();
-            // A handshake record that holds a ClientHello.
-            assert_eq!((message[0], message[5]), (22, 1));
-            let _ = stream.read_to_end(&mut Vec::new());
-        });
-        let (client, server_url) = match tunnel {
-            true => (through(Scheme::Http, port), url("https://model.test/")),
-            false => {
-                let client = Client::with(Some(trusting()), Proxies::default());
-                (client, url(format!("https://127.0.0.1:{port}/")))
-            }
-        };
-        run(LIMIT, async {
-            let mut ahead = client.open_ahead(server_url);
-            assert!((&mut ahead.greeted).await.is_err());
-            assert!(!client.0.opening()[0].is_open());
-        });
         server.join().unwrap();
     }
 }

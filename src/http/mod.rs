@@ -49,7 +49,7 @@ pub use url::{BadUrl, Url, file_url};
 use ahead::Opening;
 use connection::Connection;
 use head::Head;
-use link::{Greeting, Link};
+use link::Link;
 use proxy::{Proxies, Proxy};
 
 use crate::{identity, tls};
@@ -172,7 +172,7 @@ impl Client {
                 let mut opened = Box::pin(async {
                     match self.opened_ahead(&origin).await? {
                         Some(connection) => Ok(connection),
-                        None => self.link(url, None).await.map(Connection::new),
+                        None => self.link(url).await.map(Connection::new),
                     }
                 });
                 tokio::select! {
@@ -198,9 +198,9 @@ impl Client {
         self.connect(request).await?.send(body).await
     }
 
-    async fn link(&self, url: &Url, greeting: Greeting) -> io::Result<Link> {
+    async fn link(&self, url: &Url) -> io::Result<Link> {
         let proxy = self.0.proxies.of(url.https, url.host());
-        connect::open(url, proxy, self.0.tls.as_ref(), greeting).await
+        connect::open(url, proxy, self.0.tls.as_ref()).await
     }
 
     fn idle(&self, origin: &Origin) -> Option<Connection> {

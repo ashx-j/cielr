@@ -12,7 +12,6 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
 
 use super::url::bare;
 
@@ -34,9 +33,6 @@ pub struct Tls {
     session: ClientConnection,
 }
 
-/// Dropped once the client said all it can say before the server does, or the connection failed.
-pub type Greeting = Option<oneshot::Sender<()>>;
-
 /// Makes the keys and the first message of a TLS connection to `host`. `Link::secured` sends it.
 pub fn tls_session(config: &Arc<ClientConfig>, host: &str) -> io::Result<ClientConnection> {
     let name = ServerName::try_from(bare(host).to_owned()).map_err(io::Error::other)?;
@@ -56,18 +52,12 @@ impl Link {
     }
 
     /// Does the TLS handshake of `session` over this link. The last flight of it may still be
-    /// queued afterwards, and goes out with the first bytes sent. Drops `greeting` once the first
-    /// message went to the socket.
-    pub async fn secured(self, session: ClientConnection, greeting: Greeting) -> io::Result<Link> {
+    /// queued afterwards, and goes out with the first bytes sent.
+    pub async fn secured(self, session: ClientConnection) -> io::Result<Link> {
         let mut tls = Tls {
             under: self,
             session,
         };
-        let early = std::future::poll_fn(|cx| Poll::Ready(tls.poll_handshake(cx))).await;
-        drop(greeting);
-        if let Poll::Ready(Err(error)) = early {
-            return Err(error);
-        }
         std::future::poll_fn(|cx| tls.poll_handshake(cx)).await?;
         Ok(Link::Tls(Box::new(tls)))
     }
