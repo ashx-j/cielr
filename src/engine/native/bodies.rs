@@ -1015,7 +1015,9 @@ mod tests {
                     interrupted_result,
                 );
                 let case = format!("seed {seed}, forked from {turn}");
-                check(&forked.unwrap(), &turns[end], api, &case).await;
+                let mut forked = forked.unwrap();
+                let _lock = forked.lock().unwrap();
+                check(&forked, &turns[end], api, &case).await;
 
                 // Killed while a call ran.
                 let open = match api {

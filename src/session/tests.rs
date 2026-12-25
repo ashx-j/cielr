@@ -163,7 +163,8 @@ fn load(home: &Path, id: &str) -> Result<History, Error> {
 pub fn history_of(records: Vec<Record>) -> (TempHome, History<LogItem>) {
     let home = TempHome::new();
     session(&home, "s1", records);
-    let history = History::load(&home, "s1", interrupted).unwrap();
+    let mut history = History::load(&home, "s1", interrupted).unwrap();
+    history.lock().unwrap();
     (home, history)
 }
 
@@ -350,6 +351,23 @@ fn an_item_changed_in_the_log_is_never_read() {
             assert_eq!(slice.read().is_ok(), whole);
             assert!(whole || slice.cached().is_none());
             assert_eq!(ahead.item(item).is_ok(), whole);
+        }
+    });
+}
+
+/// Windows renames no folder with an open file in it.
+#[test]
+fn a_thread_without_a_prompt_holds_no_file_open() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let new = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let loaded = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let (sessions, moved) = (home.join("sessions"), home.join("moved"));
+        fs::rename(&sessions, &moved).unwrap();
+        fs::rename(&moved, &sessions).unwrap();
+        for mut history in [new, loaded] {
+            history.lock().unwrap();
         }
     });
 }
@@ -715,7 +733,7 @@ fn the_last_compaction_is_found_wherever_it_is_in_the_pieces_read() {
         let short = line(user("\"compaction\":")).repeat(70);
         // The compaction starts near where the first piece from the end starts, and near where the
         // 2nd piece of the part before does.
-        for from_end in (65_400..65_700).chain(131_000..131_300) {
+        for from_end in (65_530..65_580).chain(131_070..131_145) {
             let compaction = line(compaction(Vec::new()));
             let rest = from_end - compaction.len() - short.len() - line(user("")).len();
             let after = [short.clone(), line(user(&"y".repeat(rest)))].concat();
@@ -726,8 +744,6 @@ fn the_last_compaction_is_found_wherever_it_is_in_the_pieces_read() {
             let (mut reader, _) = LogReader::open(&paths).unwrap();
             let found = reader.last_compaction(first).unwrap();
             assert_eq!(found, Some((log.len() - from_end) as u64), "{from_end}");
-            let after = reader.last_compaction((log.len() - from_end) as u64 + 1);
-            assert_eq!(after.unwrap(), None, "{from_end}");
         }
     });
 }

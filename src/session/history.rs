@@ -107,16 +107,6 @@ impl LogFile {
         }
     }
 
-    /// Whether `file`, just opened by the same path, is another file with other bytes, by what the
-    /// file system says about both. A copy that kept the time counts as the same.
-    fn was_replaced(&self, file: &File) -> io::Result<bool> {
-        let stamp = |file: &File| {
-            let metadata = file.metadata()?;
-            Ok::<_, io::Error>((metadata.len(), metadata.modified()?))
-        };
-        Ok(stamp(&self.file)? != stamp(file)?)
-    }
-
     /// Fails unless `sum`, of an item as it came from the file, is the `known` one.
     pub fn check(&self, sum: u64, known: u64) -> io::Result<()> {
         match sum == known {
@@ -184,12 +174,23 @@ fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
     Ok(RawValue::from_string(json)?)
 }
 
+/// The length and the modified time of a log. A copy that kept the time counts as the same log.
+type Stamp = (u64, SystemTime);
+
+fn stamp(file: &File) -> io::Result<Stamp> {
+    let metadata = file.metadata()?;
+    Ok((metadata.len(), metadata.modified()?))
+}
+
 /// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
 /// an item with `LogWriter::append` once it is finished. `B` is what it keeps of each item.
 pub struct History<B = Box<RawValue>> {
     paths: Paths,
     header: Header,
-    log: Arc<LogFile>,
+    /// `None` until the first `lock`, since Windows lets nobody replace a file that is open.
+    log: Option<Arc<LogFile>>,
+    /// The log when it was read. `None` makes the next `lock` read it again.
+    seen: Option<Stamp>,
     entries: Vec<Entry<B>>,
     next_seq: u64,
     /// Lines loading made that are not on disk yet: results for interrupted calls. `lock`
@@ -197,8 +198,6 @@ pub struct History<B = Box<RawValue>> {
     unwritten: Vec<u8>,
     /// Bytes of whole lines when the log was read. Past them is a partial line.
     whole_len: u64,
-    /// The next `lock` reads the log again.
-    stale: bool,
     interrupted: InterruptedResult,
     parent_outputs: Vec<PathBuf>,
 }
@@ -215,14 +214,14 @@ impl<B: Body> History<B> {
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
-            log: Arc::new(LogFile::open(paths.log())?),
+            log: None,
+            seen: File::open(paths.log()).and_then(|log| stamp(&log)).ok(),
             paths,
             header,
             entries: Vec::new(),
             next_seq: 1,
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
-            stale: false,
             interrupted,
             parent_outputs: Vec::new(),
         })
@@ -241,7 +240,9 @@ impl<B: Body> History<B> {
     pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<Self, Error> {
         let paths = Paths::new(home, id)?;
         let reader = LogReader::open(&paths)?;
-        Self::read_all(paths, reader, interrupted)
+        let mut history = Self::read_all(paths, reader, interrupted)?;
+        history.log = None;
+        Ok(history)
     }
 
     /// Reads the log `reader` is at the start of. The history then reads its items through the same
@@ -321,13 +322,13 @@ impl<B: Body> History<B> {
             next_seq: reader.next.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.next.offset,
-            stale: false,
-            log: Arc::new(LogFile::new(paths.log(), reader.file)),
+            log: Some(Arc::new(LogFile::new(paths.log(), reader.file))),
+            seen: None,
             paths,
             interrupted,
         };
         let results = history.interrupted_results();
-        let mut results = results.map_err(|error| unreadable(&history.log.path, &error))?;
+        let mut results = results.map_err(|error| unreadable(&history.paths.log(), &error))?;
         let lines = encode(history.next_seq, &mut results);
         history.push(results, &lines, history.whole_len);
         history.unwritten = lines;
@@ -336,6 +337,7 @@ impl<B: Body> History<B> {
         // failure only makes the session look older.
         if let Ok(file) = File::options().write(true).open(history.paths.log()) {
             let _ = file.set_modified(SystemTime::now());
+            history.seen = stamp(&file).ok();
         }
         Ok(history)
     }
@@ -354,12 +356,13 @@ impl<B: Body> History<B> {
 
     /// Whether a read found that something else changed or cut the log.
     pub fn found_changed(&self) -> bool {
-        self.log.changed.load(Ordering::Relaxed)
+        let log = self.log.as_ref();
+        log.is_some_and(|log| log.changed.load(Ordering::Relaxed))
     }
 
     /// Makes the next `lock` read the log again.
     pub fn read_again(&mut self) {
-        self.stale = true;
+        self.seen = None;
     }
 
     pub fn has_open_calls(&self) -> bool {
@@ -403,8 +406,15 @@ impl<B: Body> History<B> {
             Some(at) if !self.unwritten.is_empty() => {
                 json(self.unwritten[at as usize..][..item.len as usize].to_vec())
             }
-            _ => LogSlice::new(self.log.clone(), item).read(),
+            _ => LogSlice::new(self.log()?, item).read(),
         })
+    }
+
+    fn log(&self) -> io::Result<Arc<LogFile>> {
+        match &self.log {
+            Some(log) => Ok(log.clone()),
+            None => LogFile::open(self.paths.log()).map(Arc::new),
+        }
     }
 
     pub fn header(&self) -> &Header {
@@ -459,15 +469,15 @@ impl<B: Body> History<B> {
             other => other?,
         };
         let path = self.paths.log();
-        if self.stale || self.log.was_replaced(&file)? || appended_since(&mut file, self.whole_len)?
-        {
+        let replaced = self.seen != Some(stamp(&file)?);
+        if replaced || appended_since(&mut file, self.whole_len)? {
             file.rewind()?;
             let reader = LogReader::over(path, file)?;
             *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
         } else {
-            self.log = Arc::new(LogFile::new(path, file));
+            self.log = Some(Arc::new(LogFile::new(path, file)));
         }
-        let log = self.log.clone();
+        let log = self.log()?;
         let mut changed = false;
         if log.file.metadata()?.len() > self.whole_len {
             log.file.set_len(self.whole_len)?;
@@ -497,10 +507,14 @@ impl<B: Body> History<B> {
 }
 
 impl History<LogItem> {
+    fn locked(&self) -> &Arc<LogFile> {
+        self.log.as_ref().expect("`lock` opened the log")
+    }
+
     /// `item` for a request, which reads it as it goes out. Only once `lock` wrote what loading
     /// made.
     pub fn slice(&self, item: &LogItem) -> LogSlice {
-        LogSlice::new(self.log.clone(), item)
+        LogSlice::new(self.locked().clone(), item)
     }
 
     /// Reads the items of `entries`, entries of this history, one after the other.
@@ -508,7 +522,7 @@ impl History<LogItem> {
         let items = entries.iter().filter_map(|entry| entry.record.item());
         let ends = items.map(|item| item.at + u64::from(item.len));
         Ahead {
-            log: &self.log,
+            log: self.locked(),
             end: ends.max().unwrap_or(0),
             at: 0,
             bytes: Vec::new(),
