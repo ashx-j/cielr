@@ -4,15 +4,17 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde_json::value::RawValue;
+
 use super::Failure;
 use crate::prompt::repeats::Latest;
 use crate::session;
-use crate::session::history::{History, LogWriter};
-use crate::session::record::{Entry, Record};
+use crate::session::history::{History, LogSlice, LogWriter};
+use crate::session::record::{Body, Entry, Record};
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
-pub(super) struct Log {
-    pub(super) history: History,
+pub(super) struct Log<B = Box<RawValue>> {
+    pub(super) history: History<B>,
     pub(super) writer: Option<LogWriter>,
     /// The highest `Asked::order` the log held when this process took its lock. What the client
     /// sent comes after it in the order it arrived.
@@ -21,13 +23,13 @@ pub(super) struct Log {
     pub(super) moved: bool,
 }
 
-impl Log {
+impl<B: Body> Log<B> {
     /// Takes the session lock, unless this process holds it.
     pub(super) fn lock(&mut self) -> Result<(), session::Error> {
         if self.writer.is_some() {
             return Ok(());
         }
-        let last = |history: &History| history.entries().last().map(|entry| entry.seq);
+        let last = |history: &History<B>| history.entries().last().map(|entry| entry.seq);
         let before = last(&self.history);
         self.writer = Some(self.history.lock()?);
         self.moved = last(&self.history) != before;
@@ -39,6 +41,15 @@ impl Log {
         });
         self.order_base = orders.max().unwrap_or(0);
         Ok(())
+    }
+
+    /// Makes the next `lock` read the log again, unless this process has used it and no read found
+    /// it changed. For a thread that is resumed while it is open.
+    pub(super) fn read_again(&mut self) {
+        if self.writer.is_none() || self.history.found_changed() {
+            self.writer = None;
+            self.history.read_again();
+        }
     }
 
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
@@ -66,10 +77,10 @@ impl Log {
 /// dropped while it waits loses nothing. `work` keeps its place in `order` until it ends, also
 /// when its caller was dropped, so a later turn never reads the history while a dropped turn
 /// still writes it.
-pub(super) async fn ordered<R: Send + 'static>(
-    log: &Arc<Mutex<Log>>,
+pub(super) async fn ordered<B: Send + 'static, R: Send + 'static>(
+    log: &Arc<Mutex<Log<B>>>,
     order: &Arc<tokio::sync::Mutex<()>>,
-    work: impl FnOnce(&mut Log) -> R + Send + 'static,
+    work: impl FnOnce(&mut Log<B>) -> R + Send + 'static,
 ) -> R {
     let order = order.clone().lock_owned().await;
     let log = log.clone();
@@ -84,11 +95,11 @@ pub(super) async fn ordered<R: Send + 'static>(
 }
 
 /// The latest block of each name the `Held` records of `history` name.
-pub(super) fn held_blocks(history: &History) -> Latest {
+pub(super) fn held_blocks<B: Body>(history: &History<B>) -> Latest {
     blocks_in(history.entries())
 }
 
-pub(super) fn blocks_in(entries: &[Entry]) -> Latest {
+pub(super) fn blocks_in<B>(entries: &[Entry<B>]) -> Latest {
     let mut latest = Latest::new();
     for entry in entries {
         hold(&mut latest, &entry.record);
@@ -97,14 +108,14 @@ pub(super) fn blocks_in(entries: &[Entry]) -> Latest {
 }
 
 /// Makes the blocks of a `Held` record the latest of their names.
-pub(super) fn hold(latest: &mut Latest, record: &Record) {
+pub(super) fn hold<B>(latest: &mut Latest, record: &Record<B>) {
     if let Record::Held(held) = record {
         let blocks = held.blocks.iter();
         latest.extend(blocks.map(|block| (block.name.clone(), block.hash.clone())));
     }
 }
 
-pub(super) fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+pub(super) fn lock<B>(log: &Mutex<Log<B>>) -> MutexGuard<'_, Log<B>> {
     log.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -114,6 +125,23 @@ pub(super) fn not_locked() -> io::Error {
 
 pub(super) fn log_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot write the session log: {error}"))
+}
+
+pub(super) fn read_failure(error: io::Error) -> Failure {
+    Failure::internal(format!("cannot read the session log: {error}"))
+}
+
+/// The JSON of items of a log. Those the page cache holds cost no trip to the blocking pool.
+pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<RawValue>>> {
+    let cached: Option<Vec<_>> = slices.iter().map(LogSlice::cached).collect();
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let read = move || slices.iter().map(LogSlice::read).collect();
+    match tokio::task::spawn_blocking(read).await {
+        Ok(result) => result,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
 }
 
 /// Runs file work on the blocking pool.
