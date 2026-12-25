@@ -819,6 +819,22 @@ fn a_failed_write_leaves_memory_and_the_log_as_they_were() {
 }
 
 #[test]
+fn a_failed_sync_refuses_appends_also_after_the_log_was_read_again() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        let (mut history, mut writer) = session(&home, "s1", vec![user("one")]);
+        writer.fail_next_sync();
+        assert!(writer.sync().is_err());
+
+        let mut writer = history.read_again(writer).unwrap();
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let before = fs::read(&log).unwrap();
+        assert!(writer.append(&mut history, user("two")).is_err());
+        assert_eq!(fs::read(&log).unwrap(), before);
+    });
+}
+
+#[test]
 fn a_log_of_another_format_version_fails_session_missing() {
     within(LIMIT, || {
         let home = TempHome::new();
