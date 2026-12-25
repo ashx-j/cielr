@@ -3,7 +3,7 @@
 use super::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
 use super::key::{ApiKey, KeyRoute};
 use super::store::Store;
-use crate::model::{Api, Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -77,6 +77,20 @@ impl Credentials for RouteCredentials {
         match self {
             RouteCredentials::ChatGpt(credentials) => credentials.token().await,
             RouteCredentials::Key(key) => key.token().await,
+        }
+    }
+
+    fn stored(&self) -> Option<ReadStored> {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.stored(),
+            RouteCredentials::Key(key) => key.stored(),
+        }
+    }
+
+    async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
+        match self {
+            RouteCredentials::ChatGpt(credentials) => credentials.token_of(stored).await,
+            RouteCredentials::Key(key) => key.token_of(stored).await,
         }
     }
 
