@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -103,8 +104,8 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// more writes per piece, more refusals would come between 2 of them and lose their words.
 const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
-/// The same once the body needed a file read on the blocking pool, since each such read costs a
-/// trip to another thread.
+/// How much is read at a time once the body needed a file read on the blocking pool, since each such
+/// read costs a trip to another thread. The connection still gets a `BODY_PIECE` at a time.
 const POOLED_PIECE: usize = 4 * BODY_PIECE;
 
 /// A log read into less free space than this waits for the next piece.
@@ -545,24 +546,24 @@ impl Write for Buffer {
     }
 }
 
-/// A buffer the connection has. It goes back to the writer once the connection is done with it.
+/// A buffer the connection has, to send `part` of it. It goes back to the writer once the connection
+/// is done with it.
 struct Sent {
     buffer: Buffer,
+    part: Range<usize>,
     back: Option<oneshot::Sender<Buffer>>,
 }
 
 impl AsRef<[u8]> for Sent {
     fn as_ref(&self) -> &[u8] {
-        &self.buffer.bytes[..self.buffer.filled]
+        &self.buffer.bytes[self.part.clone()]
     }
 }
 
 impl Drop for Sent {
     fn drop(&mut self) {
-        let mut buffer = std::mem::take(&mut self.buffer);
-        buffer.filled = 0;
         if let Some(back) = self.back.take() {
-            let _ = back.send(buffer);
+            let _ = back.send(std::mem::take(&mut self.buffer));
         }
     }
 }
@@ -599,6 +600,7 @@ impl<'r> BodyWriter<'r> {
     async fn buffer(&mut self) -> Result<&mut Buffer, Stop> {
         if let Some(sent) = &mut self.sent {
             self.buffer = sent.await.map_err(|_| Stop::Closed)?;
+            self.buffer.filled = 0;
             self.sent = None;
         }
         Ok(&mut self.buffer)
@@ -640,31 +642,37 @@ impl<'r> BodyWriter<'r> {
         }
     }
 
-    /// Hands the connection a piece. The next one is made only once `buffer` has the memory back.
+    /// Hands the connection what `buffer` holds, a `BODY_PIECE` at a time. The next one follows only
+    /// once the memory is back.
     /// hyper drops an answer it has read when it then fails to write a piece it still holds, as it
     /// does when a provider refuses the request and closes the connection.
     ///
     /// The runtime looks at the socket right before, except for the first piece: the provider
     /// cannot refuse what it has no part of, and the look would send the request's head on its own.
     async fn flush(&mut self) -> Result<(), Stop> {
-        if self.buffer.filled == 0 {
-            return Ok(());
+        let filled = self.buffer.filled;
+        for start in (0..filled).step_by(BODY_PIECE) {
+            if let Some(sent) = self.sent.take() {
+                self.buffer = sent.await.map_err(|_| Stop::Closed)?;
+            }
+            if std::mem::replace(&mut self.begun, true) {
+                // Today tokio looks at the sockets in the first one. It then polls this before the
+                // connection's task, which reads the answer in the second one. tokio does not promise
+                // that order, and in another one more refusals would lose their words.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            }
+            let (back, sent) = oneshot::channel();
+            self.sent = Some(sent);
+            let piece = Bytes::from_owner(Sent {
+                buffer: std::mem::take(&mut self.buffer),
+                part: start..filled.min(start + BODY_PIECE),
+                back: Some(back),
+            });
+            let sent = self.tx.send(Piece::Data(piece)).await;
+            sent.map_err(|_| Stop::Closed)?;
         }
-        if std::mem::replace(&mut self.begun, true) {
-            // Today tokio looks at the sockets in the first one. It then polls this before the
-            // connection's task, which reads the answer in the second one. tokio does not promise that
-            // order, and in another one more refusals would lose their words.
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-        }
-        let (back, sent) = oneshot::channel();
-        self.sent = Some(sent);
-        let piece = Bytes::from_owner(Sent {
-            buffer: std::mem::take(&mut self.buffer),
-            back: Some(back),
-        });
-        let sent = self.tx.send(Piece::Data(piece)).await;
-        sent.map_err(|_| Stop::Closed)
+        Ok(())
     }
 
     /// Sends what is left together with the end, so both go out in 1 write.
@@ -1298,7 +1306,7 @@ impl Stream {
         }
     }
 
-    /// A request whose image file cannot be read. It never gets whole, also when an answer started,
+    /// A request whose image file or part of the session log cannot be read. It never gets whole, also when an answer started,
     /// and a retry would fail the same way.
     fn unreadable(&self, path: &Path, error: &io::Error) -> Failure {
         let lead = format!("Could not read {}", path.display());
@@ -1547,8 +1555,8 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-/// The process's one HTTP client, for every model request and the model list. It is made at
-/// the first request and kept. It has no idle timer (`pool_idle_timeout(None)`), so an idle
+/// The process's one HTTP client, for every model request and the model list. It is made as
+/// the process starts and kept. It has no idle timer (`pool_idle_timeout(None)`), so an idle
 /// process never wakes, and the next request reuses the open connection. HTTP/1.1 only. Every
 /// request carries `User-Agent: cielr/<version>`.
 pub fn http_client() -> reqwest::Result<reqwest::Client> {
@@ -1577,7 +1585,7 @@ pub fn http_builder() -> reqwest::ClientBuilder {
 /// itself has no timer.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// From the start of an attempt until the connection asks for the body.
+    /// From the moment an attempt has the first piece of its body until the connection asks for it.
     pub connect: Duration,
     /// From the start of an attempt until its first event. It covers the answer's head, and
     /// reading the body of an error answer.
@@ -1662,7 +1670,7 @@ enum NoAnswer {
 
 /// Why an answer that started ends early.
 enum BrokeOff {
-    /// An image file of the request, which still went out, could not be read.
+    /// The session log or an image file could not be read, though the request still went out.
     Body(PathBuf, io::Error),
     Http(reqwest::Error),
 }
