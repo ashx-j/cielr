@@ -23,6 +23,8 @@ use super::record::{
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
+#[cfg(target_os = "linux")]
+use crate::cached;
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -59,11 +61,6 @@ impl LogFile {
         &self.path
     }
 
-    /// `load_ahead` of this log.
-    pub fn load_ahead(&self, at: u64, len: usize) {
-        load_ahead(&self.file, at, len);
-    }
-
     /// Writes `bytes` from `at` on.
     fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
@@ -98,6 +95,34 @@ impl LogFile {
         self.changed.store(true, Ordering::Relaxed);
         let what = "something else changed it, resume the thread to read it again";
         io::Error::new(io::ErrorKind::InvalidData, what)
+    }
+
+    /// `read_exact_at` for a request that goes on to read what follows. When the page cache lacks a
+    /// part of `buffer`, Linux gets to load `ahead` bytes from `at` on at once, and the answer is
+    /// `true`. A file system that cannot tell what is missing loads them at the `first` read only.
+    #[cfg(target_os = "linux")]
+    pub fn read_ahead(
+        &self,
+        buffer: &mut [u8],
+        at: u64,
+        ahead: usize,
+        first: bool,
+    ) -> io::Result<bool> {
+        let (read, missing) = match cached::read_now(&self.file, buffer, at) {
+            Ok(read) => (read, read < buffer.len()),
+            Err(error) => (0, first || error.kind() == io::ErrorKind::WouldBlock),
+        };
+        let at = at + read as u64;
+        if missing {
+            load_ahead(&self.file, at, ahead - read);
+        }
+        self.read_exact_at(&mut buffer[read..], at)?;
+        Ok(missing)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_ahead(&self, buffer: &mut [u8], at: u64, _: usize, _: bool) -> io::Result<bool> {
+        self.read_exact_at(buffer, at).map(|()| false)
     }
 
     /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before. On Windows it
