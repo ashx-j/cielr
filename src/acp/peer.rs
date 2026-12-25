@@ -15,6 +15,11 @@ use super::jsonrpc::{
 use super::stdio::Out;
 use crate::session::record::arrived;
 
+/// Room for a line at first, as `serde_json::to_vec` gives it.
+const ROOM: usize = 128;
+/// Room for what is around the text a tool call shows.
+const ROOM_AROUND: usize = 512;
+
 pub struct Peer {
     out: Out,
     /// cielR's next request id. Each process counts from 0.
@@ -44,28 +49,43 @@ impl Peer {
 
     /// Answers request `id` with `result`.
     pub fn answer(&self, id: RequestId, result: impl Serialize) {
-        self.line(&Response {
-            jsonrpc: Version::V2,
-            id,
-            result,
-        });
+        self.line(
+            ROOM,
+            &Response {
+                jsonrpc: Version::V2,
+                id,
+                result,
+            },
+        );
     }
 
     /// Answers request `id` with an error. `id` is `None` only for a line cielR could not read
     /// an id from.
     pub fn fail(&self, id: Option<RequestId>, error: RpcError) {
-        self.line(&ErrorResponse {
-            jsonrpc: Version::V2,
-            id,
-            error,
-        });
+        self.line(
+            ROOM,
+            &ErrorResponse {
+                jsonrpc: Version::V2,
+                id,
+                error,
+            },
+        );
     }
 
     pub fn notify(&self, call: AgentNotification<'_>) {
-        self.line(&Notification {
-            jsonrpc: Version::V2,
-            call,
-        });
+        // The line of a whole file would move each time it doubles. Code becomes a few percent longer
+        // as JSON.
+        let room = match call.shown() {
+            0 => ROOM,
+            shown => shown + shown / 16 + ROOM_AROUND,
+        };
+        self.line(
+            room,
+            &Notification {
+                jsonrpc: Version::V2,
+                call,
+            },
+        );
     }
 
     /// Sends a request and waits for its answer's result. `None` when the client answered with
@@ -75,11 +95,14 @@ impl Peer {
         self.next_id.set(id + 1);
         let (sender, answer) = oneshot::channel();
         self.waiting.borrow_mut().insert(id, sender);
-        self.line(&Request {
-            jsonrpc: Version::V2,
-            id: RequestId::Number(id),
-            call,
-        });
+        self.line(
+            ROOM,
+            &Request {
+                jsonrpc: Version::V2,
+                id: RequestId::Number(id),
+                call,
+            },
+        );
         // The waiter may be dropped first, such as a permission request a cancel settled. Its
         // answer then finds no one and is ignored.
         let _forget = Forget(self, id);
@@ -105,8 +128,9 @@ impl Peer {
         self.out.finish(wait);
     }
 
-    fn line(&self, message: &impl Serialize) {
-        let mut line = serde_json::to_vec(message).expect("cielR's messages serialize");
+    fn line(&self, room: usize, message: &impl Serialize) {
+        let mut line = Vec::with_capacity(room);
+        serde_json::to_writer(&mut line, message).expect("cielR's messages serialize");
         line.push(b'\n');
         self.out.send(line);
     }

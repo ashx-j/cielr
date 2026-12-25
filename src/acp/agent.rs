@@ -61,6 +61,18 @@ pub enum AgentNotification<'a> {
     SessionUpdate(SessionNotification<'a>),
 }
 
+impl AgentNotification<'_> {
+    /// The bytes of what a tool call shows, 0 for any other update.
+    pub fn shown(&self) -> usize {
+        let AgentNotification::SessionUpdate(notification) = self;
+        match &notification.update {
+            SessionUpdate::ToolCallUpdate(update) => update.shown(),
+            SessionUpdate::ToolCall(call) => call.raw_input.get().len(),
+            _ => 0,
+        }
+    }
+}
+
 /// The answer to `initialize`, always in the version 1 shape.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
@@ -450,6 +462,23 @@ pub enum ToolCallContent<'a> {
         old_text: Option<Cow<'a, str>>,
         new_text: Cow<'a, str>,
     },
+}
+
+impl ToolCallUpdate<'_> {
+    /// The bytes of the texts it shows.
+    fn shown(&self) -> usize {
+        let shown = |content: &ToolCallContent<'_>| match content {
+            ToolCallContent::Content { content } => match content {
+                ContentBlock::Text { text } => text.len(),
+                ContentBlock::Image { data, .. } => data.len(),
+                ContentBlock::ResourceLink { .. } => 0,
+            },
+            ToolCallContent::Diff {
+                old_text, new_text, ..
+            } => old_text.as_deref().map_or(0, str::len) + new_text.len(),
+        };
+        self.content.iter().flatten().map(shown).sum()
+    }
 }
 
 impl<'a> ToolCallContent<'a> {
