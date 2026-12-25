@@ -1,4 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout};
+use std::hint::black_box;
 use std::process::{Command, ExitStatus};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -677,7 +678,8 @@ fn c_gets_blocks_that_keep_their_size() {
         }
         assert_eq!(c::posix_memalign(&mut null_mut(), 24, 100), libc::EINVAL);
 
-        assert!(c::calloc(usize::MAX, 2).is_null());
+        // LLVM drops a `calloc` nobody uses, and takes it for one that succeeded.
+        assert!(black_box(c::calloc(usize::MAX, 2)).is_null());
         assert_eq!(
             io::Error::last_os_error().kind(),
             io::ErrorKind::OutOfMemory
