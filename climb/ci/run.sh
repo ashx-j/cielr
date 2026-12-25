@@ -5,6 +5,7 @@
 #   run.sh differ <name> "main=51241728392 new=<run id>" [seeds per runner] [cases]
 #   run.sh limits <name> "main=51241728392 new=<run id>" [rounds] [parts]
 #   run.sh claude <name> <full commit id>
+#   run.sh checked <name> <full commit id> ["tests differ limits"]
 #   run.sh judge <name> <full commit id>
 #   run.sh soak <name> "main=51241728392 new=<run id>" "life-1-2000-madvise, peak, speed, crowd, claude, win"
 #
@@ -19,6 +20,10 @@
 #   A verdict needs 14 pairs, so 5 rounds or more. The header of limits.py says what each number is.
 # `judge` runs the repo's judge on a runner. Its memory numbers hold, its CPU numbers are noisier than on the lead's machine.
 # `claude` runs all tests of a pushed commit with the real Claude Code against the fake server, which CI skips.
+# `checked` builds a pushed commit with climb/heap/checked.rs around its heap, which stops the process with a backtrace on a changed
+#   errno, a write after a free or past a block's end, memory that is not zero, and a free with another size or alignment. It runs
+#   all tests with it, the Claude route's too, then differ.py, paths.py and blocked.py against main, and the plays of limits.py.
+#   Every candidate that has src/heap.rs needs 1 clean run of it: "reports of the checks: 0" in all 3 parts, and nothing different.
 # `soak` plays the named parts of climb/ci/soak.sh, long lives and memory pressure, 1 runner for each and 4 at a time.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
@@ -49,4 +54,5 @@ out=$(mktemp -d); ask gh run download "$id" -R $repo -D "$out"
 # Its recorded sessions are up to 1 GB, and stay with the run on GitHub.
 [ "$mode" != differ ] || { cat "$out"/*/differ*.txt; rm -rf "$out"; echo "recorded sessions: gh run download $id -R $repo"; exit; }
 echo "raw results: $out"
+[ "$mode" != checked ] || { cat "$out"/{tests/tests,differ/differ,limits/limits}.txt; exit; }
 cat "$out"/result/{result,judge}.txt 2>/dev/null || tail -n 40 "$out"/*/*.txt
