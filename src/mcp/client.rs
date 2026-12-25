@@ -288,8 +288,8 @@ impl Client {
                 })
             })?;
         }
-        let http =
-            (clients.of(&url)).map_err(|error| failed(format!("cannot be used: {error}")))?;
+        let http = (clients.of(&url))
+            .map_err(|error| failed(format!("cannot be used: {}", error.cause())))?;
         let transport = Transport::Http(Http {
             http,
             url,
