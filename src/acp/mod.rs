@@ -5,7 +5,7 @@
 //! are ignored), because Ciel's `initialize` mixes 2 protocol versions. What cielR sends is
 //! exact.
 //!
-//! - `stdio` reads stdin and writes stdout, each on a thread of its own.
+//! - `stdio` reads stdin and writes stdout, on Linux through `nonblocking`.
 //! - `server` reads each line and runs its request. `session` keeps one session's options and
 //!   applies the contract's turn rules to its engine thread. `peer` sends cielR's lines and
 //!   matches the client's answers to cielR's own requests.
@@ -20,6 +20,8 @@ mod client;
 mod common;
 mod jsonrpc;
 mod models;
+#[cfg(target_os = "linux")]
+mod nonblocking;
 mod peer;
 mod prompt;
 mod questions;
@@ -31,6 +33,8 @@ mod typed;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+
+use tokio::runtime::LocalOptions;
 
 pub use agent::{AvailableCommand, CommandInput, ErrorClass};
 
@@ -89,10 +93,10 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
-        .build()
+        // A `LocalSet` would poll the main loop again at every wake of a session's task.
+        .build_local(LocalOptions::default())
         .map_err(|error| error.to_string())?;
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async { route(home, homes).await })?;
+    runtime.block_on(route(home, homes))?;
     // A blocking task can outlive the sessions, such as a token refresh that waits for another
     // process's lock, and dropping the runtime would wait for it.
     runtime.shutdown_timeout(limits::ACP_EXIT_WAIT);
