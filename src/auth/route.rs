@@ -3,6 +3,7 @@
 use super::chatgpt::{ChatGpt, Endpoints, HeaderCredentials};
 use super::key::{ApiKey, KeyRoute};
 use super::store::Store;
+use crate::http;
 use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 
 /// Cheap to clone.
@@ -13,7 +14,7 @@ pub enum SignIn {
 }
 
 impl SignIn {
-    pub fn of(api: Api, store: Store, http: reqwest::Client) -> SignIn {
+    pub fn of(api: Api, store: Store, http: http::Client) -> SignIn {
         let route = match api {
             Api::ChatGpt => {
                 return SignIn::ChatGpt(ChatGpt::new(store, http, Endpoints::of_build()));
