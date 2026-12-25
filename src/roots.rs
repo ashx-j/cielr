@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
@@ -58,6 +59,18 @@ impl Verifier {
     }
 }
 
+/// Named as in `rustls_platform_verifier`, because rustls shows the name.
+#[derive(Debug)]
+struct EkuError;
+
+impl fmt::Display for EkuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("certificate had invalid extensions")
+    }
+}
+
+impl std::error::Error for EkuError {}
+
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
@@ -74,10 +87,7 @@ impl ServerCertVerifier for Verifier {
             .map_err(|error| match error {
                 rustls::Error::InvalidCertificate(
                     InvalidPurpose | InvalidPurposeContext { .. },
-                ) => Other(OtherError(Arc::from(Box::from(
-                    "certificate had invalid extensions",
-                ))))
-                .into(),
+                ) => Other(OtherError(Arc::new(EkuError))).into(),
                 error => error,
             })
     }
@@ -319,22 +329,26 @@ mod tests {
         let certificate = CertificateDer::from_pem_slice(pem).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
-        let verifier = Verifier::new(roots, Arc::new(ring::default_provider())).unwrap();
-        let host = ServerName::try_from("localhost").unwrap();
-        let refused = verifier
-            .verify_server_cert(&certificate, &[], &host, &[], UnixTime::now())
-            .unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            "invalid peer certificate: certificate had invalid extensions"
+        let provider = Arc::new(ring::default_provider());
+        let ours = Verifier::new(roots, provider.clone()).unwrap();
+        let theirs = rustls_platform_verifier::Verifier::new_with_extra_roots(
+            [certificate.clone()],
+            provider,
         );
-        let Error::InvalidCertificate(why) = refused else {
-            panic!("{refused:?}");
+        let refusal = |verifier: &dyn ServerCertVerifier| {
+            let host = ServerName::try_from("localhost").unwrap();
+            let refused =
+                verifier.verify_server_cert(&certificate, &[], &host, &[], UnixTime::now());
+            let refused = refused.unwrap_err();
+            let words = refused.to_string();
+            let Error::InvalidCertificate(why) = refused else {
+                panic!("{words}");
+            };
+            (words, AlertDescription::from(why))
         };
-        assert_eq!(
-            AlertDescription::from(why),
-            AlertDescription::CertificateUnknown
-        );
+        let refused = refusal(&ours);
+        assert_eq!(refused, refusal(&theirs.unwrap()));
+        assert!(refused.0.contains("EkuError"), "{}", refused.0);
     }
 
     #[test]
