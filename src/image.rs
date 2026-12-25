@@ -2,13 +2,15 @@
 //! base64 a request sends.
 
 use std::fs::File;
-use std::io::{self, Read};
-use std::path::PathBuf;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::Simd;
 use base64::engine::general_purpose::PAD;
+
+use crate::cached;
 
 /// Standard base64 with padding, in vector code where the processor has AVX2 (or NEON).
 pub static BASE64: LazyLock<Simd> = LazyLock::new(|| Simd::standard(PAD));
@@ -40,100 +42,122 @@ pub fn decode(text: String) -> Option<Vec<u8>> {
 pub struct ImageText {
     path: PathBuf,
     /// Open from the first `read` on.
-    file: Option<File>,
-    /// Bytes of `file` that no `read` has encoded yet.
-    left: u64,
-    /// The bytes one `read` encodes. Kept for the next one.
-    raw: Vec<u8>,
+    open: Option<Open>,
+}
+
+struct Open {
+    file: File,
+    /// Whether `cached::read` may read it.
+    never_waits: bool,
+    /// Its size when it was opened. It can hold more: something else may add to it, and some file
+    /// systems give 0 for a file they make up as it is read.
+    size: u64,
+    /// Where the next read starts.
+    at: u64,
 }
 
 impl ImageText {
     pub fn new(path: PathBuf) -> ImageText {
-        ImageText {
-            path,
-            file: None,
-            left: 0,
-            raw: Vec::new(),
-        }
+        ImageText { path, open: None }
     }
 
     /// Adds the next piece to `out`, at most `room` bytes, which has to be 4 or more. Returns
     /// `false` after the last piece. What the page cache holds is read here. The blocking pool
-    /// opens the file and reads the rest, and is done with a piece before this returns.
+    /// opens the file and reads the rest, and is done with a piece before this returns. `out` is
+    /// lost when it fails.
     pub async fn read(&mut self, out: &mut Vec<u8>, room: usize) -> io::Result<bool> {
-        // Whole groups of 3 bytes, so the pieces join to the base64 of the file.
-        let most = room / 4 * 3;
-        self.raw.clear();
-        self.raw.reserve_exact(most);
-        let want = self.left.min(most as u64) as usize;
-        if let Some(file) = &self.file {
-            read_cached(file, &mut self.raw, want);
+        // Whole groups of 3 bytes, so the pieces join to the base64 of the file. They are read to
+        // the end of the room, where their text does not overtake them.
+        let groups = room / 4;
+        let (start, most) = (out.len(), groups * 3);
+        let raw = start + groups;
+        out.resize(raw + most, 0);
+        let (mut len, mut ended) = (0, false);
+        if let Some(open) = &mut self.open {
+            len = open.read_cached(&mut out[raw..]);
+            ended = open.at_end()?;
         }
-        if self.file.is_none() || self.raw.len() < want {
-            let (path, open) = (self.path.clone(), self.file.take().zip(Some(self.left)));
-            let raw = std::mem::take(&mut self.raw);
-            let read = tokio::task::spawn_blocking(move || read_rest(path, open, raw, most));
-            let (file, left, raw) = read.await.map_err(io::Error::other)??;
-            (self.file, self.left, self.raw) = (Some(file), left, raw);
+        if len < most && !ended {
+            let (path, open) = (self.path.clone(), self.open.take());
+            let mut bytes = std::mem::take(out);
+            let read = tokio::task::spawn_blocking(move || {
+                let mut open = open.map_or_else(|| Open::new(&path), Ok)?;
+                let len = len + open.fill(&mut bytes[raw + len..])?;
+                let ended = len < most || open.at_end()?;
+                Ok::<_, io::Error>((open, bytes, len, ended))
+            });
+            let open;
+            (open, *out, len, ended) = read.await.map_err(io::Error::other)??;
+            self.open = Some(open);
         }
-        self.left -= self.raw.len() as u64;
-        let start = out.len();
-        out.resize(start + self.raw.len().div_ceil(3) * 4, 0);
-        BASE64
-            .encode_slice(&self.raw, &mut out[start..])
+        encode(out, start, raw, len);
+        Ok(!ended)
+    }
+}
+
+impl Open {
+    fn new(path: &Path) -> io::Result<Open> {
+        let file = File::open(path)?;
+        Ok(Open {
+            never_waits: cached::never_waits(&file),
+            size: file.metadata()?.len(),
+            file,
+            at: 0,
+        })
+    }
+
+    /// Reads on what the page cache holds, and returns how many bytes.
+    fn read_cached(&mut self, buffer: &mut [u8]) -> usize {
+        if !self.never_waits {
+            return 0;
+        }
+        let read = cached::read(&self.file, buffer, self.at);
+        self.at += read as u64;
+        read
+    }
+
+    /// Reads on until `buffer` is full or the file ends, and returns how many bytes.
+    fn fill(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.seek(SeekFrom::Start(self.at))?;
+        let mut len = 0;
+        while len < buffer.len() {
+            match self.file.read(&mut buffer[len..]) {
+                Ok(0) if self.at < self.size => {
+                    let error = "the file was cut short while it was read";
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
+                }
+                Ok(0) => break,
+                Ok(read) => {
+                    len += read;
+                    self.at += read as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(len)
+    }
+
+    /// Whether the file certainly ends here. Otherwise a read finds out.
+    fn at_end(&self) -> io::Result<bool> {
+        Ok(self.at > 0 && self.at == self.size && self.file.metadata()?.len() == self.size)
+    }
+}
+
+/// Turns the `len` bytes from `raw` on into their base64, from `start` on, and drops what is after.
+fn encode(out: &mut Vec<u8>, start: usize, raw: usize, len: usize) {
+    const PIECE: usize = 12 * 1024;
+    let mut piece = [0; PIECE];
+    let mut end = start;
+    for at in (raw..raw + len).step_by(PIECE) {
+        let bytes = &mut piece[..PIECE.min(raw + len - at)];
+        bytes.copy_from_slice(&out[at..at + bytes.len()]);
+        end += BASE64
+            .encode_slice(bytes, &mut out[end..])
             .expect("the text fits");
-        Ok(self.left > 0)
     }
+    out.truncate(end);
 }
-
-/// Fills `raw` up to `most` bytes, or to the end of the file. `open` is the file with the bytes
-/// that were left before the ones in `raw`. Without it the file at `path` is opened.
-fn read_rest(
-    path: PathBuf,
-    open: Option<(File, u64)>,
-    mut raw: Vec<u8>,
-    most: usize,
-) -> io::Result<(File, u64, Vec<u8>)> {
-    let (file, left) = match open {
-        Some(open) => open,
-        None => {
-            let file = File::open(path)?;
-            let size = file.metadata()?.len();
-            (file, size)
-        }
-    };
-    let want = left.min(most as u64);
-    (&file)
-        .take(want - raw.len() as u64)
-        .read_to_end(&mut raw)?;
-    if (raw.len() as u64) < want {
-        let error = "the file was cut short while it was read";
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
-    }
-    Ok((file, left, raw))
-}
-
-/// Reads on in `file` into the spare room of `raw`, at most `most` bytes and only what the page
-/// cache holds, so it never waits for a disk. Adds nothing where the system or the file system has
-/// no such read.
-#[cfg(target_os = "linux")]
-fn read_cached(file: &File, raw: &mut Vec<u8>, most: usize) {
-    use std::os::fd::AsRawFd;
-    let room = &mut raw.spare_capacity_mut()[..most];
-    let part = libc::iovec {
-        iov_base: room.as_mut_ptr().cast(),
-        iov_len: room.len(),
-    };
-    // SAFETY: `part` describes `room`, which outlives the call. Offset -1 is the file's position.
-    let read = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, -1, libc::RWF_NOWAIT) };
-    if let Ok(read) = usize::try_from(read) {
-        // SAFETY: the kernel wrote `read` bytes into the spare room.
-        unsafe { raw.set_len(raw.len() + read) };
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_cached(_: &File, _: &mut Vec<u8>, _: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -186,7 +210,7 @@ mod tests {
     async fn pieces_of_a_file_join_to_its_base64() {
         let scratch = Scratch::new();
         let path = scratch.path("image.png");
-        for len in [0, 1, 3, 48_000, 100_001] {
+        for len in [0, 1, 3, 48_000, 49_152, 98_304, 100_001] {
             let bytes = bytes(len);
             fs::write(&path, &bytes).unwrap();
             for room in [4, 7, 5000, 65_536] {
@@ -223,5 +247,32 @@ mod tests {
         fs::write(&path, bytes(4000)).unwrap();
         let cut = image.read(&mut text, 4096).await;
         assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// As the release did, which read until the file ended.
+    #[tokio::test]
+    async fn a_file_that_grows_and_one_without_a_size_are_read_to_their_end() {
+        let scratch = Scratch::new();
+        let path = scratch.path("image.png");
+        for (first, whole) in [(10_000, 30_000), (3072, 6144), (3073, 9000)] {
+            let bytes = bytes(whole);
+            fs::write(&path, &bytes[..first]).unwrap();
+            let mut image = ImageText::new(path.clone());
+            let mut text = Vec::new();
+            assert!(image.read(&mut text, 2048).await.unwrap());
+            fs::write(&path, &bytes).unwrap();
+            while image.read(&mut text, 4096).await.unwrap() {}
+            assert!(text == STANDARD.encode(&bytes).as_bytes(), "{first}");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(fs::metadata("/proc/version").unwrap().len(), 0);
+            let mut image = ImageText::new("/proc/version".into());
+            let mut text = Vec::new();
+            while image.read(&mut text, 16).await.unwrap() {}
+            let expected = STANDARD.encode(fs::read("/proc/version").unwrap());
+            assert_eq!(text, expected.as_bytes());
+        }
     }
 }
