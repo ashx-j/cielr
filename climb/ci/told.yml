@@ -11,8 +11,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: |
-          bash climb/ci/fetch.sh "@BINARIES@"; uname -r
-          calls="@ONE@"; python3 climb/told.py $(for b in @BINARIES@; do echo "bin/${b%%=*}"; done) --calls "${calls:-300}" --seed $((1 + ${{ matrix.n }} * 100)) --out out${{ matrix.n }}.jsonl
+          command -v strace || { sudo apt-get update -q && sudo apt-get install -yq strace; } >/dev/null; bash climb/ci/fetch.sh "@BINARIES@"; uname -r
+          calls="@ONE@"; python3 climb/told.py $(for b in @BINARIES@; do echo "bin/${b%%=*}"; done) --calls "${calls:-300}" --seed $((1 + ${{ matrix.n }} * 100)) $(o="@TWO@"; echo "${o:+--over $o}") --out out${{ matrix.n }}.jsonl
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "out${{ matrix.n }}", path: "out*.jsonl", retention-days: 7 }
