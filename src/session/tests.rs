@@ -1021,3 +1021,18 @@ fn delete_of_a_held_session_fails_session_busy_and_keeps_its_files() {
         assert!(Paths::new(&home, "s1").unwrap().log().exists());
     });
 }
+
+#[test]
+fn a_file_has_the_line_hashes_of_str_lines() {
+    let hash = |line: &str| {
+        let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+        u64::from_le_bytes(digest.as_ref()[..8].try_into().unwrap())
+    };
+    let parts = ["", "a", "é", "\n", "\r\n", "\r"];
+    for i in 0..parts.len().pow(4) {
+        let part = |place| parts[i / parts.len().pow(place) % parts.len()];
+        let text = [part(0), part(1), part(2), part(3)].concat();
+        let hashes: Box<[u64]> = text.lines().map(hash).collect();
+        assert_eq!(Lines::of(&text), Lines(hashes), "{text:?}");
+    }
+}
