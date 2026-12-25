@@ -30,6 +30,7 @@ pub fn client_config() -> Option<ClientConfig> {
         .with_root_certificates(system_roots()?)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = crate::tls::no_sessions_yet();
     Some(config)
 }
 

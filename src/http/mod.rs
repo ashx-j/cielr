@@ -37,7 +37,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
-use rustls::client::Resumption;
 use tokio::net::lookup_host;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
@@ -156,7 +155,7 @@ impl Client {
     pub fn apart(&self) -> Client {
         let config = self.0.tls.as_ref().map(|tls| {
             let mut config = ClientConfig::clone(&tls.to_servers);
-            config.resumption = Resumption::default();
+            config.resumption = tls::no_sessions_yet();
             config
         });
         Client::with(config, self.0.proxies.clone())
