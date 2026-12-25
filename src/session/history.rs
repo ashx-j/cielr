@@ -790,6 +790,8 @@ pub(super) struct LogReader {
     /// What was read from the file last, up to `filled`.
     buffer: Vec<u8>,
     filled: usize,
+    /// Where the last line that is whole in `buffer` ends.
+    whole: usize,
     /// Where the current line is in `buffer`, newline included. The next one follows it.
     line: Range<usize>,
     /// Where the current line starts.
@@ -822,6 +824,7 @@ impl LogReader {
             file,
             buffer: Vec::new(),
             filled: 0,
+            whole: 0,
             line: 0..0,
             start: Position {
                 offset: 0,
@@ -968,7 +971,7 @@ impl LogReader {
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
-        (self.buffer, self.filled, self.line) = (Vec::new(), 0, 0..0);
+        (self.buffer, self.filled, self.whole, self.line) = (Vec::new(), 0, 0, 0..0);
         Ok(())
     }
 
@@ -998,7 +1001,7 @@ impl LogReader {
 
     /// `read_line` for a line that is in `buffer` whole and that `Body::scanned` reads.
     fn scanned<B: Body>(&mut self) -> Option<Entry<B>> {
-        let unread = &self.buffer[self.line.end..self.filled];
+        let unread = self.buffer.get(self.line.end..self.whole)?;
         let (entry, len) = B::scanned(unread, self.next.offset)?;
         self.line = self.line.end..self.line.end + len;
         self.took_line();
@@ -1029,6 +1032,7 @@ impl LogReader {
                 read => break read?,
             }
         };
+        self.whole = self.filled + ends_of_lines(&self.buffer[self.filled..][..read]);
         self.filled += read;
         Ok(read)
     }
@@ -1037,6 +1041,20 @@ impl LogReader {
         let number = self.next.lines;
         bad(&self.path, &format!("line {number} is not a valid record"))
     }
+}
+
+/// How many of `bytes` the last newline and those before it are.
+fn ends_of_lines(bytes: &[u8]) -> usize {
+    let mut len = bytes.len();
+    for block in bytes.rchunks(64) {
+        // Looks at each byte of the block, which the compiler does for 16 at once.
+        if (block.iter()).fold(false, |found, byte| found | (*byte == b'\n')) {
+            let after = block.iter().rev().take_while(|byte| **byte != b'\n');
+            return len - after.count();
+        }
+        len -= block.len();
+    }
+    0
 }
 
 /// Writes a log with `header` through a temp file renamed into place, then syncs the folder so

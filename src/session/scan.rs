@@ -8,7 +8,8 @@
 //! so what it reads is valid JSON and serde reads the same from it.
 
 use std::arch::x86_64::{
-    _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8, _mm_set_epi64x, _mm_set1_epi8,
+    __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+    _mm_set1_epi8,
 };
 
 use super::record::{Entry, Record, ToolCall, ToolResult, is_telling};
@@ -76,7 +77,7 @@ pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
 struct Scan<'l> {
     bytes: &'l [u8],
     at: usize,
-    /// No string so far has a character that is not ASCII. Nothing outside of strings has one.
+    /// No block so far has a character that is not ASCII. Nothing outside of strings has one.
     ascii: bool,
     /// `is_telling` for a string so far.
     telling: bool,
@@ -134,11 +135,14 @@ impl<'l> Scan<'l> {
         // Whether the byte before `at` is a backslash that escapes the one there.
         let mut escaping = false;
         while self.at < bytes.len() {
-            let mut last = [b' '; 64];
-            let block = bytes[self.at..].first_chunk().unwrap_or_else(|| {
-                last[..bytes.len() - self.at].copy_from_slice(&bytes[self.at..]);
-                &last
-            });
+            let last;
+            let block = match bytes[self.at..].first_chunk() {
+                Some(block) => block,
+                None => {
+                    last = padded(&bytes[self.at..]);
+                    &last
+                }
+            };
             let marks = Marks::of(block);
             let escaped = escaped(marks.backslashes, &mut escaping);
             let ends = marks.quotes & !escaped;
@@ -146,7 +150,7 @@ impl<'l> Scan<'l> {
             if marks.controls & inside != 0 {
                 return None;
             }
-            self.ascii &= marks.high & inside == 0;
+            self.ascii &= marks.ascii;
             // Nearly all escapes are one of these 3.
             let mut left = escaped & inside & !(marks.quotes | marks.backslashes | marks.newlines);
             while left != 0 {
@@ -247,6 +251,13 @@ impl<'l> Scan<'l> {
     }
 }
 
+#[cold]
+fn padded(end: &[u8]) -> [u8; 64] {
+    let mut block = [b' '; 64];
+    block[..end.len()].copy_from_slice(end);
+    block
+}
+
 /// Where a block of 64 bytes has a character that means something in a string, a bit for each byte
 /// and the first byte's lowest.
 struct Marks {
@@ -256,8 +267,8 @@ struct Marks {
     newlines: u64,
     /// JSON allows none in a string.
     controls: u64,
-    /// Part of a character that is not ASCII.
-    high: u64,
+    /// Whether the block has no character but ASCII.
+    ascii: bool,
 }
 
 impl Marks {
@@ -268,29 +279,31 @@ impl Marks {
 
     #[target_feature(enable = "sse2")]
     fn with_sse2(block: &[u8; 64]) -> Marks {
-        let mut marks = Marks {
-            quotes: 0,
-            backslashes: 0,
-            newlines: 0,
-            controls: 0,
-            high: 0,
-        };
         let (sixteens, _) = block.as_chunks::<16>();
-        for sixteen in sixteens.iter().rev() {
-            let sixteen = u128::from_le_bytes(*sixteen);
-            let sixteen = _mm_set_epi64x((sixteen >> 64) as i64, sixteen as i64);
-            let add = |to: &mut u64, found| {
-                *to = *to << 16 | u64::from(_mm_movemask_epi8(found) as u16);
-            };
-            let is = |byte: u8| _mm_cmpeq_epi8(sixteen, _mm_set1_epi8(byte as i8));
-            add(&mut marks.quotes, is(b'"'));
-            add(&mut marks.backslashes, is(b'\\'));
-            add(&mut marks.newlines, is(b'n'));
-            add(&mut marks.high, sixteen);
-            let low = _mm_min_epu8(sixteen, _mm_set1_epi8(0x1f));
-            add(&mut marks.controls, _mm_cmpeq_epi8(sixteen, low));
+        // SAFETY: a chunk has the 16 bytes this reads, which need no alignment.
+        let load = |at: usize| unsafe { _mm_loadu_si128(sixteens[at].as_ptr().cast()) };
+        let sixteens = [load(0), load(1), load(2), load(3)];
+        let places = |found: [__m128i; 4]| {
+            let bits = found.map(|found| u64::from(_mm_movemask_epi8(found) as u16));
+            bits[0] | bits[1] << 16 | bits[2] << 32 | bits[3] << 48
+        };
+        let any = |[a, b, c, d]: [__m128i; 4]| {
+            _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d))) != 0
+        };
+        let are = |byte: u8| {
+            let byte = _mm_set1_epi8(byte as i8);
+            sixteens.map(|sixteen| _mm_cmpeq_epi8(sixteen, byte))
+        };
+        let last_control = _mm_set1_epi8(0x1f);
+        let controls =
+            sixteens.map(|sixteen| _mm_cmpeq_epi8(sixteen, _mm_min_epu8(sixteen, last_control)));
+        Marks {
+            quotes: places(are(b'"')),
+            backslashes: places(are(b'\\')),
+            newlines: places(are(b'n')),
+            controls: if any(controls) { places(controls) } else { 0 },
+            ascii: !any(sixteens),
         }
-        marks
     }
 }
 
