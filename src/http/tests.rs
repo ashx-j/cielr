@@ -318,14 +318,14 @@ fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
     });
     run(LIMIT, async {
         let client = plain();
-        let ahead = client.open_ahead(get(port).url);
+        let ahead = client.open_ahead(get(port).url, || true);
         while !client.0.opening()[0].is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         drop(ahead);
         assert!(client.0.opening().is_empty());
 
-        let ahead = client.open_ahead(get(port).url);
+        let ahead = client.open_ahead(get(port).url, || true);
         hello(&client, port, 1).await;
         drop(ahead);
         assert!(client.is_connected(&get(port).url));
@@ -341,7 +341,7 @@ fn a_request_connects_again_after_a_connection_opened_ahead_failed() {
     server.join().unwrap();
     run(LIMIT, async {
         let client = plain();
-        let _ahead = client.open_ahead(get(port).url);
+        let _ahead = client.open_ahead(get(port).url, || true);
         while !client.0.opening()[0].is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -370,9 +370,34 @@ fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
     run(LIMIT, async {
         let client = Client::with(Some(trusting()), Proxies::default());
         let url = url(format!("https://localhost:{port}/"));
-        let _ahead = client.open_ahead(url.clone());
+        let _ahead = client.open_ahead(url.clone(), || true);
         let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn one_connection_is_opened_ahead_at_a_time() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let (release, held) = std::sync::mpsc::channel();
+        let ahead = client.open_ahead(get(port).url, move || held.recv().unwrap());
+        drop(ahead.unwrap());
+        assert!(client.open_ahead(get(port).url, || true).is_none());
+        hello(&client, port, 1).await;
+        release.send(false).unwrap();
+        while client.open_ahead(get(port).url, || false).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        hello(&client, port, 1).await;
     });
     server.join().unwrap();
 }
@@ -384,7 +409,7 @@ fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
         read_head(&mut accept(&listener));
     });
     run(LIMIT, async {
-        let mut open = connect::open(&get(port).url, None, None).await.unwrap();
+        let mut open = plain().link(&get(port).url).await.unwrap();
         open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
             .unwrap();
         poll_fn(|cx| open.poll_flush(cx)).await.unwrap();

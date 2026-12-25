@@ -8,7 +8,7 @@ use std::task::Poll;
 
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::ReadBuf;
-use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 use super::link::{Link, tls_session};
@@ -17,22 +17,41 @@ use super::url::{Url, bare};
 use super::{Tls, head, user_agent};
 use crate::limits::{HTTP_KEEPALIVE, HTTP_OTHER_FAMILY_AFTER, HTTP_TUNNEL_HEAD_MAX_BYTES};
 
+/// The host and the port that `open` connects to.
+pub fn first_hop<'a>(url: &'a Url, proxy: Option<&'a Proxy>) -> io::Result<(&'a str, u16)> {
+    let (host, port) = match proxy {
+        None => (url.host(), url.port()),
+        Some(proxy) => {
+            if let Scheme::Socks(scheme) = &proxy.scheme {
+                return Err(io::Error::other(format!("unsupported scheme {scheme}")));
+            }
+            (proxy.host.as_str(), proxy.port)
+        }
+    };
+    if host.is_empty() {
+        return Err(io::Error::other("the address has no host"));
+    }
+    Ok((bare(host), port))
+}
+
 /// Opens a link to the server of `url`, or to the proxy that takes requests for it in plain text.
-pub async fn open(url: &Url, proxy: Option<&Proxy>, tls: Option<&Tls>) -> io::Result<Link> {
+/// `addresses` are those of `first_hop`.
+pub async fn open(
+    url: &Url,
+    proxy: Option<&Proxy>,
+    tls: Option<&Tls>,
+    addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+) -> io::Result<Link> {
     let tls = || tls.ok_or_else(|| io::Error::other("this client speaks no TLS"));
     let session = || tls_session(&tls()?.to_servers, url.host());
+    let connected = tcp(addresses);
     let Some(proxy) = proxy else {
-        let connected = tcp(url.host(), url.port());
         if !url.https {
             return Ok(Link::tcp(connected.await?));
         }
         let (stream, session) = beside(connected, session).await?;
         return Link::tcp(stream).secured(session?).await;
     };
-    if let Scheme::Socks(scheme) = &proxy.scheme {
-        return Err(io::Error::other(format!("unsupported scheme {scheme}")));
-    }
-    let connected = tcp(&proxy.host, proxy.port);
     let mut link = if proxy.scheme == Scheme::Https {
         let session = || {
             let config = match url.https {
@@ -74,14 +93,13 @@ async fn beside<T, W>(
     Ok((answer, worked))
 }
 
-/// Connects to the first address of `host` that answers. A host may have addresses of 2 kinds,
+/// Connects to the first of a host's `addresses` that answers. A host may have addresses of 2 kinds,
 /// IPv6 and IPv4, 1 of which may not work here. The kind the system names first gets a head
 /// start of `HTTP_OTHER_FAMILY_AFTER`.
-async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
-    if host.is_empty() {
-        return Err(io::Error::other("the address has no host"));
-    }
-    let addresses: Vec<SocketAddr> = lookup_host((bare(host), port)).await?.collect();
+async fn tcp(
+    addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+) -> io::Result<TcpStream> {
+    let addresses = addresses.await?;
     let preferred = addresses.first().is_some_and(SocketAddr::is_ipv6);
     let (first, second): (Vec<_>, Vec<_>) =
         (addresses.into_iter()).partition(|address| address.is_ipv6() == preferred);

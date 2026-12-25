@@ -1,12 +1,17 @@
 //! Opening a connection while its request is still being prepared.
 
+use std::future::ready;
 use std::io;
+use std::net::ToSocketAddrs;
 use std::pin::pin;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::thread;
 
+use tokio::sync::oneshot;
 use tokio::task::{self, JoinHandle};
 use tokio::time::{Instant, timeout_at};
 
+use super::connect::first_hop;
 use super::connection::Connection;
 use super::link::Link;
 use super::{Client, Origin, Shared, Url};
@@ -60,11 +65,34 @@ impl Client {
         self.0.idle().iter().any(|idle| idle.origin == origin)
     }
 
-    /// Opens a connection for a request to `url` that is about to come.
-    pub fn open_ahead(&self, url: Url) -> Ahead {
+    /// Opens a connection for a request to `url` that is about to come, if `wanted` says so.
+    /// `wanted` and the name lookup may block for long. They get a thread that nobody waits for,
+    /// and while it runs this opens no other connection.
+    pub fn open_ahead(
+        &self,
+        url: Url,
+        wanted: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<Ahead> {
+        let (host, port) = first_hop(&url, self.proxy(&url)).ok()?;
+        let host = host.to_owned();
+        let looking = Arc::clone(&self.0.looking).try_acquire_owned().ok()?;
+        let (sender, addresses) = oneshot::channel();
+        let look = move || {
+            if wanted() && !sender.is_closed() {
+                let addresses = (host.as_str(), port).to_socket_addrs();
+                let _ = sender.send(addresses.map(Iterator::collect));
+            }
+            drop(looking);
+        };
+        (thread::Builder::new().name("lookup".to_owned()))
+            .spawn(look)
+            .ok()?;
         let origin = Origin::of(&url);
         let client = self.clone();
-        let task = task::spawn(async move { client.link(&url).await });
+        let task = task::spawn(async move {
+            let addresses = addresses.await.map_err(io::Error::other)?;
+            client.link_to(&url, ready(addresses)).await
+        });
         let ahead = Ahead {
             client: self.clone(),
             task: task.id(),
@@ -74,7 +102,7 @@ impl Client {
             since: Instant::now(),
             task,
         });
-        ahead
+        Some(ahead)
     }
 
     /// The connection of `open_ahead` to `origin`, or a new one to `url`. The network may have come
