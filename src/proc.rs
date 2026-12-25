@@ -792,4 +792,146 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// Has the kernel refuse this thread and its children `pidfd_open`, as a sandbox may.
+    #[cfg(target_os = "linux")]
+    fn refuse_pidfd_open(errno: i32) {
+        // <linux/filter.h>: loads the call's number, which a `seccomp_data` starts with, and
+        // answers one of them with an error.
+        let step = |code: u32, jt, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let mut steps = [
+            step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            step(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                0,
+                1,
+                libc::SYS_pidfd_open as u32,
+            ),
+            step(
+                libc::BPF_RET | libc::BPF_K,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
+            ),
+            step(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let filter = libc::sock_fprog {
+            len: steps.len() as u16,
+            filter: steps.as_mut_ptr(),
+        };
+        // SAFETY: `filter` and the steps it points to live until the calls return.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let mode = libc::SECCOMP_MODE_FILTER;
+            assert_eq!(
+                libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const filter),
+                0
+            );
+            assert_eq!(
+                libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0),
+                -1
+            );
+        }
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(errno));
+    }
+
+    /// Children that exit at once, are killed, run on after another one ended, or are dropped.
+    #[cfg(target_os = "linux")]
+    fn every_exit_is_seen_once() {
+        use std::os::unix::process::ExitStatusExt;
+        let start = |script: &str| {
+            let mut command = Command::new(crate::tools::shell());
+            command.args(["-c", script]);
+            super::spawn(command).unwrap()
+        };
+        run_test(Duration::from_secs(30), async {
+            let mut waits = tokio::task::JoinSet::new();
+            for code in 0..40 {
+                let mut child = start(&format!("exit {code}"));
+                waits.spawn(async move {
+                    if code % 2 == 0 {
+                        child.exited().await.unwrap();
+                        child.kill_group();
+                    }
+                    assert_eq!(child.wait().await.unwrap().code(), Some(code));
+                    // The code stays, and the id may be another process's by now.
+                    assert_eq!(child.wait().await.unwrap().code(), Some(code));
+                    assert_eq!(child.id(), None);
+                });
+            }
+            let mut slow = start("sleep 60");
+            while let Some(ended) = waits.join_next().await {
+                ended.unwrap();
+            }
+            let early = tokio::time::timeout(Duration::from_millis(50), slow.exited()).await;
+            assert!(early.is_err(), "another child's exit counted as its own");
+            slow.kill_group();
+            assert_eq!(slow.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+            let terminated = start("kill -TERM $$; sleep 60").wait().await.unwrap();
+            assert_eq!(terminated.signal(), Some(libc::SIGTERM));
+
+            let dropped = ["true", "sleep 60"].map(|script| start(script).id().unwrap());
+            for pid in dropped {
+                // A zombie still has its folder.
+                while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_exit_is_seen_once_through_a_pidfd() {
+        every_exit_is_seen_once();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_exit_is_seen_once_where_pidfd_open_is_refused() {
+        refuse_pidfd_open(libc::EPERM);
+        every_exit_is_seen_once();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_exit_is_seen_once_where_pidfd_open_is_missing() {
+        refuse_pidfd_open(libc::ENOSYS);
+        every_exit_is_seen_once();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_starts_with_no_signal_blocked_or_ignored() {
+        run_test(Duration::from_secs(10), async {
+            let _signals = crate::signals::Signals::handle(&[libc::SIGUSR1]).unwrap();
+            let mut command = Command::new("cat");
+            command.arg("/proc/self/status").stdout(Stdio::piped());
+            let mut child = super::spawn(command).unwrap();
+            let mut status = String::new();
+            let mut stdout = child.stdout.take().unwrap();
+            stdout.read_to_string(&mut status).await.unwrap();
+            child.wait().await.unwrap();
+            let signals = |name: &str| {
+                let line = status.lines().find_map(|line| line.strip_prefix(name));
+                u64::from_str_radix(line.unwrap().trim(), 16).unwrap()
+            };
+            assert_eq!(signals("SigBlk:"), 0);
+            let ours = [
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGCHLD,
+                libc::SIGPIPE,
+                libc::SIGUSR1,
+            ];
+            for signal in ours {
+                assert_eq!(signals("SigIgn:") >> (signal - 1) & 1, 0, "{signal}");
+            }
+        });
+    }
 }
