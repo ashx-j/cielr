@@ -123,8 +123,7 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
 }
 
 #[test]
-fn a_resume_of_an_open_thread_reads_a_log_that_something_else_changed() {
-    // The log changes after a turn of the thread, or between its resume and its first turn.
+fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn() {
     for used in [true, false] {
         let scratch = Scratch::new();
         run(LIMIT, async {
@@ -144,10 +143,12 @@ fn a_resume_of_an_open_thread_reads_a_log_that_something_else_changed() {
             let changed = std::fs::read_to_string(&log).unwrap().replace("Hi.", "Ho.");
             std::fs::write(&log, changed).unwrap();
 
-            for _ in 0..2 {
-                assert!(turn(&thread, "go on").await.0.is_err());
+            if used {
+                for _ in 0..2 {
+                    assert!(turn(&thread, "go on").await.0.is_err());
+                }
+                thread.resumed();
             }
-            thread.resumed();
             assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
             let sent = String::from_utf8(body(&server, 1)).unwrap();
             assert!(sent.contains("Ho.") && !sent.contains("Hi."), "{sent}");
