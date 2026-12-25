@@ -130,7 +130,7 @@ pub const SESSION_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const BLOCKING_THREADS: usize = 4;
 
 /// Events the runtime of `cielr acp` takes from the system at once. tokio keeps a list of this
-/// size, and a process has only a few pipes and connections.
+/// size in memory, and the system holds further events for the next poll.
 pub const IO_EVENTS: usize = 64;
 
 /// Lines of one tool result. `read` stops there and `bash` keeps the last ones, like the 50 KB
