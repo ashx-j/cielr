@@ -55,6 +55,9 @@ release's, also not by a little.
 - Never `pkill` or `killall` by a pattern: 2 agents ended other agents' work with it. Kill by process id, only what you started.
 - Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
   agent. Delete the ones you no longer need in your own worktree and scratchpad.
+- **The sandboxes end on 25 Dec.** The trial has 25 hours, 23 are used. `bx_dvcfsmx6` stops at about 11:45 UTC, `bx_skbenmcz` at about 12:55 UTC. Copy
+  out what you need before that. After it, build and play on GitHub's runners, or with `agent-build` on homeserver, 1 thing at a time.
+  Nobody pays for more time and nobody starts another sandbox. What follows about them holds only until then.
 - **2 Boat sandboxes build fast and count exactly.** `bx_skbenmcz` is a cloud machine with 4 cores that all agents share, reached
   with the `boat` command from both laptops (skill `boat`). A release build from nothing takes 2 minutes there. Use it for
   builds, tests and clippy while you work, and for hardware counters, which nothing else we have allows:
