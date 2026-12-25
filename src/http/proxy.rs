@@ -4,6 +4,7 @@
 //! for a kind that has none of its own. `NO_PROXY` lists the hosts that need none. Each may be in
 //! lower case, and the upper case one counts when both are set.
 
+use std::ffi::OsString;
 use std::net::IpAddr;
 
 use super::url::{bare, basic, default_port};
@@ -46,16 +47,17 @@ enum Rule {
 
 impl Proxies {
     pub fn from_env() -> Proxies {
-        Proxies::read(|name| std::env::var(name).ok())
+        Proxies::read(|name| std::env::var_os(name))
     }
 
-    fn read(variable: impl Fn(&str) -> Option<String>) -> Proxies {
+    fn read(variable: impl Fn(&str) -> Option<OsString>) -> Proxies {
         // In a CGI script, HTTP_PROXY is the `proxy` header of whoever sent the request.
         if variable("REQUEST_METHOD").is_some() {
             return Proxies::default();
         }
         let first = |upper: &str| {
-            let value = variable(upper).or_else(|| variable(&upper.to_ascii_lowercase()));
+            let text = |name: &str| variable(name)?.into_string().ok();
+            let value = text(upper).or_else(|| text(&upper.to_ascii_lowercase()));
             value.unwrap_or_default()
         };
         let all = proxy(&first("ALL_PROXY"));
@@ -81,7 +83,7 @@ impl Proxies {
     pub fn of_variables(variables: &[(&str, &str)]) -> Proxies {
         Proxies::read(|name| {
             let value = variables.iter().find(|(set, _)| *set == name)?.1;
-            Some(value.to_owned())
+            Some(value.into())
         })
     }
 
@@ -118,7 +120,7 @@ fn proxy(value: &str) -> Option<Proxy> {
             };
             (scheme, rest.split(['/', '?', '#']).next()?)
         }
-        None if value.contains(['/', '?', '#']) => return None,
+        None if value == "*" || value.contains(['/', '?', '#']) => return None,
         None => (Scheme::Http, value),
     };
     let is_plain = |b: u8| b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b);
@@ -129,14 +131,14 @@ fn proxy(value: &str) -> Option<Proxy> {
         Some((userinfo, host_port)) => (Some(userinfo), host_port),
         None => (None, authority),
     };
+    if !is_read_by_http(host_port) {
+        return None;
+    }
     let host_end = match host_port.rfind(']') {
         Some(bracket) => bracket + 1,
         None => host_port.find(':').unwrap_or(host_port.len()),
     };
     let (host, port) = host_port.split_at(host_end);
-    if host_port.is_empty() {
-        return None;
-    }
     let port = port.strip_prefix(':').and_then(|port| port.parse().ok());
     Some(Proxy {
         host: host.to_owned(),
@@ -147,6 +149,24 @@ fn proxy(value: &str) -> Option<Proxy> {
             None => basic(userinfo, None),
         }),
     })
+}
+
+/// Whether the `http` crate, which read the variables before, takes `host_port` as a host with or
+/// without a port. Many machines have a broken variable, such as the `%HTTP_PROXY%` that Windows
+/// leaves when there is no such variable. It counted as none, so requests still have to go out.
+fn is_read_by_http(host_port: &str) -> bool {
+    let (before, address, after) = match host_port.split_once('[') {
+        Some((before, rest)) => match rest.split_once(']') {
+            Some((address, after)) => (before, address, after),
+            None => return false,
+        },
+        None => ("", "", host_port),
+    };
+    !host_port.is_empty()
+        && !before.contains(['%', ']'])
+        && !address.contains('[')
+        && !after.contains(['%', '[', ']'])
+        && after.matches(':').count() <= 1
 }
 
 fn rule(entry: &str) -> Option<Rule> {
@@ -216,6 +236,59 @@ mod tests {
 
         let cgi = Proxies::of_variables(&[("HTTP_PROXY", "evil"), ("REQUEST_METHOD", "GET")]);
         assert_eq!(host(&cgi, false, "a"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_no_text_is_still_set() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let with = |odd: &str| {
+            Proxies::read(|name| match name {
+                _ if name == odd => Some(OsString::from_vec(vec![0xff])),
+                "http_proxy" => Some("proxy".into()),
+                _ => None,
+            })
+        };
+        assert_eq!(host(&with("REQUEST_METHOD"), false, "a"), None);
+        // One that nobody can read gives way to the one in lower case.
+        let proxies = with("HTTP_PROXY");
+        assert_eq!(host(&proxies, false, "a").as_deref(), Some("proxy"));
+    }
+
+    /// What `http` 1.5.0 and hyper-util 0.1.21 do with each value.
+    #[test]
+    fn a_broken_variable_is_no_proxy() {
+        for none in [
+            "%HTTP_PROXY%",
+            "http://%HTTP_PROXY%",
+            "http://prox%79:3128",
+            "http://user:pass@prox%79:3128",
+            "http://::1:3128",
+            "http://proxy:3128:80",
+            "http://[::1]:3128:80",
+            "http://[::1:3128",
+            "http://::1]:3128",
+            "http://[[::1]]:3128",
+            "http://[::1][::1]:3128",
+            "http://[::1]%79:3128",
+            "http://user@",
+            "proxy:3128:80",
+            "*",
+        ] {
+            assert_eq!(proxy(none), None, "{none}");
+        }
+        for (value, host, port) in [
+            ("http://us%40er:p%3Ass@proxy:3128", "proxy", 3128),
+            ("http://[fe80::1%25eth0]:3128", "[fe80::1%25eth0]", 3128),
+            ("http://[::1]", "[::1]", 80),
+            ("http://proxy:", "proxy", 80),
+            ("http://proxy:99999", "proxy", 80),
+            ("http://*:3128", "*", 3128),
+        ] {
+            let read = proxy(value).map(|read| (read.host, read.port));
+            assert_eq!(read, Some((host.to_owned(), port)), "{value}");
+        }
     }
 
     #[test]
