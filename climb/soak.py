@@ -443,7 +443,7 @@ def cost(a):
             while kb and (not x.w.model.reqs or x.w.model.reqs[-1][1] - images * 200_000 < kb * 1000): x.turn([[big(x.w)], [{"text": x.w.text(300)}]])
         if a.perf:
             for x in xs:
-                for event, how in (("cpu-clock", ["-F", "9999"]), ("page-faults", ["-c", "1"])): perf.append(subprocess.Popen(["sudo", "perf", "record", "-q", "-e", event, *how, "--call-graph", "dwarf,16384", "-p", str(x.pid), "-o", f"{a.perf}-{event}-{x.w.label}"]))
+                for event, how in (("cpu-clock", ["-F", "9999"]), ("page-faults", ["-c", "1"])): perf.append(subprocess.Popen(["sudo", "perf", "record", "-q", "-e", event, *how, "--call-graph", "fp", "-p", str(x.pid), "-o", f"{a.perf}-{event}-{x.w.label}"]))
             time.sleep(3)
         for i in range(a.turns):
             for x in xs[::1 if i % 2 else -1]:

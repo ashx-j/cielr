@@ -44,7 +44,7 @@ case $part in
     for b in $binaries; do
       l=${b%%=*} id=${b#*=}; sha=$(gh run view "${id%%/*}" -R ashx-j/cielr --json headSha -q .headSha)
       git init -q "$RUNNER_TEMP/$l"; git -C "$RUNNER_TEMP/$l" fetch -q --depth 1 https://github.com/ashx-j/cielr "$sha"; git -C "$RUNNER_TEMP/$l" checkout -q FETCH_HEAD
-      (cd "$RUNNER_TEMP/$l"; rustup toolchain install >/dev/null; ZIG=$RUNNER_TEMP/zig/zig CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1 cargo build -q --release --target x86_64-unknown-linux-musl)
+      (cd "$RUNNER_TEMP/$l"; rustup toolchain install >/dev/null; ZIG=$RUNNER_TEMP/zig/zig CARGO_PROFILE_RELEASE_STRIP=none cargo build -q --release --config 'target.x86_64-unknown-linux-musl.rustflags=["-Cforce-frame-pointers=yes"]' --target x86_64-unknown-linux-musl)
       cp "$RUNNER_TEMP/$l/target/x86_64-unknown-linux-musl/release/cielr" "bin/$l"
     done
     for kind in "answer, 200 KB" "1 read, 200 KB"; do
