@@ -38,7 +38,7 @@ use super::client::{PermissionOutcome, Request, RequestPermissionResponse};
 use super::common::{CielrMeta, ContentBlock, SessionId, TurnId};
 use super::jsonrpc::{RequestId, RpcError};
 use super::models::{self, Models};
-use super::peer::{Peer, Received};
+use super::peer::{ChunkLine, Peer, Received};
 use super::prompt::{self, Built};
 use super::questions;
 use crate::approvals::{self, Answers, Decision, Mode, ReviewModel, Verdict};
@@ -167,6 +167,9 @@ struct View {
     open: RefCell<Vec<Open>>,
     /// The prompts the engine reported kept.
     kept: RefCell<Vec<u64>>,
+    /// The lines of `Event::Text` and `Event::Thinking`, made at the first of each.
+    text: OnceCell<ChunkLine>,
+    thinking: OnceCell<ChunkLine>,
 }
 
 /// A prompt of a turn that waits for its answer.
@@ -222,6 +225,8 @@ impl View {
             usage: Cell::new(Tokens::default()),
             open: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            text: OnceCell::new(),
+            thinking: OnceCell::new(),
         }
     }
 
@@ -763,23 +768,43 @@ impl<T: Thread + 'static> Session<T> {
         view.named.set(true);
         view.ended.set(view.ended.get() || turn_end);
         let id = view.id.borrow();
-        let mark = id.as_deref().map(|id| CielrMeta {
-            cielr: TurnMark {
-                turn_id: TurnId(Cow::Borrowed(id)),
-                turn_end,
-                error,
-            },
-        });
+        let mark = id.as_deref().map(|id| turn_mark(id, turn_end, error));
         self.send(update, mark);
     }
 
+    /// Sends a piece of streamed text of `view`'s turn. `line` is the view's cell for the kind of
+    /// text, and `chunk` makes its update.
+    fn stream(
+        &self,
+        view: &View,
+        line: &OnceCell<ChunkLine>,
+        chunk: fn(ContentBlock<'static>) -> SessionUpdate<'static>,
+        text: &str,
+    ) {
+        view.named.set(true);
+        let line = line.get_or_init(|| {
+            let id = view.id.borrow();
+            let mark = id.as_deref().map(|id| turn_mark(id, false, None));
+            let empty = ContentBlock::Text { text: "".into() };
+            ChunkLine::new(self.notification(chunk(empty), mark))
+        });
+        self.peer.chunk(line, text);
+    }
+
     fn send(&self, update: SessionUpdate<'_>, meta: Option<CielrMeta<TurnMark<'_>>>) {
-        self.peer
-            .notify(AgentNotification::SessionUpdate(SessionNotification {
-                session_id: SessionId(Cow::Borrowed(&self.id)),
-                update,
-                meta,
-            }));
+        self.peer.notify(self.notification(update, meta));
+    }
+
+    fn notification<'a>(
+        &'a self,
+        update: SessionUpdate<'a>,
+        meta: Option<CielrMeta<TurnMark<'a>>>,
+    ) -> AgentNotification<'a> {
+        AgentNotification::SessionUpdate(SessionNotification {
+            session_id: SessionId(Cow::Borrowed(&self.id)),
+            update,
+            meta,
+        })
     }
 
     /// Decides whether `call` may run, by the session's mode. In mode `auto` a call that
@@ -914,6 +939,16 @@ impl<T: Thread + 'static> Session<T> {
     }
 }
 
+fn turn_mark(id: &str, turn_end: bool, error: Option<ErrorData>) -> CielrMeta<TurnMark<'_>> {
+    CielrMeta {
+        cielr: TurnMark {
+            turn_id: TurnId(Cow::Borrowed(id)),
+            turn_end,
+            error,
+        },
+    }
+}
+
 /// At most `TITLE_FILES` of `names`, paths as JSON strings, and how many more there are.
 fn first_names<T: AsRef<str>>(names: &[T]) -> String {
     let shown = names.iter().take(TITLE_FILES);
@@ -946,9 +981,6 @@ struct TurnSink<'s, T> {
 impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
     fn event(&self, event: Event<'_>) {
         let (session, view) = (self.session, self.view);
-        let text = |text| ContentBlock::Text {
-            text: Cow::Borrowed(text),
-        };
         match event {
             Event::TurnStarted { turn_id } => {
                 *view.id.borrow_mut() = Some(turn_id.to_owned());
@@ -965,19 +997,15 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     session.thread.interrupt();
                 }
             }
-            Event::Text(delta) => {
-                let chunk = SessionUpdate::AgentMessageChunk {
-                    content: text(delta),
-                };
-                session.update(view, chunk);
+            Event::Text(text) => {
+                let chunk = |content| SessionUpdate::AgentMessageChunk { content };
+                session.stream(view, &view.text, chunk, text);
             }
             // The client has shown it.
             Event::TextLost { .. } => {}
-            Event::Thinking(delta) => {
-                let chunk = SessionUpdate::AgentThoughtChunk {
-                    content: text(delta),
-                };
-                session.update(view, chunk);
+            Event::Thinking(text) => {
+                let chunk = |content| SessionUpdate::AgentThoughtChunk { content };
+                session.stream(view, &view.thinking, chunk, text);
             }
             Event::Kept { prompt } => {
                 view.kept.borrow_mut().push(prompt);
@@ -1061,7 +1089,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 let (status, summary, error) = match state {
                     CompactionState::InProgress => (CompactionStatus::InProgress, None, None),
                     CompactionState::Completed { summary } => {
-                        (CompactionStatus::Completed, Some(vec![text(summary)]), None)
+                        let text = summary.into();
+                        let summary = vec![ContentBlock::Text { text }];
+                        (CompactionStatus::Completed, Some(summary), None)
                     }
                     CompactionState::Failed { error } => {
                         (CompactionStatus::Failed, None, Some(error.to_owned()))
