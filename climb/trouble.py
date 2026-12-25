@@ -8,6 +8,7 @@ Usage: trouble.py <scenario> main=<binary> new=<binary> [--seed N] [--minutes N]
   network  a connection that ends or goes silent at a bad moment. Needs root for the silent ones.
   cold     20 threads with logs of 5 to 30 MB that are not in the page cache: times to the whole request, and what waits meanwhile.
            Needs root, and --root on a real disk.
+  hang     a disk that answers nothing for seconds while a request, a resume or an exit needs the log. Needs root and dmsetup.
   pair     2 processes with 1 thread, one compacts or writes while the other resumes.
   disk     a disk that is full and gets space again. Needs root.
   meddle   somebody else cuts, edits, moves or deletes the log.
@@ -70,7 +71,10 @@ class Server(soak.Model):
             if not line.startswith(b"POST"): c.sendall(b"HTTP/1.1 404 No\r\ncontent-length: 0\r\n\r\n"); continue
             if self.stall: self.reached.set(); self.stall.wait(400)
             if self.early: f.read(100_000); self.log.append({"began": began, "whole": None, "size": 0, "connection": n}); c.sendall(self.early); self.linger(c, f); return self.leave(c, "tls")
-            body = self.body(f, h); self.sent += len(body); now = time.monotonic()
+            if self.patience: c.settimeout(self.patience)
+            try: body = self.body(f, h)
+            except TimeoutError: self.log.append({"began": began, "whole": None, "size": 0, "connection": n}); return self.leave(c, "tls")
+            c.settimeout(None); self.sent += len(body); now = time.monotonic()
             if b"/token" in line:
                 text = json.dumps({"access_token": "t" * 900, "refresh_token": "r2", "expires_in": 90000, "scope": "chatgpt.tokens.use.direct"}).encode()
                 c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n%s" % (len(text), text)); self.log.append({"token": True, "began": began, "whole": now, "size": len(body), "connection": n}); continue
@@ -82,7 +86,7 @@ class Server(soak.Model):
         step = self.script[0] if self.script and SUMMARY not in body[:20000] else None
         if not isinstance(step, dict) or "shape" not in step: return super().reply(c, line, body)
         self.script.pop(0); self.reqs.append((time.monotonic(), len(body), b"")); return step["shape"](self, c, step["items"])
-    keep, direct, early = False, False, None
+    keep, direct, early, patience = False, False, None, None  # `patience`: seconds without a byte of a body until it hangs up
 soak.Model = Server
 
 class Client(Agent):
@@ -334,6 +338,53 @@ def cold(a):
                 time.sleep(.1)
             group.rmdir()
     made.end()
+
+# ------------------------------------------------------------------------------------------------- hang
+
+def mapper(what): subprocess.run(["dmsetup", what, *(["--noflush", "--nolockfs"] if what == "suspend" else []), "soak-hang"], check=True)
+def hang_cases():
+    t = {}
+    def large(w):
+        x = begin(w, 2)
+        for i in range(6): x.turn([[soak.big(w)] * 4, [{"text": w.text(300)}]])
+        first = x.sid; second = x.new(); x.play(small(w)); x.sid = first; return x, first, second, w.home / f"sessions/{first}.jsonl"
+    def hold(log, seconds): evict(log); mapper("suspend"); k = threading.Timer(seconds, mapper, ("resume",)); k.start(); return k
+    def hangs(seconds, when, patience=None):
+        def case(w, note):
+            x, first, second, log = large(w); m = w.model; m.patience = patience; k = []; base = len(m.log)
+            def others(x, t):  # what the other thread of the process feels
+                time.sleep(.3); no = x.ask("session/set_config_option", {"sessionId": second, "configId": "mode", "value": "full"}); out = {"other_setting_ms": until(lambda: no in x.answers, seconds + 20) * 1e3}
+                x.sid = second; no = x.prompt("Look."); out["other_turn_ms"] = until(lambda: no in x.answers, seconds + 20) * 1e3; x.sid = first; return out
+            def cancels(x, t): time.sleep(.5); at.append(time.monotonic()); x.cancel()
+            def tool(x, t): x.wait(lambda: any(s[1].startswith("tool_call") and s[2] == "in_progress" for s in x.seen[-6:]), 20); k.append(hold(log, seconds))
+            at = []
+            if when == "request": k.append(hold(log, seconds)); note("turn", **x.play([], "Go on.", then=others))
+            elif when == "cancel": k.append(hold(log, seconds)); got = x.play([], "Go on.", then=cancels); note("turn", cancel_ms=(time.monotonic() - at[0]) * 1e3, **got)
+            elif when == "tool": note("turn", **x.play([[w.bash("sleep 1")], [{"text": "Yes."}]], then=tool))
+            elif when == "resume":
+                x.close(first); k.append(hold(log, seconds)); s = time.monotonic(); no = x.ask("session/resume", {"sessionId": first, "cwd": x.cwd(), "mcpServers": []}); out = others(x, s); r = x.answer(no); note("resumed", resume_ms=(time.monotonic() - s) * 1e3, got="result" in r, **out); x.full()
+            else:
+                k.append(hold(log, seconds)); x.prompt("Go on."); time.sleep(.5); s = time.monotonic(); x.p.stdin.close(); code = x.p.wait(seconds + 60); note("exit", exit_ms=(time.monotonic() - s) * 1e3, code=code); k[0].join(); x, got = again(w, first); note("resumed", got=got)
+            k[0].join(); note("after", **x.play(small(w))); note("later", **x.play(small(w)), **x.left())
+        return case
+    for when in ("request", "cancel", "tool", "resume", "exit"):
+        for s in (2, 40): t[f"{when}, {s} s"] = hangs(s, when)
+    t["request, 2 s, a provider that waits 1 s"] = hangs(2, "request", 1); t["request, 40 s, a provider that waits 15 s"] = hangs(40, "request", 15); t["tool, 40 s, a provider that waits 15 s"] = hangs(40, "tool", 15)
+    def anywhere(w, note):
+        x, first, second, log = large(w); rows = []
+        for i in range(40):
+            evict(log); late = w.rng.random() * .06; k = []
+            def then(x, t): time.sleep(late); mapper("suspend"); k.append(threading.Timer(.4, mapper, ("resume",))); k[0].start()
+            rows.append(x.play([], "Go on.", then=then)); k[0].join()
+        ms = sorted(r["s"] * 1e3 for r in rows); note("40 turns", got=sorted({r["got"] for r in rows}), median_ms=ms[20], worst_ms=ms[-1], requests=sum(r["requests"] for r in rows), opened=sum(r["opened"] for r in rows), notices=sum(len(r.get("notices", [])) for r in rows)); note("sums", bodies=w.sums())
+    t["0.4 s at any moment"] = anywhere
+    return t
+def hang(a):
+    global ROOT
+    image, mount = Path(ROOT) / "hang.img", Path(ROOT) / "hang"; mount.mkdir(); run = lambda *c: subprocess.run(c, check=True, capture_output=True, text=True).stdout.strip()
+    run("truncate", "-s", "2G", str(image)); loop = run("losetup", "-f", "--show", str(image)); run("dmsetup", "create", "soak-hang", "--table", f"0 {run('blockdev', '--getsz', loop)} linear {loop} 0")
+    try: run("mkfs.ext4", "-q", "-E", "lazy_itable_init=0,lazy_journal_init=0", "/dev/mapper/soak-hang"); run("mount", "/dev/mapper/soak-hang", str(mount)); ROOT = mount; a.jobs = 1; cases(a, hang_cases())
+    finally: mapper("resume"); subprocess.run(["umount", "-l", str(mount)]); subprocess.run(["dmsetup", "remove", "--deferred", "soak-hang"]); subprocess.run(["losetup", "-d", loop]); image.unlink()
 
 # ------------------------------------------------------------------------------------------------- pair
 
@@ -742,5 +793,5 @@ def main():
     p.add_argument("--socket", action="store_true", help="socket pairs for stdin and stdout, as Node gives its children")
     p.add_argument("--sizes", type=lambda t: [float(x) for x in t.split(",")], default=[5, 5, 8, 8, 10, 10, 10, 15, 15, 15, 20, 20, 20, 20, 25, 25, 25, 30, 30, 30])
     a = p.parse_args(); a.strace = False; soak.out = open(a.out, "a") if a.out else sys.stdout; ROOT = a.root
-    {"pauses": pauses, "network": network, "cold": cold, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers, "old": old}[a.scenario](a)
+    {"pauses": pauses, "network": network, "cold": cold, "hang": hang, "pair": pair, "disk": disk, "meddle": meddle, "sleep": sleep, "clock": clock, "client": client, "early": early, "names": names, "answers": answers, "old": old}[a.scenario](a)
 if __name__ == "__main__": main()

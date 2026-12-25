@@ -28,7 +28,7 @@
 # `soak` plays the named parts of climb/ci/soak.sh, long lives and memory pressure, 1 runner for each and 4 at a time.
 #   `huge-always-1`, `huge-madvise-1` and `huge-never-1` count the huge pages of 1, 5 and 20 threads and say what they are in. Every level
 #   needs them: no row may hold more than main. Take several binaries, such as "main=... s1=... s2=...", and 2 seeds of `always`.
-#   Its parts `t-<scenario>` play trouble.py: pauses, network, cold, pair, disk, meddle, sleep, clock, client and early.
+#   Its parts `t-<scenario>` play trouble.py: pauses, network, cold, hang, pair, disk, meddle, sleep, clock, client and early.
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3

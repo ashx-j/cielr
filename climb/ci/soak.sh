@@ -22,7 +22,7 @@ case $part in
   t-*|s-*) # t-<scenario of trouble.py>[+<another>...][-<seed>], or s- to talk with cielR over sockets
     touch "$out"; IFS=- read -r how scenarios seed <<<"$part"; [ "$how" = t ] || all+=(--socket)
     for scenario in ${scenarios//+/ }; do
-      who=(); case $scenario in network|cold|disk|sleep|clock|names) who=(sudo) ;; esac
+      who=(); case $scenario in network|cold|disk|hang|sleep|clock|names) who=(sudo) ;; esac; [ "$scenario" != hang ] || sudo apt-get install -y dmsetup >/dev/null
       timeout 3300 "${who[@]}" python3 climb/trouble.py "$scenario" "${all[@]}" --out "$out" --seed "${seed:-1}" --root "$RUNNER_TEMP" || echo "FAILED: $scenario ($?)" | tee -a "failed-$part.txt"
     done
     python3 climb/trouble.py table "$out" | tee "out-$part.txt"; [ ! -e "failed-$part.txt" ]; exit ;;
