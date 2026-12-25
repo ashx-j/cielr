@@ -1,0 +1,16 @@
+{
+	auto_https off
+	admin off
+	servers {
+		protocols h1 h2
+	}
+}
+https://localhost:18421, https://10.231.0.1:18421, https://duel.test:18421 {
+	tls /duel/cert.pem /duel/key.pem
+	request_body {
+		max_size 5MB
+	}
+	reverse_proxy 127.0.0.1:18400 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,39 @@
+static_resources:
+  listeners:
+  - address: { socket_address: { address: "::", port_value: 18441, ipv4_compat: true } }
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: [h2, http/1.1]
+            tls_certificates:
+            - certificate_chain: { filename: /duel/cert.pem }
+              private_key: { filename: /duel/key.pem }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: duel
+          codec_type: AUTO
+          stream_idle_timeout: 700s
+          common_http_protocol_options: { idle_timeout: 3s }
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: { path: /denied }
+                direct_response: { status: 429, body: { inline_string: "denied by envoy" } }
+              - match: { prefix: / }
+                route: { cluster: origin, timeout: 0s }
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router }
+  clusters:
+  - name: origin
+    connect_timeout: 5s
+    load_assignment:
+      cluster_name: origin
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 18400 } } } }] }]
