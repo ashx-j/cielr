@@ -145,7 +145,7 @@ struct Thread {
     modes: Vec<&'static str>,
 }
 
-/// One call of a turn: its texts are `command`, and `output` in the result.
+/// One call of a turn: its texts are `command`, and `output` in the result. No hexadecimal id holds one by chance.
 struct Call {
     id: String,
     command: String,
@@ -298,10 +298,10 @@ impl Thread {
         self.set_mode("full").await;
     }
 
-    /// Kills Claude Code, and gives cielR the time to see it when no turn runs.
+    /// Kills Claude Code, and gives cielR the time to see it when no turn runs. A prompt before that fails.
     async fn kill_claude(&self) {
         self.cielr.processes().into_iter().for_each(kill);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     /// Something that may happen while the thread is idle.
@@ -439,16 +439,16 @@ impl Thread {
                 let n = self.id();
                 let last = round + 1 == count && index + 1 == parallel;
                 let (tool, command, input) = if last && held {
-                    let command = format!("sleep 60; echo {n}c");
-                    ("bash", format!("{n}c"), json!({"command": command}))
+                    let command = format!("sleep 60; echo {n}x");
+                    ("bash", format!("{n}x"), json!({"command": command}))
                 } else if self.random.below(2) == 0 {
                     self.scratch
-                        .write(&format!("work/{n}c"), &format!("out-{n}"));
-                    ("read", format!("{n}c"), json!({"path": format!("{n}c")}))
+                        .write(&format!("work/{n}x"), &format!("out-{n}"));
+                    ("read", format!("{n}x"), json!({"path": format!("{n}x")}))
                 } else {
-                    let command = format!("sleep 0.0{}; echo out-$(({n}))#{n}c", n % 9);
+                    let command = format!("sleep 0.0{}; echo out-$(({n}))#{n}x", n % 9);
                     let command = command.replace('#', " #");
-                    ("bash", format!("{n}c"), json!({"command": command}))
+                    ("bash", format!("{n}x"), json!({"command": command}))
                 };
                 let id = format!("toolu_{n}");
                 blocks.push((id.clone(), tool, input));
