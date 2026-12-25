@@ -402,12 +402,12 @@ impl<B: Body> History<B> {
     fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
         // A long thread's vector is full after a resume. `push` would double it for the next record.
         // A short one doubles, because every size on the way may take a page of the heap.
-        let spare = self.entries.len() / 8;
-        if spare >= 8 && self.entries.capacity() - self.entries.len() < records.len() {
-            self.entries.reserve_exact(records.len() + spare);
+        let entries = Arc::make_mut(&mut self.entries);
+        let spare = entries.len() / 8;
+        if spare >= 8 && entries.capacity() - entries.len() < records.len() {
+            entries.reserve_exact(records.len() + spare);
         }
         let mut lines = NewLines::new(lines, at);
-        let entries = Arc::make_mut(&mut self.entries);
         for record in records {
             let seq = self.next_seq;
             self.next_seq += 1;
