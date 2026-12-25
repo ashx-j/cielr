@@ -1,5 +1,6 @@
 //! Requests to servers that speak raw bytes, each on a thread of its own.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -474,33 +475,90 @@ fn a_chunked_body_arrives_as_written() {
     assert_eq!(bodies[2], (Vec::new(), Vec::new()));
 }
 
-#[test]
-fn an_early_answer_is_read_though_nobody_takes_the_rest() {
-    let (port, server) = serve(|listener| {
+/// A body far larger than what sockets hold, written 1 MB at a time. It checks that no more than 1
+/// write of it waits in memory, and counts what it handed over.
+struct Large {
+    megabytes: usize,
+    written: Cell<usize>,
+}
+
+impl Large {
+    fn new(megabytes: usize) -> Large {
+        Large {
+            megabytes,
+            written: Cell::new(0),
+        }
+    }
+}
+
+impl Body for Large {
+    type Error = Halted;
+
+    async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
+        let part = numbers(1_000_000);
+        for _ in 0..self.megabytes {
+            upload.write(&part).await?;
+            let waiting = upload.waiting_bytes();
+            assert!(waiting < 5 * upload::PIECE, "{waiting} bytes wait");
+            self.written.set(self.written.get() + 1);
+            if self.written.get() == 1 {
+                // The answer's head is here before the rest goes out.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `answer` comes before the request is whole, and nobody reads the rest of that.
+fn answered_early(answer: String, body: &Large) -> Vec<u8> {
+    let (port, server) = serve(move |listener| {
         let mut stream = accept(&listener);
         read_head(&mut stream);
-        stream
-            .write_all(b"HTTP/1.1 413 Too Large\r\ncontent-length: 5\r\n\r\nhello")
-            .unwrap();
-        // Nobody reads the body, whose sender would wait forever.
+        stream.write_all(answer.as_bytes()).unwrap();
         let mut next = accept(&listener);
         read_head(&mut next);
         next.write_all(OK).unwrap();
         drop(stream);
     });
-    run(LIMIT, async {
+    let got = run(LIMIT, async {
         let client = plain();
         let connected = client.connect(get(port)).await.unwrap();
-        let body = Parts(vec![Part::Bytes(numbers(30_000_000))]);
-        let Ok(mut answer) = connected.stream(&body).await else {
+        let Ok(mut answer) = connected.stream(body).await else {
             panic!("no answer");
         };
-        assert_eq!(answer.status(), 413);
-        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        let got = body_of(&mut answer).await.unwrap();
         // Its connection still waits for the rest of that body.
         hello(&client, port, 1).await;
+        got
     });
     server.join().unwrap();
+    got
+}
+
+#[test]
+fn a_refusal_ends_the_upload() {
+    let body = Large::new(200);
+    let refusal = "HTTP/1.1 413 Too Large\r\ncontent-length: 5\r\n\r\nhello";
+    assert_eq!(answered_early(refusal.into(), &body), b"hello");
+    assert!(body.written.get() < 5, "{} MB", body.written.get());
+}
+
+#[test]
+fn a_good_answer_ends_the_upload_when_nobody_reads_the_rest() {
+    for size in [5, 1_000_000] {
+        let text = "x".repeat(size);
+        for answer in [
+            format!("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n{text}"),
+            format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{size:x}\r\n{text}\r\n0\r\n\r\n"
+            ),
+        ] {
+            let body = Large::new(200);
+            assert!(answered_early(answer, &body) == text.as_bytes(), "{size}");
+            assert!(body.written.get() < 200, "{size}");
+        }
+    }
 }
 
 /// The rest of the body then hits a closed connection, and sending fails before anyone looked for
@@ -561,32 +619,28 @@ fn a_server_may_answer_before_it_reads_the_whole_body() {
 /// Such as a proxy that starts its answer at once and passes the request on when it is whole.
 #[test]
 fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
-    struct Slow;
-    impl Body for Slow {
-        type Error = Halted;
-        async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
-            for part in numbers(4_000_000).chunks(1_000_000) {
-                upload.write(part).await?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Ok(())
-        }
-    }
+    const MEGABYTES: usize = 40;
     let (port, server) = serve(|listener| {
         let mut stream = accept(&listener);
         read_head(&mut stream);
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhe")
             .unwrap();
-        assert!(read_chunks(&mut stream).1 == numbers(4_000_000));
-        stream.write_all(b"hello").unwrap();
+        // Until the sockets are full.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(read_chunks(&mut stream).1 == numbers(1_000_000).repeat(MEGABYTES));
+        stream.write_all(b"llo").unwrap();
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
     });
     run(LIMIT, async {
-        let connected = plain().connect(get(port)).await.unwrap();
-        let Ok(mut answer) = connected.stream(&Slow).await else {
+        let client = plain();
+        let connected = client.connect(get(port)).await.unwrap();
+        let Ok(mut answer) = connected.stream(&Large::new(MEGABYTES)).await else {
             panic!("no answer");
         };
         assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+        hello(&client, port, 1).await;
     });
     server.join().unwrap();
 }

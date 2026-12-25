@@ -117,6 +117,33 @@ impl Framing {
     }
 }
 
+/// Follows a body that nobody reads yet.
+pub struct Arriving {
+    framing: Framing,
+    /// The bytes it went through.
+    seen: usize,
+}
+
+impl Arriving {
+    pub fn new(framing: Framing) -> Arriving {
+        Arriving { framing, seen: 0 }
+    }
+
+    /// Whether nothing more is to come after `bytes`, which hold the body from its start on.
+    pub fn is_over(&mut self, bytes: &[u8]) -> bool {
+        loop {
+            match self.framing.step(&bytes[self.seen..]) {
+                Ok(Step::Data { skip, len }) => self.seen += skip + len,
+                Ok(Step::More { skip }) => {
+                    self.seen += skip;
+                    return false;
+                }
+                Ok(Step::End { .. }) | Err(_) => return true,
+            }
+        }
+    }
+}
+
 fn take(rest: &mut u64, bytes: &[u8], skip: usize) -> Step {
     let len = usize::try_from(*rest).map_or(bytes.len(), |rest| rest.min(bytes.len()));
     *rest -= len as u64;

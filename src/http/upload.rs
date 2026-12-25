@@ -6,6 +6,7 @@ use std::io::{self, IoSlice};
 use serde::Serialize;
 use tokio::task::yield_now;
 
+use super::body::Arriving;
 use super::connection::Connection;
 use super::head::Head;
 
@@ -23,8 +24,8 @@ pub trait Body {
     async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Self::Error>;
 }
 
-/// Nobody takes the rest of the body, since the connection broke. The sender of the request knows
-/// why, so a `Body` only stops.
+/// Nobody takes the rest of the body: the server answered already, or the connection broke. The
+/// sender of the request knows which, so a `Body` only stops.
 #[derive(Debug)]
 pub struct Halted;
 
@@ -40,6 +41,8 @@ pub struct Upload<'a> {
     queued: usize,
     /// The head of an answer that came before the body was whole, or why the connection broke.
     came: Option<io::Result<Head>>,
+    /// The body of an early answer that the rest of the request may still matter for.
+    answer: Option<Arriving>,
 }
 
 impl<'a> Upload<'a> {
@@ -51,6 +54,7 @@ impl<'a> Upload<'a> {
             piece: Vec::with_capacity(PIECE),
             queued: 0,
             came: None,
+            answer: None,
         }
     }
 
@@ -85,8 +89,8 @@ impl<'a> Upload<'a> {
     }
 
     /// Queues `start` and `rest` as 1 chunk. With enough of them it waits until the socket took
-    /// all, unless the answer came. A server may want the whole request before it goes on with its
-    /// answer, or never read the rest, so that goes out while the answer is read.
+    /// all. A server that starts a good answer may want the whole request before it goes on, so an
+    /// early head ends the body only when it says that the request failed.
     async fn send(&mut self, start: &[u8], rest: &[u8]) -> Result<(), Halted> {
         let size = format!("{:X}\r\n", start.len() + rest.len());
         self.front.extend_from_slice(size.as_bytes());
@@ -98,25 +102,38 @@ impl<'a> Upload<'a> {
             return Err(Halted);
         }
         self.queued += 1;
-        if self.queued < PIECES_AT_ONCE || self.came.is_some() {
+        if self.queued < PIECES_AT_ONCE {
             return Ok(());
         }
         self.queued = 0;
         // Lets the runtime see an answer first, which Windows drops when a write fails.
         yield_now().await;
         let connection = &mut *self.connection;
-        self.came = poll_fn(|cx| connection.poll_send(cx)).await;
-        match self.came {
-            Some(Err(_)) => Err(Halted),
-            _ => Ok(()),
+        if self.came.is_none() {
+            self.came = poll_fn(|cx| connection.poll_send(cx)).await;
+            self.answer = match &self.came {
+                None => return Ok(()),
+                Some(Ok(head)) if head.is_success() => head.framing(false).ok().map(Arriving::new),
+                Some(_) => None,
+            };
         }
+        let goes_on = match &mut self.answer {
+            Some(answer) => poll_fn(|cx| connection.poll_send_on(cx, answer)).await,
+            None => false,
+        };
+        if goes_on { Ok(()) } else { Err(Halted) }
+    }
+
+    #[cfg(test)]
+    pub fn waiting_bytes(&self) -> usize {
+        self.connection.link.waiting_bytes()
     }
 
     pub(super) fn came(self) -> Option<io::Result<Head>> {
         self.came
     }
 
-    /// Queues the end of the body, which goes out while the answer is awaited and read. Gives the
+    /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the
     /// head of the answer if it came already.
     pub(super) fn end(mut self) -> io::Result<Option<Head>> {
         if !self.piece.is_empty() {

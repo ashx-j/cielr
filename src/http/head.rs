@@ -181,6 +181,10 @@ impl Head {
         matches!(self.status, 100 | 102..=199)
     }
 
+    pub fn is_success(&self) -> bool {
+        matches!(self.status, 200..=299)
+    }
+
     /// How the end of the body shows, as RFC 9112, section 6.3, says. `asked_for_head` is
     /// whether the request was a `HEAD`, whose answer describes a body and has none.
     pub fn framing(&self, asked_for_head: bool) -> Result<Framing, &'static str> {

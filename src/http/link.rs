@@ -109,6 +109,14 @@ impl Link {
         }
     }
 
+    #[cfg(test)]
+    pub fn waiting_bytes(&self) -> usize {
+        match self {
+            Link::Tcp(tcp) => tcp.queue.len() - tcp.written,
+            Link::Tls(_) => unimplemented!("rustls does not say"),
+        }
+    }
+
     /// Sends the encrypted `parts` of a layer above, or some of them.
     fn poll_write(
         &mut self,

@@ -41,7 +41,7 @@ impl Answer {
     }
 
     pub fn is_success(&self) -> bool {
-        matches!(self.head.status, 200..=299)
+        self.head.is_success()
     }
 
     pub fn headers(&self) -> &Headers {

@@ -105,12 +105,6 @@ impl Proxies {
 /// Reads a proxy's address, with or without a scheme. One that is none counts as not set. One with
 /// a port and no host is a proxy that nothing reaches, so no request goes around it.
 fn proxy(value: &str) -> Option<Proxy> {
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b))
-    {
-        return None;
-    }
     let (scheme, authority) = match value.split_once("://") {
         Some((scheme, rest)) => {
             let scheme = match scheme.to_ascii_lowercase().as_str() {
@@ -126,6 +120,10 @@ fn proxy(value: &str) -> Option<Proxy> {
         None if value.contains(['/', '?', '#']) => return None,
         None => (Scheme::Http, value),
     };
+    let is_plain = |b: u8| b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b);
+    if !authority.bytes().all(is_plain) {
+        return None;
+    }
     let (userinfo, host_port) = match authority.rsplit_once('@') {
         Some((userinfo, host_port)) => (Some(userinfo), host_port),
         None => (None, authority),
@@ -230,6 +228,11 @@ mod tests {
         assert_eq!(read("proxy"), plain(Scheme::Http, "proxy", 80));
         assert_eq!(read("HTTP://proxy/x"), plain(Scheme::Http, "proxy", 80));
         assert_eq!(read("https://proxy"), plain(Scheme::Https, "proxy", 443));
+        // Nobody uses what follows the port, so nothing in it lets a request past the proxy.
+        for rest in ["/\\^`{|}\"ü", "?a={b}", "#ü", "/a b"] {
+            let read = read(&format!("http://proxy:3128{rest}"));
+            assert_eq!(read, plain(Scheme::Http, "proxy", 3128), "{rest}");
+        }
         assert_eq!(
             read("http://[::1]:3128"),
             plain(Scheme::Http, "[::1]", 3128)
@@ -244,6 +247,7 @@ mod tests {
             "http://",
             "a proxy",
             "http://ü",
+            "http://a^b/",
         ] {
             assert_eq!(read(none), None, "{none}");
         }

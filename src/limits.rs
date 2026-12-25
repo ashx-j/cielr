@@ -286,6 +286,10 @@ pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 /// The head of an answer. A longer one fails the request.
 pub const HTTP_HEAD_MAX_BYTES: usize = 408 * KIB;
 
+/// What cielR keeps of an answer that comes while it still sends the request. More, and it leaves
+/// the rest of the request unsent.
+pub const HTTP_EARLY_ANSWER_MAX_BYTES: usize = 256 * KIB;
+
 /// Header lines of an answer, and lines after its last chunk. More fail the request.
 pub const HTTP_HEADERS_MAX: usize = 100;
 

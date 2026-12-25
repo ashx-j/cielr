@@ -9,9 +9,10 @@ use std::task::{Context, Poll, Waker, ready};
 use tokio::io::ReadBuf;
 use tokio::task::{unconstrained, yield_now};
 
+use super::body::Arriving;
 use super::head::{self, Head};
 use super::link::Link;
-use crate::limits::HTTP_HEAD_MAX_BYTES;
+use crate::limits::{HTTP_EARLY_ANSWER_MAX_BYTES, HTTP_HEAD_MAX_BYTES};
 
 /// What a connection reads at once. A longer head makes its buffer grow.
 const READ_BYTES: usize = 8 * 1024;
@@ -62,6 +63,9 @@ impl Connection {
     pub fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.unread.is_empty() {
             self.unread = 0..0;
+            if self.buffer.len() > READ_BYTES {
+                self.buffer = vec![0; READ_BYTES];
+            }
         } else if self.unread.end == self.buffer.len() {
             match self.unread.start {
                 0 => self.buffer.resize(2 * self.buffer.len(), 0),
@@ -102,6 +106,25 @@ impl Connection {
             Poll::Ready(answer) => Poll::Ready(Some(answer)),
             Poll::Pending if self.link.is_flushed() && self.failed.is_none() => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Sends what is queued after the head of `answer` came, and keeps what arrives of it. `false`
+    /// when the rest of the request is no use: the answer is over, or the connection, or the server
+    /// says more than cielR keeps.
+    pub fn poll_send_on(&mut self, cx: &mut Context<'_>, answer: &mut Arriving) -> Poll<bool> {
+        loop {
+            if answer.is_over(self.unread()) || self.unread.len() >= HTTP_EARLY_ANSWER_MAX_BYTES {
+                return Poll::Ready(false);
+            }
+            match self.poll_fill(cx) {
+                Poll::Ready(Ok(1..)) => {}
+                Poll::Ready(_) => return Poll::Ready(false),
+                Poll::Pending if self.link.is_flushed() && self.failed.is_none() => {
+                    return Poll::Ready(true);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 

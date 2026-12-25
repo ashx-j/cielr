@@ -404,8 +404,8 @@ impl Connected {
         }
     }
 
-    /// Sends the request with the chunks `body` writes, and waits for the answer's head. When that
-    /// comes earlier, the rest of the body goes out while the answer is read.
+    /// Sends the request with the chunks `body` writes, and waits for the answer's head. An earlier
+    /// one ends the body if it says that the request failed.
     pub async fn stream<B: Body>(mut self, body: &B) -> Result<Answer, Unanswered<B::Error>> {
         let head = self.head(Length::Chunked);
         let mut upload = Upload::new(&mut self.connection, head);
