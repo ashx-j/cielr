@@ -4,9 +4,11 @@
 mod acp;
 mod approvals;
 mod auth;
+mod cached;
 mod endpoints;
 mod engine;
 mod identity;
+mod image;
 mod limits;
 mod mcp;
 mod model;

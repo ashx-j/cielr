@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::Engine as _;
 use bytes::Bytes;
 use http_body::Frame;
 use serde::ser::SerializeStruct;
@@ -42,6 +41,7 @@ use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
+use crate::image::ImageText;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
@@ -98,10 +98,6 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 
 /// Bytes of request body handed to the connection at a time.
 const BODY_PIECE: usize = 64 * 1024;
-
-/// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
-/// on its own.
-const IMAGE_PIECE: usize = 48 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -376,13 +372,20 @@ impl BodyWriter {
         Ok(())
     }
 
+    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
+    /// piece is made only once the connection has this one. So a provider that refuses the request
+    /// and closes the connection has its answer read, before a piece fails on the closed connection.
     async fn flush(&mut self) -> Result<(), Stop> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        let piece = Piece::Data(piece.into());
-        self.tx.send(piece).await.map_err(|_| Stop::Closed)
+        tokio::task::yield_now().await;
+        let sent = self.tx.send(Piece::Data(piece.into())).await;
+        sent.map_err(|_| Stop::Closed)?;
+        // The channel holds 1 piece, so it has room again when the connection took this one.
+        let taken = self.tx.reserve().await;
+        taken.map(drop).map_err(|_| Stop::Closed)
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -412,30 +415,17 @@ impl BodyWriter {
         self.write(b"]").await
     }
 
-    /// Streams an image file as base64, read in pieces, so a large image never sits in memory
-    /// whole. Each piece is read on the blocking pool, but none waits there for the connection to
-    /// take it, so a slow upload holds no thread of the pool.
+    /// Writes an image file as base64, read in pieces, so a large image never sits in memory whole.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        self.flush().await?;
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
+        let mut image = ImageText::new(path.to_owned());
         loop {
-            let read = pooled(move || {
-                let mut piece = Vec::with_capacity(IMAGE_PIECE);
-                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
-                Ok((file, encoded, piece.len() < IMAGE_PIECE))
-            });
-            let (rest, encoded, last) = read.await.map_err(fail)?;
-            file = rest;
-            if !encoded.is_empty() {
-                let piece = Piece::Data(encoded.into());
-                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
+            // Base64 comes in groups of 4 characters.
+            if BODY_PIECE - self.buf.len() < 4 {
+                self.flush().await?;
             }
-            if last {
+            let room = BODY_PIECE - self.buf.len();
+            let read = image.read(&mut self.buf, room).await;
+            if !read.map_err(|error| Stop::Io(path.to_owned(), error))? {
                 return Ok(());
             }
         }
@@ -479,14 +469,6 @@ impl BodyWriter {
             }
         }
     }
-}
-
-/// Runs file work on the blocking pool.
-async fn pooled<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.unwrap_or_else(|join| Err(io::Error::other(join)))
 }
 
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
@@ -1460,7 +1442,7 @@ impl<C: Credentials> Client<C> {
         let mut produced = false;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -1591,6 +1573,8 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
     use super::*;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
 
@@ -1695,7 +1679,7 @@ mod tests {
 
     /// The body `write_body` writes for `request`, collected from its channel.
     async fn collect_body(request: &Request<'_>) -> Vec<u8> {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(1);
         let collect = async {
             let mut body = Vec::new();
             while let Some(Piece::Data(piece)) = rx.recv().await {
@@ -1712,7 +1696,7 @@ mod tests {
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
-        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        std::fs::write(&path, vec![1; 4 * BODY_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -1747,6 +1731,52 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    /// Whatever arrived until a piece was made is read before the connection writes the piece.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut signal = std::net::TcpStream::connect(address).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = seen.clone();
+            tokio::spawn(async move {
+                while let Ok(1..) = socket.read(&mut [0]).await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut writer = BodyWriter {
+                tx,
+                buf: Vec::new(),
+            };
+            let write = async {
+                for _ in 0..20 {
+                    signal.write_all(b"1").unwrap();
+                    writer.buf.extend_from_slice(b"a piece");
+                    assert!(writer.flush().await.is_ok());
+                }
+            };
+            // The connection is a task of its own, which the piece wakes.
+            let take = tokio::spawn(async move {
+                let mut pieces = 0;
+                while rx.recv().await.is_some() {
+                    pieces += 1;
+                    assert_eq!(seen.load(Ordering::Relaxed), pieces);
+                }
+                pieces
+            });
+            write.await;
+            drop(writer);
+            assert_eq!(take.await.unwrap(), 20);
+        });
     }
 
     #[test]
@@ -2188,7 +2218,7 @@ mod tests {
     #[test]
     fn a_body_cut_short_is_never_sent_whole() {
         run(LIMIT, async {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let mut body = pin!(ChannelBody {
                 rx,
                 polled: Arc::default(),
@@ -2703,7 +2733,7 @@ mod tests {
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
         // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..IMAGE_PIECE * 2 + 1000)
+        let image: Vec<u8> = (0..BODY_PIECE * 2 + 1000)
             .map(|i| (i * 7 % 251) as u8)
             .collect();
         std::fs::write(&path, &image).expect("the image is written");
