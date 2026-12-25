@@ -30,7 +30,7 @@ git update-ref -d "$own"
 export GIT_INDEX_FILE; GIT_INDEX_FILE=$(mktemp -u)
 trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 git read-tree "$lab"
-git rm -rq --cached .github/workflows
+git rm -rqf --cached .github/workflows
 job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
 git update-index --add --cacheinfo "100644,$(git hash-object -w --stdin <<<"$job"),.github/workflows/run.yml"
 commit=$(git commit-tree "$(git write-tree)" -p "$lab" -m "Run $mode for $name")
