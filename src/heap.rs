@@ -7,7 +7,8 @@
 //! - What the heap knows about its blocks is at the start of their chunk. No block has a header,
 //!   and the heap never reads or writes free memory.
 //! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
-//!   its last block. Linux gets back what no allocation needed for a while, and never on a timer.
+//!   its last block. Linux gets back what no allocation needed for a while, and the rest when a turn
+//!   ends or a thread was opened (`settle`), but never on a timer.
 //! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
 //!   while the lock is held, so the heap aborts instead.
 
@@ -28,8 +29,9 @@ const LARGEST_RUN: usize = 64;
 /// back and fault them in again.
 const MOST_KEPT: usize = 96;
 /// After so many frees, the kept pages that none of the allocations between them needed go back.
-/// A piece of a request frees about 17 blocks, so the pages of an upload stay until it ends.
-const CHECK_EVERY: usize = 64;
+/// The steps of a turn need the same pages again within a few thousand frees, and `settle` gives
+/// them back at its end.
+const CHECK_EVERY: usize = 4096;
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
@@ -216,6 +218,15 @@ impl Heap {
             frees: 0,
             slabs: [null_mut(); CLASSES.len()],
         }))
+    }
+
+    /// Gives all free pages back, for the end of work that may be the last for long.
+    pub fn settle(&self) {
+        let mut state = self.lock();
+        let kept = state.kept;
+        if kept > 0 {
+            unsafe { state.give_back(kept) };
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

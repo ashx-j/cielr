@@ -40,6 +40,7 @@ use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
+use crate::settle_memory;
 use crate::status::Route;
 
 /// The process's state: its engine, the client, and the open sessions by id.
@@ -428,6 +429,8 @@ impl<E: Engine + 'static> Agent<E> {
         models: Models,
         catalog: Arc<Catalog>,
     ) -> Rc<Session<E::Thread>> {
+        // Reading a long log takes far more memory than the thread that comes of it.
+        settle_memory();
         let session = Rc::new(Session::new(Activation {
             peer: self.peer.clone(),
             thread,

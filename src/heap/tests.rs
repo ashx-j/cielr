@@ -247,6 +247,10 @@ fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
         assert_eq!(heap.lock().kept, 0);
         chunks(&heap.lock());
     }
+    piece(&mut heap.lock());
+    heap.settle();
+    assert_eq!(heap.lock().kept, 0);
+    chunks(&heap.lock());
     first.free(&heap);
 }
 

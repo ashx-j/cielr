@@ -51,6 +51,7 @@ use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
 use crate::prompt::catalog::Catalog;
 use crate::session::record::arrived;
+use crate::settle_memory;
 use crate::tools::CancelSignal;
 use crate::tools::user::{Question, Reply, TodoStatus};
 
@@ -624,6 +625,7 @@ impl<T: Thread + 'static> Session<T> {
 
     /// Ends `view`'s turn, then answers its open prompts with the turn's result.
     fn finish(&self, view: &Rc<View>, ended: Ended) {
+        settle_memory();
         if view.id.borrow().is_none() {
             *view.id.borrow_mut() = ended.turn_id;
         }

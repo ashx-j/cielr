@@ -27,6 +27,12 @@ use identity::NAME;
 #[global_allocator]
 static HEAP: heap::Heap = heap::Heap::new();
 
+/// Gives free memory back to Linux, for the end of a turn and of other work that needs much.
+fn settle_memory() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    HEAP.settle();
+}
+
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
 const SUBCOMMANDS: [&str; 7] = [
     "acp", "run", "login", "logout", "status", "skills", "sessions",
