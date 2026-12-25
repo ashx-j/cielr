@@ -156,7 +156,7 @@ class Provider(BaseHTTPRequestHandler):
             if isinstance(event, threading.Event):
                 event.wait(PATIENCE)
                 continue
-            time.sleep(0.003)
+            time.sleep(self.server.pause)
             self.piece(event)
         self.wfile.write(b"0\r\n\r\n")
 
@@ -242,7 +242,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port, tls=None):
         super().__init__(("127.0.0.1", port), Provider)
         # What the model says to the next requests, each a list of items or the status of a refusal.
-        self.tls, self.script, self.open, self.answers, self.searched = tls, queue.Queue(), [], 0, False
+        self.tls, self.script, self.open, self.answers, self.searched, self.pause = tls, queue.Queue(), [], 0, False, 0.003
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def handle_error(self, *_):
@@ -261,15 +261,15 @@ def pieces(text, size=5):
 
 
 def responses(items, number):
-    """An answer of OpenAI's. An item is a text, a call `(tool, arguments, ...)`, or a mark that goes
-    through as it is. Each answer starts with a thought."""
+    """An answer of OpenAI's. An item is a text, a call `(tool, arguments, ...)`, a thought `[text]`, or
+    a mark that goes through as it is. Each answer starts with a thought."""
     yield {"type": "response.created", "response": {"id": f"resp_{number}", "status": "in_progress"}}
     done = []
-    for index, item in enumerate([None, *items]):
+    for index, item in enumerate([["I look at the files first."], *items]):
         at = {"output_index": index, "item_id": f"item_{number}_{index}"}
-        if item is None:
+        if isinstance(item, list):
             whole = {"type": "reasoning", "id": at["item_id"], "encrypted_content": "c2VjcmV0" * 100,
-                     "summary": [{"type": "summary_text", "text": "I look at the files first."}]}
+                     "summary": [{"type": "summary_text", "text": item[0]}]}
             empty, kind, text = {"summary": []}, "reasoning_summary_text", whole["summary"][0]["text"]
             place = {"summary_index": 0}
         elif isinstance(item, tuple):
@@ -715,6 +715,18 @@ def signed_in(start, work):
     return functools.partial(start, "claude", NODE_EXTRA_CA_CERTS=str(work.folder.parent / "tls/authorities.pem"))
 
 
+def streamed(start, work, write):
+    """An answer with as many pieces of a thought, of a tool's arguments and of text. They come so far
+    apart that cielR sleeps between them, also under Valgrind."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.provider.pause = 0.05
+    call = work.write()
+    size = len(json.dumps(call[1]))
+    ciel.turn("Describe the parser.", [[write(size)], call], [write(size)], told=write(5000))
+    ciel.end()
+
+
 def claude_empty(start, work, write):
     """What every thread on the Claude route runs before a prompt, first as a new one and then reopened."""
     start = signed_in(start, work)
@@ -840,7 +852,7 @@ def main(binary, what):
         write = prose(rng)
         work = Workspace(scratch / "work", rng, write)
         start = functools.partial(Ciel, scratch, provider, work)
-        play = functools.partial(uses, what) if what in TOOLS else PLAYS[what]
+        play = functools.partial(uses, what) if what in TOOLS else {**PLAYS, "streamed": streamed}[what]
         play(start, work, write)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

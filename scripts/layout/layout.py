@@ -181,28 +181,49 @@ def called(program, what):
     return dict.fromkeys(name for address in session(program, what) for name in sorted(names(program, [address])))
 
 
-def reads(program, places, what):
-    """The names of the constants a session reads, in the order of their first read. Valgrind notes
-    every access to memory for this, which takes some minutes."""
+def watched(program, what, awk):
+    """The lines that awk makes of all that a session executes and reads, as Valgrind notes it."""
     slow, log = FOLDER / "reading", FOLDER / f"{what}.reads"
-    start, end = (f"{address:08x}" for address in (places[0][0], places[-1][0] + places[-1][1]))
     log.unlink(missing_ok=True)
     slow.write_text(f"""#!/bin/bash
 [ "$1" = acp ] || exec {program.path} "$@"
-{{ valgrind --tool=lackey --trace-mem=yes --log-fd=9 {program.path} "$@" 9>&1 >&8 |
-  awk '/^ [LM] / && index($2, ",") == {len(start) + 1} && $2 >= "{start}" && $2 < "{end}" && !seen[$2]++ {{ print $2 }}' >> {log}; }} 8>&1
+{{ {shutil.which("valgrind")} --tool=lackey --trace-mem=yes --log-fd=9 {program.path} "$@" 9>&1 >&8 |
+  awk '{awk}' >> {log}; }} 8>&1
 """)
     slow.chmod(0o755)
     subprocess.run([sys.executable, "-B", HERE / "session.py", slow, what], check=True, stdout=subprocess.DEVNULL)
+    if not (lines := log.read_text().splitlines()):
+        raise SystemExit(f"Valgrind saw nothing it looks for in the session `{what}`. See whether {slow.relative_to(ROOT)} still understands its lines.")
+    return lines
+
+
+def at_each_piece(program):
+    """The names of the functions that run at each piece of a streamed answer, of 1 of its 3 kinds at
+    least. cielR sleeps between 2 pieces, so they run in many of the times between 2 waits."""
+    wait = next(address for address, symbols in program.functions.items() if "epoll_wait" in symbols)
+    (FOLDER / "starts").write_text("".join(f"{address:08x}\n" for address in program.functions))
+    lines = watched(program, "streamed", f"""
+    BEGIN {{ while ((getline line < "{FOLDER / "starts"}") > 0) start[line] }}
+    $1 == "I" && (at = substr($2, 1, index($2, ",") - 1)) in start {{
+      if (at == "{wait:08x}") waits++
+      if (seen[at] != waits) {{ seen[at] = waits; times[at]++ }}
+    }}
+    END {{ for (at in times) if (times[at] > waits / 5) print at }}""")
+    return names(program, [int(line, 16) for line in lines])
+
+
+def reads(program, places, what):
+    """The names of the constants a session reads, in the order of their first read. Valgrind notes
+    every access to memory for this, which takes some minutes."""
+    start, end = (f"{address:08x}" for address in (places[0][0], places[-1][0] + places[-1][1]))
+    lines = watched(program, what, f'/^ [LM] / && index($2, ",") == {len(start) + 1} && $2 >= "{start}" && $2 < "{end}" && !seen[$2]++ {{ print $2 }}')
     ran, starts = {}, [address for address, _, _ in places]
-    for line in log.read_text().splitlines():
+    for line in lines:
         address, size = line.split(",")
         first, end = int(address, 16), int(address, 16) + int(size)
         for start, size, name in places[max(0, bisect(starts, first) - 1):bisect_left(starts, end)]:
             if first < start + size:
                 ran.setdefault(name)
-    if not ran:
-        raise SystemExit(f"Valgrind saw the session `{what}` read no constant. See whether {slow.relative_to(ROOT)} still understands its lines.")
     return ran
 
 
@@ -261,10 +282,12 @@ def record():
     starts = [ran.pop(play) for play in STARTS]
     turns = [ran.pop(play) for play in SIMPLE]
     first, plays = dict.fromkeys(name for names in starts for name in names), Counter(name for names in [*turns, *ran.values()] for name in names)
+    # Next to each other these fill half the pages, and the processor finds fewer of them after its sleep.
+    piece = at_each_piece(program)
     groups = {
         # Of what a new thread does not run, the part that its first answer runs is next to the turns.
-        START: [*sorted(steady(first, before), key=lambda name: [*(name not in names for names in starts[:2]), name in turns[0], *(name not in names for names in starts[2:])]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
-        TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (*(name not in names for names in turns), -plays[name])), *let_go(plays, known)],
+        START: [*sorted(steady(first, before), key=lambda name: [*(name not in names for names in starts[:2]), name in turns[0], *(name not in names for names in starts[2:]), name in piece]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
+        TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (*(name not in names for names in turns), name not in piece, -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["# What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
