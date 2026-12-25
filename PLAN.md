@@ -115,6 +115,7 @@ Each limit is a constant in `src/limits.rs`, and each has a test.
 | Images in one request of a thread, as base64 | 20 MiB | The oldest images become a line of text, down to 10 MiB, which costs one request without a cache hit. Images the model has not seen yet and those of the running turn's prompts stay. |
 | One tool result in the history | 50 KB | Cut, with the file path of the full output. |
 | One command's output file | 50 MiB | cielR keeps reading the command's output and drops it, so the command can finish. |
+| Lines to the client that are unread when a `write` or `edit` starts | 256 KiB | The call waits until fewer are unread, up to 1 s. After a wait that ran out there is no other until the client reads a line. |
 | Queued steering messages | 16, and 8 MiB together | A further prompt fails with class `internal`. |
 | Background commands per thread | 8 | The 9th call fails with a tool error. |
 | Read-only tools running at once | 8 | The rest wait. Calls of MCP tools do not count: one may wait for another thread, which needs a slot itself. |
@@ -137,6 +138,10 @@ src/
   identity.rs        the name, in one place
   limits.rs          every limit above
   heap.rs            cielR's own heap on Linux
+  cached.rs          reads of a file that never wait for a disk
+  image.rs           an image file as base64, piece by piece
+  roots.rs           the root certificates of a Linux system
+  unread.rs          the lines that wait until the client reads them
   acp/               ACP agent on stdio
   session/           one thread: state, log, turn control, steering queue, lock
   engine/
@@ -189,7 +194,7 @@ src/
 
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
-- `tokio`, current-thread runtime, with only the features in use. Shell, file, DNS and lock work stays off the reactor, on at most 4 blocking threads.
+- `tokio`, current-thread runtime, with only the features in use. Shell, DNS and lock work stays off the reactor, on at most 4 blocking threads, and so does file work, except for a request's reads of what the page cache of Linux holds.
 - `reqwest` with `default-features = false` and `rustls-no-provider`, no `http2`. `rustls` with `ring`, installed as the provider at startup. Without this, reqwest pulls in aws-lc, which needs cmake. One client per process, kept, with `pool_idle_timeout(None)`.
 - `tokio-tungstenite` on the same `rustls`, for WebSocket turns.
 - `serde_json` with `raw_value`.
