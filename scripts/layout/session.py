@@ -531,15 +531,17 @@ class Ciel:
 
 
 def bare(start, work, write):
-    """The least that a thread runs while it is open, with a client on pipes that has no MCP server, as its user has none."""
+    """The least that a thread runs while it is open, with a client that has no MCP server, as its user has none."""
     home = work.folder.parent / "home"
     (home / "mcp.json").unlink()
     for folder in "skills", "commands":
         shutil.rmtree(home / folder)
-    ciel = start("chatgpt", pipes=True)
-    ciel.activate("session/new", mcpServers=[])
-    ciel.show("bare thread")
-    ciel.kill()
+    for pipes in False, True:
+        ciel = start("chatgpt", pipes=pipes)
+        ciel.activate("session/new", mcpServers=[])
+        if pipes:
+            ciel.show("bare thread")
+        ciel.kill()
 
 
 def empty(start, work, write):
@@ -564,6 +566,14 @@ def answered(start, work, write):
     ciel.activate("session/new")
     ciel.turn("Hello.", [write(150)], told=write(5000))
     ciel.show("first answer")
+    ciel.end()
+
+
+def uses(tool, start, work, write):
+    """A turn that calls 1 tool."""
+    ciel = start("chatgpt")
+    ciel.activate("session/new")
+    ciel.turn("Go on.", [TOOLS[tool](work)], [write(300)], told=write(5000))
     ciel.end()
 
 
@@ -748,6 +758,17 @@ def claude(start, work, write):
     again.end()
 
 
+# The tools of cielR that coding work calls, the most common first. The list keeps this order.
+TOOLS = {
+    "bash": lambda work: work.bash(),
+    "read": lambda work: work.read(8000),
+    "edit": lambda work: work.edit(),
+    "grep": lambda work: work.grep(),
+    "write": lambda work: work.write(),
+    "find": lambda work: ("find", {"pattern": "*.rs"}),
+    "ls": lambda work: ("ls", {}),
+    "todo_write": lambda work: ("todo_write", {"todos": [{"content": "Test it", "status": "in_progress"}]}),
+}
 # What threads do before their first prompt, the simplest first.
 STARTS = {"bare": bare, "empty": empty, "reopened": reopened, "claude_empty": claude_empty}
 # From what most threads do to what few do, because the list keeps this order.
@@ -819,7 +840,8 @@ def main(binary, what):
         write = prose(rng)
         work = Workspace(scratch / "work", rng, write)
         start = functools.partial(Ciel, scratch, provider, work)
-        PLAYS[what](start, work, write)
+        play = functools.partial(uses, what) if what in TOOLS else PLAYS[what]
+        play(start, work, write)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

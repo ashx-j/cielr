@@ -40,7 +40,7 @@ from fnmatch import filter as matching
 from pathlib import Path
 from statistics import median
 
-from session import CLAUDE, PLAYS, STARTS
+from session import CLAUDE, PLAYS, STARTS, TOOLS
 from tracer import Program, trace
 
 HERE = Path(__file__).resolve().parent
@@ -64,8 +64,9 @@ LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
-# The sessions whose turns the list is sorted by, the simplest first.
-SIMPLE = ["answered", "returned", "everyday", "claude"]
+# The sessions whose turns the list is sorted by. What a turn runs with any tool comes first, then what
+# each tool adds, so a thread holds little of the tools that it does not call. Longer threads come last.
+SIMPLE = ["answered", *TOOLS, "returned", "everyday", "claude"]
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
 # How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
@@ -256,12 +257,13 @@ def record():
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
-    ran = {play: called(program, play) for play in PLAYS}
+    ran = {play: called(program, play) for play in [*PLAYS, *TOOLS]}
     starts = [ran.pop(play) for play in STARTS]
     turns = [ran.pop(play) for play in SIMPLE]
     first, plays = dict.fromkeys(name for names in starts for name in names), Counter(name for names in [*turns, *ran.values()] for name in names)
     groups = {
-        START: [*sorted(steady(first, before), key=lambda name: [name not in names for names in starts]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
+        # Of what a new thread does not run, the part that its first answer runs is next to the turns.
+        START: [*sorted(steady(first, before), key=lambda name: [*(name not in names for names in starts[:2]), name in turns[0], *(name not in names for names in starts[2:])]), *sorted(filter(WAITING.search, known)), *let_go(first, known)],
         TURNS: [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (*(name not in names for names in turns), -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
