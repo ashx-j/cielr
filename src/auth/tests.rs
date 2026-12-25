@@ -519,6 +519,24 @@ fn a_failed_refresh_request_keeps_the_sign_in_and_is_retryable() {
 }
 
 #[test]
+fn a_sign_in_is_ready_only_with_a_token_that_needs_no_refresh() {
+    let (home, fake) = (TempHome::new(), FakeOAuth::start());
+    let fresh = registration(1, "a1", now() + 3000);
+    let expiring = registration(2, "b1", now() + 30);
+    let mut signed_out = registration(3, "c1", now() + 3000);
+    signed_out.tokens = None;
+    seed(&home, vec![fresh, expiring, signed_out], 1);
+    run(LIMIT, async {
+        let chatgpt = chatgpt(&home, &fake);
+        assert!(chatgpt.credentials(1).ready_check()());
+        for id in [2, 3, 4] {
+            assert!(!chatgpt.credentials(id).ready_check()());
+        }
+    });
+    assert!(fake.token_forms().is_empty());
+}
+
+#[test]
 fn a_401_before_earliest_refresh_at_is_auth_without_a_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     let mut early = registration(1, "a1", now() + 30);
