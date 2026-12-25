@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::Url;
 use serde_json::json;
 
 use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use super::testkit::{FakeOAuth, TempHome};
 use crate::acp::ErrorClass;
+use crate::http::Url;
 use crate::limits::BLOCKING_THREADS;
 use crate::model::Credentials;
 use crate::model::responses::http_client;
@@ -211,7 +211,6 @@ fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
     fake.set_token_delay(Duration::from_millis(200));
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(BLOCKING_THREADS)
