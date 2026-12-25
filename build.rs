@@ -27,9 +27,10 @@ fn main() {
             functions += &format!("*(.text.{name} .text.unlikely.{name})\n");
         }
     }
-    // What the list leaves out is cold, apart from cielR's own unnamed constants. Those get new
-    // names with every change, and come first among the `.Lanon`. A connection reads ring's. The
-    // assembly has 1 section for each file, `.text`.
+    // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
+    // runs ring's, so all of it is in front of the listed functions.
+    // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
+    // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
