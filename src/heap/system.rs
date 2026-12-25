@@ -1,6 +1,6 @@
 //! The memory calls of the heap. Miri knows few of them, so there the system's allocator stands in.
 
-pub use calls::{empty, fill, map, map_chunk, remap, unmap};
+pub use calls::{empty, map, map_chunk, remap, unmap};
 
 #[cfg(test)]
 thread_local! {
@@ -83,11 +83,6 @@ mod calls {
         moved.cast()
     }
 
-    /// Gives memory to pages, and says whether they have it. Linux can do so since 5.14.
-    pub unsafe fn fill(start: *mut u8, size: usize) -> bool {
-        unsafe { libc::madvise(start.cast(), size, libc::MADV_POPULATE_WRITE) == 0 }
-    }
-
     /// Gives the memory of pages back to Linux. They stay mapped, and are zero from then on.
     pub unsafe fn empty(start: *mut u8, size: usize) {
         unsafe {
@@ -131,10 +126,6 @@ mod calls {
             return null_mut();
         }
         unsafe { System.realloc(start, layout(old, PAGE), new.next_multiple_of(PAGE)) }
-    }
-
-    pub unsafe fn fill(_start: *mut u8, _size: usize) -> bool {
-        false
     }
 
     pub unsafe fn empty(start: *mut u8, size: usize) {

@@ -68,11 +68,7 @@ pub fn main(args: &[&str]) -> ExitCode {
         }
     };
     let served = match (Api::parse(route), Route::parse(route)) {
-        (Some(api), _) => {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            crate::HEAP.fill_for_start();
-            serve(async |home, homes| serve_native(api, home, homes).await)
-        }
+        (Some(api), _) => serve(async |home, homes| serve_native(api, home, homes).await),
         (None, Some(Route::Claude)) => serve(serve_claude),
         _ => {
             eprintln!("{NAME} acp: no route {route}");
@@ -95,7 +91,6 @@ fn serve(route: impl AsyncFnOnce(PathBuf, Homes) -> Result<(), String>) -> Resul
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(limits::BLOCKING_THREADS)
-        .max_io_events_per_tick(limits::IO_EVENTS)
         .build()
         .map_err(|error| error.to_string())?;
     let local = tokio::task::LocalSet::new();

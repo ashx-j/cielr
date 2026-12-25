@@ -23,8 +23,6 @@ const CHUNK: usize = 1 << 20;
 const PAGES: usize = CHUNK / PAGE;
 /// The most pages a run in a chunk has.
 const LARGEST_RUN: usize = 64;
-/// The first pages of the heap that a thread on a direct route takes before it is ready.
-const START: usize = 53;
 /// The most free pages that hold memory. Each piece of a request takes and drops about 52 pages: 2
 /// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
 /// back and fault them in again.
@@ -220,16 +218,6 @@ impl Heap {
         }))
     }
 
-    /// Takes the memory that the start of a thread on a direct route needs from Linux in 1 call,
-    /// where a page at a time costs a fault for each.
-    pub fn fill_for_start(&self) {
-        let mut state = self.lock();
-        let chunk = state.chunks;
-        if !chunk.is_null() {
-            unsafe { state.fill(chunk, START) };
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -366,22 +354,6 @@ impl State {
             };
             let kept = self.take_pages(chunk, first, count);
             (chunk.cast::<u8>().add(first * PAGE), kept == 0)
-        }
-    }
-
-    /// Gives memory to the pages of a chunk that never had any, up to page `end`.
-    unsafe fn fill(&mut self, chunk: *mut Chunk, end: usize) {
-        unsafe {
-            let (free, kept) = ((*chunk).free.0, (*chunk).kept.0);
-            let empty = Bits(std::array::from_fn(|word| free[word] & !kept[word]));
-            let Some((first, len)) = empty.run(0) else {
-                return;
-            };
-            let count = len.min(end.saturating_sub(first));
-            if count > 0 && system::fill(chunk.cast::<u8>().add(first * PAGE), count * PAGE) {
-                (*chunk).kept.set(first, count);
-                self.kept += count;
-            }
         }
     }
 
