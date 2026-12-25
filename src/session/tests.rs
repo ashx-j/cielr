@@ -163,7 +163,8 @@ fn load(home: &Path, id: &str) -> Result<History, Error> {
 pub fn history_of(records: Vec<Record>) -> (TempHome, History<LogItem>) {
     let home = TempHome::new();
     session(&home, "s1", records);
-    let history = History::load(&home, "s1", interrupted).unwrap();
+    let mut history = History::load(&home, "s1", interrupted).unwrap();
+    history.lock().unwrap();
     (home, history)
 }
 
@@ -350,6 +351,23 @@ fn an_item_changed_in_the_log_is_never_read() {
             assert_eq!(slice.read().is_ok(), whole);
             assert!(whole || slice.cached().is_none());
             assert_eq!(ahead.item(item).is_ok(), whole);
+        }
+    });
+}
+
+/// Windows renames no folder with an open file in it.
+#[test]
+fn a_thread_without_a_prompt_holds_no_file_open() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let new = History::<LogItem>::create(&home, header("s2"), interrupted).unwrap();
+        let loaded = History::<LogItem>::load(&home, "s1", interrupted).unwrap();
+        let (sessions, moved) = (home.join("sessions"), home.join("moved"));
+        fs::rename(&sessions, &moved).unwrap();
+        fs::rename(&moved, &sessions).unwrap();
+        for mut history in [new, loaded] {
+            history.lock().unwrap();
         }
     });
 }
