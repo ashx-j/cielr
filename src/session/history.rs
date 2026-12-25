@@ -1,15 +1,22 @@
-//! A thread's history in memory, read from its log, and the `LogWriter` that appends to it.
+//! A thread's history, read from its log, and the `LogWriter` that appends to it. Memory holds what
+//! the engine looks at between requests. The request items of a native thread stay in the log.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
-use super::record::{Entry, Header, Kind, LOG_VERSION, Line, Peek, Record, ToolCall, ToolResult};
+use super::record::{
+    Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
+    ToolResult,
+};
+use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
 use crate::limits;
@@ -19,13 +26,165 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's items since its last compaction, kept once, as the raw JSON the log holds.
-/// The engine writes requests from `entries`, and adds an item with `LogWriter::append` once
-/// it is finished.
-pub struct History {
+/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. cielR
+/// never changes the bytes a `LogItem` names: a log only grows, and only a line that no history holds
+/// is ever cut off it.
+#[derive(Debug)]
+pub struct LogFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl LogFile {
+    fn open(path: PathBuf) -> io::Result<LogFile> {
+        let file = File::open(&path)?;
+        Ok(LogFile { path, file })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
+    /// bytes, 0 when there are none or the system or the file system has no such read.
+    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let part = libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: buffer.len(),
+            };
+            let (file, at) = (self.file.as_raw_fd(), at as libc::off_t);
+            // SAFETY: `part` describes `buffer`, which outlives the call.
+            let read = unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) };
+            usize::try_from(read).unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (buffer, at);
+            0
+        }
+    }
+
+    /// Writes `bytes` from `at` on.
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at);
+        #[cfg(windows)]
+        {
+            let (mut bytes, mut at) = (bytes, at);
+            while !bytes.is_empty() {
+                match std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => {
+                        bytes = &bytes[written..];
+                        at += written as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Whether `file`, just opened by the same path, is another file with other bytes, by what the
+    /// file system says about both. A copy that kept the time counts as the same.
+    fn was_replaced(&self, file: &File) -> io::Result<bool> {
+        let stamp = |file: &File| {
+            let metadata = file.metadata()?;
+            Ok::<_, io::Error>((metadata.len(), metadata.modified()?))
+        };
+        Ok(stamp(&self.file)? != stamp(file)?)
+    }
+
+    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
+    pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
+        #[cfg(windows)]
+        {
+            let (mut buffer, mut at) = (buffer, at);
+            while !buffer.is_empty() {
+                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
+                    Ok(0) => {
+                        let short = "failed to fill whole buffer";
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, short));
+                    }
+                    Ok(read) => {
+                        buffer = &mut buffer[read..];
+                        at += read as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A request item for `model::responses`, which reads it as the request goes out. Whoever reads the
+/// bytes checks them against `sum`.
+#[derive(Debug, Clone)]
+pub struct LogSlice {
+    pub log: Arc<LogFile>,
+    pub at: u64,
+    pub len: usize,
+    /// `Sum::of` the item.
+    pub sum: u64,
+}
+
+impl LogSlice {
+    fn new(log: Arc<LogFile>, item: &LogItem) -> LogSlice {
+        LogSlice {
+            log,
+            at: item.at,
+            len: item.len as usize,
+            sum: item.sum,
+        }
+    }
+
+    pub fn read(&self) -> io::Result<Box<RawValue>> {
+        let mut bytes = vec![0; self.len];
+        self.log.read_exact_at(&mut bytes, self.at)?;
+        checked(bytes, self.sum)
+    }
+
+    /// The item when the page cache holds all of it.
+    pub fn cached(&self) -> Option<Box<RawValue>> {
+        let mut bytes = vec![0; self.len];
+        let whole = self.log.read_cached(&mut bytes, self.at) == self.len;
+        whole.then(|| checked(bytes, self.sum).ok()).flatten()
+    }
+}
+
+/// The item in `bytes`, unless something changed it since cielR made `sum`.
+fn checked(bytes: Vec<u8>, sum: u64) -> io::Result<Box<RawValue>> {
+    match Sum::of(&bytes) == sum {
+        true => json(bytes),
+        false => Err(changed()),
+    }
+}
+
+/// The error of an item in the log with another checksum than the one cielR knows.
+pub fn changed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "it was changed")
+}
+
+fn json(bytes: Vec<u8>) -> io::Result<Box<RawValue>> {
+    let json = String::from_utf8(bytes).map_err(io::Error::other)?;
+    Ok(RawValue::from_string(json)?)
+}
+
+/// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
+/// an item with `LogWriter::append` once it is finished. `B` is what it keeps of each item.
+pub struct History<B = Box<RawValue>> {
     paths: Paths,
     header: Header,
-    entries: Vec<Entry>,
+    log: Arc<LogFile>,
+    entries: Vec<Entry<B>>,
     next_seq: u64,
     /// Lines loading made that are not on disk yet: results for interrupted calls. `lock`
     /// writes them.
@@ -36,18 +195,19 @@ pub struct History {
     parent_outputs: Vec<PathBuf>,
 }
 
-impl History {
+impl<B: Body> History<B> {
     /// Writes the log of a new session with only its header, through a temp file. For
     /// `session/new`. Takes no lock: the id is new.
     pub fn create(
         home: &Path,
         header: Header,
         interrupted: InterruptedResult,
-    ) -> Result<History, Error> {
+    ) -> Result<Self, Error> {
         let paths = Paths::new(home, &header.session_id)?;
         let line = Line::header(&header);
         write_new_log(&paths, &line, |_| Ok(()))?;
         Ok(History {
+            log: Arc::new(LogFile::open(paths.log())?),
             paths,
             header,
             entries: Vec::new(),
@@ -69,60 +229,153 @@ impl History {
     /// the log. These results go at the end of the history, after any items that followed the
     /// call. The Responses API pairs a result with its call by id, and the
     /// Anthropic key route moves it right after its call when it writes the request.
-    pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<History, Error> {
-        History::load_paths(Paths::new(home, id)?, interrupted)
+    pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<Self, Error> {
+        let paths = Paths::new(home, id)?;
+        let reader = LogReader::open(&paths)?;
+        Self::read_all(paths, reader, interrupted)
     }
 
-    fn load_paths(paths: Paths, interrupted: InterruptedResult) -> Result<History, Error> {
-        let (mut reader, header) = LogReader::open(&paths)?;
-        let mut entries = reader.entries()?;
-        let whole_len = reader.position().offset;
-        let mut next_seq = reader.last_seq + 1;
+    /// Reads the log `reader` is at the start of. The history then reads its items through the same
+    /// open file.
+    fn read_all(
+        paths: Paths,
+        (mut reader, header): (LogReader, Header),
+        interrupted: InterruptedResult,
+    ) -> Result<Self, Error> {
+        if !B::IN_LOG {
+            reader.skip_compacted()?;
+        }
+        let mut entries = Vec::new();
+        // A line before the last compaction may hold a record this version cannot read.
+        let mut unreadable_record = None;
+        loop {
+            let scanned = match reader.scanned() {
+                None if !reader.read_line()? => break,
+                // The line may be whole only now.
+                None => B::scanned(reader.line(), reader.start.offset).map(|(entry, _)| entry),
+                scanned => scanned,
+            };
+            if let Some(entry) = scanned {
+                if entry.seq > reader.last_seq {
+                    reader.last_seq = entry.seq;
+                    entries.push(entry);
+                }
+                continue;
+            }
+            let line = &reader.buffer[reader.line.clone()];
+            let at = reader.start.offset;
+            let entry = serde_json::from_slice::<Entry<&RawValue>>(line).ok();
+            let (seq, compacts) = match &entry {
+                Some(entry) => (entry.seq, matches!(entry.record, Record::Compaction(_))),
+                None => {
+                    let peek = reader.peek()?;
+                    (peek.seq, peek.kind == Kind::Compaction)
+                }
+            };
+            if seq <= reader.last_seq {
+                continue;
+            }
+            reader.last_seq = seq;
+            if compacts {
+                unreadable_record = None;
+            }
+            match entry {
+                Some(entry) => add(&mut entries, seq, entry.record, |record| {
+                    B::loaded(record, line, at)
+                }),
+                None => {
+                    unreadable_record.get_or_insert(reader.bad_line());
+                }
+            }
+        }
+        if let Some(error) = unreadable_record {
+            return Err(error);
+        }
         drop_cut_reasoning(&mut entries);
+        entries.shrink_to_fit();
 
-        let mut open: Vec<&ToolCall> = Vec::new();
-        for entry in &entries {
+        let mut history = History {
+            parent_outputs: parent_outputs(&paths, &header),
+            header,
+            entries,
+            next_seq: reader.last_seq + 1,
+            unwritten: Vec::new(),
+            whole_len: reader.position().offset,
+            log: Arc::new(LogFile {
+                path: paths.log(),
+                file: reader.file,
+            }),
+            paths,
+            interrupted,
+        };
+        let results = history.interrupted_results();
+        let mut results = results.map_err(|error| unreadable(&history.log.path, &error))?;
+        let lines = encode(history.next_seq, &mut results);
+        history.push(results, &lines, history.whole_len);
+        history.unwritten = lines;
+
+        // Pruning reads the log's modified time as the session's last use. Best effort: a
+        // failure only makes the session look older.
+        if let Ok(file) = File::options().write(true).open(history.paths.log()) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+        Ok(history)
+    }
+
+    /// Adds `records`, which `encode` made `lines` from. The lines start at `at` in the log.
+    fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
+        let mut lines = NewLines::new(lines, at);
+        for record in records {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            add(&mut self.entries, seq, record, |record| {
+                B::appended(record, &mut lines)
+            });
+        }
+    }
+
+    pub fn has_open_calls(&self) -> bool {
+        !self.open_calls().is_empty()
+    }
+
+    /// The tool calls without a result.
+    fn open_calls(&self) -> Vec<&ToolCall<B>> {
+        let mut open: Vec<&ToolCall<B>> = Vec::new();
+        for entry in &self.entries {
             match &entry.record {
                 Record::ToolCall(call) => open.push(call),
                 Record::ToolResult(result) => open.retain(|call| call.call_id != result.call_id),
                 _ => {}
             }
         }
-        let made: Vec<Record> = open
-            .into_iter()
-            .map(|call| {
-                Record::ToolResult(ToolResult {
-                    call_id: call.call_id.clone(),
-                    item: interrupted(call),
-                    interrupted: true,
-                })
-            })
-            .collect();
-        let mut unwritten = Vec::new();
-        for mut record in made {
-            unwritten.extend_from_slice(&Line::encode(next_seq, &mut record).0);
-            entries.push(Entry {
-                seq: next_seq,
-                record,
-            });
-            next_seq += 1;
-        }
+        open
+    }
 
-        // Pruning reads the log's modified time as the session's last use. Best effort: a
-        // failure only makes the session look older.
-        if let Ok(file) = File::options().write(true).open(paths.log()) {
-            let _ = file.set_modified(SystemTime::now());
-        }
+    /// The result "interrupted" for each tool call that has none.
+    pub fn interrupted_results(&self) -> io::Result<Vec<Record>> {
+        let results = self.open_calls().into_iter().map(|call| {
+            let call = ToolCall {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                item: self.read(&call.item)?,
+            };
+            Ok(Record::ToolResult(ToolResult {
+                item: (self.interrupted)(&call),
+                call_id: call.call_id,
+                interrupted: true,
+            }))
+        });
+        results.collect()
+    }
 
-        Ok(History {
-            parent_outputs: parent_outputs(&paths, &header),
-            header,
-            entries,
-            next_seq,
-            unwritten,
-            whole_len,
-            paths,
-            interrupted,
+    /// A request item's JSON.
+    pub fn read(&self, item: &B) -> io::Result<Box<RawValue>> {
+        item.json(|item| match item.at.checked_sub(self.whole_len) {
+            // A result loading made, which `lock` has not written yet.
+            Some(at) if !self.unwritten.is_empty() => {
+                json(self.unwritten[at as usize..][..item.len as usize].to_vec())
+            }
+            _ => LogSlice::new(self.log.clone(), item).read(),
         })
     }
 
@@ -142,14 +395,8 @@ impl History {
 
     /// The items since the last compaction, in log order, the compaction first. The records of
     /// the compaction's `start` follow it as entries of their own, with its sequence number.
-    pub fn entries(&self) -> &[Entry] {
+    pub fn entries(&self) -> &[Entry<B>] {
         &self.entries
-    }
-
-    /// The entries, for the engine to lend their raw bodies to a model request. It puts every
-    /// body back before the next `LogWriter::append`, so memory and the log hold the same items.
-    pub fn entries_mut(&mut self) -> &mut [Entry] {
-        &mut self.entries
     }
 
     /// Drops from memory the reasoning items whose answer was cut off after them, as loading does.
@@ -172,8 +419,9 @@ impl History {
     /// `limits::SESSION_LOCK_WAIT`, and returns the writer that holds it. Fails with `Busy`
     /// and leaves the log untouched when another process holds it.
     ///
-    /// Under the lock it reads the log again if another process appended since `load`, cuts
-    /// off a partial last line, and writes the results loading made for interrupted calls.
+    /// Under the lock it reads the log again if another process appended to it or replaced it since
+    /// `load`, cuts off a partial last line, and writes the results loading made for interrupted
+    /// calls. From here on the history reads the file it writes.
     pub fn lock(&mut self) -> Result<LogWriter, Error> {
         let lock = SessionLock::acquire(&self.paths.lock(), limits::SESSION_LOCK_WAIT)?;
         let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
@@ -182,26 +430,31 @@ impl History {
             }
             other => other?,
         };
-        if appended_since(&mut file, self.whole_len)? {
-            *self = History::load_paths(self.paths.clone(), self.interrupted)?;
+        let path = self.paths.log();
+        if self.log.was_replaced(&file)? || appended_since(&mut file, self.whole_len)? {
+            file.rewind()?;
+            let reader = LogReader::over(path, file)?;
+            *self = Self::read_all(self.paths.clone(), reader, self.interrupted)?;
+        } else {
+            self.log = Arc::new(LogFile { path, file });
         }
+        let log = self.log.clone();
         let mut changed = false;
-        if file.metadata()?.len() > self.whole_len {
-            file.set_len(self.whole_len)?;
+        if log.file.metadata()?.len() > self.whole_len {
+            log.file.set_len(self.whole_len)?;
             changed = true;
         }
-        file.seek(SeekFrom::Start(self.whole_len))?;
         if !self.unwritten.is_empty() {
-            file.write_all(&self.unwritten)?;
+            log.write_all_at(&self.unwritten, self.whole_len)?;
             changed = true;
         }
         if changed {
-            file.sync_data()?;
+            log.file.sync_data()?;
         }
         self.whole_len += self.unwritten.len() as u64;
         self.unwritten = Vec::new();
         Ok(LogWriter {
-            file,
+            log,
             committed: self.whole_len,
             blobs: self.paths.blobs(),
             sessions: self.paths.dir.clone(),
@@ -211,6 +464,59 @@ impl History {
             fail_sync: false,
             _lock: lock,
         })
+    }
+}
+
+impl History<LogItem> {
+    /// `item` for a request, which reads it as it goes out. Only once `lock` wrote what loading
+    /// made.
+    pub fn slice(&self, item: &LogItem) -> LogSlice {
+        LogSlice::new(self.log.clone(), item)
+    }
+
+    /// Reads the items of `entries`, entries of this history, one after the other.
+    pub fn ahead(&self, entries: &[Entry<LogItem>]) -> Ahead<'_> {
+        let items = entries.iter().filter_map(|entry| entry.record.item());
+        let ends = items.map(|item| item.at + u64::from(item.len));
+        Ahead {
+            log: &self.log,
+            end: ends.max().unwrap_or(0),
+            at: 0,
+            bytes: Vec::new(),
+        }
+    }
+}
+
+/// Reads items in the order of the log, in pieces of `LOG_READ_AHEAD_BYTES`. Only once
+/// `History::lock` wrote what loading made.
+pub struct Ahead<'h> {
+    log: &'h LogFile,
+    /// Where the last item ends. Nothing past it is of use.
+    end: u64,
+    /// The place of `bytes` in the log.
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ahead<'_> {
+    pub fn item(&mut self, item: &LogItem) -> io::Result<Box<RawValue>> {
+        let len = item.len as usize;
+        if item.at < self.at || item.at + len as u64 > self.at + self.bytes.len() as u64 {
+            let ahead = self.end.saturating_sub(item.at);
+            let piece = ahead.min(limits::LOG_READ_AHEAD_BYTES) as usize;
+            self.bytes.clear();
+            self.bytes.resize(piece.max(len), 0);
+            self.log.read_exact_at(&mut self.bytes, item.at)?;
+            self.at = item.at;
+        }
+        let from = (item.at - self.at) as usize;
+        checked(self.bytes[from..][..len].to_vec(), item.sum)
+    }
+
+    /// A record with the JSON of its request item.
+    pub fn record(&mut self, entry: &Entry<LogItem>) -> io::Result<Record> {
+        let record = entry.record.clone();
+        record.try_map(&mut |_, item| self.item(&item))
     }
 }
 
@@ -240,10 +546,23 @@ fn parent_outputs(paths: &Paths, header: &Header) -> Vec<PathBuf> {
     outputs
 }
 
-/// Adds an entry to a history in memory. A compaction clears it first, and the records of its
-/// `start` follow it as entries of their own.
-fn add(entries: &mut Vec<Entry>, entry: Entry) {
-    let Entry { seq, mut record } = entry;
+/// The lines of `records`, numbered from `seq` on.
+fn encode(seq: u64, records: &mut [Record]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for (seq, record) in (seq..).zip(records) {
+        lines.append(&mut Line::encode(seq, record).0);
+    }
+    lines
+}
+
+/// Adds a record to a history, as `keep` makes it. A compaction clears the history first, and the
+/// records of its `start` follow it as entries of their own.
+fn add<B, C>(
+    entries: &mut Vec<Entry<C>>,
+    seq: u64,
+    mut record: Record<B>,
+    mut keep: impl FnMut(Record<B>) -> Record<C>,
+) {
     let start = match &mut record {
         Record::Compaction(compaction) => {
             entries.clear();
@@ -251,13 +570,17 @@ fn add(entries: &mut Vec<Entry>, entry: Entry) {
         }
         _ => Vec::new(),
     };
-    entries.push(Entry { seq, record });
-    entries.extend(start.into_iter().map(|record| Entry { seq, record }));
+    for record in [record].into_iter().chain(start) {
+        entries.push(Entry {
+            seq,
+            record: keep(record),
+        });
+    }
 }
 
 /// Drops each run of reasoning items that no message or tool call follows, as a crash in the
 /// middle of an answer leaves it. The Responses API refuses a request with such an item.
-fn drop_cut_reasoning(entries: &mut Vec<Entry>) {
+fn drop_cut_reasoning<B>(entries: &mut Vec<Entry<B>>) {
     let mut led = false;
     let mut keep: Vec<bool> = (entries.iter().rev())
         .map(|entry| match entry.record {
@@ -293,7 +616,8 @@ fn appended_since(file: &mut File, whole_len: u64) -> io::Result<bool> {
 
 /// Appends to a locked log. Dropping it releases the lock, which `session/close` does.
 pub struct LogWriter {
-    file: File,
+    /// The file its history reads.
+    log: Arc<LogFile>,
     /// Bytes of whole lines written. A failed write is cut back to it.
     committed: u64,
     blobs: PathBuf,
@@ -318,26 +642,30 @@ impl LogWriter {
     /// Not synced: the engine calls `sync` after a tool call that is not read-only and at turn
     /// end. A write that fails, such as on a full disk, is cut off the file and leaves
     /// `history` unchanged, so memory and the log hold the same items.
-    pub fn append(&mut self, history: &mut History, record: Record) -> io::Result<()> {
+    pub fn append<B: Body>(&mut self, history: &mut History<B>, record: Record) -> io::Result<()> {
         self.append_all(history, vec![record])
     }
 
     /// `append` for several items in one write: a write that fails leaves out all of them.
-    pub fn append_all(&mut self, history: &mut History, records: Vec<Record>) -> io::Result<()> {
-        self.append_with(history, records, |file, lines| file.write_all(lines))
+    pub fn append_all<B: Body>(
+        &mut self,
+        history: &mut History<B>,
+        records: Vec<Record>,
+    ) -> io::Result<()> {
+        self.append_with(history, records, LogFile::write_all_at)
     }
 
     /// `append_all` that writes only the first `keep` bytes of the lines and fails, the way a
     /// full disk does.
     #[cfg(test)]
-    pub(super) fn append_torn(
+    pub(super) fn append_torn<B: Body>(
         &mut self,
-        history: &mut History,
+        history: &mut History<B>,
         records: Vec<Record>,
         keep: usize,
     ) -> io::Result<()> {
-        self.append_with(history, records, |file, lines| {
-            file.write_all(&lines[..keep.min(lines.len())])?;
+        self.append_with(history, records, |log, lines, at| {
+            log.write_all_at(&lines[..keep.min(lines.len())], at)?;
             Err(io::Error::other("disk full"))
         })
     }
@@ -353,40 +681,31 @@ impl LogWriter {
         self.fail_sync = true;
     }
 
-    fn append_with(
+    fn append_with<B: Body>(
         &mut self,
-        history: &mut History,
+        history: &mut History<B>,
         mut records: Vec<Record>,
-        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        write: impl FnOnce(&LogFile, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other(
                 "an earlier write or sync of the session log failed",
             ));
         }
-        let mut lines = Vec::new();
-        for (seq, record) in (history.next_seq..).zip(&mut records) {
-            lines.append(&mut Line::encode(seq, record).0);
-        }
-        if let Err(error) = write(&mut self.file, &lines) {
-            let cut = self.file.set_len(self.committed);
-            let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
-            self.broken = cut.is_err();
+        let lines = encode(history.next_seq, &mut records);
+        if let Err(error) = write(&self.log, &lines, self.committed) {
+            self.broken = self.log.file.set_len(self.committed).is_err();
             return Err(error);
         }
+        history.push(records, &lines, self.committed);
         self.committed += lines.len() as u64;
-        for record in records {
-            let seq = history.next_seq;
-            history.next_seq += 1;
-            add(&mut history.entries, Entry { seq, record });
-        }
         Ok(())
     }
 
     /// Syncs the log to disk. A failed sync refuses every later `append`: Linux may drop the
     /// unsynced lines, and lines written after them would sit behind a hole.
     pub fn sync(&mut self) -> io::Result<()> {
-        let synced = self.file.sync_data();
+        let synced = self.log.file.sync_data();
         #[cfg(test)]
         let synced = match mem::take(&mut self.fail_sync) {
             true => Err(io::Error::other("the disk failed")),
@@ -459,14 +778,20 @@ pub(super) struct Position {
     lines: u64,
 }
 
+/// Bytes `LogReader` reads at a time, while no line is longer.
+const LOG_READ: usize = 64 * 1024;
+
 /// Reads a log one line at a time, for `load` and `fork`, which read it without the lock while
-/// another process may append. Holds only the current line. Every failure is `Missing` and
-/// names the file.
+/// another process may append. Holds 1 piece of it, with the current line. Every failure is
+/// `Missing` and names the file.
 pub(super) struct LogReader {
     path: PathBuf,
-    reader: BufReader<File>,
-    /// The current line, newline included.
-    line: Vec<u8>,
+    file: File,
+    /// What was read from the file last, up to `filled`.
+    buffer: Vec<u8>,
+    filled: usize,
+    /// Where the current line is in `buffer`, newline included. The next one follows it.
+    line: Range<usize>,
     /// Where the current line starts.
     start: Position,
     /// Where the next line starts.
@@ -487,10 +812,17 @@ impl LogReader {
             }
             other => other.map_err(|error| unreadable(&path, &error))?,
         };
+        LogReader::over(path, file)
+    }
+
+    /// Reads the header of the log at `path`, which `file` is at the start of.
+    fn over(path: PathBuf, file: File) -> Result<(LogReader, Header), Error> {
         let mut reader = LogReader {
             path,
-            reader: BufReader::new(file),
-            line: Vec::new(),
+            file,
+            buffer: Vec::new(),
+            filled: 0,
+            line: 0..0,
             start: Position {
                 offset: 0,
                 lines: 0,
@@ -503,7 +835,7 @@ impl LogReader {
             last_seq: 0,
         };
         let header = match reader.read_line()? {
-            true => serde_json::from_slice::<Header>(&reader.line).ok(),
+            true => serde_json::from_slice::<Header>(reader.line()).ok(),
             false => None,
         };
         let Some(header) = header else {
@@ -533,24 +865,10 @@ impl LogReader {
         Ok(None)
     }
 
-    /// `next` and `entry` in one, which parses the line only once.
-    fn next_entry(&mut self) -> Result<Option<Entry>, Error> {
-        while self.read_line()? {
-            let seq = self.start_of_line()?.seq;
-            if seq > self.last_seq {
-                self.last_seq = seq;
-                return self.entry().map(Some);
-            }
-            // A line it drops has to be valid too.
-            self.peek()?;
-        }
-        Ok(None)
-    }
-
     /// Where the last compaction line starts, or `first`, where the line after the header does.
     /// Reads the end of the log first, so the lines before the compaction are read only once, by
-    /// `entries`. Checks neither the line nor its number.
-    fn last_compaction(&mut self, first: u64) -> Result<u64, Error> {
+    /// `skip_compacted`. Checks neither the line nor its number.
+    fn last_compaction(&self, first: u64) -> Result<u64, Error> {
         let mut end = self.file_len()?;
         let mut size = FIRST_PIECE;
         while end > first {
@@ -568,28 +886,29 @@ impl LogReader {
     }
 
     /// `last_compaction` among the lines that start from `start` to before `end`.
-    fn last_compaction_in(&mut self, start: u64, end: u64) -> io::Result<Option<u64>> {
+    fn last_compaction_in(&self, start: u64, end: u64) -> io::Result<Option<u64>> {
         let mut found = None;
         // The byte before tells whether a line starts at `start`.
         let mut at = start - 1;
-        self.reader.seek(SeekFrom::Start(at))?;
-        self.line.clear();
+        let mut reader = BufReader::new(&self.file);
+        reader.seek(SeekFrom::Start(at))?;
+        let mut line = Vec::new();
         while at < end {
-            if self.line.last() != Some(&b'\n') {
+            if line.last() != Some(&b'\n') {
                 // Never past `end`, so a line longer than a piece is not read once per piece.
-                let mut rest = self.reader.by_ref().take(end - at);
+                let mut rest = reader.by_ref().take(end - at);
                 at += rest.skip_until(b'\n')? as u64;
                 if at >= end {
                     break;
                 }
             }
-            self.line.clear();
-            let mut line = self.reader.by_ref().take(PEEK_MAX);
-            let read = line.read_until(b'\n', &mut self.line)?;
+            line.clear();
+            let mut rest = reader.by_ref().take(PEEK_MAX);
+            let read = rest.read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if Peek::of_start(&self.line).is_some_and(|line| line.kind == Kind::Compaction) {
+            if Peek::of_start(&line).is_some_and(|line| line.kind == Kind::Compaction) {
                 found = Some(at);
             }
             at += read as u64;
@@ -597,58 +916,38 @@ impl LogReader {
         Ok(found)
     }
 
-    /// The entries since the last compaction. The lines before it only have to be valid, so
-    /// loading holds the current history and not every line of the log.
-    fn entries(&mut self) -> Result<Vec<Entry>, Error> {
+    /// Goes on at the last compaction, so loading holds the current history and not every line of
+    /// the log. The lines before it only have to be valid.
+    fn skip_compacted(&mut self) -> Result<(), Error> {
         let first = self.position();
         let start = self.last_compaction(first.offset)?;
         self.rewind(first, start)?;
-        let mut earlier = first;
+        let mut last = first;
         while let Some(line) = self.next()? {
             if line.kind == Kind::Compaction {
-                earlier = self.start;
+                last = self.start;
             }
         }
-        let entries = self.rest()?;
-        let compacted =
-            (entries.first()).is_some_and(|entry| matches!(entry.record, Record::Compaction(_)));
-        if compacted || start == first.offset {
-            return Ok(entries);
+        // The line at `start` counts only when it is whole and has a new number.
+        self.limit = u64::MAX;
+        if matches!(self.next()?, Some(line) if line.kind == Kind::Compaction) {
+            last = self.start;
         }
-        // The line at `start` does not count: its number is not new, or it is a partial last one.
-        drop(entries);
-        self.rewind(earlier, u64::MAX)?;
-        self.rest()
-    }
-
-    /// The entries of the lines from here to the log's end.
-    fn rest(&mut self) -> Result<Vec<Entry>, Error> {
-        // The buffer kept the size of the longest line before.
-        (self.line, self.limit) = (Vec::new(), u64::MAX);
-        let mut entries = Vec::new();
-        while let Some(entry) = self.next_entry()? {
-            add(&mut entries, entry);
-        }
-        Ok(entries)
-    }
-
-    /// What the current line is, from its start alone where `Line::encode` wrote it.
-    fn start_of_line(&self) -> Result<Peek, Error> {
-        Peek::of_start(&self.line).map_or_else(|| self.peek(), Ok)
+        self.rewind(last, u64::MAX)
     }
 
     fn peek(&self) -> Result<Peek, Error> {
-        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
+        serde_json::from_slice(self.line()).map_err(|_| self.bad_line())
     }
 
     /// The line `next` returned, newline included.
     pub(super) fn line(&self) -> &[u8] {
-        &self.line
+        &self.buffer[self.line.clone()]
     }
 
     /// The line `next` returned, read whole.
-    pub(super) fn entry(&self) -> Result<Entry, Error> {
-        serde_json::from_slice(&self.line).map_err(|_| self.bad_line())
+    pub(super) fn entry(&self) -> Result<Entry<&RawValue>, Error> {
+        serde_json::from_slice(self.line()).map_err(|_| self.bad_line())
     }
 
     /// Where the next line starts: after the whole lines read so far.
@@ -657,17 +956,19 @@ impl LogReader {
     }
 
     fn file_len(&self) -> Result<u64, Error> {
-        let file = self.reader.get_ref().metadata();
+        let file = self.file.metadata();
         file.map(|file| file.len())
             .map_err(|error| unreadable(&self.path, &error))
     }
 
-    /// Goes back to `to` and reads on up to `limit`, as if no line had been read since `to`.
+    /// Goes back to `to` and reads on up to `limit`, as if no line had been read since `to`. Frees
+    /// the buffer, which kept the size of the longest line read so far.
     fn rewind(&mut self, to: Position, limit: u64) -> Result<(), Error> {
-        self.reader
+        self.file
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         (self.start, self.next, self.limit, self.last_seq) = (to, to, limit, 0);
+        (self.buffer, self.filled, self.line) = (Vec::new(), 0, 0..0);
         Ok(())
     }
 
@@ -677,22 +978,59 @@ impl LogReader {
         if self.next.offset >= self.limit {
             return Ok(false);
         }
-        self.line.clear();
-        let read = self
-            .reader
-            .read_until(b'\n', &mut self.line)
-            .map_err(|error| unreadable(&self.path, &error))?;
-        if self.line.last() != Some(&b'\n') {
-            // A partial line stays unread for good: `limit` stops a later call before it.
-            self.limit = self.next.offset;
-            return Ok(false);
+        self.line.start = self.line.end;
+        loop {
+            let mut unread = &self.buffer[self.line.end..self.filled];
+            self.line.end += unread.skip_until(b'\n').expect("memory reads");
+            if self.line().last() == Some(&b'\n') {
+                break;
+            }
+            let read = self.fill();
+            if read.map_err(|error| unreadable(&self.path, &error))? == 0 {
+                // A partial line stays unread for good: `limit` stops a later call before it.
+                self.limit = self.next.offset;
+                return Ok(false);
+            }
         }
+        self.took_line();
+        Ok(true)
+    }
+
+    /// `read_line` for a line that is in `buffer` whole and that `Body::scanned` reads.
+    fn scanned<B: Body>(&mut self) -> Option<Entry<B>> {
+        let unread = &self.buffer[self.line.end..self.filled];
+        let (entry, len) = B::scanned(unread, self.next.offset)?;
+        self.line = self.line.end..self.line.end + len;
+        self.took_line();
+        Some(entry)
+    }
+
+    /// `line` is a new one.
+    fn took_line(&mut self) {
         self.start = self.next;
         self.next = Position {
-            offset: self.next.offset + read as u64,
+            offset: self.next.offset + self.line.len() as u64,
             lines: self.next.lines + 1,
         };
-        Ok(true)
+    }
+
+    /// Reads on in the file, behind the start of a line in `line`, which it moves to the front of
+    /// `buffer`. Returns how many bytes, 0 at the end of the file.
+    fn fill(&mut self) -> io::Result<usize> {
+        self.buffer.copy_within(self.line.clone(), 0);
+        self.filled = self.line.len();
+        self.line = 0..self.filled;
+        if self.filled == self.buffer.len() {
+            self.buffer.resize((2 * self.filled).max(LOG_READ), 0);
+        }
+        let read = loop {
+            match self.file.read(&mut self.buffer[self.filled..]) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                read => break read?,
+            }
+        };
+        self.filled += read;
+        Ok(read)
     }
 
     fn bad_line(&self) -> Error {

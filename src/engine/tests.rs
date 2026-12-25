@@ -366,7 +366,7 @@ fn open(body: &[u8]) -> &[u8] {
 
 /// The kind of each record of a thread's history, read from its log.
 fn kinds(scratch: &Scratch, thread: &str) -> Vec<&'static str> {
-    let history = History::load(&scratch.home(), thread, |call: &ToolCall| {
+    let history = <History>::load(&scratch.home(), thread, |call: &ToolCall| {
         panic!("call {} has no result", call.call_id)
     })
     .unwrap();
@@ -923,7 +923,7 @@ fn cut_off(items: &[String], reason: &str) -> Reply {
 /// The ids of the calls whose results are in the thread's log on disk now. Reads without the
 /// lock, as a fork does.
 fn results_on_disk(scratch: &Scratch, thread: &str) -> Vec<String> {
-    let history = History::load(&scratch.home(), thread, |_| {
+    let history = <History>::load(&scratch.home(), thread, |_| {
         RawValue::from_string("null".to_owned()).unwrap()
     })
     .unwrap();
@@ -1633,7 +1633,7 @@ fn prompts_that_waited_for_another_process_come_after_its_words_in_their_order()
         });
         // The steering message arrived first and is logged last.
         thread.turn(waiting, &sink).await.result.unwrap();
-        let history = History::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
+        let history = <History>::load(&scratch.home(), &id, |_| unreachable!()).unwrap();
         let mut asked: Vec<_> = (history.entries().iter())
             .filter_map(|entry| match &entry.record {
                 Record::Asked(asked) => Some((asked.order, asked.typed.as_deref().unwrap())),

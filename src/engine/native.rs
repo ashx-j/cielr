@@ -10,9 +10,9 @@
 //!   instruction file changed on disk.
 //! - Every later record that is a request item holds the item's JSON, the bytes the request
 //!   sends: the provider's items as it sent them, and cielR's own messages and tool results as
-//!   cielR wrote them. A request borrows these bodies from the history (`Lent`) and puts them
-//!   back afterwards, so the history is never copied. An item with images holds the names of
-//!   its image files, and becomes an `InputItem` that reads each file as the request is written.
+//!   cielR wrote them. Memory holds only its place in the log (`LogItem`), and a request reads it
+//!   from there as it is written. An item with images holds the names of its image files, and
+//!   becomes an `InputItem` that reads each file as the request is written.
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
@@ -74,14 +74,15 @@ use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 
 use self::bodies::{
-    ConfigBody, Front, Lent, PartBody, PrefixBody, StoredMessage, encode_front, interrupted_result,
-    logged_offers, message_body, output_record, prefix_body, result_record, stored_offers,
-    tools_offered,
+    ConfigBody, Front, Items, PartBody, PrefixBody, StoredMessage, encode_front,
+    interrupted_result, logged_offers, message_body, output_record, prefix_body, result_record,
+    stored_offers, tools_offered,
 };
 use self::compact::{Fit, Room};
 use super::changed::{Changes, Granted, Writes};
-use super::compaction;
-use super::log::{Log, blocking, held_blocks, hold, lock, log_failure, ordered};
+use super::log::{
+    self, blocking, held_blocks, hold, lock, log_failure, ordered, read_failure, read_slices,
+};
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
@@ -105,9 +106,9 @@ use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::prompt::{self, SystemPrompt};
 use crate::session::fork::{self, ForkCopy};
-use crate::session::history::{self, History};
+use crate::session::history;
 use crate::session::record::{
-    self, Header, Held, LOG_VERSION, Record, Rejection, Subject, ToolResult, TurnEnd,
+    self, Header, Held, LOG_VERSION, LogItem, Record, Rejection, Subject, TurnEnd,
 };
 use crate::session::{self, Paths};
 use crate::tools::background::Exit;
@@ -123,8 +124,16 @@ const NAMESPACE_DESCRIPTION: &str = "cielR's own tools.";
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
 
+/// A native thread's history keeps of each request item its place in the log.
+pub(super) type History = history::History<LogItem>;
+pub(super) type Entry = record::Entry<LogItem>;
+type Log = log::Log<LogItem>;
+
 /// What a block says when the review's log line could not be written.
 const UNLOGGED_REVIEW: &str = "cielR could not write the review to the session log.";
+
+/// What a block says when the calls and words a review shows could not be read.
+const UNREADABLE_LOG: &str = "cielR could not read the session log.";
 
 /// What a block says when a changed file the review showed is not the same after it.
 const CHANGED_MEANWHILE: &str = "A file the agent changed was changed again during the review.";
@@ -533,13 +542,10 @@ impl LastUsed {
             })
         });
         reported.unwrap_or_else(|| {
-            let marks =
-                |record: &Record| matches!(record, Record::TurnEnd(_) | Record::Compaction(_));
-            let last = history
-                .entries()
-                .iter()
-                .rev()
-                .find(|entry| marks(&entry.record));
+            let last =
+                history.entries().iter().rev().find(|entry| {
+                    matches!(entry.record, Record::TurnEnd(_) | Record::Compaction(_))
+                });
             let front = history
                 .prefix()
                 .and_then(|prefix| encode_front(prefix, want, None, api).ok());
@@ -565,7 +571,7 @@ fn fork_records(
     let logged = Logged::read(history);
     let mut records = background::forked(history.entries());
     let header = history.header();
-    if environment_cwd(history).as_deref() != Some(&*header.cwd)
+    if environment_cwd(history)?.as_deref() != Some(&*header.cwd)
         && let Some(prefix) = history.prefix()
     {
         let mut body: PrefixBody = serde_json::from_str(prefix.get()).map_err(|error| {
@@ -601,17 +607,23 @@ fn fork_records(
 
 /// The cwd the last environment item of `history` names, which is the one its prefix was made in.
 /// The source's own cwd may be another one: a fork's history starts with its parent's turns.
-fn environment_cwd(history: &History) -> Option<String> {
+fn environment_cwd(history: &History) -> io::Result<Option<String>> {
     let item = (history.entries().iter().rev()).find_map(|entry| match &entry.record {
-        Record::User(body) if compaction::is_environment(body) => Some(body),
+        Record::User(item) if item.environment => Some(item),
         _ => None,
-    })?;
-    let message: StoredMessage = serde_json::from_str(item.get()).ok()?;
-    let Some(PartBody::InputText { text }) = message.content.first() else {
-        return None;
+    });
+    let Some(item) = item else {
+        return Ok(None);
     };
-    let cwd = text.lines().find_map(|line| line.strip_prefix("cwd: "));
-    cwd.map(str::to_owned)
+    let body = history.read(item)?;
+    let message = serde_json::from_str::<StoredMessage>(body.get());
+    Ok(message.ok().and_then(|message| {
+        let Some(PartBody::InputText { text }) = message.content.first() else {
+            return None;
+        };
+        let cwd = text.lines().find_map(|line| line.strip_prefix("cwd: "));
+        cwd.map(str::to_owned)
+    }))
 }
 
 impl<C: Credentials> NativeThread<C> {
@@ -639,7 +651,7 @@ impl<C: Credentials> NativeThread<C> {
                 Ok::<_, session::Error>((
                     Logged::read(history),
                     held_blocks(history),
-                    logged_offers(history),
+                    logged_offers(history)?,
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api),
                 ))
@@ -1094,7 +1106,7 @@ struct Round {
     appended: Cell<usize>,
 }
 
-impl<C: Credentials, S: Sink> Changes for Turn<'_, C, S> {
+impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
     fn log(&self) -> &Arc<Mutex<Log>> {
         &self.thread.log
     }
@@ -1196,9 +1208,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Ok(Stop::Cancelled);
         };
         let (mut front, read_with_front) = self.front(new).await?;
-        let first = !lock(&thread.log).history.entries().iter().any(
-            |entry| matches!(&entry.record, Record::User(body) if compaction::is_environment(body)),
-        );
+        let first = !(lock(&thread.log).history.entries().iter())
+            .any(|entry| matches!(&entry.record, Record::User(item) if item.environment));
         if let Some(prompt) = prompt {
             self.stage(prompt).await?;
         }
@@ -1480,10 +1491,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let held = mem::take(&mut prompt.held);
         let dropped = mem::take(&mut prompt.dropped);
         let mut asked = prompt.asked.take();
-        let is_message = |record: &Record| matches!(record, Record::User(_));
-        let started = (self.pending.borrow().iter()).any(|pending| is_message(&pending.record))
+        let started = (self.pending.borrow().iter())
+            .any(|pending| matches!(pending.record, Record::User(_)))
             || (lock(&self.thread.log).history.entries().iter())
-                .any(|entry| is_message(&entry.record));
+                .any(|entry| matches!(entry.record, Record::User(_)));
         if let (true, Some(asked)) = (started, &mut asked) {
             asked.opening = None;
         }
@@ -1627,29 +1638,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// result the result "interrupted", in memory and in the log, and drops the reasoning items
     /// nothing follows, so the provider takes the next request.
     async fn repair_history(&self) -> Result<(), Failure> {
-        let results = {
+        {
             let mut log = lock(&self.thread.log);
             log.history.drop_cut_reasoning();
-            let mut open: Vec<&record::ToolCall> = Vec::new();
-            for entry in log.history.entries() {
-                match &entry.record {
-                    Record::ToolCall(call) => open.push(call),
-                    Record::ToolResult(result) => {
-                        open.retain(|call| call.call_id != result.call_id)
-                    }
-                    _ => {}
-                }
+            if !log.history.has_open_calls() {
+                return Ok(());
             }
-            open.into_iter()
-                .map(|call| {
-                    Record::ToolResult(ToolResult {
-                        call_id: call.call_id.clone(),
-                        item: interrupted_result(call),
-                        interrupted: true,
-                    })
-                })
-                .collect()
-        };
+        }
+        let results = |log: &mut Log| log.history.interrupted_results();
+        let results = self.thread.with_log(results).await.map_err(read_failure)?;
         self.append(results, false).await
     }
 
@@ -1677,11 +1674,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
             let takes = |level: &str| has_level && takes_level(efforts, level);
-            let (log, paths) = (&self.thread.log, &self.thread.paths);
-            let lent = Lent::new(log, paths, &self.pending.borrow(), takes)?;
+            let blobs = self.thread.paths.blobs();
+            let api = self.thread.shared.config.api;
+            let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
+            let Some(read) = self.uninterrupted(items.read_images(&blobs)).await else {
+                return Ok(None);
+            };
+            read?;
+            items.add_new(&self.pending.borrow(), &blobs)?;
             let request = Request {
                 prefix: front,
-                items: &lent.items,
+                items: &items.list,
             };
             let send = self.thread.client.send(&request, |event| {
                 output_began.set(true);
