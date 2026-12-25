@@ -1,0 +1,147 @@
+//! From an address to an open link: the name lookup, the TCP connection, the proxy and TLS.
+
+use std::future::poll_fn;
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::pin::pin;
+
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::ReadBuf;
+use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::time::timeout;
+
+use super::link::Link;
+use super::proxy::{Proxy, Scheme};
+use super::url::{Url, bare};
+use super::{Tls, head, user_agent};
+use crate::limits::{HTTP_KEEPALIVE, HTTP_OTHER_FAMILY_AFTER, HTTP_TUNNEL_HEAD_MAX_BYTES};
+
+/// Opens a link to the server of `url`, or to the proxy that takes requests for it in plain text.
+pub async fn open(url: &Url, proxy: Option<&Proxy>, tls: Option<&Tls>) -> io::Result<Link> {
+    let tls = || tls.ok_or_else(|| io::Error::other("this client speaks no TLS"));
+    let link = match proxy {
+        None => Link::tcp(tcp(url.host(), url.port()).await?),
+        Some(proxy) => {
+            if let Scheme::Socks(scheme) = &proxy.scheme {
+                return Err(io::Error::other(format!("unsupported scheme {scheme}")));
+            }
+            let mut link = Link::tcp(tcp(&proxy.host, proxy.port).await?);
+            if proxy.scheme == Scheme::Https {
+                let config = match url.https {
+                    true => &tls()?.to_proxies,
+                    false => &tls()?.to_servers,
+                };
+                link = link.secured(config.clone(), &proxy.host).await?;
+            }
+            if url.https {
+                tunnel(&mut link, url, proxy.credentials.as_deref()).await?;
+            }
+            link
+        }
+    };
+    match url.https {
+        true => link.secured(tls()?.to_servers.clone(), url.host()).await,
+        false => Ok(link),
+    }
+}
+
+/// Connects to the first address of `host` that answers. A host may have addresses of 2 kinds,
+/// IPv6 and IPv4, 1 of which may not work here. The kind the system names first gets a head
+/// start of `HTTP_OTHER_FAMILY_AFTER`.
+async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    if host.is_empty() {
+        return Err(io::Error::other("the address has no host"));
+    }
+    let addresses: Vec<SocketAddr> = lookup_host((bare(host), port)).await?.collect();
+    let preferred = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let (first, second): (Vec<_>, Vec<_>) =
+        (addresses.into_iter()).partition(|address| address.is_ipv6() == preferred);
+    if second.is_empty() {
+        return any_of(&first).await;
+    }
+    let mut first = pin!(any_of(&first));
+    let mut second = pin!(any_of(&second));
+    if let Ok(connected) = timeout(HTTP_OTHER_FAMILY_AFTER, first.as_mut()).await {
+        return match connected {
+            Ok(stream) => Ok(stream),
+            Err(_) => second.await,
+        };
+    }
+    tokio::select! {
+        connected = first.as_mut() => match connected {
+            Ok(stream) => Ok(stream),
+            Err(_) => second.await,
+        },
+        connected = second.as_mut() => match connected {
+            Ok(stream) => Ok(stream),
+            Err(_) => first.await,
+        },
+    }
+}
+
+/// Tries `addresses` in order. Fails with the error of the first one.
+async fn any_of(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut failed = None;
+    for address in addresses {
+        match connect(*address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    let none = || io::Error::new(io::ErrorKind::NotConnected, "Network unreachable");
+    Err(failed.unwrap_or_else(none))
+}
+
+async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    // A peer that vanished is noticed within about a minute, also while a model thinks and sends
+    // nothing. A socket that takes none of these options works without them.
+    let options = SockRef::from(&socket);
+    let keepalive = TcpKeepalive::new()
+        .with_time(HTTP_KEEPALIVE)
+        .with_interval(HTTP_KEEPALIVE);
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(crate::limits::HTTP_KEEPALIVE_PROBES);
+    let _ = options.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    let _ = options.set_tcp_user_timeout(Some(crate::limits::HTTP_UNACKNOWLEDGED_MAX));
+    let stream = socket.connect(address).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Asks the proxy at the end of `link` for a connection to the server of `url`.
+async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Result<()> {
+    let refused = |why: &str| Err(io::Error::other(format!("tunnel error: {why}")));
+    let to = format!("{}:{}", url.host(), url.port());
+    let mut ask = format!(
+        "CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nuser-agent: {}\r\n",
+        user_agent()
+    );
+    if let Some(credentials) = credentials {
+        ask += &format!("proxy-authorization: {credentials}\r\n");
+    }
+    ask += "\r\n";
+    link.queue(&[IoSlice::new(ask.as_bytes())])?;
+    poll_fn(|cx| link.poll_flush(cx)).await?;
+
+    let mut answer = vec![0; HTTP_TUNNEL_HEAD_MAX_BYTES];
+    let mut filled = 0;
+    while filled < answer.len() {
+        let mut into = ReadBuf::new(&mut answer[filled..]);
+        match poll_fn(|cx| link.poll_read(cx, &mut into)).await? {
+            0 => return refused("unexpected end of file"),
+            read => filled += read,
+        }
+        match head::parse(&answer[..filled]) {
+            Ok(None) => {}
+            Ok(Some(head)) if head.status == 200 => return Ok(()),
+            Ok(Some(head)) if head.status == 407 => return refused("proxy authorization required"),
+            Ok(Some(_)) | Err(_) => return refused("unsuccessful"),
+        }
+    }
+    refused("proxy response headers too long")
+}

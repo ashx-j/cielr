@@ -255,7 +255,6 @@ async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failu
 /// Runs `test` like `testkit::run`, on a runtime with 1 blocking thread, which `hold_files`
 /// can hold.
 fn run_on_one_blocking_thread<F: Future>(test: F) -> F::Output {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
