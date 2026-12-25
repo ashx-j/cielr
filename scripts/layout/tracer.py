@@ -91,7 +91,7 @@ def trace(program, command, **options):
             log = os.open(options["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.dup2(log, 1)
             os.dup2(log, 2)
-        os.execvpe(command[0], [str(part) for part in command], options.get("env", os.environ))
+        os.execvp(command[0], [str(part) for part in command])
     _, status = os.waitpid(root, 0)
     if not os.WIFSTOPPED(status):
         reason = os.strerror(os.WEXITSTATUS(status)) if os.WIFEXITED(status) else f"signal {os.WTERMSIG(status)} ended it"

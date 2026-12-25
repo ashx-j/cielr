@@ -52,8 +52,8 @@ MANY = 4
 SMALL_BYTES = 256
 # Code that exists once for each kind of processor. The recording one runs only its own.
 PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
-# What `check` allows, in percent. 30 pull requests later it was 21 and 7, and a thread held 0.5 MiB
-# more than with a new list.
+# What `check` allows, in percent: listed functions that are not in the binary, and functions the
+# sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
