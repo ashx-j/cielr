@@ -156,6 +156,12 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Whether an empty line is in `bytes`, as at the end of every head.
+pub fn has_empty_line(bytes: &[u8]) -> bool {
+    let ends = |rest: &[u8]| rest.starts_with(b"\n\n") || rest.starts_with(b"\n\r\n");
+    (0..bytes.len()).any(|at| ends(&bytes[at..]))
+}
+
 /// Reads the head at the start of `bytes`, `None` while it is not whole.
 pub fn parse(bytes: &[u8]) -> Result<Option<Head>, &'static str> {
     let mut lines = [httparse::EMPTY_HEADER; HTTP_HEADERS_MAX];
@@ -269,6 +275,19 @@ mod tests {
             assert_eq!(headers.add(name, "x"), Err(BadHeader::Name), "{name:?}");
         }
         assert_eq!(headers, Headers::default());
+    }
+
+    #[test]
+    fn the_end_of_a_head_shows_wherever_it_was_cut() {
+        for end in ["\r\n\r\n", "\n\n", "\n\r\n"] {
+            let head = format!("HTTP/1.1 200 OK\r\na: b{end}");
+            assert!(parse(head.as_bytes()).unwrap().is_some(), "{end:?}");
+            for cut in 0..head.len() {
+                assert!(!has_empty_line(&head.as_bytes()[..cut]), "{end:?} at {cut}");
+                let new = &head.as_bytes()[cut.saturating_sub(2)..];
+                assert!(has_empty_line(new), "{end:?} at {cut}");
+            }
+        }
     }
 
     fn framing(head: &str) -> Result<Framing, &'static str> {

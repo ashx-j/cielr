@@ -22,6 +22,8 @@ pub struct Connection {
     buffer: Vec<u8>,
     /// The bytes of `buffer` that arrived and nobody took yet.
     unread: Range<usize>,
+    /// How many of the unread bytes hold no whole head, as a look at them showed.
+    headless: usize,
     failed: Option<FailedSend>,
 }
 
@@ -38,6 +40,7 @@ impl Connection {
             link,
             buffer: vec![0; READ_BYTES],
             unread: 0..0,
+            headless: 0,
             failed: None,
         }
     }
@@ -131,7 +134,13 @@ impl Connection {
     /// The head of the answer, after any interim ones.
     pub fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Head>> {
         loop {
-            if let Some(head) = head::parse(self.unread()).map_err(io::Error::other)? {
+            // Parsing a long head again after each small read would take many seconds of CPU.
+            let headless = std::mem::replace(&mut self.headless, self.unread.len());
+            let new = &self.unread()[headless.saturating_sub(2)..];
+            if (headless == 0 || head::has_empty_line(new))
+                && let Some(head) = head::parse(self.unread()).map_err(io::Error::other)?
+            {
+                self.headless = 0;
                 self.take(head.bytes, 0);
                 if head.is_interim() {
                     continue;
