@@ -1,8 +1,9 @@
 //! C's allocation functions over the same heap. musl reads folders, finds addresses and resolves
 //! paths in memory of `malloc`. zig links one of its own, which holds 6 pages for that.
 //!
-//! zig's `strdup` calls zig's `malloc` whatever else is linked, so it is here too. `build.rs` has
-//! the linker refuse a program in which something still reaches zig's.
+//! zig's `strdup` uses zig's `malloc` whatever else is linked, so it is here too. So do `strndup`,
+//! `aligned_alloc` and others that no library here calls. `scripts/one-malloc.ld` has the linker
+//! refuse a program that does. It cannot see `malloc_usable_size`, so that one is here.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::ffi::{CStr, c_char, c_void};
@@ -92,4 +93,12 @@ pub unsafe extern "C" fn strdup(text: *const c_char) -> *mut c_char {
         }
         copy
     }
+}
+
+#[cfg_attr(target_env = "musl", unsafe(no_mangle))]
+pub unsafe extern "C" fn malloc_usable_size(memory: *mut c_void) -> usize {
+    if memory.is_null() {
+        return 0;
+    }
+    unsafe { block_of(memory).1.size() - ALIGN }
 }

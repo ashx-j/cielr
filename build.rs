@@ -6,9 +6,11 @@ use std::path::Path;
 use std::{env, fs};
 
 const ORDER: &str = "scripts/layout/order.txt";
+const ONE_MALLOC: &str = "scripts/one-malloc.ld";
 
 fn main() {
     println!("cargo::rerun-if-changed={ORDER}");
+    println!("cargo::rerun-if-changed={ONE_MALLOC}");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         return;
     }
@@ -30,14 +32,8 @@ fn main() {
     // What the list leaves out is cold, apart from cielR's own unnamed constants. Those get new
     // names with every change, and come first among the `.Lanon`. A connection reads ring's. The
     // assembly has 1 section for each file, `.text`.
-    //
-    // Nothing may reach zig's `malloc`, since `src/heap/c.rs` has cielR's. The linker fails if
-    // anything does.
     let script = format!(
-        "SECTIONS {{
-/DISCARD/ : {{ *(.bss..Lheap.SmpAllocator.global) }}
-.text.hot : {{\n*(.text)\n{functions}}}
-}} INSERT BEFORE .text;
+        "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{
 .rodata : {{ *(.rodata.cst* .rodata.str*)\n{constants}}}
 .rodata.cold : {{ *libring*:*(.rodata .rodata.*) *(.rodata..Lanon.*) *(.rodata._R* .rodata.unlikely.* .rodata..L*) }}
@@ -47,4 +43,5 @@ SECTIONS {{ .data.rel.ro : {{\n{pointers}*(.data.rel.ro..Lanon.*) }} }} INSERT A
     let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
     fs::write(&path, script).expect("the linker script is writable");
     println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
+    println!("cargo::rustc-link-arg-bins=-Wl,-T,{ONE_MALLOC}");
 }

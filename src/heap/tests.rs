@@ -648,6 +648,7 @@ fn c_gets_blocks_that_keep_their_size() {
         let mut memory = c::strdup(c"cielR".as_ptr()).cast::<u8>();
         for size in [6, 700, 9 * PAGE, 3 * CHUNK, 9 * PAGE, 6] {
             memory = c::realloc(memory.cast(), size).cast();
+            assert_eq!(c::malloc_usable_size(memory.cast()), size);
             assert!(memory.addr().is_multiple_of(16));
             memory.add(6).write_bytes(9, size - 6);
             assert_eq!(slice::from_raw_parts(memory, 6), b"cielR\0");
