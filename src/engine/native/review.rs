@@ -12,7 +12,7 @@ use super::{
     CHANGED_MEANWHILE, Call, Entry, History, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
     blocking, named,
 };
-use crate::approvals::files::{ChangedFiles, Content, Pending};
+use crate::approvals::files::{ChangedFiles, Content, FileHash, Pending};
 use crate::approvals::{
     self, Action, ActionState, LastAsked, Owner, Patience, ReviewInput, ReviewModel, Target,
     Verdict, needs_review,
@@ -32,7 +32,7 @@ pub(super) struct Reviewed {
     /// The changed files the block is about, which `Verdict::Block` names.
     pub cited: Vec<Content>,
     /// The hash of the content the call would give its file, when any command may run that.
-    pub judged: Option<String>,
+    pub judged: Option<FileHash>,
     /// The result of an `edit` that does not fit its file, which must not run: the file may change
     /// so that it fits.
     pub unfit: Option<String>,
