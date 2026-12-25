@@ -32,7 +32,7 @@
 # The scripts are those of origin/climb/lab. LAB=<commit> takes them from another one, to try a change of them.
 set -euo pipefail
 mode=$1 name=$2 binaries=$3; shift 3
-repo=ashx-j/cielr branch=climb-run/$name-$(date +%s)
+repo=ashx-j/cielr branch=climb-run/$name-$(date +%s)-$$  # 2 runs can start in the same second.
 own=refs/climb/lab-$$  # Not FETCH_HEAD, which 2 runs at once would share.
 git fetch -q origin "+climb/lab:$own"
 lab=$(git rev-parse "${LAB:-$own}^{commit}")
@@ -44,7 +44,7 @@ git rm -rqf --cached .github/workflows
 job=$(git show "$lab:climb/ci/$mode.yml" | sed "s|@BINARIES@|$binaries|; s|@ONE@|${1:-}|; s|@TWO@|${2:-}|")
 git update-index --add --cacheinfo "100644,$(git hash-object -w --stdin <<<"$job"),.github/workflows/run.yml"
 commit=$(git commit-tree "$(git write-tree)" -p "$lab" -m "Run $mode for $name")
-git push -q origin "$commit:refs/heads/$branch" 2>/dev/null
+git push -q origin "$commit:refs/heads/$branch" 2>/dev/null || { echo "cannot push $branch, so nothing runs" >&2; exit 1; }
 echo "started on $branch"
 # Asks GitHub's API, whose 5,000 calls per hour all agents share, and waits when they are used up.
 ask() { until "$@"; do sleep 300; done; }

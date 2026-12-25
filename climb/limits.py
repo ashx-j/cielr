@@ -107,8 +107,11 @@ class Model(lab.Model):
         super().answer(c, items(self.reqs[-1][2].decode(errors="replace")) if callable(items) else items)
 
     def joined(self, c):
-        """Notes the bytes of the handshake, which are all that came so far but what is still unread."""
-        self.greeted[c] = bytes_in(c) - struct.unpack("i", fcntl.ioctl(c, termios.FIONREAD, bytes(4)))[0]
+        """Notes the bytes of the handshake, which are all that came so far but what is still unread.
+        The first request can arrive between the 2 questions, so it asks until none did."""
+        came = None
+        while came != (came := bytes_in(c)): unread = struct.unpack("i", fcntl.ioctl(c, termios.FIONREAD, bytes(4)))[0]
+        self.greeted[c] = came - unread
         super().joined(c)
 
     def drop(self):
