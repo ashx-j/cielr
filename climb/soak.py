@@ -443,6 +443,7 @@ def many(a):
             for x in xs: x.end(); x.w.end()
 
 MAPPING = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) (\S+) \S+ \S+ \d+ *(.*)\n((?:\w+: .*\n)+)", re.M)
+def khugepaged(ms): subprocess.run(["sudo", "tee", "/sys/kernel/mm/transparent_hugepage/khugepaged/scan_sleep_millisecs"], input=str(ms).encode(), stdout=subprocess.DEVNULL, check=True)
 def huge(a):
     """What each process holds and what its huge pages are in, 1, 5 and 20 at once, `--turns` times each. Where Linux puts memory
     differs for each process, so few of them tell little."""
@@ -450,8 +451,11 @@ def huge(a):
         for n in range(times):
             for label, binary in a.binaries[::1 if n % 2 else -1]:
                 ws = [World(label, binary, argparse.Namespace(**{**vars(a), "seed": f"{a.seed}-{n}-{i}"})) for i in range(count)]; xs = [w.start() for w in ws]; [x.new() for x in xs]
-                for at, turns in ("empty", 0), ("1 turn", 1), ("10 turns", 9):
-                    [x.turn(small(x.w)) for x in xs for _ in range(turns)]; time.sleep(.5)
+                def idle(): khugepaged(100); time.sleep(40); khugepaged(10000)  # Linux also gathers small pages into huge ones later, by default a few MiB in 10 s.
+                def large(): [x.turn([[loud(x.w, 400_000), {"call": "read", "args": {"path": "src/big.rs"}}], [{"text": x.w.text(300)}]], more=[x.w.image(4_900_000)]) for x in xs]
+                phases = [("empty", lambda: 0), ("1 turn", lambda: [x.turn(small(x.w)) for x in xs]), ("10 turns", lambda: [x.turn(small(x.w)) for x in xs for _ in range(9)])]
+                for at, act in phases + ([("idle", idle), ("large turn", large), ("idle again", idle)] if count == 20 else []):
+                    act(); time.sleep(.5)
                     for x in xs:
                         text = Path(f"/proc/{x.pid}/smaps").read_text(); names = stacks(x); held, sums = [], collections.Counter()
                         for m in MAPPING.finditer(text):
