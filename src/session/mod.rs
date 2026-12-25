@@ -37,7 +37,6 @@ pub mod prune;
 pub mod record;
 #[cfg(target_arch = "x86_64")]
 mod scan;
-pub mod stored;
 pub mod sum;
 #[cfg(test)]
 pub mod tests;

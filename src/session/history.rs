@@ -19,7 +19,6 @@ use super::record::{
 };
 #[cfg(target_arch = "x86_64")]
 use super::scan;
-use super::stored::StoredFile;
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
@@ -36,7 +35,7 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 #[derive(Debug)]
 pub struct LogFile {
     path: PathBuf,
-    file: StoredFile,
+    file: File,
     /// A read found that something else changed or cut the file.
     changed: AtomicBool,
 }
@@ -50,18 +49,13 @@ impl LogFile {
     fn new(path: PathBuf, file: File) -> LogFile {
         LogFile {
             path,
-            file: StoredFile::from(file),
+            file,
             changed: AtomicBool::new(false),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Reads from `at` on what is there without a wait, as `StoredFile` does.
-    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
-        self.file.read_cached(buffer, at)
     }
 
     /// `load_ahead` of this log.
@@ -72,12 +66,12 @@ impl LogFile {
     /// Writes `bytes` from `at` on.
     fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
-        return std::os::unix::fs::FileExt::write_all_at(&*self.file, bytes, at);
+        return std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at);
         #[cfg(windows)]
         {
             let (mut bytes, mut at) = (bytes, at);
             while !bytes.is_empty() {
-                match std::os::windows::fs::FileExt::seek_write(&*self.file, bytes, at) {
+                match std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(written) => {
                         bytes = &bytes[written..];
@@ -107,11 +101,29 @@ impl LogFile {
 
     /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
-        let read = self.file.read_exact_at(buffer, at);
-        read.map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => self.has_changed(),
-            _ => error,
-        })
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at).map_err(
+            |error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => self.has_changed(),
+                _ => error,
+            },
+        );
+        #[cfg(windows)]
+        {
+            let (mut buffer, mut at) = (buffer, at);
+            while !buffer.is_empty() {
+                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
+                    Ok(0) => return Err(self.has_changed()),
+                    Ok(read) => {
+                        buffer = &mut buffer[read..];
+                        at += read as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -160,15 +172,6 @@ impl LogSlice {
         self.log.read_exact_at(&mut bytes, self.at)?;
         self.log.check(Sum::of(&bytes), self.sum)?;
         json(bytes)
-    }
-
-    /// The item when the page cache holds all of it.
-    pub fn cached(&self) -> Option<Box<RawValue>> {
-        let mut bytes = vec![0; self.len];
-        let whole = self.log.read_cached(&mut bytes, self.at) == self.len;
-        (whole && Sum::of(&bytes) == self.sum)
-            .then(|| json(bytes).ok())
-            .flatten()
     }
 }
 

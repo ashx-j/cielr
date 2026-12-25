@@ -390,13 +390,12 @@ struct Wanted<'l> {
 }
 
 /// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
-/// the end of a `piece`. Returns how many bytes. What the page cache lacks comes from the blocking
-/// pool, and then `piece` grows. The first time, unless `loading`, Linux gets to load all that is
-/// ahead at once, so a request waits for a slow disk about once and not once per piece.
+/// the end of a `POOLED_PIECE`. Returns how many bytes. The first time, unless `loading`, Linux gets
+/// to load all that is ahead at once, so a request waits for a slow disk about once and not once per
+/// piece.
 async fn read_log(
     wanted: Wanted<'_>,
     buffer: &mut Buffer,
-    piece: &mut usize,
     loading: &mut bool,
     reading: &Reading,
 ) -> Result<usize, Stop> {
@@ -406,14 +405,7 @@ async fn read_log(
         need,
         ahead,
     } = wanted;
-    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
-    let len = most(*piece, buffer.filled);
-    let cached = log.read_cached(buffer.free(len), at);
-    if cached >= need {
-        return Ok(cached);
-    }
-    *piece = POOLED_PIECE;
-    let len = most(*piece, buffer.filled);
+    let len = (POOLED_PIECE - buffer.filled).min(ahead).max(need);
     let (from, mut taken) = (log.clone(), std::mem::take(buffer));
     let load = !std::mem::replace(loading, true) && ahead > len;
     let read = reading.pooled(log.path(), move || {
@@ -441,7 +433,6 @@ pub(super) struct LogWindow<'r> {
     /// How many bytes of `buffer` are the log's from `start` on.
     len: usize,
     buffer: Buffer,
-    piece: usize,
     loading: bool,
     /// Where the request's last item ends. Nothing past it is read ahead.
     end: u64,
@@ -458,7 +449,6 @@ impl<'r> LogWindow<'r> {
             start: 0,
             len: 0,
             buffer: Buffer::default(),
-            piece: BODY_PIECE,
             loading: false,
             end: ends.max().unwrap_or(0),
             reading,
@@ -482,8 +472,7 @@ impl<'r> LogWindow<'r> {
                 need: slice.len,
                 ahead: (self.end - slice.at) as usize,
             };
-            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut self.loading, self.reading);
+            let read = read_log(wanted, &mut self.buffer, &mut self.loading, self.reading);
             self.len = read.await?;
             self.start = slice.at;
         }
@@ -656,6 +645,7 @@ impl BodyWriter<'_, '_> {
         // The item to write next, how many of its bytes are written, and their sum.
         let (mut index, mut written, mut sum) = (0, 0, Sum::default());
         let mut loading = false;
+        self.piece = POOLED_PIECE;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
@@ -671,8 +661,7 @@ impl BodyWriter<'_, '_> {
                 need: 1,
                 ahead,
             };
-            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut loading, self.reading).await?;
+            let read = read_log(wanted, &mut self.buffer, &mut loading, self.reading).await?;
 
             let Buffer { bytes, filled } = &mut self.buffer;
             let (start, end) = (*filled, *filled + read);
