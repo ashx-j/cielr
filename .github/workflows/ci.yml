@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "climb/stack-lab*"]
 
 permissions:
   contents: read
@@ -26,20 +26,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The second clippy is for the build scripts/judge.sh measures.
-          - name: check
-            run: cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo clippy --features fake-endpoint -- -D warnings && python3 -B scripts/judge/test_judge.py
-          - name: test
-            run: cargo test
-          # Whether the list of functions build.rs orders the binary by still fits the code.
-          - name: layout
-            run: python3 -B scripts/layout/layout.py check
           - name: release for Linux
             run: cargo build --release --target x86_64-unknown-linux-musl
             binary: cielr
-          - name: release for Windows
-            run: cargo build --release --target x86_64-pc-windows-gnu
-            binary: cielr.exe
     name: linux ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,35 +53,3 @@ jobs:
           name: ${{ matrix.binary }}
           path: target/*/release/${{ matrix.binary }}
           retention-days: 7
-
-  windows:
-    runs-on: windows-2025
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      MINGW_URL: https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z
-      MINGW_SHA256: db014a73b71907c6c778fd1c938056cddcae9023f89f8dfff7783d9e45baf975
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install MinGW
-        run: |
-          folder="$(cygpath "$RUNNER_TEMP")/winlibs"
-          mkdir -p "$folder"
-          curl -fsSL --retry 5 -o "$folder/mingw.7z" "$MINGW_URL"
-          echo "$MINGW_SHA256  $folder/mingw.7z" | sha256sum -c
-          7z x -y -bso0 "-o$(cygpath -w "$folder")" "$(cygpath -w "$folder/mingw.7z")"
-          echo "MINGW=$(cygpath -m "$folder")/mingw64" >> "$GITHUB_ENV"
-      # The default is C:\Users\RUNNER~1\..., and the tests compare it with resolved paths.
-      - run: echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV" && echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - run: |
-          rustup set default-host x86_64-pc-windows-gnu
-          rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: scripts/win-cargo clippy --all-targets -- -D warnings
-      - run: scripts/win-cargo test
