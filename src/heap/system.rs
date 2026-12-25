@@ -6,6 +6,8 @@ pub use calls::{empty, map, map_chunk, remap, unmap};
 thread_local! {
     /// Whether Linux has no memory left for this thread.
     pub static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether Linux refuses to take pages back from this thread.
+    pub static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn full() -> bool {
@@ -25,8 +27,10 @@ mod calls {
     /// Maps zeroed memory at a multiple of `align`, or returns null.
     pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
         let size = size.next_multiple_of(PAGE);
-        // Linux gives every multiple of `PAGE`. For a larger one, what is too much goes back.
-        let extra = if align > PAGE { align } else { 0 };
+        // Linux gives a multiple of `PAGE`. For a larger one, what is too much goes back. With 1 page
+        // more, a chunk's mapping would have 2 MiB, which Linux puts where a huge page fits. The next
+        // thread's stack would then end there, and take one.
+        let extra = align.saturating_sub(PAGE);
         if full() {
             return null_mut();
         }
@@ -83,14 +87,14 @@ mod calls {
         moved.cast()
     }
 
-    /// Gives the memory of pages back to Linux. They stay mapped, and are zero from then on.
-    pub unsafe fn empty(start: *mut u8, size: usize) {
-        unsafe {
-            // Linux refuses for locked memory.
-            if libc::madvise(start.cast(), size, libc::MADV_DONTNEED) != 0 {
-                start.write_bytes(0, size);
-            }
+    /// Gives the memory of pages back to Linux. They stay mapped and are zero from then on. False when
+    /// Linux refuses, as it does for locked memory, and they are as they were.
+    pub unsafe fn empty(start: *mut u8, size: usize) -> bool {
+        #[cfg(test)]
+        if super::LOCKED.get() {
+            return false;
         }
+        unsafe { libc::madvise(start.cast(), size, libc::MADV_DONTNEED) == 0 }
     }
 }
 
@@ -128,7 +132,8 @@ mod calls {
         unsafe { System.realloc(start, layout(old, PAGE), new.next_multiple_of(PAGE)) }
     }
 
-    pub unsafe fn empty(start: *mut u8, size: usize) {
-        unsafe { start.write_bytes(0, size) }
+    /// Refuses, since a write would be one to a block that is still being dropped.
+    pub unsafe fn empty(_start: *mut u8, _size: usize) -> bool {
+        false
     }
 }

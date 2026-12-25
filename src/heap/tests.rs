@@ -1,9 +1,11 @@
 use std::alloc::{GlobalAlloc, Layout};
-use std::thread;
+use std::process::{Command, ExitStatus};
+use std::sync::mpsc;
+use std::{env, fs, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, MOST_KEPT, PAGE, PAGES, State,
-    chunk_of, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, LEAST_KEPT, MOST_KEPT, PAGE, PAGES,
+    State, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -52,7 +54,7 @@ impl Block {
     }
 
     fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.start, self.layout.size()) }
+        unsafe { slice::from_raw_parts(self.start, self.layout.size()) }
     }
 
     fn fill(&self) {
@@ -62,7 +64,11 @@ impl Block {
     fn resize(&mut self, heap: &Heap, size: usize) {
         self.check(self.layout.size());
         let kept = self.layout.size().min(size);
-        self.start = unsafe { heap.realloc(self.start, self.layout, size) };
+        // A `Vec` that was a boxed slice passes a pointer that is valid for the slice alone.
+        self.start = unsafe {
+            let slice = slice::from_raw_parts_mut(self.start, self.layout.size());
+            heap.realloc(slice.as_mut_ptr(), self.layout, size)
+        };
         assert!(self.start.addr().is_multiple_of(self.layout.align()));
         self.layout = Layout::from_size_align(size, self.layout.align()).unwrap();
         self.check(kept);
@@ -78,6 +84,9 @@ impl Block {
         unsafe { heap.dealloc(self.start, self.layout) };
     }
 }
+
+// SAFETY: only its owner uses the memory.
+unsafe impl Send for Block {}
 
 struct Random(u64);
 
@@ -139,7 +148,8 @@ fn chunks(state: &State) -> usize {
         chunk = head.next;
     }
     assert_eq!(kept, state.kept);
-    assert!(state.unneeded <= kept && kept <= MOST_KEPT);
+    // Under Miri no page goes back.
+    assert!(cfg!(miri) || state.unneeded <= kept && kept <= MOST_KEPT);
     chunks
 }
 
@@ -163,6 +173,35 @@ fn threads_share_a_heap_and_leave_it_empty() {
 }
 
 #[test]
+fn threads_free_each_others_blocks() {
+    let heap = Heap::new();
+    let (mut senders, mut receivers): (Vec<_>, Vec<_>) = (0..4).map(|_| mpsc::channel()).unzip();
+    senders.rotate_left(1);
+    thread::scope(|scope| {
+        for (seed, sender) in senders.into_iter().enumerate() {
+            let (heap, receiver) = (&heap, receivers.remove(0));
+            scope.spawn(move || {
+                let mut random = Random(seed as u64 + 1);
+                for step in 0..STEPS / 4 {
+                    let layout = Layout::from_size_align(random.size(), 8).unwrap();
+                    sender
+                        .send(Block::new(heap, layout, false, step as u8))
+                        .unwrap();
+                    let mut block: Block = receiver.recv().unwrap();
+                    if step % 4 == 0 {
+                        block.resize(heap, random.size());
+                    }
+                    block.free(heap);
+                }
+            });
+        }
+    });
+    let state = heap.lock();
+    assert!(state.slabs.iter().all(|slab| slab.is_null()));
+    chunks(&state);
+}
+
+#[test]
 fn blocks_of_every_class_fill_their_slabs() {
     let heap = Heap::new();
     let mut last = 0;
@@ -170,7 +209,7 @@ fn blocks_of_every_class_fill_their_slabs() {
         let layout = |size| Layout::from_size_align(size, 8).unwrap();
         let count = pages * PAGE / size;
         assert!(count <= 256);
-        let blocks: Vec<Block> = (0..count)
+        let mut blocks: Vec<Block> = (0..count)
             .map(|at| {
                 Block::new(
                     &heap,
@@ -180,6 +219,11 @@ fn blocks_of_every_class_fill_their_slabs() {
                 )
             })
             .collect();
+        let middle = blocks.swap_remove(count / 2);
+        let start = middle.start;
+        middle.free(&heap);
+        blocks.push(Block::new(&heap, layout(size), false, 0));
+        assert_eq!(blocks[count - 1].start, start, "a full slab of {size}");
         let taken = PAGES - HEAD - unsafe { (*heap.lock().chunks).free_pages };
         assert_eq!(taken, pages, "a slab of {size}");
         for block in blocks {
@@ -229,25 +273,154 @@ fn piece(state: &mut State) -> usize {
     fresh
 }
 
+#[cfg_attr(miri, ignore = "no page goes back")]
 #[test]
 fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
     let heap = Heap::new();
     let small = Layout::from_size_align(40, 8).unwrap();
     // Its slab stays, so the blocks below take no pages.
     let first = Block::new(&heap, small, false, 1);
-    for _ in 0..3 {
-        assert_eq!(piece(&mut heap.lock()), 6);
+    // From the second time on, 1 run starts with the pages that stayed.
+    for fresh in [6, 5, 5] {
+        assert_eq!(piece(&mut heap.lock()), fresh);
         for _ in 0..100 {
             assert_eq!(piece(&mut heap.lock()), 0);
         }
         assert_eq!(heap.lock().kept, 52);
-        for _ in 0..2 * CHECK_EVERY {
+        for _ in 0..3 * CHECK_EVERY {
             Block::new(&heap, small, false, 2).free(&heap);
         }
-        assert_eq!(heap.lock().kept, 0);
+        assert_eq!(heap.lock().kept, LEAST_KEPT);
         chunks(&heap.lock());
     }
     first.free(&heap);
+}
+
+#[test]
+fn a_run_of_allocations_or_frees_gives_no_pages_back() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(256, 8).unwrap();
+    for _ in 0..4 {
+        let blocks: Vec<Block> = (0..5 * CHECK_EVERY)
+            .map(|at| Block::new(&heap, layout, false, at as u8))
+            .collect();
+        blocks.into_iter().for_each(|block| block.free(&heap));
+        assert_eq!(heap.lock().kept, 5 * CHECK_EVERY * 256 / PAGE);
+    }
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
+fn what_goes_back_is_what_was_asked_for() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(MOST_KEPT / 4 * PAGE, 8).unwrap();
+    let blocks: Vec<Block> = (0..5)
+        .map(|at| Block::new(&heap, layout, false, at + 1))
+        .collect();
+    blocks.into_iter().for_each(|block| block.free(&heap));
+    let mut state = heap.lock();
+    assert_eq!(state.kept, MOST_KEPT);
+    unsafe { state.give_back(10) };
+    assert_eq!(state.kept, MOST_KEPT - 10);
+    chunks(&state);
+}
+
+#[test]
+fn pages_that_linux_does_not_take_back_are_cleared_before_use() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
+    Block::new(&heap, layout, false, 255).free(&heap);
+    system::LOCKED.set(true);
+    let mut state = heap.lock();
+    unsafe {
+        let kept = state.kept;
+        state.give_back(kept);
+    }
+    drop(state);
+    system::LOCKED.set(false);
+    Block::new(&heap, layout, true, 1).free(&heap);
+}
+
+/// The variable that names the case for `alone`.
+const CASE: &str = "CIELR_HEAP_TEST_CASE";
+
+/// Runs a case of a test in a process of its own.
+fn alone(test: &str, case: &str) -> ExitStatus {
+    let mut child = Command::new(env::current_exe().unwrap());
+    child.args([
+        "--exact",
+        "--test-threads=1",
+        &format!("heap::tests::{test}"),
+    ]);
+    child.env(CASE, case).output().unwrap().status
+}
+
+#[cfg_attr(miri, ignore = "it starts a process")]
+#[test]
+fn a_wrong_free_ends_the_process() {
+    use std::os::unix::process::ExitStatusExt;
+    let Ok(case) = env::var(CASE) else {
+        for case in [
+            "block twice",
+            "pages twice",
+            "pages as a block",
+            "last pages",
+        ] {
+            let status = alone("a_wrong_free_ends_the_process", case);
+            assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}");
+        }
+        return;
+    };
+    let heap = Heap::new();
+    let layout = |size| Layout::from_size_align(size, 8).unwrap();
+    // With other blocks in the slab and the chunk, both stay.
+    let _others = [40, 20_000].map(|size| Block::new(&heap, layout(size), false, 1));
+    let free = |size, freed: &[usize]| unsafe {
+        let block = heap.alloc(layout(size));
+        for size in freed {
+            heap.dealloc(block, layout(*size));
+        }
+    };
+    match case.as_str() {
+        "block twice" => free(40, &[40, 40]),
+        "pages twice" => free(20_000, &[20_000, 20_000]),
+        "pages as a block" => free(20_000, &[16]),
+        "last pages" => unsafe {
+            let chunk = heap.lock().chunks;
+            let last = chunk.cast::<u8>().add(CHUNK - PAGE);
+            heap.dealloc(last, layout(2 * PAGE));
+        },
+        _ => {}
+    }
+}
+
+#[cfg_attr(miri, ignore = "it starts a process")]
+#[test]
+fn mappings_take_and_return_exactly_their_size() {
+    if env::var(CASE).is_err() {
+        assert!(alone("mappings_take_and_return_exactly_their_size", "").success());
+        return;
+    }
+    let mapped = || {
+        let sizes = fs::read_to_string("/proc/self/statm").unwrap();
+        sizes.split(' ').next().unwrap().parse::<usize>().unwrap()
+    };
+    let before = mapped();
+    unsafe {
+        for (size, align) in [
+            (3 * CHUNK, 16),
+            (CHUNK, CHUNK),
+            (PAGE, 2 * PAGE),
+            (9, 4 * CHUNK),
+        ] {
+            let starts = [(); 3].map(|()| system::map(size, align));
+            assert_eq!(mapped(), before + 3 * size.div_ceil(PAGE));
+            for start in starts {
+                system::unmap(start, size, align);
+            }
+            assert_eq!(mapped(), before);
+        }
+    }
 }
 
 /// Runs `call` while Linux has no memory. It may only use `heap`, since the tests run on one too.

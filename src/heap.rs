@@ -27,8 +27,11 @@ const LARGEST_RUN: usize = 64;
 /// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
 /// back and fault them in again.
 const MOST_KEPT: usize = 96;
-/// After so many frees, the kept pages that none of the allocations between them needed go back.
-/// A piece of a request frees about 17 blocks, so the pages of an upload stay until it ends.
+/// The kept pages that stay although nothing needs them. The next turn takes them again, so with none
+/// a turn of text would fault in more pages than the C library's malloc does.
+const LEAST_KEPT: usize = 8;
+/// The allocations and the frees between 2 checks for kept pages that nothing needs. A piece of a
+/// request takes and drops about 17 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
@@ -171,7 +174,10 @@ struct State {
     kept: usize,
     /// The least that `kept` was since the last check.
     unneeded: usize,
+    /// How many of the kept pages nothing needed between the 2 checks before.
+    unneeded_before: usize,
     /// Since the last check.
+    allocations: usize,
     frees: usize,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
@@ -213,11 +219,14 @@ impl Heap {
             chunks: null_mut(),
             kept: 0,
             unneeded: 0,
+            unneeded_before: 0,
+            allocations: 0,
             frees: 0,
             slabs: [null_mut(); CLASSES.len()],
         }))
     }
 
+    /// std's lock takes no memory on Linux, as of Rust 1.99.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -226,6 +235,7 @@ impl Heap {
 impl State {
     /// Takes a block of a class, or returns null when Linux has no memory.
     unsafe fn block(&mut self, class: usize) -> *mut u8 {
+        self.allocations += 1;
         let (size, pages) = CLASSES[class];
         unsafe {
             let mut slab = self.slabs[class];
@@ -267,8 +277,9 @@ impl State {
             let slab = &raw mut (*chunk).slabs[first];
             let was_full = (*slab).free.is_empty();
             let at = (offset - first * PAGE) / size;
-            if (*slab).free.count(at, 1) != 0 {
-                abort(); // Freed twice.
+            // A wrong layout or a second free. A panic would hang, since its message takes the lock.
+            if at >= pages * PAGE / size || (*slab).used == 0 || (*slab).free.count(at, 1) != 0 {
+                abort();
             }
             (*slab).free.set(at, 1);
             (*slab).used -= 1;
@@ -322,6 +333,7 @@ impl State {
     /// Takes `count` pages in a row, kept ones first, and says whether they are all zero. The pointer
     /// is null when Linux has no memory.
     unsafe fn pages(&mut self, count: usize) -> (*mut u8, bool) {
+        self.allocations += 1;
         unsafe {
             let mut found = None;
             let mut chunk = self.chunks;
@@ -373,26 +385,36 @@ impl State {
     /// Takes back pages of a block or a slab.
     unsafe fn free_pages(&mut self, chunk: *mut Chunk, first: usize, count: usize) {
         unsafe {
+            if first + count > PAGES || (*chunk).free.count(first, count) != 0 {
+                abort();
+            }
             (*chunk).free.set(first, count);
             (*chunk).kept.set(first, count);
             (*chunk).free_pages += count;
             self.kept += count;
             if self.kept > MOST_KEPT {
-                self.give_back(self.kept);
+                self.give_back(self.kept - MOST_KEPT);
             }
         }
     }
 
-    /// Notes that a block was freed.
+    /// Notes that a block was freed, and gives back the kept pages that nothing needed since the
+    /// check before the last one, except for `LEAST_KEPT`. A run of only frees or only allocations
+    /// says nothing about what is needed.
     unsafe fn count_free(&mut self) {
         self.frees += 1;
-        if self.frees == CHECK_EVERY {
-            if self.unneeded > 0 {
-                unsafe { self.give_back(self.unneeded) };
-            }
-            self.unneeded = self.kept;
-            self.frees = 0;
+        if self.frees < CHECK_EVERY || self.allocations < CHECK_EVERY {
+            return;
         }
+        let count = self.unneeded.min(self.unneeded_before);
+        self.unneeded_before = self.unneeded - count;
+        let count = count.min(self.kept.saturating_sub(LEAST_KEPT));
+        if count > 0 {
+            unsafe { self.give_back(count) };
+        }
+        self.unneeded = self.kept;
+        self.allocations = 0;
+        self.frees = 0;
     }
 
     /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and
@@ -418,10 +440,11 @@ impl State {
                     from = start + len;
                     let first = start + stay.min(len);
                     stay -= first - start;
-                    if first < from {
-                        system::empty(chunk.cast::<u8>().add(first * PAGE), (from - first) * PAGE);
-                        (*chunk).kept.clear(first, from - first);
-                        self.kept -= from - first;
+                    let gone = from - first;
+                    if gone > 0 && system::empty(chunk.cast::<u8>().add(first * PAGE), gone * PAGE)
+                    {
+                        (*chunk).kept.clear(first, gone);
+                        self.kept -= gone;
                     }
                 }
                 link = &raw mut (*chunk).next;
@@ -530,25 +553,25 @@ unsafe impl GlobalAlloc for Heap {
             let (size, align) = (layout.size(), layout.align());
             let (from, to) = (class_of(size, align), class_of(new_size, align));
             if from.is_some() && from == to {
-                return block;
+                return ptr::with_exposed_provenance_mut(block.addr());
             }
             if from.is_none() && to.is_none() {
                 match (run_of(size, align), run_of(new_size, align)) {
                     (Some(old), Some(new)) => {
                         if new == old {
-                            return block;
+                            return ptr::with_exposed_provenance_mut(block.addr());
                         }
                         let (chunk, offset) = chunk_of(block);
                         let first = offset / PAGE;
                         let mut state = self.lock();
                         if new < old {
                             state.free_pages(chunk, first + new, old - new);
-                            return block;
+                            return ptr::with_exposed_provenance_mut(block.addr());
                         }
                         let (end, more) = (first + old, new - old);
                         if end + more <= PAGES && (*chunk).free.count(end, more) == more {
                             state.take_pages(chunk, end, more);
-                            return block;
+                            return ptr::with_exposed_provenance_mut(block.addr());
                         }
                     }
                     (None, None) if align <= PAGE => {
