@@ -25,6 +25,8 @@ mod prompt;
 mod roots;
 mod run;
 mod session;
+#[cfg(unix)]
+mod signals;
 mod status;
 mod tls;
 mod tools;
