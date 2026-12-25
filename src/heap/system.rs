@@ -8,11 +8,20 @@ thread_local! {
     pub static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether Linux refuses to take pages back from this thread.
     pub static LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether Linux refuses to resize a mapping for this thread.
+    pub static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn full() -> bool {
     #[cfg(test)]
     return FULL.get();
+    #[cfg(not(test))]
+    false
+}
+
+fn fixed() -> bool {
+    #[cfg(test)]
+    return FIXED.get();
     #[cfg(not(test))]
     false
 }
@@ -32,7 +41,7 @@ mod calls {
     use std::ptr::null_mut;
 
     use super::super::{CHUNK, PAGE};
-    use super::{full, keep_errno};
+    use super::{fixed, full, keep_errno};
 
     /// Maps zeroed memory at a multiple of `align`, or returns null.
     pub unsafe fn map(size: usize, align: usize) -> *mut u8 {
@@ -56,15 +65,15 @@ mod calls {
             if start == libc::MAP_FAILED {
                 return null_mut();
             }
-            let start = start.cast::<u8>();
             let before = start.addr().next_multiple_of(align) - start.addr();
+            let (aligned, after) = (start.byte_add(before), start.byte_add(before + size));
             if before > 0 {
-                libc::munmap(start.cast(), before);
+                libc::munmap(start, before);
             }
             if extra > before {
-                libc::munmap(start.add(before + size).cast(), extra - before);
+                libc::munmap(after, extra - before);
             }
-            start.add(before)
+            aligned.cast()
         })
     }
 
@@ -87,7 +96,7 @@ mod calls {
     /// Resizes a mapping that may move, or returns null and leaves it as it is.
     pub unsafe fn remap(start: *mut u8, old: usize, new: usize) -> *mut u8 {
         let (old, new) = (old.next_multiple_of(PAGE), new.next_multiple_of(PAGE));
-        if full() {
+        if full() || fixed() {
             return null_mut();
         }
         let moved =
@@ -115,7 +124,7 @@ mod calls {
     use std::ptr::{null_mut, with_exposed_provenance_mut};
 
     use super::super::{CHUNK, PAGE};
-    use super::full;
+    use super::{fixed, full};
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size.next_multiple_of(PAGE), align.max(PAGE)).unwrap()
@@ -141,7 +150,7 @@ mod calls {
     }
 
     pub unsafe fn remap(start: *mut u8, old: usize, new: usize) -> *mut u8 {
-        if full() {
+        if full() || fixed() {
             return null_mut();
         }
         let start = with_exposed_provenance_mut(start.addr());

@@ -52,14 +52,15 @@ impl Block {
             mark,
         };
         if zeroed {
-            assert!(block.bytes() == vec![0; layout.size()]);
+            assert!(block.bytes(layout.size()) == vec![0; layout.size()]);
         }
         block.fill();
         block
     }
 
-    fn bytes(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.start, self.layout.size()) }
+    /// The first `len` bytes. Those that a larger size added have no value yet.
+    fn bytes(&self, len: usize) -> &[u8] {
+        unsafe { slice::from_raw_parts(self.start, len) }
     }
 
     fn fill(&self) {
@@ -81,7 +82,7 @@ impl Block {
     }
 
     fn check(&self, len: usize) {
-        assert!(self.bytes()[..len] == vec![self.mark; len]);
+        assert!(self.bytes(len) == vec![self.mark; len]);
     }
 
     fn free(self, heap: &Heap) {
@@ -606,6 +607,21 @@ fn without_memory_calls_return_null_and_leave_blocks_alone() {
     }
     blocks.into_iter().for_each(|block| block.free(&heap));
     chunks(&heap.lock(0));
+}
+
+/// Linux can refuse it although it has memory, for example when it split the mapping.
+#[test]
+fn a_mapping_that_linux_does_not_resize_moves_to_a_new_one() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(3 * CHUNK, 8).unwrap();
+    let mut block = Block::new(&heap, layout, false, 3);
+    system::FIXED.set(true);
+    let (start, size) = (block.start, 5 * CHUNK);
+    block.resize(&heap, size);
+    assert_ne!(block.start, start);
+    block.resize(&heap, 2 * CHUNK);
+    system::FIXED.set(false);
+    block.free(&heap);
 }
 
 #[test]

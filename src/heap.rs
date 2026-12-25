@@ -699,7 +699,10 @@ unsafe impl GlobalAlloc for Heap {
                         }
                     }
                     (None, None) if align <= PAGE => {
-                        return system::remap(block, size, new_size);
+                        let resized = system::remap(block, size, new_size);
+                        if !resized.is_null() {
+                            return resized;
+                        }
                     }
                     _ => {}
                 }
