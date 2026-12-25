@@ -25,8 +25,12 @@ pub fn never_waits(file: &File) -> bool {
     if *FILTERED {
         return false;
     }
-    // SAFETY: the call takes no pointer.
-    let leaves_time = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 };
+    let fd = file.as_raw_fd();
+    // SAFETY: neither call takes a pointer. A failed first one gives -1, which the second refuses.
+    let leaves_time = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NOATIME) == 0
+    };
     leaves_time
         && read_now(file, &mut [0], 0)
             .map_or_else(|error| error.kind() == io::ErrorKind::WouldBlock, |_| true)

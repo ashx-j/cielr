@@ -110,7 +110,8 @@ impl LogFile {
 
     /// `read_exact_at` for a request that goes on to read what follows. When the page cache lacks a
     /// part of `buffer`, Linux gets to load `ahead` bytes from `at` on at once, and the answer is
-    /// `true`. A file system that cannot tell what is missing loads them at the `first` read only.
+    /// `true`. Without cached reads nothing tells what is missing, and Linux loads them at the `first`
+    /// read only.
     #[cfg(target_os = "linux")]
     pub fn read_ahead(
         &self,
@@ -119,9 +120,12 @@ impl LogFile {
         ahead: usize,
         first: bool,
     ) -> io::Result<bool> {
-        let (read, missing) = match cached::read_now(&self.file, buffer, at) {
-            Ok(read) => (read, read < buffer.len()),
-            Err(error) => (0, first || error.kind() == io::ErrorKind::WouldBlock),
+        let (read, missing) = match self.never_waits {
+            true => {
+                let read = cached::read_now(&self.file, buffer, at).unwrap_or(0);
+                (read, read < buffer.len())
+            }
+            false => (0, first),
         };
         let at = at + read as u64;
         if missing {
