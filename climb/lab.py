@@ -1,9 +1,12 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
-Usage: lab.py <binary> <scenario> [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
+Usage: lab.py <binary> <scenario> [--real] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
 Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
+--real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
+before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
+a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
 """
-import argparse, base64, json, os, random, re, shutil, socket, ssl, statistics, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, ctypes, http.server, json, os, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
@@ -21,23 +24,80 @@ def certs():
     o("x509", "-req", "-in", "s.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "s.pem", "-days", "3650", "-extfile", "ext")
     (CERTS / "bundle.pem").write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (CERTS / "ca.pem").read_text())
 
+REAL = CERTS.parent / "real"
+def real_certs():
+    """The chain of api.openai.com: a root with P-384, a middle and a leaf with P-256."""
+    if (REAL / "bundle.pem").exists(): return
+    REAL.mkdir(parents=True, exist_ok=True)
+    def o(*a): subprocess.run(["openssl", *a], cwd=REAL, check=True, capture_output=True)
+    k = lambda curve, name: ["-newkey", "ec", "-pkeyopt", f"ec_paramgen_curve:{curve}", "-nodes", "-keyout", f"{name}.key", "-subj", f"/CN=climb {name}"]
+    o("req", "-x509", *k("P-384", "root"), "-out", "root.pem", "-days", "3650", "-addext", "keyUsage=critical,keyCertSign")
+    for name, above, sha, ext in ("middle", "root", "-sha384", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"), ("leaf", "middle", "-sha256", "subjectAltName=DNS:api.openai.com\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n"):
+        (REAL / "ext").write_text(ext); o("req", *k("P-256", name), "-out", "csr")
+        o("x509", "-req", "-in", "csr", "-CA", f"{above}.pem", "-CAkey", f"{above}.key", "-CAcreateserial", "-out", f"{name}.pem", "-days", "3650", sha, "-extfile", "ext")
+    (REAL / "chain.pem").write_text((REAL / "leaf.pem").read_text() + (REAL / "middle.pem").read_text())
+    (REAL / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+    (REAL / "bundle.pem").write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (REAL / "root.pem").read_text())
+
+def real_network():
+    """Moves this process, which has 1 thread yet, into a network of its own, where every name is this machine."""
+    import fcntl  # Windows, where soak.py also runs, has none.
+    libc = ctypes.CDLL(None, use_errno=True)
+    def call(f, *a):
+        if getattr(libc, f)(*a): raise OSError(ctypes.get_errno(), f"{f}: {os.strerror(ctypes.get_errno())}. Ubuntu 24.04 needs `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`")
+    u, g = os.getuid(), os.getgid(); call("unshare", 0x10000000 | 0x20000 | 0x40000000)  # user, mounts, network
+    for f, t in ("setgroups", "deny"), ("uid_map", f"{u} {u} 1"), ("gid_map", f"{g} {g} 1"): Path("/proc/self", f).write_text(t)
+    call("mount", b"none", b"/", None, 1 << 18 | 1 << 14, None)  # private
+    for f, t in ("resolv.conf", "/etc/resolv.conf"), ("bundle.pem", "/etc/ssl/certs/ca-certificates.crt"): call("mount", bytes(REAL / f), os.path.realpath(t).encode(), None, 1 << 12, None)
+    with socket.socket() as s: fcntl.ioctl(s, 0x8914, struct.pack("16sh", b"lo", 1))
+    dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); dns.bind(("127.0.0.1", 53))
+    def names():
+        while True:
+            q, who = dns.recvfrom(512); end = q.index(b"\0", 12) + 5; a = q[end - 3] == 1
+            dns.sendto(q[:2] + b"\x81\x80\0\1\0" + bytes([a]) + b"\0\0\0\0" + q[12:end] + (b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\x7f\0\0\1" if a else b""), who)
+    threading.Thread(target=names, daemon=True).start()
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 8931), Tools); s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start()
+
+def tool(name): return {"name": name, "description": f"The tool {name}. " + "It says when to call it and what it returns. " * 12, "inputSchema": {"type": "object", "properties": {k: {"type": "string", "description": f"The {k} of the call."} for k in ("query", "thread", "reason")}, "required": ["query"]}}
+SAYS = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "lab", "version": "1"}}
+CALLED = {"content": [{"type": "text", "text": "It is done."}]}
+class Tools(http.server.BaseHTTPRequestHandler):
+    """Ciel's MCP server. It lists few tools, and Ciel finds the others with a tool."""
+    protocol_version, disable_nagle_algorithm = "HTTP/1.1", True
+    def do_POST(self):
+        q = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if "id" not in q: return self.say(202, b"")
+        r = {"initialize": SAYS, "tools/list": {"tools": [tool(n) for n in ("tool_search", "task_status", "delegate_task", "link_pull_request")]}}.get(q["method"], CALLED)
+        self.say(200, b"event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": q["id"], "result": r}).encode() + b"\n\n")
+    def do_DELETE(self): self.say(200, b"")
+    def say(self, status, body):
+        self.send_response(status); self.send_header("content-type", "text/event-stream"); self.send_header("mcp-session-id", "lab"); self.send_header("content-length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+# The user's own server. A shell starts in 1 ms, so cielR's times hold no start of Python.
+NOTES = f"""while read -r l; do i=${{l#*\\"id\\":}}; i=${{i%%[,\\}}]*}}
+case $l in *'"initialize"'*) r='{json.dumps(SAYS)}';; *'"tools/list"'*) r='{json.dumps({"tools": [tool("add_note"), tool("find_notes")]})}';; *'"tools/call"'*) r='{json.dumps(CALLED)}';; *) continue;; esac
+printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\\n' "$i" "$r"; done"""
+CIEL = {"type": "http", "name": "ciel", "url": "http://127.0.0.1:8931/mcp", "headers": [{"name": "Authorization", "value": "Bearer lab"}, {"name": "t3-tool-exposure", "value": "deferred"}]}
+CLIENT = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, "session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}
+
 class Model:
-    def __init__(self, think=0.0, piece=0.0):
+    def __init__(self, think=0.0, piece=0.0, real=False):
+        self.real = real
         self.think, self.piece, self.script, self.reqs, self.opened, self.conns = think, piece, [], [], 0, []
-        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(CERTS / "s.pem", CERTS / "s.key"); self.ctx.set_alpn_protocols(["http/1.1"])
-        self.sock = socket.create_server(("127.0.0.1", 0)); self.port = self.sock.getsockname()[1]
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(*((REAL / "chain.pem", REAL / "leaf.key") if real else (CERTS / "s.pem", CERTS / "s.key"))); self.ctx.set_alpn_protocols(["http/1.1"])
+        self.sock = socket.create_server(("127.0.0.1", 443 if real else 0)); self.port = self.sock.getsockname()[1]
         threading.Thread(target=self.accept, daemon=True).start()
     def accept(self):
         while True:
             c, _ = self.sock.accept(); self.opened += 1; threading.Thread(target=self.serve, args=(c,), daemon=True).start()
     def serve(self, c):
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        head = b""
+        head = b"\r\n\r\n" if self.real else b""
         while b"\r\n\r\n" not in head:
             d = c.recv(4096)
             if not d: return
             head += d
-        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        if not self.real: c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         try: c = self.ctx.wrap_socket(c, server_side=True)
         except OSError: return
         self.joined(c)
@@ -85,7 +145,7 @@ def events(items, no):
             for p in cut(it["text"]): yield {"type": "response.output_text.delta", **at, "content_index": 0, "delta": p}
         else:
             a = json.dumps(it["args"])
-            w = {"type": "function_call", "id": at["item_id"], "call_id": f"c{no}_{i}", "namespace": "cielr", "name": it["call"], "arguments": a, "status": "completed"}
+            w = {"type": "function_call", "id": at["item_id"], "call_id": f"c{no}_{i}", "namespace": it.get("from", "cielr"), "name": it["call"], "arguments": a, "status": "completed"}
             yield {"type": "response.output_item.added", **at, "item": {**w, "arguments": ""}}
             for p in cut(a): yield {"type": "response.function_call_arguments.delta", **at, "delta": p}
             yield {"type": "response.function_call_arguments.done", **at, "arguments": a}
@@ -93,16 +153,19 @@ def events(items, no):
     yield {"type": "response.completed", "response": {"id": f"r{no}", "status": "completed", "output": done, "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 10}, "total_tokens": 1050}}}
 
 class Lab:
+    real = False
     def __init__(self, a):
-        certs(); self.a = a
+        certs(); self.a = a; self.real = getattr(a, "real", False)
+        if self.real: real_certs(); real_network()
         self.dir = Path(tempfile.mkdtemp(prefix="climb-", dir="/dev/shm")); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
         self.bin = self.dir / "cielr"; shutil.copy(a.binary, self.bin)
-        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)))
+        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real)
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
         home = self.dir / "home"; (home / "status").mkdir(parents=True)
         reg = {"id": 1, "client_id": "oaiapp_lab", "subject": "user-lab", "tokens": {"access_token": "t" * 900, "expires_at": int(time.time()) + 90000}, "scopes": ["chatgpt.tokens.use.direct"]}
         (home / "auth.json").write_text(json.dumps({"chatgpt": {"host_id": f"urn:uuid:{uuid.uuid4()}", "current": 1, "registrations": [reg]}}))
         (home / "status/chatgpt.json").write_text(json.dumps({"format": 1, "version": ver, "route": "chatgpt", "builtAtMs": 0, "state": "ready", "claude": {"claudePath": None, "configDir": None}, "detail": "", "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)), "models": [{"id": MODEL, "label": "A", "default": True, "contextWindow": 272000, "efforts": ["low", "medium", "high"], "defaultEffort": "medium", "images": True}]}))
+        if self.real: (home / "notes.sh").write_text(NOTES); (home / "mcp.json").write_text(json.dumps({"mcpServers": {"notes": {"command": "/bin/sh", "args": [str(home / "notes.sh")]}}})); (home / "mcp.json").chmod(0o600)
         for p in ("auth.json", "status/chatgpt.json"): (home / p).chmod(0o600)
         self.files = {}
         for n in range(80):
@@ -123,8 +186,12 @@ class Lab:
         self.files[p] = self.files[p].replace(o, n); return {"call": "edit", "args": {"path": p, "edits": [{"oldText": o, "newText": n}]}}
     def write(self): p = f"src/new/{self.rng.getrandbits(30)}.rs"; self.files[p] = self.code(5000); return {"call": "write", "args": {"path": p, "content": self.files[p]}}
     def bash(self, c="ls src | wc -l"): return {"call": "bash", "args": {"command": c}}
+    def tools(self):
+        """What a real thread also calls: a tool of Ciel's, and one of the user's server that it looks up first."""
+        return [[{"call": "task_status", "args": {"query": "1"}, "from": "ciel"}, {"call": "find_tools", "args": {"query": "note"}, "from": "mcp"}], [{"call": "add_note", "args": {"query": "a"}, "from": "notes"}]] if self.real else []
     def start(self):
         env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str(self.dir / "home"), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
+        if self.real: del env["HTTPS_PROXY"], env["SSL_CERT_FILE"]
         if self.a.prof: env["CIELR_PROF"] = self.a.prof
         cmd = [str(self.bin), "acp", "--route", "chatgpt"]
         if self.a.strace: cmd = ["strace", "-f", "-ttt", *self.strace_options, "-o", self.a.strace, *cmd]
@@ -142,7 +209,7 @@ class Acp:
         self.p = subprocess.Popen(cmd, env=env, cwd=lab.dir / "work", stdin=theirs[0], stdout=theirs[1], stderr=open(lab.dir / "err", "a"), preexec_fn=lab.before)
         if ours: self.p.stdin, self.p.stdout = ours[0].makefile("wb"), ours[1].makefile("rb"); [s.close() for s in ours + theirs]
         self.pid = self.p.pid
-        self.ready = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
+        self.ready = self.call("initialize", {"protocolVersion": 2, "clientInfo": {"name": "t3-code", "version": "0.0.0"}, "clientCapabilities": CLIENT} if lab.real else {"protocolVersion": 1, "clientCapabilities": {}})[1] - self.t0
     def send(self, m, params):
         self.id += 1; s = time.monotonic()
         self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.id, "method": m, "params": params}).encode() + b"\n"); self.p.stdin.flush()
@@ -157,15 +224,20 @@ class Acp:
                 return at, j["result"]
             self.ups.append((at, j))
     def call(self, m, params): s = self.send(m, params); return s, *self.wait()
+    def servers(self):
+        """Those of an activation. Ciel's instructions come with the next prompt."""
+        self.told = self.lab.text(12000) if self.lab.real else None; return [CIEL] if self.lab.real else []
     def new(self):
-        self.sid = self.call("session/new", {"cwd": str(self.lab.dir / "work"), "mcpServers": []})[2]["sessionId"]
+        self.sid = self.call("session/new", {"cwd": str(self.lab.dir / "work"), "mcpServers": self.servers()})[2]["sessionId"]
         self.call("session/set_config_option", {"sessionId": self.sid, "configId": "mode", "value": "full"})
     def resume(self, sid):
-        self.sid = sid; s, a, _ = self.call("session/resume", {"sessionId": sid, "cwd": str(self.lab.dir / "work"), "mcpServers": []}); return s, a
+        self.sid = sid; s, a, _ = self.call("session/resume", {"sessionId": sid, "cwd": str(self.lab.dir / "work"), "mcpServers": self.servers()}); return s, a
     def ask(self, script, images=0, text=None):
         """Sends a prompt and does not wait. Returns when, and which request of the model is its first."""
         m = self.lab.model; m.script = list(script); first = len(m.reqs); t = text or self.lab.text(250)
-        c = [{"type": "text", "text": t}] + [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(b"\x89PNG\r\n\x1a\n" + self.lab.rng.randbytes(700_000)).decode()} for _ in range(images)]
+        c = [{"type": "text", "text": t}]
+        if getattr(self, "told", None): c = [{"type": "text", "text": f"<t3_code_instructions>\n{self.told}\n</t3_code_instructions>\n\n<user_request>\n{t}\n</user_request>"}, {"type": "text", "text": f"<runtime_info>{self.told[:600]}</runtime_info>"}]; self.told = None
+        c += [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(b"\x89PNG\r\n\x1a\n" + self.lab.rng.randbytes(700_000)).decode()} for _ in range(images)]
         return self.send("session/prompt", {"sessionId": self.sid, "prompt": c, "_meta": {"cielr": {"request": {"from": "user", "text": t}}}}), first
     def turn(self, script, images=0, text=None):
         s, first = self.ask(script, images, text); a, r = self.wait()
@@ -180,14 +252,14 @@ class Acp:
     def end(self): c = self.cpu(); self.p.stdin.close(); self.p.wait(10); return c
 
 def coding(l):
-    s = [[l.grep(), {"call": "find", "args": {"pattern": "*.rs"}}], [l.read() for _ in range(6)], [l.edit()], [l.edit("src/big.rs")], [l.read(), l.grep()], [l.write()], [l.bash()], [l.edit(), l.read()], [l.grep()], [l.write()]]
+    s = [[l.grep(), {"call": "find", "args": {"pattern": "*.rs"}}], [l.read() for _ in range(6)], [l.edit()], [l.edit("src/big.rs")], [l.read(), l.grep()], [l.write()], [l.bash()], [l.edit(), l.read()], [l.grep()], [l.write()], *l.tools()]
     return [[{"think": l.text(l.rng.randrange(80, 350))}, *x] for x in s] + [[{"think": l.text(150)}, {"text": l.text(1500)}]]
 def small(l): return [[l.read()], [{"text": l.text(300)}]]
 def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
     a = p.parse_args(); l = Lab(a); out = {}
     try:
         if a.scenario == "start":
@@ -209,7 +281,7 @@ def main():
             c0 = x.cpu(); w = l.write(); x.turn([[w], [{"text": "ok"}]]); k = len(cut(json.dumps(w["args"]))); out["args_us_per_piece"] = (x.cpu() - c0) * 1e3 / k; x.end()
         elif a.scenario == "fleet":
             xs = []
-            for _ in range(5): x = l.start(); x.new(); x.turn([[l.read()], [l.bash()], [{"text": l.text(300)}]]); x.turn(small(l)); xs.append(x)
+            for _ in range(5): x = l.start(); x.new(); x.turn([[l.read()], [l.bash()], *l.tools(), [{"text": l.text(300)}]]); x.turn(small(l)); xs.append(x)
             time.sleep(.4); ms = [x.mem() for x in xs]; out = {"each_pss": sum(m["pss"] for m in ms) / 5, "each_anon": sum(m["anon"] for m in ms) / 5, "each_rss": sum(m["rss"] for m in ms) / 5}; [x.end() for x in xs]
     finally:
         if a.keep: print(l.dir, file=sys.stderr)

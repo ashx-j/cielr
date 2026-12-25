@@ -81,7 +81,7 @@ release's, also not by a little.
   what comes back after it, exit, the network, the disk and leftovers. Repair each "worse" first, and add up what is "a bit" more.
 - CI skips the Claude route's tests, because it has no Claude Code. `bash /tmp/run-<attempt>.sh claude <attempt> <full commit id>`
   runs all tests with it on a runner. Do that once when you change shared code.
-- For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--pace] [--seed n]` also runs on a laptop, once.
+- For a single look, `python3 climb/lab.py <binary> start|turn|long|stream|fleet [--real] [--pace] [--seed n]` also runs on a laptop, once.
   `--strace <file>` and `--smaps <file>` show system calls and memory by mapping. `climb/prof.rs` is a sampler for CPU: it
   needs a build with symbols and frame pointers and never goes into a pull request.
 - GitHub gives us 20 runners at once for everybody, and 224 jobs once waited for them. Start a run when it answers a question
