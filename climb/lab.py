@@ -40,7 +40,7 @@ class Model:
         c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         try: c = self.ctx.wrap_socket(c, server_side=True)
         except OSError: return
-        self.conns.append(c)
+        self.joined(c)
         f = c.makefile("rb", 1 << 16)
         while True:
             line = f.readline()
@@ -59,6 +59,7 @@ class Model:
             if self.think: time.sleep(self.think)
             self.answer(c, items)
             self.done = time.monotonic()
+    def joined(self, c): self.conns.append(c)
     def answer(self, c, items):
         for ev in events(items, len(self.reqs)):
             if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)

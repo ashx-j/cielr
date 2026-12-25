@@ -24,12 +24,13 @@ back   The first prompt after that idle time, until its first request arrived. `
        `faults`. When `after` is smaller than main's, a thread only comes to hold later what main's held from its start.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
 left   What the thread holds open after the turns before the idle time, and after it. `connections` counts all it opened.
-net, disk   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
+net, disk   A session with text at a real pace: every tool, a dropped connection, and a second turn. It plays once for the bytes
+       without handshakes, the connections and the handshakes, and once under strace for all that is counted in system calls.
        `told early` counts what the client got while a file that cielR syncs held bytes that were not synced yet: answers to its
        requests, such as the end of a turn, and updates of tool calls. The release does the latter for calls that only read.
        `KB told before a byte is safe` is what the client had when a byte of such a file was synced, on average over the bytes.
 """
-import argparse, collections, contextlib, ctypes, fnmatch, json, math, os, random, re, resource, select, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time
+import argparse, collections, contextlib, ctypes, fcntl, fnmatch, json, math, os, random, re, resource, select, shutil, signal, socket, statistics, struct, subprocess, sys, termios, threading, time
 from pathlib import Path
 
 import lab
@@ -60,24 +61,31 @@ STEPS = {
     "exit.* ms": (0.3, 0.1),
     "net.sent bytes/request": (16, 0.0005),
     "net.sends/request": (0.05, 0),
-    "net.receives/request": (0.5, 0.02),
+    "net.receives/request": (0.3, 0),
     "disk.bytes": (64, 0.005),
     "disk.kept bytes": (64, 0.005),
     "disk.calls told early": (1.5, 0),
     "disk.KB told*": (0.05, 0.001),
     "*": (0, 0),
 }
-# More resumed handshakes are no loss, and fewer or more syncs both are.
+# Fewer syncs are as bad as more. Resumed handshakes are only shown: one that got full counts there, and one less is no loss.
 # What must not even happen once in a while. 1 pair beyond all of main's values makes it "rarely worse", and so does what
 # happens to both but more often than chance allows.
 NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.* files", "left.* processes", "*connections")
-SMALLER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
+NEITHER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
 
 
 class Model(lab.Model):
     """lab.py's model, whose script may hold a function that makes an answer from the end of the request."""
+    def __init__(self): self.greeted = {}; super().__init__()
+
     def answer(self, c, items):
         super().answer(c, items(self.reqs[-1][2].decode(errors="replace")) if callable(items) else items)
+
+    def joined(self, c):
+        """Notes the bytes of the handshake, which are all that came so far but what is still unread."""
+        self.greeted[c] = bytes_in(c) - struct.unpack("i", fcntl.ioctl(c, termios.FIONREAD, bytes(4)))[0]
+        super().joined(c)
 
     def drop(self):
         for c in self.conns:
@@ -412,19 +420,27 @@ def files(folder): return {p: p.stat().st_size for p in folder.rglob("*") if p.i
 def bytes_in(c): return struct.unpack_from("Q", c.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256), 128)[0]
 
 
-def trace(l, _):
-    m, log = l.model, l.dir / "strace"
-    homes = [l.dir / "home", l.dir / "user"]
-    old, conns, opened, reqs = {p for h in homes for p in files(h)}, len(m.conns), m.opened, len(m.reqs)
-    l.a.strace, m.piece = str(log), 0.004
+def session(l):
+    """Every tool, a dropped connection and a second turn. Returns the requests it took, the client's pipe and all its lines."""
+    m = l.model; reqs, m.piece = len(m.reqs), 0.004
     try:
         x = l.open(); pipe = f"pipe:[{os.fstat(x.p.stdout.fileno()).st_ino}]"
         x.turn(every_tool(l, 600)); m.drop(); time.sleep(0.2); x.turn(small(l)); time.sleep(0.3); x.end()
-    finally: l.a.strace, m.piece = None, 0
-    new, reqs = m.conns[conns:], len(m.reqs) - reqs
-    out = {"net.sent bytes/request": sum(map(bytes_in, new)) / reqs, "net.connections": m.opened - opened,
+    finally: m.piece = 0
+    return len(m.reqs) - reqs, pipe, x.lines + x.p.stdout.readlines()
+
+
+def trace(l, _):
+    m, log = l.model, l.dir / "strace"
+    # Not under strace, because whether cielR opens another connection depends on its speed.
+    conns, opened = len(m.conns), m.opened; reqs, *_ = session(l); new = m.conns[conns:]
+    out = {"net.sent bytes/request": sum(bytes_in(c) - m.greeted[c] for c in new) / reqs, "net.connections": m.opened - opened,
            "net.tls full": sum(not c.session_reused for c in new), "net.tls resumed": sum(bool(c.session_reused) for c in new)}
-    seen = calls(log, str(l.dir / "home"), pipe, x.lines + x.p.stdout.readlines())
+    homes = [l.dir / "home", l.dir / "user"]; old = {p for h in homes for p in files(h)}
+    l.a.strace = str(log)
+    try: reqs, pipe, lines = session(l)
+    finally: l.a.strace = None
+    seen = calls(log, str(l.dir / "home"), pipe, lines)
     new_files = {p: n for h in homes for p, n in files(h).items() if p not in old}
     elsewhere = [p for p in seen.pop("made") if not p.startswith((str(l.dir), "/dev/", "/proc/")) and os.path.exists(p)]
     out |= {f"net.{k}/request": seen.pop(k) / reqs for k in ("sends", "receives")}
@@ -494,7 +510,7 @@ def play(binaries, rounds, only, out, idle, seed):
                     # Whatever a part used up, the next one starts from the same state with every binary.
                     l.rng = random.Random(f"{seed + r} {part}")
                     for c in l.model.conns: c.close()
-                    l.model.conns.clear()
+                    l.model.conns.clear(); l.model.greeted.clear()
                 ready.append((name, r, l, b.sid))
                 print(f"round {r + 1} of {rounds}: {name} played", file=sys.stderr, flush=True)
         # Only now, because `outlived` would take them for leftovers.
@@ -524,7 +540,7 @@ def verdict(key, base, differences):
     if against is None: return "?"
     limit, d = step(key, base), sorted(differences)
     more, less = d[against] > limit, d[-1 - against] < -limit
-    if key in SMALLER_IS_WORSE: more, less = less, more
+    if key in NEITHER_IS_WORSE: return ""
     if key in BOTH_ARE_WORSE: more = more or less
     return "worse" if more else "better" if less else ""
 
