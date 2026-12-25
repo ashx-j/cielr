@@ -61,8 +61,13 @@
     "cold_start_ms": 25,
     "resume.request_peak_own_mib": 6.52
   },
-  "held": {},
-  "accepted": [],
+  "held": {
+    "memory": 0.6169,
+    "cpu_ms": 0.88111
+  },
+  "accepted": [
+    "20261225-133729-ebbf6b7c7.json"
+  ],
   "noise": {
     "starts.cpu_ms": 5.69,
     "idle.idle_own_mib": 0.3,
