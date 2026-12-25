@@ -175,7 +175,16 @@ fn a_request_says_what_it_did_before() {
 fn an_unusable_header_fails_before_any_connection() {
     let request = get(1).header("authorization", "a\r\nb: c");
     let sent = run(LIMIT, async { plain().send(request, b"").await.map(drop) });
-    assert!(matches!(sent, Err(Error::Unusable(_))), "{sent:?}");
+    assert!(matches!(sent, Err(Error::Unusable(..))), "{sent:?}");
+}
+
+#[test]
+fn a_host_that_nobody_filled_in_fails_before_any_connection() {
+    let request = Request::new("GET", url("http://{host}/a"));
+    let error = run(LIMIT, async { plain().send(request, b"").await.map(drop) }).unwrap_err();
+    assert!(matches!(error, Error::Unusable(..)), "{error:?}");
+    assert_eq!(error.to_string(), "builder error for url (http://{host}/a)");
+    assert_eq!(error.cause(), "Parsed Url is not a valid Uri");
 }
 
 #[test]

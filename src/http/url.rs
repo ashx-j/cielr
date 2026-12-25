@@ -62,6 +62,12 @@ impl Url {
         self.url.host_str().unwrap_or_default()
     }
 
+    /// `url` takes 4 characters in a host that no request may have there, such as in an address with
+    /// a `{host}` that nobody filled in.
+    pub fn has_usable_host(&self) -> bool {
+        !self.host().contains(['"', '`', '{', '}'])
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
