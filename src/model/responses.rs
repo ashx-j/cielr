@@ -35,8 +35,8 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, mpsc};
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
@@ -44,7 +44,7 @@ use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
-    MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -345,11 +345,25 @@ enum Piece {
     End,
 }
 
+/// The bytes of a piece, which say when the connection dropped them.
+struct Written {
+    bytes: Vec<u8>,
+    _written: oneshot::Sender<()>,
+}
+
+impl AsRef<[u8]> for Written {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Writes a request body into a channel the HTTP body reads from, in pieces of about
 /// `BODY_PIECE` bytes, so the body is never whole in memory.
 pub(super) struct BodyWriter {
     tx: mpsc::Sender<Piece>,
     buf: Vec<u8>,
+    /// Whether the connection got a piece.
+    begun: bool,
 }
 
 impl BodyWriter {
@@ -381,8 +395,50 @@ impl BodyWriter {
             return Ok(());
         }
         let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        let piece = Piece::Data(piece.into());
-        self.tx.send(piece).await.map_err(|_| Stop::Closed)
+        self.send(piece).await
+    }
+
+    /// Has the connection write a piece. The next one is made only after that. hyper drops an
+    /// answer it has read when it then fails to write a piece it still holds, as it does when a
+    /// provider refuses the request and closes the connection.
+    async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Stop> {
+        let written = self.hand_over(bytes).await?;
+        let _ = written.await;
+        Ok(())
+    }
+
+    /// Hands the connection a piece, and returns what ends when the connection wrote it. The
+    /// runtime looks at the socket right before, except for the first piece: the provider cannot
+    /// refuse what it has no part of, and the look would send the request's head on its own.
+    async fn hand_over(&mut self, bytes: Vec<u8>) -> Result<oneshot::Receiver<()>, Stop> {
+        if std::mem::replace(&mut self.begun, true) {
+            // tokio looks at the sockets in the first one. It then polls this before the connection's
+            // task, which reads the answer in the second one.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+        let (written, done) = oneshot::channel();
+        let piece = Bytes::from_owner(Written {
+            bytes,
+            _written: written,
+        });
+        let sent = self.tx.send(Piece::Data(piece)).await;
+        sent.map_err(|_| Stop::Closed)?;
+        Ok(done)
+    }
+
+    /// Sends what is left together with the end, so both go out in 1 write.
+    async fn end(mut self) -> Result<(), Stop> {
+        let rest = std::mem::take(&mut self.buf);
+        let written = match rest.is_empty() {
+            true => None,
+            false => Some(self.hand_over(rest).await?),
+        };
+        self.tx.send(Piece::End).await.map_err(|_| Stop::Closed)?;
+        if let Some(written) = written {
+            let _ = written.await;
+        }
+        Ok(())
     }
 
     async fn write_content(&mut self, content: &[Content]) -> Result<(), Stop> {
@@ -432,8 +488,7 @@ impl BodyWriter {
             let (rest, encoded, last) = read.await.map_err(fail)?;
             file = rest;
             if !encoded.is_empty() {
-                let piece = Piece::Data(encoded.into());
-                self.tx.send(piece).await.map_err(|_| Stop::Closed)?;
+                self.send(encoded.into_bytes()).await?;
             }
             if last {
                 return Ok(());
@@ -495,6 +550,7 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
     let mut writer = BodyWriter {
         tx,
         buf: Vec::with_capacity(BODY_PIECE),
+        begun: false,
     };
     writer.write(request.prefix).await?;
     if api == Api::Anthropic {
@@ -506,8 +562,7 @@ async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) ->
         }
     }
     writer.write(b"]}").await?;
-    writer.flush().await?;
-    writer.tx.send(Piece::End).await.map_err(|_| Stop::Closed)
+    writer.end().await
 }
 
 /// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the
@@ -1398,7 +1453,7 @@ impl<C: Credentials> Client<C> {
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let first_event = Instant::now() + self.timing.first_event;
-        let (mut response, mut stream) = self
+        let (mut response, mut upload, mut stream) = self
             .open(way, request, token, first_event)
             .await
             .map_err(|mut failure| {
@@ -1411,7 +1466,8 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
+            let chunk = next_chunk(&mut response, &mut upload);
+            let chunk = match timeout_at(deadline, chunk).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -1447,17 +1503,19 @@ impl<C: Credentials> Client<C> {
     }
 
     /// Sends the request and waits for a successful answer's head, which starts the stream.
-    /// Every failure here comes before the stream started.
+    /// Every failure here comes before the stream started. Also returns what still writes the
+    /// request, for `next_chunk`, when the answer came before its end.
     async fn open(
         &self,
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
-    ) -> Result<(reqwest::Response, Stream), Failure> {
-        // The body's writer and this attempt's connect and answer deadlines live only until the
-        // answer arrives, so no timer of theirs fires while the stream runs.
-        let mut produced = false;
+    ) -> Result<(reqwest::Response, Option<Pin<Box<impl Future>>>, Stream), Failure> {
+        // This attempt's connect and answer deadlines live only until the answer arrives, so no
+        // timer of theirs fires while the stream runs.
+        let mut upload;
+        let mut cut = false;
         let polled = Arc::new(AtomicBool::new(false));
         let answer = {
             let (tx, rx) = mpsc::channel(2);
@@ -1475,21 +1533,29 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            let mut produce = pin!(write_body(tx, self.api, request));
+            upload = Some(Box::pin(write_body(tx, self.api, request)));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
+            // The answer comes first: a further piece could fail and take the answer with it.
             poll_fn(|cx| {
-                if !produced {
-                    match produce.as_mut().poll(cx) {
+                let answer = send.as_mut().poll(cx).map_err(NoAnswer::Http);
+                if let Poll::Ready(Ok(_)) = answer {
+                    return answer;
+                }
+                if let Some(rest) = &mut upload {
+                    match rest.as_mut().poll(cx) {
                         Poll::Ready(Err(Stop::Io(path, error))) => {
                             return Poll::Ready(Err(NoAnswer::Body(path, error)));
                         }
-                        Poll::Ready(_) => produced = true,
+                        Poll::Ready(ended) => {
+                            cut = ended.is_err();
+                            upload = None;
+                        }
                         Poll::Pending => {}
                     }
                 }
-                if let Poll::Ready(result) = send.as_mut().poll(cx) {
-                    return Poll::Ready(result.map_err(NoAnswer::Http));
+                if answer.is_ready() {
+                    return answer;
                 }
                 if !polled.load(Ordering::Relaxed) && connect.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(Err(NoAnswer::Deadline("connect")));
@@ -1507,7 +1573,7 @@ impl<C: Credentials> Client<C> {
             ..Stream::default()
         };
         // Without the whole request the provider did no work, so sending it again costs nothing.
-        let whole = produced && polled.load(Ordering::Relaxed);
+        let whole = upload.is_none() && !cut && polled.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
             let mut failure = Stream::default().broken(lead, detail);
             if !whole {
@@ -1545,7 +1611,12 @@ impl<C: Credentials> Client<C> {
             let mut body = Vec::new();
             let read = async {
                 while body.len() < ERROR_BODY_MAX_BYTES {
-                    match response.chunk().await {
+                    // A write to a connection the provider closed would lose the words not read yet.
+                    let chunk = match timeout(MODEL_REFUSAL_PAUSE, response.chunk()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => next_chunk(&mut response, &mut upload).await,
+                    };
+                    match chunk {
                         Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                         _ => break,
                     }
@@ -1567,8 +1638,28 @@ impl<C: Credentials> Client<C> {
             }
             return Err(failure);
         }
-        Ok((response, stream))
+        Ok((response, upload, stream))
     }
+}
+
+/// The next bytes of an answer. `upload` goes on meanwhile: a provider can answer before it has read
+/// the whole request, and to stop there would close the connection before the answer is here.
+async fn next_chunk<U: Future>(
+    response: &mut reqwest::Response,
+    upload: &mut Option<Pin<Box<U>>>,
+) -> reqwest::Result<Option<Bytes>> {
+    let mut chunk = pin!(response.chunk());
+    poll_fn(|cx| {
+        let next = chunk.as_mut().poll(cx);
+        if next.is_pending()
+            && let Some(rest) = upload
+            && rest.as_mut().poll(cx).is_ready()
+        {
+            *upload = None;
+        }
+        next
+    })
+    .await
 }
 
 /// Reads what is left of a finished stream, so its connection goes back to the pool. It is
@@ -1583,7 +1674,7 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
         )
     };
     if !done {
-        tokio::spawn(tokio::time::timeout(limit, async move {
+        tokio::spawn(timeout(limit, async move {
             while let Ok(Some(_)) = response.chunk().await {}
         }));
     }
@@ -1591,6 +1682,8 @@ fn drain(mut response: reqwest::Response, limit: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
 
@@ -1695,7 +1788,7 @@ mod tests {
 
     /// The body `write_body` writes for `request`, collected from its channel.
     async fn collect_body(request: &Request<'_>) -> Vec<u8> {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(1);
         let collect = async {
             let mut body = Vec::new();
             while let Some(Piece::Data(piece)) = rx.recv().await {
@@ -1739,7 +1832,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 let work = tokio::task::spawn_blocking(|| ());
-                let ran = tokio::time::timeout(Duration::from_secs(2), work).await;
+                let ran = timeout(Duration::from_secs(2), work).await;
                 while rx.recv().await.is_some() {}
                 ran
             };
@@ -1747,6 +1840,134 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
+    }
+
+    /// Whatever arrived until a piece was made is read before the connection writes the piece. The
+    /// first one goes out at once, together with the request's head.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_looks_at_its_sockets_between_making_a_piece_and_writing_it() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+
+        run(LIMIT, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut signal = std::net::TcpStream::connect(address).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let counted = seen.clone();
+            tokio::spawn(async move {
+                while let Ok(1..) = socket.read(&mut [0]).await {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut writer = BodyWriter {
+                tx,
+                buf: Vec::new(),
+                begun: false,
+            };
+            let first = poll_fn(|cx| {
+                let first = pin!(writer.hand_over(b"a piece".to_vec()));
+                Poll::Ready(first.poll(cx).is_ready())
+            });
+            assert!(first.await, "the first piece waits for nothing");
+            let write = async {
+                for _ in 0..20 {
+                    signal.write_all(b"1").unwrap();
+                    writer.buf.extend_from_slice(b"a piece");
+                    assert!(writer.flush().await.is_ok());
+                }
+            };
+            // The connection is a task of its own, which the piece wakes.
+            let take = tokio::spawn(async move {
+                let mut pieces = 0;
+                rx.recv().await;
+                while rx.recv().await.is_some() {
+                    pieces += 1;
+                    assert_eq!(seen.load(Ordering::Relaxed), pieces);
+                }
+                pieces
+            });
+            write.await;
+            drop(writer);
+            assert_eq!(take.await.unwrap(), 20);
+        });
+    }
+
+    /// A provider may refuse a large request, or start its answer, before it has read the end, and
+    /// the words after the answer's head may come later, also right before the connection closes or
+    /// only after the whole request.
+    #[test]
+    fn an_answer_before_the_end_of_the_request_is_read_whole() {
+        let refusal = r#"{"error":{"type":"usage_limit_reached","message":"limit"}}"#;
+        let stream =
+            String::from_utf8(sse_body(&[CREATED, MESSAGE_ADDED, MESSAGE_DONE, COMPLETED]));
+        let answers = [("429 No", refusal.to_owned()), ("200 OK", stream.unwrap())];
+        run(LIMIT, async {
+            for (status, body) in &answers {
+                for (size, gap, then) in [
+                    (300_000, 1, "read"),
+                    (300_000, 40, "read"),
+                    (4_000_000, 1, "read"),
+                    (4_000_000, 40, "read"),
+                    (4_000_000, 40, "close"),
+                    (4_000_000, 0, "read first"),
+                ] {
+                    // Nobody can send the rest of a request to a closed connection. Windows then also
+                    // drops what it received and cielR has not read.
+                    if then == "close" && (cfg!(windows) || *status == "200 OK") {
+                        continue;
+                    }
+                    let case = format!("{status}, {size} bytes, {gap} ms, {then}");
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let url = format!("http://{}/", listener.local_addr().unwrap());
+                    let requests = Cell::new(0);
+                    let serve = async {
+                        loop {
+                            let (mut socket, _) = listener.accept().await.unwrap();
+                            requests.set(requests.get() + 1);
+                            let _ = socket.read(&mut [0; 5000]).await;
+                            let head = format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            sleep(Duration::from_millis(gap)).await;
+                            let mut rest = [0; 5000];
+                            let mut last = Vec::new();
+                            while then == "read first" && !last.ends_with(b"0\r\n\r\n") {
+                                let read = socket.read(&mut rest).await.unwrap();
+                                assert_ne!(read, 0, "{case}: the request ends");
+                                last.drain(..last.len().saturating_sub(5));
+                                last.extend_from_slice(&rest[..read]);
+                            }
+                            let _ = socket.write_all(body.as_bytes()).await;
+                            while then != "close" && matches!(socket.read(&mut rest).await, Ok(1..))
+                            {
+                            }
+                        }
+                    };
+                    let client = client(url, fast());
+                    let items: Vec<InputItem> = (0..size / 10_000)
+                        .map(|_| user(&"a".repeat(10_000)))
+                        .collect();
+                    let sent = tokio::select! {
+                        (sent, _) = send_text(&client, &items) => sent,
+                        () = serve => unreachable!("the server goes on"),
+                    };
+                    match sent {
+                        Ok(_) => assert_eq!(*status, "200 OK", "{case}"),
+                        Err(error) => {
+                            assert_eq!(*status, "429 No", "{case}: {}", error.message);
+                            assert_eq!(error.class, ErrorClass::UsageLimit, "{case}");
+                        }
+                    }
+                    assert_eq!(requests.get(), 1, "{case}");
+                }
+            }
+        });
     }
 
     #[test]
@@ -2069,6 +2290,42 @@ mod tests {
         });
     }
 
+    /// A provider that never got the whole request did no work on it.
+    #[test]
+    fn a_key_has_all_retries_for_a_request_that_broke_off_in_its_body() {
+        run(LIMIT, async {
+            for (whole, expected) in [(false, 4), (true, 2)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let requests = Cell::new(0);
+                let serve = async {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        requests.set(requests.get() + 1);
+                        let (mut read, mut last) = (vec![0; 1 << 16], Vec::new());
+                        while !last.ends_with(b"0\r\n\r\n") {
+                            let count = socket.read(&mut read).await.unwrap();
+                            last.drain(..last.len().saturating_sub(5));
+                            last.extend_from_slice(&read[..count]);
+                            if !whole {
+                                break;
+                            }
+                        }
+                    }
+                };
+                let client = client(url, fast()).on(Api::OpenAi);
+                // More than the connection takes in before the server reads.
+                let items: Vec<InputItem> = (0..800).map(|_| user(&"a".repeat(10_000))).collect();
+                let sent = tokio::select! {
+                    (sent, _) = send_text(&client, &items) => sent,
+                    () = serve => unreachable!("the server goes on"),
+                };
+                assert!(sent.is_err());
+                assert_eq!(requests.get(), expected, "whole: {whole}");
+            }
+        });
+    }
+
     #[test]
     fn a_key_resends_once_after_a_failure_inside_the_stream() {
         run(LIMIT, async {
@@ -2188,7 +2445,7 @@ mod tests {
     #[test]
     fn a_body_cut_short_is_never_sent_whole() {
         run(LIMIT, async {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, rx) = mpsc::channel(1);
             let mut body = pin!(ChannelBody {
                 rx,
                 polled: Arc::default(),
