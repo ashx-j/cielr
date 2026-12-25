@@ -94,9 +94,10 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
         },
         hash: None,
     })?;
-    let opens =
-        |real: PathBuf| tools::file_key(&real) == tools::file_key(path) && !private.holds(&real);
-    if !found.is_file() || !tools::real(path).is_some_and(opens) {
+    let moved =
+        tools::real(path).is_none_or(|real| tools::file_key(&real) != tools::file_key(path));
+    // Looks where the path leads once more, since a command may put a link there at any time.
+    if !found.is_file() || moved || private.denies(path) {
         return Err(unread());
     }
     let mut bytes = Vec::with_capacity(found.len().min(REVIEW_FILE_MAX_BYTES) as usize + 1);
