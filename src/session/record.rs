@@ -21,6 +21,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+#[cfg(target_arch = "x86_64")]
+use super::scan;
 use super::sum::Sum;
 
 /// Version of the log format, in every header. A log with another version fails to load.
@@ -501,6 +503,11 @@ pub trait Body: Sized {
     const IN_LOG: bool;
     /// `record`, whose items are slices of `line`, a line that starts at `at` in the log.
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<Self>;
+    /// The entry of the line at the start of `log`, which is at `at` in the log, and the line's
+    /// length, if there is a faster way than `serde_json` to read it.
+    fn scanned(_log: &[u8], _at: u64) -> Option<(Entry<Self>, usize)> {
+        None
+    }
     /// `record`, whose items are the next ones in `lines`.
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<Self>;
     /// The item's JSON. `read` reads it from the log.
@@ -562,18 +569,33 @@ impl LogItem {
     fn new(of: Of<'_>, item: &str, at: u64) -> LogItem {
         let image_key = matches!(of, Of::Message | Of::Result(_)) && item.contains(IMAGE_KEY);
         LogItem {
-            at,
-            len: item.len().try_into().expect("an item is under 4 GiB"),
-            sum: Sum::of(item.as_bytes()),
             environment: of == Of::Message && is_environment(item),
-            known: is_known(of, item),
             image_key,
             images: match image_key {
                 true => image_names(item).into(),
                 false => Box::default(),
             },
+            ..LogItem::plain(of, item.as_bytes(), at)
         }
     }
+
+    /// An item none of whose strings `is_telling`.
+    fn plain(of: Of<'_>, item: &[u8], at: u64) -> LogItem {
+        LogItem {
+            at,
+            len: item.len().try_into().expect("an item is under 4 GiB"),
+            sum: Sum::of(item),
+            environment: false,
+            known: is_known(of, item),
+            image_key: false,
+            images: Box::default(),
+        }
+    }
+}
+
+/// Where `item`, a slice of `log`, starts in it.
+fn offset(item: &[u8], log: &[u8]) -> u64 {
+    (item.as_ptr().addr() - log.as_ptr().addr()) as u64
 }
 
 impl Body for LogItem {
@@ -581,9 +603,22 @@ impl Body for LogItem {
 
     fn loaded(record: Record<&RawValue>, line: &[u8], at: u64) -> Record<LogItem> {
         record.map(|of, item| {
-            let offset = item.get().as_ptr().addr() - line.as_ptr().addr();
-            LogItem::new(of, item.get(), at + offset as u64)
+            let item = item.get();
+            LogItem::new(of, item, at + offset(item.as_bytes(), line))
         })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn scanned(log: &[u8], at: u64) -> Option<(Entry<LogItem>, usize)> {
+        let (Entry { seq, record }, len) = scan::entry(log)?;
+        let record = record.map(|of, scan::Item { json, telling }| {
+            let at = at + offset(json, log);
+            match str::from_utf8(json) {
+                Ok(item) if telling => LogItem::new(of, item, at),
+                _ => LogItem::plain(of, json, at),
+            }
+        });
+        Some((Entry { seq, record }, len))
     }
 
     fn appended(record: Record, lines: &mut NewLines<'_>) -> Record<LogItem> {
@@ -662,6 +697,13 @@ struct StoredPart<'a> {
     blob: Option<String>,
 }
 
+/// Whether a string in an item, as it is in the JSON, may be what `is_environment` or an `IMAGE_KEY`
+/// needs. No item without such a string has one.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn is_telling(string: &[u8]) -> bool {
+    string.ends_with(b"blob") || string.ends_with(b"developer")
+}
+
 /// The image files a message or a tool result names, in order.
 pub fn image_names(item: &str) -> Vec<String> {
     let stored = serde_json::from_str::<Stored>(item);
@@ -683,24 +725,24 @@ fn is_environment(message: &str) -> bool {
 /// Whether an item starts as cielR and the Anthropic API write it, with the type and the id its
 /// record stands for. Any other one, such as a tool search or one that something changed, has to be
 /// read to know what it is.
-fn is_known(of: Of<'_>, item: &str) -> bool {
+fn is_known(of: Of<'_>, item: &[u8]) -> bool {
     let has_id = |start: &str, id: &str| {
-        let rest = item.strip_prefix(start);
-        let rest = rest.and_then(|rest| rest.strip_prefix(id));
-        rest.is_some_and(|rest| rest.starts_with('"'))
+        let rest = item.strip_prefix(start.as_bytes());
+        let rest = rest.and_then(|rest| rest.strip_prefix(id.as_bytes()));
+        rest.is_some_and(|rest| rest.starts_with(b"\""))
     };
     match of {
-        Of::Message => item.starts_with(r#"{"type":"message","#),
+        Of::Message => item.starts_with(br#"{"type":"message","#),
         Of::Answer => [
             r#"{"type":"text","#,
             r#"{"type":"thinking","#,
             r#"{"type":"redacted_thinking","#,
         ]
         .iter()
-        .any(|start| item.starts_with(start)),
+        .any(|start| item.starts_with(start.as_bytes())),
         Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
         Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
-        Of::Offer => item.starts_with(r#"{"type":"additional_tools","#),
+        Of::Offer => item.starts_with(br#"{"type":"additional_tools","#),
     }
 }
 
@@ -730,7 +772,7 @@ impl<B> Record<B> {
     }
 
     /// The record with each of its request items changed, in the order the log has them.
-    fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
+    pub(super) fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
         let Ok(record) = self.try_map(&mut |of, item| Ok::<_, Infallible>(change(of, item)));
         record
     }
@@ -849,7 +891,7 @@ fn one_line(body: &mut Box<RawValue>) {
 
 /// What a log line is, read without its body: `{"seq":<n>,"<kind>":...}`. Loading and forking
 /// read every line this way and read a whole `Entry` only from the lines they keep.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Peek {
     pub seq: u64,
     pub kind: Kind,
@@ -864,24 +906,32 @@ pub(super) enum Kind {
     Other,
 }
 
+/// The kind of a line from its start alone, which leaves the body unchecked. `None` when the line
+/// does not start as `Line::encode` writes it.
+pub(super) fn start_kind(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.strip_prefix(b"{\"seq\":")?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit());
+    let kind = rest[digits.count()..].strip_prefix(b",\"")?;
+    let end = (kind.iter()).position(|byte| matches!(byte, b'"' | b'\\'))?;
+    (kind[end] == b'"').then(|| &kind[..end])
+}
+
 impl Peek {
-    /// Reads only the start of a line that `Line::encode` wrote, which leaves the body unchecked.
-    /// `None` for a line that starts in another way.
-    pub(super) fn of_start(line: &[u8]) -> Option<Peek> {
-        let rest = line.strip_prefix(b"{\"seq\":")?;
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        let (seq, rest) = rest.split_at(digits);
-        let kind = rest.strip_prefix(b",\"")?;
-        let kind = &kind[..kind.iter().position(|byte| *byte == b'"')?];
-        Some(Peek {
-            seq: str::from_utf8(seq).ok()?.parse().ok()?,
-            kind: Kind::of(str::from_utf8(kind).ok()?),
-        })
+    /// What the line at the start of `log` is, and its length, if there is a faster way than
+    /// `serde_json` to read it.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn scanned(log: &[u8]) -> Option<(Peek, usize)> {
+        scan::peek(log)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(super) fn scanned(_log: &[u8]) -> Option<(Peek, usize)> {
+        None
     }
 }
 
 impl Kind {
-    fn of(key: &str) -> Kind {
+    pub(super) fn of(key: &str) -> Kind {
         match key {
             "compaction" => Kind::Compaction,
             "turn_end" => Kind::TurnEnd,

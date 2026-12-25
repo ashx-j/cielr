@@ -162,11 +162,8 @@ impl<E: Engine + 'static> Agent<E> {
                 (self.peer.forms).set(initialize.client_capabilities.forms());
                 self.peer.answer(id, initialize_answer());
                 // After the answer, which must leave within 20 ms of the spawn.
-                let now = SystemTime::now();
-                if prune::is_due(&self.home, now) {
-                    let home = self.home.clone();
-                    tokio::task::spawn_blocking(move || prune::prune_if_due(&home, now));
-                }
+                let home = self.home.clone();
+                tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
             }
             ClientRequest::NewSession(new) => {
                 let servers = http_servers(new.mcp_servers);

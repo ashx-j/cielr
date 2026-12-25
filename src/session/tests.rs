@@ -14,7 +14,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use super::fork::{self, ForkCopy, source_compacted};
 #[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
-use super::history::{History, InterruptedResult, LogWriter};
+use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
@@ -658,6 +658,99 @@ fn a_bad_line_before_the_last_compaction_fails_the_load() {
             load(&home, "s1"),
             Err(Error::Missing(message)) if message.contains("line 3 ")
         ));
+    });
+}
+
+#[test]
+fn a_line_whose_kind_has_an_escape_fails_the_load() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", vec![user("one")]));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        append_raw(&log, b"{\"seq\":2,\"\\u0075ser\":{\"role\":\"user\"}}\n");
+        assert!(matches!(
+            load(&home, "s1"),
+            Err(Error::Missing(message)) if message.contains("line 3 ")
+        ));
+    });
+}
+
+#[test]
+fn a_long_history_ends_at_a_later_compaction_that_counts() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", Vec::new()));
+        let log = Paths::new(&home, "s1").unwrap().log();
+        let line = |seq: usize, mut record: Record| Line::encode(seq as u64, &mut record).0;
+        let old = (1..=MANY_ENTRIES + 10).flat_map(|seq| line(seq, user("old")));
+        let many = [fs::read(&log).unwrap(), old.collect()].concat();
+        let next = MANY_ENTRIES + 11;
+        let compacts = |seq: usize, text: &str| line(seq, compaction(vec![user(text)]));
+        let last = compacts(next, "last");
+        let cases = [
+            (vec![compacts(next, "new")], vec!["new"]),
+            (
+                vec![
+                    compacts(next, "new"),
+                    line(next + 1, user("more")),
+                    compacts(next + 2, "newer"),
+                ],
+                vec!["newer"],
+            ),
+            (
+                vec![
+                    compacts(next, "new"),
+                    line(next + 1, user("more")),
+                    compacts(3, "no new number"),
+                ],
+                vec!["new", "more"],
+            ),
+            (vec![compacts(next, "new"), last.clone()], vec!["new"]),
+            (
+                vec![compacts(3, "no new number")],
+                vec!["old"; MANY_ENTRIES + 10],
+            ),
+            (
+                vec![last[..last.len() - 1].to_vec()],
+                vec!["old"; MANY_ENTRIES + 10],
+            ),
+        ];
+        for (lines, left) in cases {
+            fs::write(&log, [many.clone(), lines.concat()].concat()).unwrap();
+            assert_eq!(summary(&load(&home, "s1").unwrap()), left);
+        }
+    });
+}
+
+#[test]
+fn the_last_compaction_is_found_wherever_it_is_in_the_pieces_read() {
+    within(LIMIT, || {
+        let home = TempHome::new();
+        drop(session(&home, "s1", Vec::new()));
+        let paths = Paths::new(&home, "s1").unwrap();
+        let header = fs::read(paths.log()).unwrap();
+        let first = header.len() as u64;
+        let line = |record: Record| Line::encode(1, &mut { record }).0;
+        let old = [
+            line(compaction(Vec::new())),
+            line(user(&"x".repeat(70_000))),
+        ]
+        .concat();
+        let short = line(user("\"compaction\":")).repeat(70);
+        // The compaction starts near where the first piece from the end starts, and near where the
+        // 2nd piece of the part before does.
+        for from_end in (65_530..65_580).chain(131_070..131_145) {
+            let compaction = line(compaction(Vec::new()));
+            let rest = from_end - compaction.len() - short.len() - line(user("")).len();
+            let after = [short.clone(), line(user(&"y".repeat(rest)))].concat();
+            let log = [&header, &old, &compaction, &after]
+                .map(Vec::as_slice)
+                .concat();
+            fs::write(paths.log(), &log).unwrap();
+            let (mut reader, _) = LogReader::open(&paths).unwrap();
+            let found = reader.last_compaction(first).unwrap();
+            assert_eq!(found, Some((log.len() - from_end) as u64), "{from_end}");
+        }
     });
 }
 
