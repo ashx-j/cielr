@@ -298,6 +298,9 @@ pub const ANTHROPIC_MAX_TOKENS: u32 = 64_000;
 /// costs a request. Past them the turn fails.
 pub const ANTHROPIC_PAUSES_MAX: u32 = 5;
 
+/// Up to this much text of a prompt is prepared on the runtime's thread (`acp::prompt::is_quick`).
+pub const PROMPT_QUICK_MAX_BYTES: usize = 32 * KIB;
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
