@@ -1306,8 +1306,8 @@ impl Stream {
         }
     }
 
-    /// A request whose image file or part of the session log cannot be read. It never gets whole, also when an answer started,
-    /// and a retry would fail the same way.
+    /// A request whose image file or part of the session log cannot be read. It never gets whole, also
+    /// when an answer started, and a retry would fail the same way.
     fn unreadable(&self, path: &Path, error: &io::Error) -> Failure {
         let lead = format!("Could not read {}", path.display());
         self.fatal(&lead, Some(error.to_string()))
