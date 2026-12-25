@@ -4,6 +4,9 @@ network, leftovers and the disk. Says for each number whether a candidate is wor
 Usage: limits.py <main> <candidate>... [--rounds 6] [--only peak,delay,idle,exit,trace] [--out results.jsonl]
        limits.py --table <results.jsonl>... [--all]
 
+A "worse" total is true for that binary, but its size can be chance: main with unused code added holds 0.09 to 0.35 MiB more in
+total and nothing more of its own, only because its code lies elsewhere in the file. The next commit can take that back.
+
 Each round plays all binaries with the same seed, one after the other, so it gives 1 pair of values for each number. The
 table shows the median of both, the median of the pairs' differences, and between which values 8 of 10 differences lie.
 "worse" means both: the difference is beyond the number's own step (STEPS), and so many pairs agree on its direction that
