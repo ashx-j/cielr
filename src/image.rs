@@ -75,7 +75,8 @@ impl ImageText {
         let (mut len, mut ended) = (0, false);
         if let Some(open) = &mut self.open {
             len = open.read_cached(&mut out[raw..]);
-            ended = open.at_end()?;
+            // Without a cached read the size may have to come from a server, as with NFS.
+            ended = len > 0 && open.at_end()?;
         }
         if len < most && !ended {
             let (path, open) = (self.path.clone(), self.open.take());
