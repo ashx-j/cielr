@@ -6,10 +6,10 @@
 //! 1. At a thread's start (and after a compaction) it encodes the front of every request once
 //!    with `encode_prefix`: settings, tools in namespaces, and the system prompt as the first
 //!    input item, with role `developer`. It keeps those bytes and reuses them on resume.
-//! 2. It keeps the thread's history as `InputItem`s: the provider's finished items as raw JSON,
-//!    and its own messages and tool results, whose images stay in files.
+//! 2. It keeps the thread's history in the session log: the provider's finished items as raw JSON,
+//!    and its own messages and tool results, whose images stay in files of their own.
 //! 3. For each model request it calls `Client::send` with the prefix and the items. The body is
-//!    written to the connection as it is built, images read from their files in pieces. Stream
+//!    written to the connection as it is built, log and images read in pieces. Stream
 //!    events come back through a callback, and `send` returns the finished items and the usage.
 //!
 //! The request and stream rules are "Request and stream rules for every Responses route" in
@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -46,6 +46,8 @@ use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
+use crate::session::history::{LogFile, LogSlice};
+use crate::session::sum::Sum;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -101,9 +103,12 @@ const RATE_LIMIT_CODES: [&str; 3] = ["rate_limit_exceeded", "slow_down", "rate_l
 /// more writes per piece, more refusals would come between 2 of them and lose their words.
 const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
-/// Bytes of an image file read at a time. A multiple of 3, so each piece encodes to base64
-/// on its own.
-const IMAGE_PIECE: usize = BODY_PIECE / 4 * 3;
+/// The same once the body needed a file read on the blocking pool, since each such read costs a
+/// trip to another thread.
+const POOLED_PIECE: usize = 256 * 1024 - 16;
+
+/// A log read into less free space than this waits for the next piece.
+const LOG_READ_MIN: usize = 4 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Encoding
@@ -286,6 +291,12 @@ pub enum InputItem {
     /// Sent byte for byte: a finished item from `Finished::items` (reasoning items replay whole
     /// this way), or one made by `configuration_update` or `additional_tools`.
     Raw(Box<RawValue>),
+    /// The same in the session log, read when the request is sent. Route `anthropic` sends an item
+    /// by its `kind`, and reads one without a `kind` twice to find it.
+    Logged {
+        slice: LogSlice,
+        kind: Option<anthropic::Kind>,
+    },
     /// A user message, or a developer one such as the environment item.
     Message { role: Role, content: Vec<Content> },
     /// A tool's result. It carries the call's `call_id`, `namespace` and `name`.
@@ -335,12 +346,163 @@ pub(super) fn raw<T: Serialize>(value: &T) -> Box<RawValue> {
 pub(super) enum Stop {
     /// The connection stopped reading. `send` reports why.
     Closed,
-    /// An image file could not be read. The request fails.
+    /// The session log or an image file could not be read. The request fails.
     Io(PathBuf, io::Error),
 }
 
+/// The file that a request reads on the blocking pool right now, and the end of that read. An
+/// attempt that gave up leaves its read here, because nothing can stop it.
+#[derive(Default)]
+struct Reading(Cell<Option<(PathBuf, oneshot::Receiver<()>)>>);
+
+impl Reading {
+    /// Runs `work` on the file at `path` on the blocking pool.
+    async fn pooled<T: Send + 'static>(
+        &self,
+        path: &Path,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> Result<T, Stop> {
+        let (running, ended) = oneshot::channel::<()>();
+        self.0.set(Some((path.to_owned(), ended)));
+        let done = tokio::task::spawn_blocking(move || {
+            let _running = running;
+            work()
+        });
+        let done = done.await;
+        self.0.set(None);
+        done.unwrap_or_else(|join| Err(io::Error::other(join)))
+            .map_err(|error| Stop::Io(path.to_owned(), error))
+    }
+
+    /// Waits until `deadline` for the read that an attempt left. Fails with its file when the read
+    /// still runs then: every further attempt would wait for the same disk on 1 more thread.
+    async fn ended(&self, deadline: Instant) -> Result<(), PathBuf> {
+        let Some((path, ended)) = self.0.take() else {
+            return Ok(());
+        };
+        match timeout_at(deadline, ended).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(path),
+        }
+    }
+}
+
+/// A part of the session log that a request goes on with.
+struct Wanted<'l> {
+    log: &'l Arc<LogFile>,
+    at: u64,
+    need: usize,
+    /// How many bytes the request takes from the log before anything else, `need` included.
+    ahead: usize,
+}
+
+/// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
+/// the end of a `piece`. Returns how many bytes. What the page cache lacks comes from the blocking
+/// pool, and then `piece` grows. The first time, unless `loading`, Linux gets to load all that is
+/// ahead at once, so a request waits for a slow disk about once and not once per piece.
+async fn read_log(
+    wanted: Wanted<'_>,
+    buffer: &mut Buffer,
+    piece: &mut usize,
+    loading: &mut bool,
+    reading: &Reading,
+) -> Result<usize, Stop> {
+    let Wanted {
+        log,
+        at,
+        need,
+        ahead,
+    } = wanted;
+    let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
+    let len = most(*piece, buffer.filled);
+    let cached = log.read_cached(buffer.free(len), at);
+    if cached >= need {
+        return Ok(cached);
+    }
+    *piece = POOLED_PIECE;
+    let len = most(*piece, buffer.filled);
+    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
+    let load = !std::mem::replace(loading, true) && ahead > len;
+    let read = reading.pooled(log.path(), move || {
+        if load {
+            from.load_ahead(at, ahead);
+        }
+        from.read_exact_at(taken.free(len), at)?;
+        Ok(taken)
+    });
+    *buffer = read.await?;
+    Ok(len)
+}
+
+/// Fails unless `sum`, of the bytes that came from the log, is the item's. A log that something else
+/// changed must not go out.
+fn check(slice: &LogSlice, sum: u64) -> Result<(), Stop> {
+    let checked = slice.log.check(sum, slice.sum);
+    checked.map_err(|error| Stop::Io(slice.log.path().to_owned(), error))
+}
+
+/// The part of the session log the `anthropic` route read last. Items mostly follow each other in
+/// the log, so a read brings the next ones along.
+pub(super) struct LogWindow<'r> {
+    start: u64,
+    /// How many bytes of `buffer` are the log's from `start` on.
+    len: usize,
+    buffer: Buffer,
+    piece: usize,
+    loading: bool,
+    /// Where the request's last item ends. Nothing past it is read ahead.
+    end: u64,
+    reading: &'r Reading,
+}
+
+impl<'r> LogWindow<'r> {
+    fn over(items: &[InputItem], reading: &'r Reading) -> LogWindow<'r> {
+        let ends = items.iter().filter_map(|item| match item {
+            InputItem::Logged { slice, .. } => Some(slice.at + slice.len as u64),
+            _ => None,
+        });
+        LogWindow {
+            start: 0,
+            len: 0,
+            buffer: Buffer::default(),
+            piece: BODY_PIECE,
+            loading: false,
+            end: ends.max().unwrap_or(0),
+            reading,
+        }
+    }
+
+    /// The JSON of a stored item, `None` for one with `Content`.
+    pub(super) async fn json<'w>(
+        &'w mut self,
+        item: &'w InputItem,
+    ) -> Result<Option<&'w [u8]>, Stop> {
+        let slice = match item {
+            InputItem::Raw(raw) => return Ok(Some(raw.get().as_bytes())),
+            InputItem::Logged { slice, .. } => slice,
+            InputItem::Message { .. } | InputItem::ToolOutput { .. } => return Ok(None),
+        };
+        if slice.at < self.start || slice.at + slice.len as u64 > self.start + self.len as u64 {
+            let wanted = Wanted {
+                log: &slice.log,
+                at: slice.at,
+                need: slice.len,
+                ahead: (self.end - slice.at) as usize,
+            };
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut self.loading, self.reading);
+            self.len = read.await?;
+            self.start = slice.at;
+        }
+        let from = (slice.at - self.start) as usize;
+        let json = &self.buffer.bytes[from..from + slice.len];
+        check(slice, Sum::of(json))?;
+        Ok(Some(json))
+    }
+}
+
 /// What still writes the body of a request.
-type Upload<'r> = Pin<Box<dyn Future<Output = Result<(), Stop>> + Send + 'r>>;
+type Upload<'r> = Pin<Box<dyn Future<Output = Result<(), Stop>> + 'r>>;
 
 /// What `write_body` hands the HTTP body.
 enum Piece {
@@ -350,36 +512,104 @@ enum Piece {
     End,
 }
 
-/// The bytes of a piece, which say when the connection dropped them.
-struct Written {
-    bytes: Bytes,
-    _written: oneshot::Sender<()>,
+/// Bytes on their way out. Those past `filled` are free, and hold what an earlier piece left there,
+/// so nothing clears them again.
+#[derive(Default)]
+struct Buffer {
+    bytes: Vec<u8>,
+    filled: usize,
 }
 
-impl AsRef<[u8]> for Written {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
+impl Buffer {
+    /// The next `len` free bytes.
+    fn free(&mut self, len: usize) -> &mut [u8] {
+        let end = self.filled + len;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        &mut self.bytes[self.filled..end]
     }
 }
 
-/// Writes a request body into a channel the HTTP body reads from, in pieces of at most
-/// `BODY_PIECE` bytes, so the body is never whole in memory.
-pub(super) struct BodyWriter {
-    tx: mpsc::Sender<Piece>,
-    buf: Vec<u8>,
-    /// Whether the connection got a piece.
-    begun: bool,
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.free(bytes.len()).copy_from_slice(bytes);
+        self.filled += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-impl BodyWriter {
+/// A buffer the connection has. It goes back to the writer once the connection is done with it.
+struct Sent {
+    buffer: Buffer,
+    back: Option<oneshot::Sender<Buffer>>,
+}
+
+impl AsRef<[u8]> for Sent {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer.bytes[..self.buffer.filled]
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.filled = 0;
+        if let Some(back) = self.back.take() {
+            let _ = back.send(buffer);
+        }
+    }
+}
+
+/// Writes a request body into a channel the HTTP body reads from, in pieces of about `piece` bytes,
+/// so the body is never whole in memory. All pieces go out in one buffer, one after the other.
+pub(super) struct BodyWriter<'r> {
+    tx: mpsc::Sender<Piece>,
+    buffer: Buffer,
+    /// Brings the buffer back while the connection has it.
+    sent: Option<oneshot::Receiver<Buffer>>,
+    piece: usize,
+    /// Whether the connection got a piece.
+    begun: bool,
+    reading: &'r Reading,
+}
+
+impl<'r> BodyWriter<'r> {
+    fn new(tx: mpsc::Sender<Piece>, reading: &'r Reading) -> BodyWriter<'r> {
+        BodyWriter {
+            tx,
+            buffer: Buffer {
+                bytes: Vec::with_capacity(BODY_PIECE),
+                filled: 0,
+            },
+            sent: None,
+            piece: BODY_PIECE,
+            begun: false,
+            reading,
+        }
+    }
+
+    /// The buffer, which has less than `piece` bytes, once the connection is done with it.
+    async fn buffer(&mut self) -> Result<&mut Buffer, Stop> {
+        if let Some(sent) = &mut self.sent {
+            self.buffer = sent.await.map_err(|_| Stop::Closed)?;
+            self.sent = None;
+        }
+        Ok(&mut self.buffer)
+    }
+
     pub(super) async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Stop> {
         while !bytes.is_empty() {
-            let take = (BODY_PIECE - self.buf.len()).min(bytes.len());
-            self.buf.extend_from_slice(&bytes[..take]);
-            bytes = &bytes[take..];
-            if self.buf.len() >= BODY_PIECE {
-                self.flush().await?;
-            }
+            let piece = self.piece;
+            let buffer = self.buffer().await?;
+            let (now, later) = bytes.split_at(bytes.len().min(piece - buffer.filled));
+            buffer.write_all(now).expect("memory takes it");
+            bytes = later;
+            self.flush_full().await?;
         }
         Ok(())
     }
@@ -388,42 +618,36 @@ impl BodyWriter {
         &mut self,
         value: &T,
     ) -> Result<(), Stop> {
-        serde_json::to_writer(&mut self.buf, value).expect("the value has only string keys");
-        if self.buf.len() < BODY_PIECE {
-            return Ok(());
+        let buffer = self.buffer().await?;
+        serde_json::to_writer(buffer, value).expect("the value has only string keys");
+        if self.buffer.filled <= self.piece {
+            return self.flush_full().await;
         }
-        let mut whole = Bytes::from(std::mem::take(&mut self.buf));
-        while whole.len() >= BODY_PIECE {
-            self.send(whole.split_to(BODY_PIECE)).await?;
-        }
-        self.buf.reserve_exact(BODY_PIECE);
-        self.buf.extend_from_slice(&whole);
-        Ok(())
+        let mut later = self.buffer.bytes.split_off(self.piece);
+        later.truncate(self.buffer.filled - self.piece);
+        self.buffer.bytes.shrink_to_fit();
+        self.buffer.filled = self.piece;
+        self.flush().await?;
+        self.write(&later).await
     }
 
-    async fn flush(&mut self) -> Result<(), Stop> {
-        if self.buf.is_empty() {
-            return Ok(());
+    async fn flush_full(&mut self) -> Result<(), Stop> {
+        match self.buffer.filled >= self.piece {
+            true => self.flush().await,
+            false => Ok(()),
         }
-        let piece = std::mem::replace(&mut self.buf, Vec::with_capacity(BODY_PIECE));
-        self.send(piece.into()).await
     }
 
-    /// Has the connection write a piece. The next one is made only after that. hyper drops an
-    /// answer it has read when it then fails to write a piece it still holds, as it does when a
-    /// provider refuses the request and closes the connection.
-    async fn send(&mut self, bytes: Bytes) -> Result<(), Stop> {
-        let written = self.hand_over(bytes).await?;
-        let _ = written.await;
-        Ok(())
-    }
-
-    /// Hands the connection a piece, and returns what ends when the connection wrote it. The
-    /// runtime looks at the socket right before, except for the first piece: the provider cannot
-    /// refuse what it has no part of, and the look would send the request's head on its own.
+    /// Hands the connection a piece. The next one is made only once `buffer` has the memory back.
+    /// hyper drops an answer it has read when it then fails to write a piece it still holds, as it
+    /// does when a provider refuses the request and closes the connection.
     ///
-    /// A refusal can still come after the look. When the write then fails, its words are lost.
-    async fn hand_over(&mut self, bytes: Bytes) -> Result<oneshot::Receiver<()>, Stop> {
+    /// The runtime looks at the socket right before, except for the first piece: the provider
+    /// cannot refuse what it has no part of, and the look would send the request's head on its own.
+    async fn flush(&mut self) -> Result<(), Stop> {
+        if self.buffer.filled == 0 {
+            return Ok(());
+        }
         if std::mem::replace(&mut self.begun, true) {
             // Today tokio looks at the sockets in the first one. It then polls this before the
             // connection's task, which reads the answer in the second one. tokio does not promise that
@@ -431,26 +655,22 @@ impl BodyWriter {
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
         }
-        let (written, done) = oneshot::channel();
-        let piece = Bytes::from_owner(Written {
-            bytes,
-            _written: written,
+        let (back, sent) = oneshot::channel();
+        self.sent = Some(sent);
+        let piece = Bytes::from_owner(Sent {
+            buffer: std::mem::take(&mut self.buffer),
+            back: Some(back),
         });
         let sent = self.tx.send(Piece::Data(piece)).await;
-        sent.map_err(|_| Stop::Closed)?;
-        Ok(done)
+        sent.map_err(|_| Stop::Closed)
     }
 
     /// Sends what is left together with the end, so both go out in 1 write.
     async fn end(mut self) -> Result<(), Stop> {
-        let rest = std::mem::take(&mut self.buf);
-        let written = match rest.is_empty() {
-            true => None,
-            false => Some(self.hand_over(rest.into()).await?),
-        };
+        self.flush().await?;
         self.tx.send(Piece::End).await.map_err(|_| Stop::Closed)?;
-        if let Some(written) = written {
-            let _ = written.await;
+        if let Some(sent) = self.sent.take() {
+            let _ = sent.await;
         }
         Ok(())
     }
@@ -488,32 +708,112 @@ impl BodyWriter {
     /// comes in front of the image goes out, so a missing image fails also when the connection
     /// takes nothing.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let fail = |error| Stop::Io(path.to_owned(), error);
-        let from = path.to_owned();
-        let mut file = pooled(move || std::fs::File::open(from))
-            .await
-            .map_err(fail)?;
+        let (from, reading) = (path.to_owned(), self.reading);
+        let open = move || std::fs::File::open(from);
+        let mut file = reading.pooled(path, open).await?;
+        self.piece = POOLED_PIECE;
+        let mut raw = Vec::new();
         loop {
-            let read = pooled(move || {
-                let mut piece = Vec::with_capacity(IMAGE_PIECE);
-                (&file).take(IMAGE_PIECE as u64).read_to_end(&mut piece)?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&piece);
-                Ok((file, encoded, piece.len() < IMAGE_PIECE))
+            let piece = self.piece;
+            // A multiple of 3 bytes, so each piece encodes to base64 on its own.
+            let len = (piece - self.buffer().await?.filled) / 4 * 3;
+            let mut buffer = std::mem::take(&mut self.buffer);
+            let read = reading.pooled(path, move || {
+                raw.clear();
+                raw.reserve_exact(len);
+                (&file).take(len as u64).read_to_end(&mut raw)?;
+                let encoded = raw.len().div_ceil(3) * 4;
+                base64::engine::general_purpose::STANDARD
+                    .encode_slice(&raw, buffer.free(encoded))
+                    .map_err(io::Error::other)?;
+                buffer.filled += encoded;
+                Ok((file, raw, buffer))
             });
-            let (rest, encoded, last) = read.await.map_err(fail)?;
-            file = rest;
+            (file, raw, self.buffer) = read.await?;
+            if raw.len() < len {
+                return self.flush_full().await;
+            }
             self.flush().await?;
-            if !encoded.is_empty() {
-                self.send(encoded.into()).await?;
-            }
-            if last {
-                return Ok(());
-            }
         }
+    }
+
+    /// Writes `,` and an item for each of `slices`, which are in the order of the log. A read fills
+    /// the rest of the buffer with the log as it is, and the items then move together over what the
+    /// log has between them.
+    async fn write_logged(&mut self, slices: &[&LogSlice]) -> Result<(), Stop> {
+        let Some(end) = slices.last().map(|last| last.at + last.len as u64) else {
+            return Ok(());
+        };
+        // The item to write next, how many of its bytes are written, and their sum.
+        let (mut index, mut written, mut sum) = (0, 0, Sum::default());
+        let mut loading = false;
+        while let Some(slice) = slices.get(index) {
+            if written == 0 {
+                self.write(b",").await?;
+            }
+            let at = slice.at + written as u64;
+            let ahead = (end - at) as usize;
+            if self.piece - self.buffer().await?.filled < LOG_READ_MIN.min(ahead) {
+                self.flush().await?;
+                self.buffer().await?;
+            }
+            let wanted = Wanted {
+                log: &slice.log,
+                at,
+                need: 1,
+                ahead,
+            };
+            let (buffer, piece) = (&mut self.buffer, &mut self.piece);
+            let read = read_log(wanted, buffer, piece, &mut loading, self.reading).await?;
+
+            let Buffer { bytes, filled } = &mut self.buffer;
+            let (start, end) = (*filled, *filled + read);
+            while let Some(slice) = slices.get(index) {
+                let place = slice.at + written as u64;
+                if place >= at + read as u64 {
+                    break;
+                }
+                let from = start + (place - at) as usize;
+                let len = (slice.len - written).min(end - from);
+                sum.add(&bytes[from..from + len]);
+                if from > start {
+                    // The log has more than this 1 byte between two items.
+                    bytes[*filled] = b',';
+                    *filled += 1;
+                }
+                bytes.copy_within(from..from + len, *filled);
+                *filled += len;
+                written += len;
+                if written < slice.len {
+                    break;
+                }
+                check(slice, std::mem::take(&mut sum).finish())?;
+                (index, written) = (index + 1, 0);
+            }
+            self.flush_full().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes `,` and an item for each of `items`.
+    async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
+        let mut logged = Vec::new();
+        for item in items {
+            if let InputItem::Logged { slice, .. } = item {
+                logged.push(slice);
+                continue;
+            }
+            self.write_logged(&logged).await?;
+            logged.clear();
+            self.write(b",").await?;
+            self.write_item(item).await?;
+        }
+        self.write_logged(&logged).await
     }
 
     async fn write_item(&mut self, item: &InputItem) -> Result<(), Stop> {
         match item {
+            InputItem::Logged { .. } => unreachable!("`write_items` writes them"),
             InputItem::Raw(raw) => self.write(raw.get().as_bytes()).await,
             InputItem::Message { role, content } => {
                 self.write(match role {
@@ -563,7 +863,7 @@ async fn pooled<T: Send + 'static>(
 /// The first image of a request that cannot be read.
 async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
     let contents = items.iter().flat_map(|item| match item {
-        InputItem::Raw(_) => &[],
+        InputItem::Raw(_) | InputItem::Logged { .. } => &[],
         InputItem::Message { content, .. } => content.as_slice(),
         InputItem::ToolOutput { output, .. } => output,
     });
@@ -586,23 +886,25 @@ async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
 
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
 /// its messages), then `]}`, then `Piece::End`. Stops with `Stop::Closed` when the receiver is gone.
-async fn write_body(tx: mpsc::Sender<Piece>, api: Api, request: &Request<'_>) -> Result<(), Stop> {
-    let mut writer = BodyWriter {
-        tx,
-        buf: Vec::with_capacity(BODY_PIECE),
-        begun: false,
-    };
-    writer.write(request.prefix).await?;
-    if api == Api::Anthropic {
-        anthropic::write_messages(&mut writer, request.prefix, request.items).await?;
-    } else {
-        for item in request.items {
-            writer.write(b",").await?;
-            writer.write_item(item).await?;
+/// Boxed, because a review holds the futures of several sends inside each other.
+fn write_body(
+    tx: mpsc::Sender<Piece>,
+    api: Api,
+    request: &Request<'_>,
+    reading: &Reading,
+) -> Pin<Box<impl Future<Output = Result<(), Stop>>>> {
+    Box::pin(async move {
+        let mut writer = BodyWriter::new(tx, reading);
+        writer.write(request.prefix).await?;
+        if api == Api::Anthropic {
+            let mut log = LogWindow::over(request.items, reading);
+            anthropic::write_messages(&mut writer, &mut log, request.prefix, request.items).await?;
+        } else {
+            writer.write_items(request.items).await?;
         }
-    }
-    writer.write(b"]}").await?;
-    writer.end().await
+        writer.write(b"]}").await?;
+        writer.end().await
+    })
 }
 
 /// The HTTP body of a request: the pieces `write_body` sends. `polled` turns true when the
@@ -1021,6 +1323,11 @@ pub(super) struct Failure {
     next: Next,
 }
 
+/// The failure of a request whose file at `path` could not be read.
+fn unread(path: &Path, why: String) -> Failure {
+    Stream::default().fatal(&format!("Could not read {}", path.display()), Some(why))
+}
+
 fn internal(message: String) -> ModelError {
     ModelError::new(ErrorClass::Internal, false, message)
 }
@@ -1332,7 +1639,7 @@ struct Way<'a> {
 
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
-    /// An image file could not be read.
+    /// The session log or an image file could not be read.
     Body(PathBuf, io::Error),
     Http(reqwest::Error),
     Deadline(&'static str),
@@ -1460,12 +1767,20 @@ impl<C: Credentials> Client<C> {
             .map_err(|error| before_stream(error, false))?;
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
+        let reading = Reading::default();
         loop {
-            let mut failure = match self.attempt(way, request, &token, &mut on_event).await {
+            let first_event = Instant::now() + self.timing.first_event;
+            let attempt = self.attempt(way, request, &token, first_event, &reading, &mut on_event);
+            let mut failure = match attempt.await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
             reached |= !failure.error.before_stream;
+            if !matches!(failure.next, Next::Stop)
+                && let Err(path) = reading.ended(first_event).await
+            {
+                failure = unread(&path, "the disk did not answer in time".to_owned());
+            }
             failure.error.before_stream = !reached;
             match failure.next {
                 Next::Refresh if renewable => {
@@ -1514,14 +1829,23 @@ impl<C: Credentials> Client<C> {
         way: Way<'_>,
         request: &Request<'_>,
         token: &str,
+        first_event: Instant,
+        reading: &Reading,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let mut stream = Stream {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        let first_event = Instant::now() + self.timing.first_event;
-        let answer = self.exchange(way, request, token, first_event, on_event, &mut stream);
+        let answer = self.exchange(
+            way,
+            request,
+            token,
+            first_event,
+            reading,
+            on_event,
+            &mut stream,
+        );
         let mut failure = match answer.await {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
@@ -1549,11 +1873,12 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         token: &str,
         first_event: Instant,
+        reading: &Reading,
         on_event: &mut impl FnMut(StreamEvent<'_>),
         stream: &mut Stream,
     ) -> Result<Finished, Failure> {
         let (mut response, mut upload) = self
-            .open(way, request, token, first_event, stream)
+            .open(way, request, token, first_event, reading, stream)
             .await
             .map_err(|mut failure| {
                 failure.error.before_stream = true;
@@ -1613,6 +1938,7 @@ impl<C: Credentials> Client<C> {
         request: &'r Request<'_>,
         token: &str,
         first_event: Instant,
+        reading: &'r Reading,
         stream: &mut Stream,
     ) -> Result<(reqwest::Response, Option<Upload<'r>>), Failure> {
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
@@ -1636,7 +1962,7 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            upload = Some(Box::pin(write_body(tx, self.api, request)));
+            upload = Some(write_body(tx, self.api, request, reading));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             // The answer comes first: a further piece could fail and take the answer with it.
@@ -1782,6 +2108,8 @@ mod tests {
 
     use super::*;
     use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
+    use crate::session::record::Record;
+    use crate::session::tests::history_of;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -1892,7 +2220,11 @@ mod tests {
             }
             body
         };
-        let (written, body) = join2(write_body(tx, Api::ChatGpt, request), collect).await;
+        let (written, body) = join2(
+            write_body(tx, Api::ChatGpt, request, &Reading::default()),
+            collect,
+        )
+        .await;
         assert!(written.is_ok(), "the body was written");
         body
     }
@@ -1914,11 +2246,8 @@ mod tests {
             let text = "a \"line\"\n".repeat(50_000);
             let (tx, mut rx) = mpsc::channel(1);
             let write = async {
-                let mut writer = BodyWriter {
-                    tx,
-                    buf: Vec::new(),
-                    begun: false,
-                };
+                let reading = Reading::default();
+                let mut writer = BodyWriter::new(tx, &reading);
                 writer.write(b"[").await?;
                 writer.write_json(&*text).await?;
                 writer.write(b"]").await?;
@@ -1945,7 +2274,7 @@ mod tests {
     fn an_image_that_waits_for_the_connection_holds_no_blocking_thread() {
         let path =
             std::env::temp_dir().join(format!("cielr-image-waiting-{}.png", std::process::id()));
-        std::fs::write(&path, vec![1; 4 * IMAGE_PIECE]).unwrap();
+        std::fs::write(&path, vec![1; 4 * POOLED_PIECE]).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -1978,7 +2307,12 @@ mod tests {
                 while rx.recv().await.is_some() {}
                 ran
             };
-            join2(write_body(tx, Api::ChatGpt, &request), other).await.1
+            join2(
+                write_body(tx, Api::ChatGpt, &request, &Reading::default()),
+                other,
+            )
+            .await
+            .1
         });
         std::fs::remove_file(&path).unwrap();
         assert!(ran.is_ok(), "the image held the only blocking thread");
@@ -1993,7 +2327,7 @@ mod tests {
                 items: &items,
             };
             let (tx, _rx) = mpsc::channel(1);
-            let written = write_body(tx, Api::ChatGpt, &request).await;
+            let written = write_body(tx, Api::ChatGpt, &request, &Reading::default()).await;
             assert!(matches!(written, Err(Stop::Io(..))));
         });
     }
@@ -2094,20 +2428,22 @@ mod tests {
                 }
             });
             let (tx, mut rx) = mpsc::channel(1);
-            let mut writer = BodyWriter {
-                tx,
-                buf: Vec::new(),
-                begun: false,
-            };
+            let reading = Reading::default();
+            let mut writer = BodyWriter::new(tx, &reading);
             let first = poll_fn(|cx| {
-                let first = pin!(writer.hand_over(Bytes::from_static(b"a piece")));
+                let first = pin!(async {
+                    assert!(writer.write(b"a piece").await.is_ok());
+                    assert!(writer.flush().await.is_ok());
+                });
                 Poll::Ready(first.poll(cx).is_ready())
             });
             assert!(first.await, "the first piece waits for nothing");
             let write = async {
                 for _ in 0..20 {
+                    // The connection wrote the piece before.
+                    assert!(writer.buffer().await.is_ok());
                     signal.write_all(b"1").unwrap();
-                    writer.buf.extend_from_slice(b"a piece");
+                    assert!(writer.write(b"a piece").await.is_ok());
                     assert!(writer.flush().await.is_ok());
                 }
             };
@@ -3252,11 +3588,111 @@ mod tests {
         });
     }
 
+    /// The pool's only thread is taken until `release` drops, so a read hangs as on a dead disk.
+    fn with_a_hanging_disk<F: Future>(test: impl FnOnce(std::sync::mpsc::Sender<()>) -> F) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, hangs) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || hangs.recv());
+        runtime
+            .block_on(async { timeout_at(Instant::now() + LIMIT, test(release)).await })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_read_that_hangs_fails_the_request_and_is_not_tried_again() {
+        with_a_hanging_disk(|release| async move {
+            let server = FakeServer::start(vec![hello()]).await;
+            let timing = Timing {
+                first_event: Duration::from_millis(300),
+                ..fast()
+            };
+            let content = vec![Content::Image {
+                path: "folder/1.png".into(),
+                mime: "image/png",
+            }];
+            let items = [InputItem::Message {
+                role: Role::User,
+                content,
+            }];
+            let request = Request {
+                prefix: b"{\"input\":[1",
+                items: &items,
+            };
+            let started = Instant::now();
+            let sent = client(server.url(), timing).send(&request, |_| {}).await;
+            let error = sent.unwrap_err();
+            assert_eq!(
+                error.message,
+                "Could not read folder/1.png (the disk did not answer in time)."
+            );
+            assert_eq!(
+                (error.class, error.retryable),
+                (ErrorClass::Internal, false)
+            );
+            assert!(started.elapsed() < 2 * timing.first_event);
+            assert!(server.seen().is_empty());
+            drop(release);
+        });
+    }
+
+    #[test]
+    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
+        with_a_hanging_disk(|release| async move {
+            let reading = Reading::default();
+            let path = Path::new("log");
+            let soon = || Instant::now() + Duration::from_millis(20);
+            let leave = || timeout_at(soon(), reading.pooled(path, || Ok(())));
+            assert!(leave().await.is_err());
+            assert_eq!(reading.ended(soon()).await, Err(path.to_owned()));
+
+            assert!(leave().await.is_err());
+            drop(release);
+            assert_eq!(reading.ended(Instant::now() + LIMIT).await, Ok(()));
+            // Nothing is left of a read that ended.
+            assert!(reading.pooled(path, || Ok(())).await.is_ok());
+            assert_eq!(reading.ended(Instant::now()).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn items_of_the_log_go_out_whole_wherever_a_piece_ends() {
+        let item = |len: usize| {
+            let json = format!("{{\"text\":\"{}\"}}", "ab".repeat(len / 2));
+            RawValue::from_string(json).expect("valid JSON")
+        };
+        let bodies = [2, 2 * BODY_PIECE, 40, 2, 6000, POOLED_PIECE + 9, 300].map(item);
+        let records = bodies.iter().cloned().map(Record::Assistant).collect();
+        let (_home, history) = history_of(records);
+        let logged: Vec<InputItem> = (history.entries().iter())
+            .filter_map(|entry| entry.record.item())
+            .map(|item| InputItem::Logged {
+                slice: history.slice(item),
+                kind: None,
+            })
+            .collect();
+        let raw: Vec<InputItem> = bodies.into_iter().map(InputItem::Raw).collect();
+        run(LIMIT, async {
+            for left in (0..40).chain(LOG_READ_MIN - 8..LOG_READ_MIN + 8) {
+                let prefix = vec![b'p'; BODY_PIECE - left];
+                let [read, held] = [&logged, &raw].map(|items| Request {
+                    prefix: &prefix,
+                    items,
+                });
+                let same = collect_body(&read).await == collect_body(&held).await;
+                assert!(same, "{left} bytes left in the first piece");
+            }
+        });
+    }
+
     #[test]
     fn an_image_streams_from_its_file() {
         let path = std::env::temp_dir().join(format!("cielr-image-{}.png", std::process::id()));
         // Longer than 2 pieces, and not a multiple of 3, so the last piece pads.
-        let image: Vec<u8> = (0..IMAGE_PIECE * 2 + 1000)
+        let image: Vec<u8> = (0..POOLED_PIECE * 2 + 1000)
             .map(|i| (i * 7 % 251) as u8)
             .collect();
         std::fs::write(&path, &image).expect("the image is written");
