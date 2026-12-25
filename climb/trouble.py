@@ -456,7 +456,7 @@ def stopped(seconds, when, line="lives"):
         if line == "gone": [firewall(p, False) for _, p in lost]
         note("after", **x.play(small(w))); note("left", **x.left())
     return case
-def sleep(a): alone(); cases(a, {f"{when}, {s} s, the connection {line}": stopped(s, when, line) for s in (20, 150, 330) for when in ("idle", "request", "waiting", "answer", "tool") for line in ("lives", "closed", "gone")})
+def sleep(a): alone(); a.jobs = 12; cases(a, {f"{when}, {s} s, the connection {line}": stopped(s, when, line) for s in (20, 150, 330) for when in ("idle", "request", "waiting", "answer", "tool") for line in ("lives", "closed", "gone")})
 
 def clock(a):
     """The jump is the whole machine's, so all cases of a jump run at once and 1 jump follows the other."""
