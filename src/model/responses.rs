@@ -1870,7 +1870,7 @@ impl<C: Credentials> Client<C> {
             Ok(response) => response,
             Err(NoAnswer::Body(path, error)) => return Err(stream.unreadable(&path, &error)),
             // A bad URL or header: a retry would fail the same way.
-            Err(NoAnswer::Http(error @ http::Error::Unusable(_))) => {
+            Err(NoAnswer::Http(error @ http::Error::Unusable(..))) => {
                 let lead = "The request to the provider could not be built";
                 return Err(stream.fatal(lead, Some(error.to_string())));
             }

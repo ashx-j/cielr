@@ -165,9 +165,13 @@ impl Client {
     /// went out.
     pub async fn connect(&self, request: Request) -> Result<Connected, Error> {
         if let Some(why) = request.unusable {
-            return Err(Error::Unusable(why.to_owned()));
+            return Err(Error::Unusable(why.to_owned(), None));
         }
         let url = &request.url;
+        if !url.has_usable_host() {
+            let why = "Parsed Url is not a valid Uri".to_owned();
+            return Err(Error::Unusable(why, Some(url.to_string())));
+        }
         let origin = Origin::of(url);
         let connection = match self.idle(&origin) {
             Some(connection) => connection,
@@ -504,8 +508,9 @@ impl Connected {
 /// Why a request failed. The strings are the address it went to, without a password.
 #[derive(Debug)]
 pub enum Error {
-    /// The address or a header cannot be used, so trying again is no use.
-    Unusable(String),
+    /// The address or a header cannot be used, so trying again is no use. The first string is why,
+    /// and only a host that no request can name brings its address.
+    Unusable(String, Option<String>),
     /// No connection, so the server got nothing.
     Connect(String, io::Error),
     /// The connection broke, or no HTTP came back, before the answer's body.
@@ -518,7 +523,7 @@ impl Error {
     /// What failed, without the address.
     pub fn what(&self) -> &'static str {
         match self {
-            Error::Unusable(_) => "builder error",
+            Error::Unusable(..) => "builder error",
             Error::Connect(..) | Error::Send(..) => "error sending request",
             Error::Body(_) => "error decoding response body",
         }
@@ -527,7 +532,7 @@ impl Error {
     /// Why, such as `Connection refused (os error 111)`.
     pub fn cause(&self) -> String {
         match self {
-            Error::Unusable(why) => why.clone(),
+            Error::Unusable(why, _) => why.clone(),
             Error::Connect(_, cause) | Error::Send(_, cause) | Error::Body(cause) => {
                 cause.to_string()
             }
@@ -539,20 +544,22 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.what())?;
         match self {
-            Error::Connect(url, _) | Error::Send(url, _) => write!(f, " for url ({url})"),
-            Error::Unusable(_) | Error::Body(_) => Ok(()),
+            Error::Connect(url, _) | Error::Send(url, _) | Error::Unusable(_, Some(url)) => {
+                write!(f, " for url ({url})")
+            }
+            Error::Unusable(_, None) | Error::Body(_) => Ok(()),
         }
     }
 }
 
 impl From<rustls::Error> for Error {
     fn from(error: rustls::Error) -> Error {
-        Error::Unusable(error.to_string())
+        Error::Unusable(error.to_string(), None)
     }
 }
 
 impl From<BadUrl> for Error {
     fn from(error: BadUrl) -> Error {
-        Error::Unusable(error.to_string())
+        Error::Unusable(error.to_string(), None)
     }
 }
