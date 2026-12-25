@@ -13,7 +13,7 @@ Usage: trouble.py <scenario> main=<binary> new=<binary> [--seed N] [--minutes N]
   meddle   somebody else cuts, edits, moves or deletes the log.
   sleep    the process stands still for minutes (SIGSTOP), and its connection lives or dies meanwhile.
   clock    the clock jumps. Needs root, and a machine of its own.
-  client   a client that stops reading, or leaves.
+  client   a client that reads slowly, stops reading, leaves, or writes in pieces. Play it with --socket too.
   early    what runs of an answer that breaks off after a call.
   names    no proxy, and a provider's name with dead addresses, a network that goes away, a name that moves. Needs root.
   old      small turns on a kernel without cachestat, which level 3 reads its log with.
@@ -89,10 +89,27 @@ class Client(Agent):
     """soak.Agent that keeps what the user would see besides text, and knows its time."""
     def __init__(self, world, cmd, env, **k):
         if world.model.direct: del env["HTTPS_PROXY"]
+        world.cmd, world.env = cmd, env; self.said, self.pace, self.deaf, self.mixed = collections.defaultdict(list), None, False, None
         self.seen, self.hold, self.asked = [], threading.Event(), []; self.hold.set(); super().__init__(world, cmd, env, **k)
+    def lines(self):
+        """The lines of stdout. `pace` gives the bytes of a read and the seconds after it, `deaf` closes stdout."""
+        fd, parts = self.p.stdout.fileno(), []
+        while True:
+            while not self.deaf and not select.select([fd], [], [], .05)[0]: pass
+            if self.deaf: return self.p.stdout.close()
+            size, pause = self.pace() if self.pace else (1 << 16, 0)
+            try: d = os.read(fd, size)
+            except OSError: return
+            if not d: return
+            *ends, rest = d.split(b"\n")
+            for end in ends: parts.append(end); yield b"".join(parts); parts = []
+            parts.append(rest)
+            if pause: time.sleep(pause)
     def read(self):
-        for l in self.p.stdout:
-            self.hold.wait(); at = time.monotonic(); j = json.loads(l)
+        for l in self.lines():
+            self.hold.wait(); at = time.monotonic()
+            try: j = json.loads(l)
+            except ValueError: self.mixed = f"{len(l)} bytes: {l[:150]}"; break
             with self.news:
                 if "method" not in j: self.answers[j["id"]] = j; j["at"] = at
                 elif "id" in j: self.asked.append(j); os.write(2, b"cielr asks: " + l[:300])
@@ -100,7 +117,7 @@ class Client(Agent):
                     self.updates += 1; u = j["params"].get("update", {}); kind = u.get("sessionUpdate")
                     if u.get("status") == "in_progress": self.started += 1
                     if kind not in ("agent_message_chunk", "agent_thought_chunk", "usage_update"): self.seen.append((at, kind, u.get("status"), u.get("title") or u.get("error") or "", u))
-                    elif kind == "agent_message_chunk": self.seen.append((at, kind, None, u.get("content", {}).get("text", ""), None))
+                    elif kind == "agent_message_chunk": self.said[j["params"]["sessionId"]].append(u.get("content", {}).get("text", "")); self.seen.append((at, kind, None, u.get("content", {}).get("text", ""), None))
                 self.news.notify_all()
         with self.news: self.closed = True; self.news.notify_all()
     def play(self, script, text=None, more=(), then=None, limit=600):
@@ -125,6 +142,12 @@ def say(**line): soak.say(**line)
 def grow(x, turns=6):
     """A history of some 100 KB."""
     for i in range(turns): x.turn([[x.w.read(), x.w.read()], [{"text": x.w.text(300)}]])
+
+def until(true, limit):
+    """Seconds until it is true, at most `limit`."""
+    t = time.monotonic()
+    while not true() and time.monotonic() - t < limit: time.sleep(.002)
+    return time.monotonic() - t
 
 def kept(m, first):
     """Whether the first request since `first` has all that the one before it had, which was in memory then and comes from the log now."""
@@ -509,7 +532,69 @@ def client_cases():
         def then(x, t):
             m.reached.wait(20); x.sid = second; s = time.monotonic(); no = x.prompt("Look.", [w.image(4_900_000) for _ in range(3)]); x.answer(no); took = (time.monotonic() - s) * 1e3; x.sid = first; m.go.set(); return {"other_ms": took}
         note("turn", **x.play([{"items": [{"text": w.text(900)}], "wait": 40}, [{"text": "Yes."}], *small(w)], then=then), **x.mem(False)); note("after", **x.play(small(w)))
-    return {"stops reading for 5 s": halts(5, 300_000), "stops reading for 40 s": halts(40, 3_000_000), "cancels while it does not read": cancel, "closes stdin in a turn": leaves("stdin"), "closes stdin and does not read": leaves("both"), "sends 20 MB during a turn": huge}
+    def ends(x, note):  # closes stdin, and goes on in a new process
+        w, sid = x.w, x.sid; t = time.monotonic(); x.p.stdin.close()
+        try: code = x.p.wait(60)
+        except subprocess.TimeoutExpired: code = "still runs after 60 s"
+        note("exit", exit_ms=(time.monotonic() - t) * 1e3, code=code); x.hold.set(); y, r = again(w, sid); note("resumed", got=r, **{k: v for k, v in y.play(small(w)).items() if k != "got"})
+    def whole(x, sent):
+        """Whether the client got every text that the model wrote, each once and in its order."""
+        said = ["".join(t) for t in x.said.values()]; lost = [n for n, t in enumerate(sent) if not any(t in s for s in said)]
+        return x.mixed or ("all" if not lost and sum(map(len, said)) == sum(map(len, sent)) else f"lost {len(lost)} of {len(sent)} texts, {sum(map(len, said))} of {sum(map(len, sent))} characters")
+    def rate(x, seconds):
+        c, s = x.cpu(), x.switches(); time.sleep(seconds); return {"idle_cpu": (x.cpu() - c) / seconds, "idle_switches": (x.switches() - s) / seconds}
+    def slow(pace, size):
+        def case(w, note):
+            x = begin(w); x.said.clear(); x.mem(False); texts = [w.text(size), w.text(400)]; x.pace = lambda: pace; c = x.cpu(); got = x.play([[{"text": texts[0]}, loud(w, 100_000)], [{"text": texts[1]}]]); x.pace = None
+            note("turn", **got, texts=whole(x, texts), cpu=x.cpu() - c, **x.mem(False)); note("after", **x.play(small(w))); ends(x, note)
+        return case
+    def jerky(w, note):  # 2 threads at once, whose lines find room and none by turns
+        x = begin(w); one = x.sid; two = x.new(); x.said.clear(); rng, sent, odd = random.Random(w.a.seed), [], []; x.mem(False); c = x.cpu(); t = time.monotonic()
+        x.pace = lambda: (rng.choice([1, 100, 4096, 1 << 16, 1 << 18]), rng.choice([0, 0, 0, 0, .001, .003, .05]))
+        for i in range(60):
+            if i % 10 == 9: time.sleep(1)
+            m = w.model; texts = [w.text(rng.choice([200, 5_000, 60_000])) for _ in range(4)]; sent += texts; m.script = [[{"text": texts[0]}, loud(w, 3000)], [{"text": texts[1]}, w.read()], [{"text": texts[2]}], [{"text": texts[3]}]]; nos = []
+            for sid in (one, two): x.sid = sid; nos.append(x.prompt(f"{i} {sid}"))
+            for no in nos: r = x.answer(no); r.get("result", {}).get("stopReason") == "end_turn" or odd.append(str(r)[:200])
+        note("60 rounds", texts=whole(x, sent), odd=odd[:3], cpu=x.cpu() - c, s=time.monotonic() - t, **x.left(), **x.mem(False)); x.pace = None; note("after", **x.play(small(w))); ends(x, note)
+    def dead(w, note):  # never reads again, and does not leave
+        x = begin(w); m = w.model; base = len(m.log); x.mem(False); m.script = [[{"text": w.text(400_000)}], [{"text": "Yes."}]]; x.hold.clear(); x.prompt("Go."); time.sleep(8); reached = []
+        for i in range(3): t, n = time.monotonic(), len(m.log); x.prompt("And?"); reached.append(until(lambda: len(m.log) > n, 10) * 1e3); time.sleep(1)
+        more = threading.Thread(target=lambda: [x.ask("session/set_config_option", {"sessionId": x.sid, "configId": "mode", "value": "full"}) for i in range(2000)], daemon=True); more.start(); more.join(20)
+        note("goes on", takes_requests=not more.is_alive(), requests=len(m.log) - base, prompt_ms=statistics.median(reached), **x.mem(False), **x.left()); note("waits", **rate(x, 10)); ends(x, note)
+    def deaf(w, note):  # closes stdout, keeps stdin
+        x = begin(w); m = w.model; base = len(m.log); m.reached.clear(); m.go.clear(); m.script = [{"items": [{"text": w.text(100_000)}, w.bash("sleep 1")], "wait": 9}, *small(w)]; x.prompt("Go."); m.reached.wait(20); x.deaf = True; time.sleep(.3); m.go.set(); time.sleep(6)
+        code = x.p.poll(); note("6 s later", requests=len(m.log) - base, runs=code is None, **(rate(x, 5) if code is None else {"code": code})); ends(x, note)
+    def killed(w, note):  # both ends close at once, as when Ciel crashes
+        x = begin(w); m = w.model; m.script = [[{"text": w.text(100_000)}, w.bash("sleep 31.4")], *small(w)]; x.prompt("Go."); time.sleep(1.5); kids = [k for t in Path(f"/proc/{x.pid}/task").iterdir() for k in (t / "children").read_text().split()]; x.deaf = True; ends(x, note); note("commands", ran=len(kids), alive=sum(Path(f"/proc/{k}").exists() for k in kids))
+    def full(w, note):  # leaves while stdout has no room
+        x = begin(w); x.hold.clear(); w.model.script = [[{"text": w.text(400_000)}], *small(w)]; x.prompt("Go."); time.sleep(4); ends(x, note)
+    def pieces(w, note):
+        x = begin(w); one = x.sid; two = x.new(); m = w.model; x.said.clear(); texts = [w.text(200_000)]
+        for size, piece in ((3_000_000, 1000), (20_000_000, 60_000), (300, 1)):
+            m.script = [[{"text": texts[0]}], [{"text": "Yes."}]]; x.sid = one; base = len(m.log); other = x.prompt("Write."); until(lambda: len(m.log) > base, 10); x.sid = two; x.id += 1; no = x.id
+            line = json.dumps({"jsonrpc": "2.0", "id": no, "method": "session/prompt", "params": {"sessionId": two, "prompt": [{"type": "text", "text": words(w, size)[:size]}]}}).encode() + b"\n"; c, t = x.cpu(), time.monotonic()
+            for at in range(0, len(line), piece): x.p.stdin.write(line[at:at + piece]); x.p.stdin.flush()
+            r = x.answer(no); x.answer(other); note(f"{size} bytes in pieces of {piece}", got=str(r.get("result", r))[:200], kb=max(q["size"] for q in m.log[base:]) // 1000, cpu=x.cpu() - c, s=time.monotonic() - t)
+        x.p.stdin.write(b'{"jsonrpc":"2.0","id":7000001,"method":"session/set_config_op'); x.p.stdin.flush(); time.sleep(3); x.p.stdin.write(b'tion","params":{"sessionId":"%s","configId":"mode","value":"full"}}\n' % two.encode()); x.p.stdin.flush(); note("half a line and the rest", got="result" in x.answer(7000001))
+        first = x.id + 1; t = time.monotonic(); x.id += 3000; x.send(*({"id": first + i, "method": "session/set_config_option", "params": {"sessionId": two, "configId": "mode", "value": "full"}} for i in range(3000))); x.answer(x.id); got = [k for k in x.answers if k >= first]; note("3,000 requests in 1 write", answers=len(got) + 1, ordered=got == sorted(got), s=time.monotonic() - t)
+        x.p.stdin.write(b'{"jsonrpc":"2.0","id":7000002,"method":"x","params":"' + b"a" * (33 << 20) + b'"}\n'); x.p.stdin.flush(); x.wait(lambda: None in x.answers or 7000002 in x.answers, 20); note("a line over the limit", got=str(x.answers.pop(None, None) or x.answers.pop(7000002))[:200], **x.mem(False)); note("after", **x.play(small(w))); ends(x, note)
+    def files(w, note):  # files for both streams, as a script gives them
+        x = begin(w); x.end(); ask = [{"id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}, {"id": 2, "method": "session/new", "params": {"cwd": x.cwd(), "mcpServers": []}}, {"id": 3, "method": "session/resume", "params": {"sessionId": x.sid, "cwd": x.cwd(), "mcpServers": []}}]
+        (w.dir / "in").write_text("".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in ask))
+        with open(w.dir / "in") as i, open(w.dir / "out", "wb") as o: code = subprocess.run(w.cmd, env=w.env, cwd=x.cwd(), stdin=i, stdout=o, stderr=subprocess.DEVNULL, timeout=60).returncode
+        got = [json.loads(l) for l in (w.dir / "out").read_text().splitlines()]; note("ran", code=code, got=[(j["id"], "result" in j) for j in got if "id" in j])
+    def flagged(which):  # the client's side of the open file has O_NONBLOCK, which cielR shares
+        def case(w, note):
+            x = begin(w, 1, before=lambda: [os.set_blocking(i, False) for i in which]); x.said.clear(); texts = [w.text(300_000), w.text(400)]
+            def then(x, t): w.model.reached.wait(20); x.hold.clear(); w.model.go.set(); time.sleep(3); x.hold.set()
+            note("turn", **x.play([{"items": [{"text": texts[0]}, loud(w, 3000)], "wait": 5}, [{"text": texts[1]}]], then=then, limit=30), texts=whole(x, texts)); note("after", **x.play(small(w), limit=30)); ends(x, note)
+        return case
+    def one(w, note):  # 1 socket for both, which the client closes for writing first
+        w.one = True; x = begin(w); x.said.clear(); texts = [w.text(300_000), w.text(400)]; note("turn", **x.play([[{"text": texts[0]}, loud(w, 3000)], [{"text": texts[1]}]]), texts=whole(x, texts))
+        t = time.monotonic(); s = socket.socket(fileno=os.dup(x.p.stdin.fileno())); s.shutdown(socket.SHUT_WR); code = x.p.wait(60); note("exit", exit_ms=(time.monotonic() - t) * 1e3, code=code)
+    more = {"reads 4 KB every 5 ms": slow((4096, .005), 60_000), "reads 100 bytes every ms": slow((100, .001), 5_000), "reads by jerks": jerky, "never reads again": dead, "closes stdout and stays": deaf, "dies in a turn": killed, "leaves while stdout is full": full, "sends in pieces": pieces, "files instead of streams": files, "stdout does not block": flagged((1,)), "stdin and stdout do not block": flagged((0, 1)), "1 socket for both": one}
+    return {**more, "stops reading for 5 s": halts(5, 300_000), "stops reading for 40 s": halts(40, 3_000_000), "cancels while it does not read": cancel, "closes stdin in a turn": leaves("stdin"), "closes stdin and does not read": leaves("both"), "sends 20 MB during a turn": huge}
 def client(a): cases(a, client_cases())
 
 def early_cases():
@@ -632,20 +717,21 @@ def answers(a): cases(a, answer_cases())
 # ------------------------------------------------------------------------------------------------- table
 
 def table(files):
-    """Both binaries side by side, and `!` where they differ in more than time."""
+    """All binaries side by side, main first, and `!` where they differ in more than time."""
     rows = collections.defaultdict(lambda: collections.defaultdict(list))
     for f in files:
         for l in open(f): j = json.loads(UUID.sub(b"<id>", re.sub(rb"/[\w/.-]*/soak-\w+", b"<home>", l.encode()))); rows[j.get("case") or j.get("plan") or "", j["at"]][j.pop("label")].append(j)
+    labels = sorted({l for by in rows.values() for l in by}, key=lambda l: (l != "main", l))
     for (case, at), by in rows.items():
         keys = list(dict.fromkeys(k for r in by.values() for j in r for k in j if k not in ("case", "at", "plan", "turn"))); parts = []
         for k in keys:
             vals = []
-            for label in ("main", "new"):
+            for label in labels:
                 got = [j[k] for j in by.get(label, []) if k in j]
                 if got and all(isinstance(v, (int, float)) for v in got): vals.append(round(statistics.median(got), 1))
                 else: vals.append(sorted(set(map(str, got))))
-            same = vals[0] == vals[1]; number = all(isinstance(v, (int, float)) for v in vals)
-            parts.append(f"{k} {vals[0] if same else f'{vals[0]} -> {vals[1]}'}{'' if same or number and k not in ('requests', 'opened', 'ran', 'ran_before_the_end', 'code', 'files', 'sockets', 'logs', 'tasks', 'messages') else ' !'}")
+            same = all(v == vals[0] for v in vals); number = all(isinstance(v, (int, float)) for v in vals)
+            parts.append(f"{k} {vals[0] if same else ' -> '.join(map(str, vals))}{'' if same or number and k not in ('requests', 'opened', 'ran', 'ran_before_the_end', 'code', 'files', 'sockets', 'logs', 'tasks', 'messages', 'alive', 'answers') else ' !'}")
         print(f"[{case}] {at}: " + "; ".join(parts))
 
 def main():

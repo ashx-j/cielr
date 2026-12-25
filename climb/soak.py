@@ -168,6 +168,7 @@ class Agent:
         if self.trace: cmd = ["strace", "-f", "--seccomp-bpf", "-ttt", "-e", "trace=madvise,mmap,munmap,mremap,brk,futex", "-e", "signal=none", "-o", self.trace, *cmd]
         self.err = world.dir / "err"; t = time.monotonic()
         ours, theirs = zip(socket.socketpair(), socket.socketpair()) if getattr(world.a, "socket", False) else ((), (subprocess.PIPE,) * 2)
+        if getattr(world, "one", False): (a, b) = socket.socketpair(); ours, theirs = (a, a.dup()), (b, b.dup())  # 1 socket for both
         self.p = subprocess.Popen(cmd, env=env, cwd=world.dir / "work", stdin=theirs[0], stdout=theirs[1], stderr=open(self.err, "a"), preexec_fn=before)
         if ours: self.p.stdin, self.p.stdout = ours[0].makefile("wb"), ours[1].makefile("rb"); [s.close() for s in (*ours, *theirs)]
         self.pid = self.p.pid; self.closed = False; threading.Thread(target=self.read, daemon=True).start()
