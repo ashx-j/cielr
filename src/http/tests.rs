@@ -553,13 +553,10 @@ fn a_finished_answer_gives_its_connection_back_when_the_rest_came() {
 
 #[test]
 fn a_chunked_body_arrives_as_written() {
-    let bytes = numbers(37 * upload::PIECE + 100);
-    let parts = Parts(vec![
-        b"[".to_vec(),
-        bytes.clone(),
-        bytes[..70_000].to_vec(),
-        b"]".to_vec(),
-    ]);
+    const PIECE: usize = upload::PIECE;
+    let bytes = numbers(8 * PIECE);
+    let parts = [3 * PIECE, 6 * PIECE, 100].map(|size| bytes[..size].to_vec());
+    let parts = Parts(parts.into());
     let expected = parts.0.concat();
     let (port, server) = serve(|listener| {
         let mut stream = accept(&listener);
@@ -577,7 +574,7 @@ fn a_chunked_body_arrives_as_written() {
     });
     run(LIMIT, async {
         let client = plain();
-        let whole_piece = Parts(vec![bytes[..upload::PIECE].to_vec()]);
+        let whole_piece = Parts(vec![bytes[..PIECE].to_vec()]);
         for body in [&parts, &whole_piece, &Parts(Vec::new())] {
             let connected = client.connect(get(port)).await.unwrap();
             let answer = connected.stream(body, soon()).await;
@@ -592,10 +589,9 @@ fn a_chunked_body_arrives_as_written() {
         body.len(),
         expected.len()
     );
-    let write = upload::PIECES_AT_ONCE * upload::PIECE;
-    let chunks = parts.0.iter().flat_map(|part| part.chunks(write));
-    assert!(sizes.iter().copied().eq(chunks.map(<[u8]>::len)));
-    assert_eq!(bodies[1].0, [upload::PIECE]);
+    // The socket takes 4 pieces before the next one is queued.
+    assert_eq!(*sizes, [3 * PIECE, PIECE, 4 * PIECE, PIECE, 100]);
+    assert_eq!(bodies[1].0, [PIECE]);
     assert_eq!(bodies[2], (Vec::new(), Vec::new()));
 }
 

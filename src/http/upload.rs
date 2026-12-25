@@ -84,10 +84,12 @@ impl<'a> Upload<'a> {
         self.write_chunks(bytes, true).await
     }
 
-    async fn write_chunks(&mut self, bytes: &[u8], last: bool) -> Result<(), Halted> {
-        let mut chunks = bytes.chunks(PIECES_AT_ONCE * PIECE).peekable();
-        while let Some(chunk) = chunks.next() {
-            self.ended = last && chunks.peek().is_none();
+    async fn write_chunks(&mut self, mut bytes: &[u8], last: bool) -> Result<(), Halted> {
+        while !bytes.is_empty() {
+            let room = PIECES_AT_ONCE * PIECE - self.queued;
+            let (chunk, later) = bytes.split_at(room.min(bytes.len()));
+            bytes = later;
+            self.ended = last && later.is_empty();
             self.halted = !self.goes_on(chunk).await;
             if self.halted {
                 return Err(Halted);
@@ -110,9 +112,7 @@ impl<'a> Upload<'a> {
             return false;
         }
         self.queued += chunk.len();
-        // What is no whole piece is the last one, and goes out together with the end.
-        let whole = chunk.len().is_multiple_of(PIECE);
-        if self.ended || self.queued < PIECES_AT_ONCE * PIECE || !whole {
+        if self.ended || self.queued < PIECES_AT_ONCE * PIECE {
             return true;
         }
         self.queued = 0;
