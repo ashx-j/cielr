@@ -34,7 +34,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, ReadyCheck, Stored, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
 use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
 use crate::image::{self, ImageFile};
 use crate::limits::{
@@ -1569,11 +1569,6 @@ impl<C: Credentials> Client<C> {
         self
     }
 
-    /// Tells whether a request could go out now, with no refresh of the sign-in before it.
-    pub fn ready_check(&self) -> ReadyCheck {
-        self.credentials.ready_check()
-    }
-
     /// Sends one model request and streams its answer. `on_event` hears each output event as
     /// it arrives. Returns the finished items and the usage, or the contract's error class.
     ///
@@ -1601,7 +1596,7 @@ impl<C: Credentials> Client<C> {
     }
 
     /// `Credentials::stored`.
-    pub fn stored_sign_in(&self) -> Option<ReadStored> {
+    pub fn stored_sign_in(&self) -> ReadStored {
         self.credentials.stored()
     }
 
@@ -1654,11 +1649,13 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let token = match stored.filter(Stored::is_fresh) {
-            Some(stored) => self.credentials.token_of(stored).await,
-            None => self.credentials.token().await,
+        let mut token = match stored.filter(Stored::is_fresh) {
+            Some(stored) => stored.token,
+            None => {
+                let token = self.credentials.token().await;
+                token.map_err(|error| before_stream(error, false))?
+            }
         };
-        let mut token = token.map_err(|error| before_stream(error, false))?;
         let (mut retries, mut resends, mut reached) = (0, 0, false);
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
@@ -3185,7 +3182,6 @@ mod tests {
             for (age, token) in [(Duration::ZERO, "Bearer ahead"), (old, "Bearer old")] {
                 let stored = Stored {
                     token: "ahead".into(),
-                    expires_at: u64::MAX,
                     read_at: std::time::Instant::now() - age,
                 };
                 let prefix = &prefix();

@@ -23,7 +23,7 @@ use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
-use crate::model::{Api, Credentials, ModelError, ReadyCheck};
+use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
@@ -81,8 +81,8 @@ impl Drop for Scratch {
 /// Sign-ins by registration: its token, or none once it is signed out.
 type Accounts = Rc<RefCell<HashMap<String, String>>>;
 
-/// A registration whose `ready_check` takes longer than any test.
-const SLOW_CHECK: &str = "slow";
+/// A registration whose `stored` takes longer than any test.
+const SLOW_SIGN_IN: &str = "slow";
 
 /// The credentials of one registration, read from `Accounts` at each request.
 struct Account {
@@ -102,15 +102,15 @@ impl Credentials for Account {
         })
     }
 
-    fn ready_check(&self) -> ReadyCheck {
-        if self.registration == SLOW_CHECK {
-            return Box::new(|| {
+    fn stored(&self) -> ReadStored {
+        let token = self.accounts.borrow().get(&self.registration).cloned();
+        let is_slow = self.registration == SLOW_SIGN_IN;
+        Box::new(move || {
+            if is_slow {
                 std::thread::sleep(LIMIT);
-                true
-            });
-        }
-        let ready = self.accounts.borrow().contains_key(&self.registration);
-        Box::new(move || ready)
+            }
+            token.map(Stored::new)
+        })
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
