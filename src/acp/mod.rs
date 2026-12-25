@@ -68,7 +68,11 @@ pub fn main(args: &[&str]) -> ExitCode {
         }
     };
     let served = match (Api::parse(route), Route::parse(route)) {
-        (Some(api), _) => serve(async |home, homes| serve_native(api, home, homes).await),
+        (Some(api), _) => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            crate::HEAP.fill_for_start();
+            serve(async |home, homes| serve_native(api, home, homes).await)
+        }
         (None, Some(Route::Claude)) => serve(serve_claude),
         _ => {
             eprintln!("{NAME} acp: no route {route}");

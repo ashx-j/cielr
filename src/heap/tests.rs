@@ -2,8 +2,8 @@ use std::alloc::{GlobalAlloc, Layout};
 use std::thread;
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, MOST_KEPT, PAGE, PAGES, State,
-    chunk_of, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, LARGEST_RUN, MOST_KEPT, PAGE, PAGES, START,
+    State, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -208,6 +208,36 @@ fn a_run_grows_and_shrinks_in_place() {
     block.free(&heap);
     after.free(&heap);
     chunks(&heap.lock());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "it asks Linux which pages have memory")]
+fn memory_for_the_start_comes_at_once_and_goes_back_when_nothing_needs_it() {
+    let heap = Heap::new();
+    heap.fill_for_start();
+    assert!(heap.lock().chunks.is_null());
+    let small = Layout::from_size_align(40, 8).unwrap();
+    let first = Block::new(&heap, small, false, 1);
+    heap.fill_for_start();
+    let chunk = heap.lock().chunks;
+    let filled = START - HEAD - 1;
+    assert_eq!(heap.lock().kept, filled);
+    let mut resident = [0; PAGES];
+    let found = unsafe { libc::mincore(chunk.cast(), CHUNK, resident.as_mut_ptr()) };
+    assert_eq!(found, 0);
+    let filled_pages = (HEAD..PAGES).filter(|page| resident[*page] & 1 == 1);
+    assert!(filled_pages.eq(HEAD..START));
+    // A zeroed block in them, as in any page that was used.
+    let page = Layout::from_size_align(PAGE, 8).unwrap();
+    let block = Block::new(&heap, page, true, 2);
+    assert_eq!(heap.lock().kept, filled - 1);
+    block.free(&heap);
+    for _ in 0..2 * CHECK_EVERY {
+        Block::new(&heap, small, false, 3).free(&heap);
+    }
+    assert_eq!(heap.lock().kept, 0);
+    chunks(&heap.lock());
+    first.free(&heap);
 }
 
 /// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
