@@ -692,6 +692,29 @@ fn a_mapping_that_linux_does_not_resize_moves_to_a_new_one() {
     block.free(&heap);
 }
 
+#[cfg(not(miri))]
+#[test]
+fn a_mapping_that_linux_does_not_unmap_holds_no_memory() {
+    let heap = Heap::new();
+    let layout = Layout::from_size_align(3 * CHUNK, 8).unwrap();
+    let block = Block::new(&heap, layout, false, 3);
+    let start = block.start.cast();
+    let held = || {
+        let mut pages = [0; 3 * PAGES];
+        assert_eq!(
+            unsafe { libc::mincore(start, 3 * CHUNK, pages.as_mut_ptr()) },
+            0
+        );
+        pages.iter().filter(|page| **page & 1 == 1).count()
+    };
+    assert_eq!(held(), 3 * PAGES);
+    system::STUCK.set(true);
+    block.free(&heap);
+    system::STUCK.set(false);
+    assert_eq!(held(), 0);
+    unsafe { system::unmap(start.cast(), 3 * CHUNK, PAGE) };
+}
+
 /// Miri stops at arithmetic with a pointer to memory that is gone. It knows no unmapping of a part, so
 /// here all of it goes with the first one.
 #[test]
