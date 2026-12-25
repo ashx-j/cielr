@@ -241,18 +241,37 @@ impl<C: Credentials> Engine for Native<C> {
     type Thread = NativeThread<C>;
 
     async fn create(&self, thread: NewThread) -> Result<NativeThread<C>, Failure> {
-        let header = Header {
-            version: LOG_VERSION,
-            session_id: thread.id,
-            cwd: thread.cwd,
-            route: self.shared.config.api.route().id().to_owned(),
-            registration: thread.registration,
-            parent: None,
-            cache_session: None,
-        };
-        let home = self.shared.config.home.clone();
-        let history = blocking(move || History::create(&home, header, interrupted_result)).await?;
-        Ok(self.open(history, thread.settings))
+        let (thread, ()) = self.create_planned(|| (Some(thread), ())).await?;
+        Ok(thread.expect("the plan names a thread"))
+    }
+
+    /// In 1 trip to the blocking pool, since a new process has no thread there yet, and a second
+    /// trip right after the first one starts another.
+    async fn create_planned<R: Send + 'static>(
+        &self,
+        plan: impl FnOnce() -> (Option<NewThread>, R) + Send + 'static,
+    ) -> Result<(Option<NativeThread<C>>, R), Failure> {
+        let (home, api) = (self.shared.config.home.clone(), self.shared.config.api);
+        let (created, read) = blocking(move || {
+            let (thread, read) = plan();
+            let Some(thread) = thread else {
+                return Ok((None, read));
+            };
+            let header = Header {
+                version: LOG_VERSION,
+                session_id: thread.id,
+                cwd: thread.cwd,
+                route: api.route().id().to_owned(),
+                registration: thread.registration,
+                parent: None,
+                cache_session: None,
+            };
+            let history = History::create(&home, header, interrupted_result)?;
+            Ok((Some((history, thread.settings)), read))
+        })
+        .await?;
+        let thread = created.map(|(history, settings)| self.open(history, settings));
+        Ok((thread, read))
     }
 
     async fn resume(&self, id: &str, fallback: Settings) -> Result<NativeThread<C>, Failure> {
