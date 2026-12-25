@@ -26,12 +26,28 @@ pub(super) struct Log<B = Box<RawValue>> {
 impl<B: Body> Log<B> {
     /// Takes the session lock, unless this process holds it.
     pub(super) fn lock(&mut self) -> Result<(), session::Error> {
-        if self.writer.is_some() {
-            return Ok(());
+        match self.writer {
+            Some(_) => Ok(()),
+            None => self.lock_with(History::lock),
         }
+    }
+
+    /// Reads the log again when a read found it changed, and keeps the session lock meanwhile. For a
+    /// thread that is resumed while it is open. `lock` sees by itself when it has to read again.
+    pub(super) fn read_again(&mut self) -> Result<(), session::Error> {
+        match self.writer.take_if(|_| self.history.found_changed()) {
+            Some(writer) => self.lock_with(|history| history.read_again(writer)),
+            None => Ok(()),
+        }
+    }
+
+    fn lock_with(
+        &mut self,
+        lock: impl FnOnce(&mut History<B>) -> Result<LogWriter, session::Error>,
+    ) -> Result<(), session::Error> {
         let last = |history: &History<B>| history.entries().last().map(|entry| entry.seq);
         let before = last(&self.history);
-        self.writer = Some(self.history.lock()?);
+        self.writer = Some(lock(&mut self.history)?);
         self.moved = last(&self.history) != before;
         #[cfg(windows)]
         crate::tools::remove_command_files(&self.history.paths().out());
@@ -41,15 +57,6 @@ impl<B: Body> Log<B> {
         });
         self.order_base = orders.max().unwrap_or(0);
         Ok(())
-    }
-
-    /// Makes the next `lock` read the log again, unless this process has used it and no read found
-    /// it changed. For a thread that is resumed while it is open.
-    pub(super) fn read_again(&mut self) {
-        if self.writer.is_none() || self.history.found_changed() {
-            self.writer = None;
-            self.history.read_again();
-        }
     }
 
     pub(super) fn writer(&mut self) -> io::Result<&mut LogWriter> {
@@ -131,12 +138,8 @@ pub(super) fn read_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot read the session log: {error}"))
 }
 
-/// The JSON of items of a log. Those the page cache holds cost no trip to the blocking pool.
+/// The JSON of items of a log.
 pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<RawValue>>> {
-    let cached: Option<Vec<_>> = slices.iter().map(LogSlice::cached).collect();
-    if let Some(cached) = cached {
-        return Ok(cached);
-    }
     let read = move || slices.iter().map(LogSlice::read).collect();
     match tokio::task::spawn_blocking(read).await {
         Ok(result) => result,

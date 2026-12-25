@@ -12,12 +12,14 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
+#[cfg(target_os = "linux")]
+use crate::cached;
 use crate::limits;
 
 /// Runs `test` on its own thread and fails when it takes longer than `limit`.
@@ -349,7 +351,6 @@ fn an_item_changed_in_the_log_is_never_read() {
             let slice = history.slice(item);
             assert_eq!(history.read(item).is_ok(), whole);
             assert_eq!(slice.read().is_ok(), whole);
-            assert!(whole || slice.cached().is_none());
             assert_eq!(ahead.item(item).is_ok(), whole);
         }
     });
@@ -372,15 +373,66 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
     });
 }
 
-/// Linux refuses `O_NOATIME` there, so the read goes to the blocking pool.
+/// A backup or a virus scanner does that for moments.
+#[cfg(windows)]
+#[test]
+fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, "a line").unwrap();
+    let log = LogFile::open(path.clone()).unwrap();
+    let other = File::open(&path).unwrap();
+    let mut read = [0; 6];
+
+    other.lock().unwrap();
+    let error = log.read_exact_at(&mut read, 0).unwrap_err();
+    assert_eq!(error.to_string(), "another program keeps it locked");
+
+    let held = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(other);
+    });
+    log.read_exact_at(&mut read, 0).unwrap();
+    held.join().unwrap();
+    assert_eq!(&read, b"a line");
+}
+
+/// Memory pressure takes a log out of the page cache at any time, so also in the middle of a request.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_log_of_another_user_is_not_read_on_the_callers_thread() {
-    // SAFETY: the call takes nothing and cannot fail.
-    let root = unsafe { libc::geteuid() } == 0;
-    let file = LogFile::open("/etc/passwd".into()).unwrap();
-    file.read_exact_at(&mut [0; 4], 0).unwrap();
-    assert!(root || file.read_cached(&mut [0; 4], 0) == 0);
+fn a_missing_piece_loads_all_that_a_request_goes_on_to_read() {
+    use std::os::fd::AsRawFd;
+
+    const STEP: usize = 256 * 1024;
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, vec![b'x'; 9 * STEP]).unwrap();
+    let file = File::open(&path).unwrap();
+    file.sync_all().unwrap();
+    let log = LogFile::open(path).unwrap();
+    let evict = || {
+        // SAFETY: the call takes no pointer.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    };
+    let is_cached = |at: usize| cached::read_now(&file, &mut [0], at as u64);
+
+    evict();
+    if !is_cached(0).is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) {
+        // A file system that cannot tell, or one that keeps its files in memory.
+        return;
+    }
+    for first in [true, false] {
+        evict();
+        assert!(log.read_ahead(&mut [0; 4096], 0, 9 * STEP, first).unwrap());
+        // A look at a missing page loads some that follow it, so each look is further to the front.
+        let loaded = (1..9).rev().any(|step| {
+            thread::sleep(Duration::from_millis(100));
+            is_cached(step * STEP).is_ok()
+        });
+        assert!(loaded, "first: {first}");
+    }
 }
 
 #[test]

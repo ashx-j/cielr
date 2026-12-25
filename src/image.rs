@@ -1,5 +1,6 @@
 //! Images on their way to a provider: base64 in both directions, and the pieces of an image file.
 
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -8,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::Simd;
 use base64::engine::general_purpose::PAD;
 
-use crate::session::stored::StoredFile;
+use crate::cached;
 
 /// Standard base64 with padding, in vector code where the processor has AVX2 (or NEON).
 pub static BASE64: LazyLock<Simd> = LazyLock::new(|| Simd::standard(PAD));
@@ -60,7 +61,9 @@ pub fn encode(room: &mut [u8], len: usize) -> usize {
 
 /// An image file, open to be read from its start to its end.
 pub struct ImageFile {
-    file: StoredFile,
+    file: File,
+    /// Whether `cached::read` may read it.
+    never_waits: bool,
     /// Its size when it was opened. It can hold more: something else may add to it, and some file
     /// systems give 0 for a file they make up as it is read.
     size: u64,
@@ -70,24 +73,29 @@ pub struct ImageFile {
 
 impl ImageFile {
     pub fn open(path: &Path) -> io::Result<ImageFile> {
-        let file = StoredFile::open(path)?;
+        let file = File::open(path)?;
         Ok(ImageFile {
             size: file.metadata()?.len(),
+            never_waits: cached::never_waits(&file),
             file,
             at: 0,
         })
     }
 
-    /// Reads on without a wait, as `StoredFile` does, and returns how many bytes.
+    /// Reads on without ever waiting for a disk, and returns how many bytes. 0 leaves it to the
+    /// blocking pool.
     pub fn read_cached(&mut self, buffer: &mut [u8]) -> usize {
-        let read = self.file.read_cached(buffer, self.at);
+        let read = match self.never_waits {
+            true => cached::read(&self.file, buffer, self.at),
+            false => 0,
+        };
         self.at += read as u64;
         read
     }
 
     /// Reads on until `buffer` is full or the file ends, and returns how many bytes.
     pub fn fill(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut file = &*self.file;
+        let mut file = &self.file;
         file.seek(SeekFrom::Start(self.at))?;
         let mut len = 0;
         while len < buffer.len() {

@@ -105,7 +105,7 @@ const BODY_PIECE: usize = 4 * 16 * 1024 - 8;
 
 /// The same once the body needed a file read on the blocking pool, since each such read costs a
 /// trip to another thread.
-const POOLED_PIECE: usize = 256 * 1024 - 16;
+const POOLED_PIECE: usize = 4 * BODY_PIECE;
 
 /// A log read into less free space than this waits for the next piece.
 const LOG_READ_MIN: usize = 4 * 1024;
@@ -397,14 +397,18 @@ struct Wanted<'l> {
 }
 
 /// Reads `wanted` into the free part of `buffer`: at least what it needs, and what is ahead up to
-/// the end of a `piece`. Returns how many bytes. What the page cache lacks comes from the blocking
-/// pool, and then `piece` grows. The first time, unless `loading`, Linux gets to load all that is
-/// ahead at once, so a request waits for a slow disk about once and not once per piece.
+/// the end of a `piece`. Returns how many bytes. What the page cache holds is read right here, and
+/// the rest on the blocking pool, where `piece` grows.
+///
+/// `loaded` is where Linux last got to load what is ahead, all of it the first time. A request then
+/// waits about once for a slow disk each time the log leaves the page cache, and not once per piece.
+/// Later it loads twice as much as the request took since, so that a log which the page cache cannot
+/// keep is not loaded over and over.
 async fn read_log(
     wanted: Wanted<'_>,
     buffer: &mut Buffer,
     piece: &mut usize,
-    loading: &mut bool,
+    loaded: &mut Option<u64>,
     reading: &Reading,
 ) -> Result<usize, Stop> {
     let Wanted {
@@ -421,16 +425,20 @@ async fn read_log(
     }
     *piece = POOLED_PIECE;
     let len = most(*piece, buffer.filled);
-    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
-    let load = !std::mem::replace(loading, true) && ahead > len;
-    let read = reading.pooled(log.path(), move || {
-        if load {
-            from.load_ahead(at, ahead);
-        }
-        from.read_exact_at(taken.free(len), at)?;
-        Ok(taken)
+    let first = loaded.is_none();
+    let load = loaded.map_or(ahead, |last| {
+        (2 * at.saturating_sub(last) as usize).clamp(len, ahead)
     });
-    *buffer = read.await?;
+    let (from, mut taken) = (log.clone(), std::mem::take(buffer));
+    let read = reading.pooled(log.path(), move || {
+        let missing = from.read_ahead(taken.free(len), at, load, first)?;
+        Ok((taken, missing))
+    });
+    let missing;
+    (*buffer, missing) = read.await?;
+    if missing {
+        *loaded = Some(at);
+    }
     Ok(len)
 }
 
@@ -449,7 +457,7 @@ pub(super) struct LogWindow<'r> {
     len: usize,
     buffer: Buffer,
     piece: usize,
-    loading: bool,
+    loaded: Option<u64>,
     /// Where the request's last item ends. Nothing past it is read ahead.
     end: u64,
     reading: &'r Reading,
@@ -466,7 +474,7 @@ impl<'r> LogWindow<'r> {
             len: 0,
             buffer: Buffer::default(),
             piece: BODY_PIECE,
-            loading: false,
+            loaded: None,
             end: ends.max().unwrap_or(0),
             reading,
         }
@@ -490,7 +498,7 @@ impl<'r> LogWindow<'r> {
                 ahead: (self.end - slice.at) as usize,
             };
             let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut self.loading, self.reading);
+            let read = read_log(wanted, buffer, piece, &mut self.loaded, self.reading);
             self.len = read.await?;
             self.start = slice.at;
         }
@@ -756,7 +764,7 @@ impl<'r> BodyWriter<'r> {
         };
         // The item to write next, how many of its bytes are written, and their sum.
         let (mut index, mut written, mut sum) = (0, 0, Sum::default());
-        let mut loading = false;
+        let mut loaded = None;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
                 self.write(b",").await?;
@@ -774,7 +782,7 @@ impl<'r> BodyWriter<'r> {
                 ahead,
             };
             let (buffer, piece) = (&mut self.buffer, &mut self.piece);
-            let read = read_log(wanted, buffer, piece, &mut loading, self.reading).await?;
+            let read = read_log(wanted, buffer, piece, &mut loaded, self.reading).await?;
 
             let Buffer { bytes, filled } = &mut self.buffer;
             let (start, end) = (*filled, *filled + read);
