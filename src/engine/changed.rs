@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde_json::value::RawValue;
+
 use super::Failure;
 use super::log::{Log, blocking, lock};
 use crate::approvals::Target;
 use crate::approvals::files::{self, Content, NamedChange};
-use crate::session::record::{ChangeState, Changed, Lines, Record};
+use crate::session::record::{Body, ChangeState, Changed, Lines, Record};
 use crate::tools::{self, Input, Private, ToolContext, ToolOutput, failure};
 
 /// A call that may run.
@@ -74,8 +76,8 @@ impl Writes {
     }
 }
 
-pub(super) trait Changes {
-    fn log(&self) -> &Arc<Mutex<Log>>;
+pub(super) trait Changes<B: Body = Box<RawValue>> {
+    fn log(&self) -> &Arc<Mutex<Log<B>>>;
     fn context(&self) -> &ToolContext;
     fn writes(&self) -> RefMut<'_, Writes>;
     async fn append(&self, records: Vec<Record>) -> Result<(), Failure>;

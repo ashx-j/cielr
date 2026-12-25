@@ -98,6 +98,10 @@ pub trait Thread {
     /// The folder the thread works in, as its header holds it.
     fn cwd(&self) -> &Path;
 
+    /// The client resumed the thread again while it is open here. A native thread whose log
+    /// something else changed reads it again before its next turn.
+    fn resumed(&self) {}
+
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
     /// message waits, the user interrupts, or a request fails. At most one turn runs at a time.
     /// While a turn that takes no more steering (`Steer::NoTurn`) is still ending, a call waits
