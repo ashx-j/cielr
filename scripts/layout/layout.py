@@ -2,19 +2,20 @@
 linker put next to each other.
 
 Usage, from the root of the repo:
-  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 15 minutes, with valgrind
+  agent-build python3 -B scripts/layout/layout.py record   writes the list again, about 30 minutes, with valgrind
   agent-build python3 -B scripts/layout/layout.py check    says how well the list fits this code
 
 Linux maps a file in pieces of 64 KiB around each page a program touches. With the functions in the
 compiler's order an empty thread held 4.7 of the 7 MiB of code, of which it ran 0.6.
 
 `record` traces the shipped binary in sessions of real use with a fake model, and the test suite,
-which covers the Claude route, Auto mode, errors and the commands. It needs valgrind, Claude Code and
+which covers errors, the commands and what is rare. It needs valgrind, Claude Code and
 user namespaces, and every test has to pass, because the list would miss what does not run. A name
 leaves out what changes without the function: the crate hashes, which `*` stands for, and LLVM's
 numbers. So a list that is too old still builds, and costs memory only for the names it lacks.
-The functions of the sessions are in the order of their first call, because the ones that run
-together are then close to each other. The others are in the order of their names.
+What most sessions run comes first, and what only the Claude route runs last, so a thread holds less
+of what others run. The functions of as many sessions are in the order of their first call, because the ones that run together
+are then close to each other. The others are in the order of their names.
 
 Of 1.1 MiB of constants a turn reads 60 KiB. Most have no name in the code. The compiler names them
 after a hash of their crate and a number, so another version, feature or profile of a dependency and
@@ -35,6 +36,7 @@ from bisect import bisect, bisect_left
 from collections import Counter
 from pathlib import Path
 
+from session import CLAUDE, PLAYS
 from tracer import Program, trace
 
 HERE = Path(__file__).resolve().parent
@@ -119,6 +121,14 @@ def constants(linker):
     return sorted(places)
 
 
+def playable():
+    """The sessions this machine can play. CI's has no Claude Code."""
+    plays = [play for play in PLAYS if play != "claude" or CLAUDE.exists()]
+    if len(plays) < len(PLAYS):
+        print(f"There is no Claude Code at {CLAUDE}, so nothing here is about its route.")
+    return plays
+
+
 def session(program, what):
     ran, code = trace(program, [sys.executable, "-B", HERE / "session.py", program.path, what], log=FOLDER / f"{what}.log")
     if code:
@@ -197,18 +207,21 @@ def gaps():
 def record():
     if not shutil.which("valgrind"):
         raise SystemExit("Install valgrind first.")
-    claude = Path(os.environ.get("CIELR_CLAUDE_PATH", Path.home() / ".local/bin/claude"))
-    if not claude.exists() or "CIELR_SKIP_CLAUDE_TESTS" in os.environ:
-        raise SystemExit(f"The tests of the Claude route have to run, with Claude Code at {claude}.")
+    if not CLAUDE.exists() or "CIELR_SKIP_CLAUDE_TESTS" in os.environ:
+        raise SystemExit(f"The Claude route has to run, with Claude Code at {CLAUDE}.")
     before = listed()
     program, places = shipped()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
     known = names(program, program.functions)
+    ran = {play: called(program, play) for play in PLAYS}
+    start = ran.pop("empty")
+    plays = Counter(name for names in ran.values() for name in names)
+    direct = {name for play, names in ran.items() if play != "claude" for name in names}
     groups = {
-        "Every thread, from its start on.": steady(called(program, "open"), before),
-        "Turns with tools and long threads.": steady(called(program, "turns"), before),
+        "Every thread, from its start on.": steady(start, before),
+        "Turns.": sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])),
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
@@ -227,7 +240,7 @@ def record():
     for title, ran in groups.items():
         lines += [f"# {title}", *(name for name in ran if name in known and name not in placed)]
         placed.update(ran)
-    used = reads(program, places, "open") | reads(program, places, "turns")
+    used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
     lines += ["# Constants the sessions read.", *steady(used, before)]
     lines.insert(0, TOTAL.format(sum(not line.startswith("#") for line in lines)))
     ORDER.write_text("\n".join(lines) + "\n")
@@ -240,8 +253,8 @@ def record():
 def held(program):
     """The MiB of the binary in memory in each state the sessions show. Not traced, because the
     breakpoints make the pages the process's own."""
-    printed = [subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, what], check=True, stdout=subprocess.PIPE, text=True).stdout
-               for what in ("open", "turns")]
+    printed = [subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, play], check=True, stdout=subprocess.PIPE, text=True).stdout
+               for play in playable()]
     return sizes("".join(printed))
 
 
@@ -254,7 +267,7 @@ def report(program, places):
     names_of_all = {*listed()}
     constant = {name for name in names_of_all if name.startswith(".")}
     function = names_of_all - constant
-    ran = [address for what in ("open", "turns") for address in session(program, what)]
+    ran = [address for play in playable() for address in session(program, play)]
     good = True
     for all_of_them, bad, what, limit in [
         (function, function - names(program, program.functions), "listed functions are not in this binary", UNKNOWN_MAX),
