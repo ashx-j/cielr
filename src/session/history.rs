@@ -521,7 +521,12 @@ impl<B: Body> History<B> {
     /// record, but left alone what the history has, both stay as they are and `writer` writes over it.
     /// They also stay when an older copy took the log's place, such as an editor's, and `writer` goes
     /// on in the file it has.
+    ///
+    /// A `writer` that refuses every `append` stays the same, since a failed sync may have lost lines.
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
+        if writer.broken {
+            return Ok(writer);
+        }
         let read = LogReader::open(&self.paths)
             .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
         match read {
