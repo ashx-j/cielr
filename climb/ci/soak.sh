@@ -23,6 +23,7 @@ case $part in
   speed*) sudo apt-get install -y strace >/dev/null; [ "$part" = speed ] || huge "${part#speed-}"
     soak burst --turns 8
     for kind in mixed grep find read usual; do soak wide --kind $kind --turns 60; soak wide --kind $kind --turns 60 --serial; done
+    for n in 1 2 3 4; do soak wide --kind "$n greps" --turns 60; done
     soak wide --kind mixed --turns 20 --strace; soak wide --kind usual --turns 20 --strace ;;
   why) # profiles `wide` in builds with symbols of the commits that the binaries are from
     eval "$(sed -n 's/^  \(ZIG_[A-Z0-9]*\): /\1=/p' <(curl -fsSL https://raw.githubusercontent.com/ashx-j/cielr/main/.github/workflows/ci.yml))"
@@ -36,15 +37,18 @@ case $part in
       (cd "$RUNNER_TEMP/$l"; rustup toolchain install >/dev/null; ZIG=$RUNNER_TEMP/zig/zig CARGO_PROFILE_RELEASE_STRIP=none cargo build -q --release --target x86_64-unknown-linux-musl)
       cp "$RUNNER_TEMP/$l/target/x86_64-unknown-linux-musl/release/cielr" "bin/$l"
     done
-    for kind in mixed grep find; do
+    for kind in grep find; do
       soak wide --kind $kind --turns 60 --perf "$RUNNER_TEMP/perf-$kind"
       for b in $binaries; do
         l=${b%%=*}; echo "== $kind $l"
-        sudo perf report -i "$RUNNER_TEMP/perf-$kind-$l" --no-children -g none --sort sym --stdio 2>/dev/null | grep -v '^#' | grep . | head -45
-        echo "-- by program and kernel"; sudo perf report -i "$RUNNER_TEMP/perf-$kind-$l" --no-children -g none --sort dso --stdio 2>/dev/null | grep -v '^#' | grep . | head
+        sudo perf report -i "$RUNNER_TEMP/perf-$kind-$l" --no-children -g none --sort sym --stdio 2>/dev/null | grep -v '^#' | grep . | awk "NR<=45"
+        echo "-- by program and kernel"; sudo perf report -i "$RUNNER_TEMP/perf-$kind-$l" --no-children -g none --sort dso --stdio 2>/dev/null | grep -v '^#' | grep . | awk "NR<=5"
       done >> profile-why.txt
     done ;;
-  crowd) for seed in 1 2; do sudo python3 climb/soak.py crowd "${all[@]}" --out "$out" --seed $seed --turns 300 --root "$RUNNER_TEMP" --limits 400,200,150,120,100,80,65,50,40,30 || echo "FAILED: crowd" | tee -a "failed-$part.txt"; done ;;
+  pages-*) huge "${part#pages-}"; soak pages
+    for n in 1 2 3 4; do soak wide --kind "$n greps" --turns 60; done ;;
+  crowd*) [ "$part" = crowd ] || huge "${part#crowd-}"
+    for seed in 1 2; do sudo python3 climb/soak.py crowd "${all[@]}" --out "$out" --seed $seed --turns 300 --root "$RUNNER_TEMP" --limits 400,200,150,120,100,80,65,50,40,30 || echo "FAILED: crowd" | tee -a "failed-$part.txt"; done ;;
   claude) curl -fsSL https://claude.ai/install.sh | bash -s 2.1.322
     CLAUDE=$(readlink -f ~/.local/bin/claude); export CLAUDE; for seed in 1 2 3; do soak claude --turns 100 --seed $seed; done ;;
 esac

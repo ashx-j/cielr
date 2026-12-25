@@ -10,6 +10,7 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   burst   the huge turns of `peak` again and again, each in a thread of its own, to time them.
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
           `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
+  pages   memory in huge pages, and the mappings it is in.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
   claude  the Claude route with the real Claude Code of CLAUDE, which reaches nothing but a fake Anthropic through a proxy.
   win     start, turns and a large turn on Windows, where the user's root store has to hold the lab's CA.
@@ -384,6 +385,7 @@ def find(w): return {"call": "find", "args": {"pattern": "**/*.txt", "limit": 50
 WIDE = {  # what the 8 calls are
     "mixed": lambda w: [grep(w), find(w)] * 3 + [w.read(), big(w)],
     "grep": lambda w: [grep(w) for _ in range(8)],
+    **{f"{n} greps": lambda w, n=n: [{"call": "grep", "args": {"pattern": w.rng.choice(W) + r"_\d+7 "}} for _ in range(n)] + [w.read() for _ in range(8 - n)] for n in (1, 2, 3, 4)},
     "find": lambda w: [find(w)] * 8,
     "read": lambda w: [w.read() for _ in range(8)],
     "usual": lambda w: [w.grep(), {"call": "grep", "args": {"pattern": w.rng.choice(W) + "_1", "path": "src"}}, {"call": "find", "args": {"pattern": "*.rs", "path": "src"}}, *(w.read() for _ in range(5))],
@@ -401,6 +403,15 @@ def wide(a):
             if i % 10 == 9: old = x.sid; x.new(); x.close(old)
     for x in xs: col = lambda n: statistics.median(r[n] for r in rows[x]); time.sleep(1); say(at="wide", kind=name, label=x.w.label, cpu=col(0), ms=col(1), faults=col(2), switches=col(3), **x.mem()); x.end(); x.trace and count_calls(x, spans[x]); x.w.end()
     for p in perf: p.wait(60)
+
+def pages(a):
+    for n in range(5):
+        for label, binary in a.binaries[::1 if n % 2 else -1]:
+            w = World(label, binary, a); x = w.start(); x.new()
+            for at, act in [("empty thread", lambda: 0), ("1 turn", lambda: x.turn(coding(w))), ("20 turns", lambda: [x.turn(small(w)) for _ in range(20)]), ("20 s idle", lambda: time.sleep(20))]:
+                act(); time.sleep(1); text = Path(f"/proc/{x.pid}/smaps").read_text(); huge = [(m[1], int(m[2]) // 1024) for m in re.finditer(r"^([0-9a-f]+-[0-9a-f]+ \S+) .*\n(?:(?!AnonHugePages)\w+: .*\n)*AnonHugePages: +([1-9]\d*) kB", text, re.M)]
+                say(at=at, label=label, huge=sum(h[1] for h in huge), where=[f"{h[0]} {h[1]} MiB" for h in huge], **x.mem())
+            x.end(); w.end()
 
 def crowd(a):
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
@@ -493,5 +504,5 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
