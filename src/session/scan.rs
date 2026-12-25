@@ -31,13 +31,13 @@ pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
         b"assistant" => Record::Assistant(scan.item()?),
         b"thinking" => Record::Thinking(scan.item()?),
         b"tool_call" => {
-            scan.skip("{\"callId\":")?;
+            scan.skip(b"{\"callId\":")?;
             let call_id = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
-            scan.skip(",\"name\":")?;
+            scan.skip(b",\"name\":")?;
             let name = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
-            scan.skip(",\"item\":")?;
+            scan.skip(b",\"item\":")?;
             let item = scan.item()?;
-            scan.skip("}")?;
+            scan.skip(b"}")?;
             Record::ToolCall(ToolCall {
                 call_id,
                 name,
@@ -45,12 +45,12 @@ pub(super) fn entry(log: &[u8]) -> Option<(Entry<Item<'_>>, usize)> {
             })
         }
         b"tool_result" => {
-            scan.skip("{\"callId\":")?;
+            scan.skip(b"{\"callId\":")?;
             let call_id = str::from_utf8(scan.plain_string()?).ok()?.to_owned();
-            scan.skip(",\"item\":")?;
+            scan.skip(b",\"item\":")?;
             let item = scan.item()?;
-            let interrupted = scan.skip(",\"interrupted\":true").is_some();
-            scan.skip("}")?;
+            let interrupted = scan.skip(b",\"interrupted\":true").is_some();
+            scan.skip(b"}")?;
             Record::ToolResult(ToolResult {
                 call_id,
                 item,
@@ -100,17 +100,17 @@ impl<'l> Scan<'l> {
             ascii: true,
             telling: false,
         };
-        scan.skip("{\"seq\":")?;
+        scan.skip(b"{\"seq\":")?;
         let seq = str::from_utf8(scan.integer()?).ok()?.parse().ok()?;
-        scan.skip(",")?;
+        scan.skip(b",")?;
         let kind = scan.plain_string()?;
-        scan.skip(":")?;
+        scan.skip(b":")?;
         Some((scan, seq, kind))
     }
 
     /// Reads the end of a line after its body. Returns the line's length.
     fn end(mut self) -> Option<usize> {
-        self.skip("}\n")?;
+        self.skip(b"}\n")?;
         let line = &self.bytes[..self.at];
         (self.ascii || str::from_utf8(line).is_ok()).then_some(line.len())
     }
@@ -123,10 +123,8 @@ impl<'l> Scan<'l> {
         self.bytes.get(self.at).copied()
     }
 
-    fn skip(&mut self, expected: &str) -> Option<()> {
-        self.rest().starts_with(expected.as_bytes()).then(|| {
-            self.at += expected.len();
-        })
+    fn skip<const N: usize>(&mut self, expected: &[u8; N]) -> Option<()> {
+        (self.rest().first_chunk() == Some(expected)).then(|| self.at += N)
     }
 
     /// Any space but a newline, which ends the line.
@@ -161,7 +159,7 @@ impl<'l> Scan<'l> {
 
     /// The text of a string, as it is in the line.
     fn string(&mut self) -> Option<&'l [u8]> {
-        self.skip("\"")?;
+        self.skip(b"\"")?;
         let (bytes, start) = (self.bytes, self.at);
         // Which bytes of the block are not before the string.
         let mut from = !0 << (start % BLOCK);
@@ -175,22 +173,27 @@ impl<'l> Scan<'l> {
                 self.ascii &= self.marks.ascii;
             }
             let marks = &self.marks;
-            let escaped = escaped(marks.backslashes & from, &mut escaping);
-            let ends = marks.quotes & from & !escaped;
-            let inside = from & !ends & ends.wrapping_sub(1);
-            if marks.controls & inside != 0 {
-                return None;
-            }
-            // Nearly all escapes are one of these 3.
-            let mut left = escaped & inside & !(marks.quotes | marks.backslashes | marks.newlines);
-            while left != 0 {
-                let after = &bytes[block + left.trailing_zeros() as usize..];
-                match after.first()? {
-                    b'/' | b'b' | b'f' | b'r' | b't' => {}
-                    b'u' if after.get(1..5)?.iter().all(u8::is_ascii_hexdigit) => {}
-                    _ => return None,
+            let mut ends = marks.quotes & from;
+            // Most strings are short and have no escape.
+            if escaping || (marks.backslashes | marks.controls) & from & before(ends) != 0 {
+                let escaped = escaped(marks.backslashes & from, &mut escaping);
+                ends &= !escaped;
+                let inside = from & before(ends);
+                if marks.controls & inside != 0 {
+                    return None;
                 }
-                left &= left - 1;
+                // Nearly all escapes are one of these 3.
+                let known = marks.quotes | marks.backslashes | marks.newlines;
+                let mut left = escaped & inside & !known;
+                while left != 0 {
+                    let after = &bytes[block + left.trailing_zeros() as usize..];
+                    match after.first()? {
+                        b'/' | b'b' | b'f' | b'r' | b't' => {}
+                        b'u' if after.get(1..5)?.iter().all(u8::is_ascii_hexdigit) => {}
+                        _ => return None,
+                    }
+                    left &= left - 1;
+                }
             }
             if ends != 0 {
                 let end = block + ends.trailing_zeros() as usize;
@@ -231,9 +234,9 @@ impl<'l> Scan<'l> {
                     }
                 }
                 b'"' => self.telling_string()?,
-                b't' => self.skip("true")?,
-                b'f' => self.skip("false")?,
-                b'n' => self.skip("null")?,
+                b't' => self.skip(b"true")?,
+                b'f' => self.skip(b"false")?,
+                b'n' => self.skip(b"null")?,
                 _ => drop(self.integer()?),
             }
             loop {
@@ -275,7 +278,7 @@ impl<'l> Scan<'l> {
     fn key(&mut self) -> Option<()> {
         self.telling_string()?;
         self.skip_space();
-        self.skip(":")?;
+        self.skip(b":")?;
         self.skip_space();
         Some(())
     }
@@ -355,6 +358,11 @@ fn equal(block: [__m128i; 4], byte: u8) -> [__m128i; 4] {
 fn places(found: [__m128i; 4]) -> u64 {
     let bits = found.map(|found| u64::from(_mm_movemask_epi8(found) as u16));
     bits[0] | bits[1] << 16 | bits[2] << 32 | bits[3] << 48
+}
+
+/// The places below the lowest one in `places`, all when it has none.
+fn before(places: u64) -> u64 {
+    !places & places.wrapping_sub(1)
 }
 
 /// The bytes of a block that a backslash before them escapes. In a run of backslashes every second
