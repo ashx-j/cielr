@@ -29,18 +29,18 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf, is_separator};
 
 pub use super::file_hash::FileHash;
-use super::file_hash::PIECE_BYTES;
+use super::file_hash::FileHasher;
 use super::{Verdict, clip, json_string, path_text};
 
 use crate::limits::{
-    REVIEW_FILE_CONTEXT_LINE_MAX_CHARS, REVIEW_FILE_CONTEXT_LINES, REVIEW_FILE_MAX_BYTES,
-    REVIEW_FILE_PART_MIN_CHARS, REVIEW_FILES_LISTED, REVIEW_FILES_MAX_CHARS,
+    FILE_HASH_PIECE_BYTES, REVIEW_FILE_CONTEXT_LINE_MAX_CHARS, REVIEW_FILE_CONTEXT_LINES,
+    REVIEW_FILE_MAX_BYTES, REVIEW_FILE_PART_MIN_CHARS, REVIEW_FILES_LISTED, REVIEW_FILES_MAX_CHARS,
     REVIEW_OTHER_ACTION_MAX_CHARS,
 };
 use crate::session::record::{ChangeState, Changed, Entry, Lines, Record};
 use crate::tools::{self, Input, Private};
 
-const _: () = assert!(REVIEW_FILE_MAX_BYTES.is_multiple_of(PIECE_BYTES as u64));
+const _: () = assert!(REVIEW_FILE_MAX_BYTES.is_multiple_of(FILE_HASH_PIECE_BYTES as u64));
 
 const NO_ROOM: &str = "[not shown: there is no room left for it]";
 const TOO_LONG: &str = "[not shown: it is too long]";
@@ -113,7 +113,7 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
             Err(error) => bytes = error.into_bytes(),
         }
     }
-    let mut hash = FileHash::default();
+    let mut hash = FileHasher::new();
     while !bytes.is_empty() {
         let part = bytes.len().min(REVIEW_FILE_MAX_BYTES as usize);
         hash.add(&bytes[..part]);
@@ -125,7 +125,7 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
     }
     Err(Unread {
         why: if long { TOO_LONG } else { UNREADABLE },
-        hash: Some(hash),
+        hash: Some(hash.finish()),
     })
 }
 

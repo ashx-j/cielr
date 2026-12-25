@@ -276,6 +276,9 @@ pub const NOT_LOADED_MAX: usize = 20;
 /// shorter tagged text, such as one a user types, always reaches the model.
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 
+/// How much of a file of root certificates is read at once, a few certificates.
+pub const ROOTS_READ_BYTES: usize = 32 * KIB;
+
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken
 /// connection, which is retried.
 pub const MODEL_CONNECT: Duration = Duration::from_secs(10);
@@ -487,6 +490,9 @@ pub const REVIEW_FILE_PART_MIN_CHARS: usize = 1000;
 
 /// Bytes of a changed file that cielR reads for the Auto reviewer. A longer one is not shown.
 pub const REVIEW_FILE_MAX_BYTES: u64 = MIB as u64;
+
+/// A changed file is hashed in pieces of this size, which fit in a processor's first cache.
+pub const FILE_HASH_PIECE_BYTES: usize = 16 * KIB;
 
 /// Characters of the project's instruction files the Auto reviewer sees. Longer text keeps its
 /// start and end.
