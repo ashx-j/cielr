@@ -305,6 +305,49 @@ fn an_idle_connection_closes_when_its_server_does() {
     server.join().unwrap();
 }
 
+#[test]
+fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
+    let (port, server) = serve(|listener| {
+        let mut unused = accept(&listener);
+        assert_eq!(unused.read(&mut [0]).unwrap(), 0);
+        let mut stream = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let ahead = client.open_ahead(get(port).url);
+        while !client.0.opening()[0].is_open() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(ahead);
+        assert!(client.0.opening().is_empty());
+
+        let ahead = client.open_ahead(get(port).url);
+        hello(&client, port, 1).await;
+        drop(ahead);
+        assert!(client.is_connected(&get(port).url));
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_request_fails_with_the_connection_opened_ahead() {
+    // Nobody listens on the port any more.
+    let (port, server) = serve(drop);
+    server.join().unwrap();
+    run(LIMIT, async {
+        let client = plain();
+        let _ahead = client.open_ahead(get(port).url);
+        let failed = client.send(get(port), b"").await;
+        assert!(matches!(failed, Err(Error::Connect(..))));
+        assert!(client.0.opening().is_empty());
+    });
+}
+
 /// tokio shows a task nothing new once it did much work without a pause.
 #[test]
 fn a_closed_connection_is_no_idle_one_to_a_busy_task() {

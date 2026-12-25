@@ -28,6 +28,9 @@ pub mod sse;
 #[cfg(test)]
 pub mod testkit;
 
+/// Reads a file, so it blocks.
+pub type ReadyCheck = Box<dyn FnOnce() -> bool + Send>;
+
 /// Where a model client gets its bearer token. `auth/` implements it per route; tests use a
 /// fake.
 ///
@@ -50,6 +53,9 @@ pub trait Credentials {
     async fn token_of(&self, stored: Stored) -> Result<String, ModelError> {
         Ok(stored.token)
     }
+
+    /// Tells whether `token` would give one now without asking the provider.
+    fn ready_check(&self) -> ReadyCheck;
 
     /// A token to retry with after `failed` got a 401. If the stored token is no longer
     /// `failed`, another process refreshed, and the stored one is returned without a refresh.
