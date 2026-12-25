@@ -548,6 +548,7 @@ class World:
         a.call("initialize", {"protocolVersion": 1, "clientCapabilities": capabilities}); return a
     def new(self, a, cwd=WORK, servers=(), mode="full"):
         answer = a.call("session/new", {"cwd": str(cwd), "mcpServers": list(servers)}); sid = (answer.get("result") or {}).get("sessionId", "none")
+        if sid == "none" and not a.closed: self.note(f"the case broke: no session, {answer}")  # else all that follows is the same in A and B
         self.sessions.append(sid)
         if mode != "ask": self.option(a, sid, "mode", mode)
         return sid
@@ -935,6 +936,7 @@ def answer_with_calls(w, calls=None, writes=True):
 
 def slow(case): case.slow = True; return case
 def manual(case): case.manual = True; return case
+def plan(case): case.route = "chatgpt"; return case  # only on the route of a ChatGPT plan
 
 def case_tools(w):
     """All tools with ordinary and odd arguments, 1 to 10 calls in an answer, in mode full."""
@@ -1045,15 +1047,17 @@ def case_unreachable(w):
     message = w.prompt(a, sid); w.settle(a); a.send(message); time.sleep(5); w.silent_tls = False; a.answer(message)
 
 @manual
+@plan
 def case_silent(w):
     """A server that takes the request and says nothing: 2 minutes, and 5 more when it stops in the middle of an answer."""
-    global WAIT; WAIT = 500; w.route_id = "chatgpt"; a = w.agent(); sid = w.new(a)
+    global WAIT; WAIT = 900; faulthandler.dump_traceback_later(2 * WAIT, exit=True); a = w.agent(); sid = w.new(a)
     w.turn(a, sid, [Reply(before=[("hang",)])])
     w.turn(a, sid, [Reply([b'data: {"type":"response.created","response":{}}\n\n', b": ping\n\n", ("hang",)])])
 
+@plan
 def case_auth(w):
     """Tokens that are about to expire or are refused, refreshes that work and that fail, and a thread that lost its account."""
-    rng = w.rng; w.route_id = "chatgpt"; pick = rng.randrange(6)
+    rng = w.rng; pick = rng.randrange(6)
     if pick < 3: w.sign_in(expires=30)
     elif pick == 3: w.sign_in(expires=30, earliest_refresh_at=int(time.time()) + 9999)
     elif pick == 4: w.sign_in(refresh=None)
@@ -1211,9 +1215,10 @@ def case_modes(w):
         if rng.random() < 0.15: w.turn(a, sid, [w.says([("text", "Compacted.")])], "/compact")
 
 @slow
+@plan
 def case_slow_review(w):
     """A reviewer that says nothing for 8 s and is asked again, and 1 that never answers: about 40 s."""
-    w.route_id = w.route_id if w.route_id != "openai" else "chatgpt"; a = w.agent(); sid = w.new(a, mode="auto"); w.holds = False; go = threading.Event()
+    a = w.agent(); sid = w.new(a, mode="auto"); w.holds = False; go = threading.Event()
     call = lambda: [w.says([("call", "bash", {"command": "echo reviewed"})])]
     late = w.says([("text", '{"decision":"block","reason":"late"}')], plain=True); late.before = [("gate", go)]
     w.script([late], "review"); w.turn(a, sid, call()); go.set()
@@ -1288,10 +1293,11 @@ def case_kill(w):
         w.script([]); a = w.agent(); w.resume(a, sid) if rng.random() < 0.7 else (lambda made: sid)(w.fork(a, sid)); sid = w.sessions[-1] if w.sessions[-1] != sid else sid
         w.option(a, sid, "mode", "full"); w.turn(a, sid)
 
+@plan
 def case_crash(w):
     """A kill at any moment of a busy turn. What the log then holds depends on the clock, so only rules are checked: the log
     reads, nothing the client was told is lost, the thread goes on, and each call has 1 result."""
-    rng = w.rng; w.route_id = "chatgpt"; w.sign_in(); w.holds = False; a = w.agent(); sid = w.new(a); bad = []
+    rng = w.rng; w.holds = False; a = w.agent(); sid = w.new(a); bad = []
     def log(): return (HOME / f"sessions/{sid}.jsonl").read_bytes().split(b"\n")
     calls = lambda: [("call", "write", {"path": f"c{rng.randrange(5)}.txt", "content": w.prose(2000)}), ("call", "bash", {"command": "echo x >> x.txt"}), ("call", "read", {"path": "x.txt"})]
     w.script([w.says([("think", w.prose(100)), *calls()], plain=True) for _ in range(12)]); a.send(w.prompt(a, sid)); time.sleep(rng.random() ** 2 * 0.25); a.end("kill"); kill_all()
