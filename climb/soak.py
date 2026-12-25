@@ -12,6 +12,7 @@ Usage: soak.py <scenario> main=<binary> new=<binary> [--seed N] [--turns N] [--o
   wide    turns of 8 calls that run at once, which is when cielR has the most threads that allocate. `--kind` is a name in WIDE,
           `--serial` asks for the same calls one by one, and `--perf` records a profile, which needs a build with symbols.
   pages   memory in huge pages, and the mappings it is in.
+  huge    what each process of 1, 5 and 20 holds, `--turns` times, and what its huge pages are in.
   many    what each of 1, 5 and 20 open threads costs, with shared pages counted once.
   crowd   20 processes in 1 cgroup, 6 of them working, for each of the limits. Needs root.
   claude  the Claude route with the real Claude Code of CLAUDE, which reaches nothing but a fake Anthropic through a proxy.
@@ -441,6 +442,24 @@ def many(a):
                 say(at=f"{count} threads, {at}", label=label, pss=pick("Pss"), anon=pick("Anonymous"), huge=pick("AnonHugePages"), stacks_in=held)
             for x in xs: x.end(); x.w.end()
 
+MAPPING = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) (\S+) \S+ \S+ \d+ *(.*)\n((?:\w+: .*\n)+)", re.M)
+def huge(a):
+    """What each process holds and what its huge pages are in, 1, 5 and 20 at once, `--turns` times each. Where Linux puts memory
+    differs for each process, so few of them tell little."""
+    for count, times in (1, a.turns), (5, max(1, a.turns // 4)), (20, max(1, a.turns // 10)):
+        for n in range(times):
+            for label, binary in a.binaries[::1 if n % 2 else -1]:
+                ws = [World(label, binary, argparse.Namespace(**{**vars(a), "seed": f"{a.seed}-{n}-{i}"})) for i in range(count)]; xs = [w.start() for w in ws]; [x.new() for x in xs]
+                for at, turns in ("empty", 0), ("1 turn", 1), ("10 turns", 9):
+                    [x.turn(small(x.w)) for x in xs for _ in range(turns)]; time.sleep(.5)
+                    for x in xs:
+                        text = Path(f"/proc/{x.pid}/smaps").read_text(); names = stacks(x); held, sums = [], collections.Counter()
+                        for m in MAPPING.finditer(text):
+                            g = {k: int(v) for k, v in re.findall(r"^(\w+): +(\d+) kB", m[5], re.M)}; [sums.update({k: g.get(k, 0)}) for k in ("Rss", "Pss", "Anonymous", "AnonHugePages", "FilePmdMapped")]
+                            if g.get("AnonHugePages"): lo, hi = int(m[1], 16), int(m[2], 16); held.append(f"{g['AnonHugePages'] >> 10} MiB in {(hi - lo) >> 10} KiB {m[3]} {m[4]} of {','.join(c for c, sp in names if lo <= sp < hi) or 'no stack'}")
+                        say(at=at, count=count, label=label, round=n, huge=sums["AnonHugePages"] / 1024, anon=sums["Anonymous"] / 1024, pss=sums["Pss"] / 1024, rss=sums["Rss"] / 1024, held=held)
+                for x in xs: x.end(); x.w.end()
+
 def crowd(a):
     group = Path("/sys/fs/cgroup/soak"); root = Path("/sys/fs/cgroup/cgroup.subtree_control")
     if "memory" not in root.read_text(): root.write_text("+memory")
@@ -532,5 +551,5 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
     p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
-    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
+    {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
