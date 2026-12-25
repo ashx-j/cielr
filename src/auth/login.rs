@@ -419,7 +419,7 @@ mod tests {
             Endpoints::default(),
         );
         let sign_in = chatgpt.begin(port, false).unwrap();
-        let state = reqwest::Url::parse(sign_in.url())
+        let state = crate::http::Url::parse(sign_in.url())
             .unwrap()
             .query_pairs()
             .find(|(key, _)| key == "state")
@@ -431,8 +431,6 @@ mod tests {
 
     #[test]
     fn a_change_to_the_accounts_refreshes_the_chatgpt_status() {
-        // `main` installs it in cielR; the HTTP client needs it.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let home = TempHome::new();
         status::tests::sign_in(&home.0, &["openid"]);
         // Without plan use a refresh writes `unavailable` and asks for nothing, so one after
