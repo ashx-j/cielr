@@ -28,7 +28,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
@@ -343,10 +343,10 @@ pub(super) enum Stop {
     Io(PathBuf, io::Error),
 }
 
-/// The file that a request reads on the blocking pool right now, and the end of that read. An
-/// attempt that gave up leaves its read here, because nothing can stop it.
+/// The file that a request reads on the blocking pool right now. An attempt that gave up leaves it
+/// here, because nothing can stop the read: a further attempt would wait for the same disk.
 #[derive(Default)]
-struct Reading(Cell<Option<(PathBuf, oneshot::Receiver<()>)>>);
+struct Reading(Cell<Option<PathBuf>>);
 
 impl Reading {
     /// Runs `work` on the file at `path` on the blocking pool.
@@ -355,28 +355,11 @@ impl Reading {
         path: &Path,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> Result<T, Stop> {
-        let (running, ended) = oneshot::channel::<()>();
-        self.0.set(Some((path.to_owned(), ended)));
-        let done = tokio::task::spawn_blocking(move || {
-            let _running = running;
-            work()
-        });
-        let done = done.await;
+        self.0.set(Some(path.to_owned()));
+        let done = tokio::task::spawn_blocking(work).await;
         self.0.set(None);
         done.unwrap_or_else(|join| Err(io::Error::other(join)))
             .map_err(|error| Stop::Io(path.to_owned(), error))
-    }
-
-    /// Waits until `deadline` for the read that an attempt left. Fails with its file when the read
-    /// still runs then: every further attempt would wait for the same disk on 1 more thread.
-    async fn ended(&self, deadline: Instant) -> Result<(), PathBuf> {
-        let Some((path, ended)) = self.0.take() else {
-            return Ok(());
-        };
-        match timeout_at(deadline, ended).await {
-            Ok(_) => Ok(()),
-            Err(_) => Err(path),
-        }
     }
 }
 
@@ -609,37 +592,32 @@ impl BodyWriter<'_, '_> {
     /// connection to take it, so a slow upload holds no thread of the pool.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
         let mut open: Option<ImageFile> = None;
-        let mut ended = false;
-        while !ended {
+        while open.as_ref().is_none_or(|image| image.left() > 0) {
             // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
             if self.piece - self.buffer.filled < 4 {
                 self.flush().await?;
             }
-            let room = (self.piece - self.buffer.filled) / 4 * 4;
-            let mut len = 0;
-            if let Some(image) = &mut open {
-                len = image.read_cached(image::raw(self.buffer.free(room)));
-                // Without a cached read the size may have to come from a server, as with NFS.
-                let at_end = if len > 0 { image.at_end() } else { Ok(false) };
-                ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
-                if !ended && len < room / 4 * 3 {
-                    self.piece = POOLED_PIECE;
+            let mut room = (self.piece - self.buffer.filled) / 4 * 4;
+            let free = self.buffer.free(room);
+            let len = match open.as_mut().and_then(|image| image.read_cached(free)) {
+                Some(len) => len,
+                None => {
+                    if open.is_some() {
+                        self.piece = POOLED_PIECE;
+                        room = (self.piece - self.buffer.filled) / 4 * 4;
+                    }
+                    let (from, image) = (path.to_owned(), open.take());
+                    let mut taken = std::mem::take(&mut self.buffer);
+                    let read = self.reading.pooled(path, move || {
+                        let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
+                        let len = image.read(taken.free(room))?;
+                        Ok((image, taken, len))
+                    });
+                    let (image, buffer, len) = read.await?;
+                    (open, self.buffer) = (Some(image), buffer);
+                    len
                 }
-            }
-            if !ended && len < room / 4 * 3 {
-                let (from, image) = (path.to_owned(), open.take());
-                let mut taken = std::mem::take(&mut self.buffer);
-                let read = self.reading.pooled(path, move || {
-                    let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
-                    let bytes = &mut image::raw(taken.free(room))[len..];
-                    let read = image.fill(bytes)?;
-                    let ended = read < bytes.len() || image.at_end()?;
-                    Ok((image, taken, len + read, ended))
-                });
-                let image;
-                (image, self.buffer, len, ended) = read.await?;
-                open = Some(image);
-            }
+            };
             self.buffer.filled += image::encode(self.buffer.free(room), len);
             self.flush_full().await?;
         }
@@ -1618,9 +1596,7 @@ impl<C: Credentials> Client<C> {
                 Err(failure) => failure,
             };
             reached |= !failure.error.before_stream;
-            if !matches!(failure.next, Next::Stop)
-                && let Err(path) = reading.ended(first_event).await
-            {
+            if let Some(path) = reading.0.take() {
                 failure = unread(&path, "the disk did not answer in time".to_owned());
             }
             failure.error.before_stream = !reached;
@@ -3139,25 +3115,6 @@ mod tests {
             assert!(started.elapsed() < 2 * timing.first_event);
             assert!(server.seen().is_empty());
             drop(release);
-        });
-    }
-
-    #[test]
-    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
-        with_a_hanging_disk(|release| async move {
-            let reading = Reading::default();
-            let path = Path::new("log");
-            let soon = || Instant::now() + Duration::from_millis(20);
-            let leave = || timeout_at(soon(), reading.pooled(path, || Ok(())));
-            assert!(leave().await.is_err());
-            assert_eq!(reading.ended(soon()).await, Err(path.to_owned()));
-
-            assert!(leave().await.is_err());
-            drop(release);
-            assert_eq!(reading.ended(Instant::now() + LIMIT).await, Ok(()));
-            // Nothing is left of a read that ended.
-            assert!(reading.pooled(path, || Ok(())).await.is_ok());
-            assert_eq!(reading.ended(Instant::now()).await, Ok(()));
         });
     }
 

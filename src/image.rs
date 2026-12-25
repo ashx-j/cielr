@@ -1,6 +1,6 @@
 //! Images on their way to a provider: base64 in both directions, and the pieces of an image file.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -38,7 +38,7 @@ pub fn decode(text: String) -> Option<Vec<u8>> {
 
 /// The part of `room` that takes the bytes of an image: at its end, where their base64, which
 /// `encode` writes from the start of `room` on, does not overtake them.
-pub fn raw(room: &mut [u8]) -> &mut [u8] {
+fn raw(room: &mut [u8]) -> &mut [u8] {
     let groups = room.len() / 4;
     &mut room[groups..][..groups * 3]
 }
@@ -61,8 +61,6 @@ pub fn encode(room: &mut [u8], len: usize) -> usize {
 /// An image file, open to be read from its start to its end.
 pub struct ImageFile {
     file: StoredFile,
-    /// Its size when it was opened. It can hold more: something else may add to it, and some file
-    /// systems give 0 for a file they make up as it is read.
     size: u64,
     /// Where the next read starts.
     at: u64,
@@ -78,39 +76,34 @@ impl ImageFile {
         })
     }
 
-    /// Reads on without a wait, as `StoredFile` does, and returns how many bytes.
-    pub fn read_cached(&mut self, buffer: &mut [u8]) -> usize {
-        let read = self.file.read_cached(buffer, self.at);
-        self.at += read as u64;
-        read
+    pub fn left(&self) -> u64 {
+        self.size - self.at
     }
 
-    /// Reads on until `buffer` is full or the file ends, and returns how many bytes.
-    pub fn fill(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut file = &*self.file;
-        file.seek(SeekFrom::Start(self.at))?;
-        let mut len = 0;
-        while len < buffer.len() {
-            match file.read(&mut buffer[len..]) {
-                Ok(0) if self.at < self.size => {
-                    let error = "the file was cut short while it was read";
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
-                }
-                Ok(0) => break,
-                Ok(read) => {
-                    len += read;
-                    self.at += read as u64;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(len)
+    /// Reads on into `raw(room)`, and returns how many bytes. `None` when that could wait for a disk.
+    pub fn read_cached(&mut self, room: &mut [u8]) -> Option<usize> {
+        let bytes = self.next(room);
+        let whole = self.file.read_cached(bytes, self.at) == bytes.len();
+        whole.then(|| self.took(bytes))
     }
 
-    /// Whether the file certainly ends here. Otherwise a read finds out.
-    pub fn at_end(&self) -> io::Result<bool> {
-        Ok(self.at > 0 && self.at == self.size && self.file.metadata()?.len() == self.size)
+    /// `read_cached` for the blocking pool.
+    pub fn read(&mut self, room: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.next(room);
+        self.file.read_exact_at(bytes, self.at)?;
+        Ok(self.took(bytes))
+    }
+
+    /// The part of `room` that takes the next bytes.
+    fn next<'r>(&self, room: &'r mut [u8]) -> &'r mut [u8] {
+        let bytes = raw(room);
+        let len = usize::try_from(self.left()).map_or(bytes.len(), |left| left.min(bytes.len()));
+        &mut bytes[..len]
+    }
+
+    fn took(&mut self, bytes: &[u8]) -> usize {
+        self.at += bytes.len() as u64;
+        bytes.len()
     }
 }
 
@@ -122,7 +115,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
-    use super::{BASE64, ImageFile, decode, encode, raw};
+    use super::{BASE64, ImageFile, decode, encode};
     use crate::tools::test_support::Scratch;
 
     fn bytes(len: usize) -> Vec<u8> {
@@ -165,15 +158,12 @@ mod tests {
     /// Reads on in pieces for `room` bytes of text until the file ends.
     fn read_on(image: &mut ImageFile, room: usize, text: &mut Vec<u8>) -> io::Result<()> {
         let mut room = vec![0; room];
-        loop {
-            let len = image.fill(raw(&mut room))?;
-            let ended = len < room.len() / 4 * 3 || image.at_end()?;
+        while image.left() > 0 {
+            let len = image.read(&mut room)?;
             let encoded = encode(&mut room, len);
             text.extend_from_slice(&room[..encoded]);
-            if ended {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 
     fn read_whole(path: &Path, room: usize) -> io::Result<Vec<u8>> {
@@ -206,33 +196,9 @@ mod tests {
 
         fs::write(&path, bytes(10_000)).unwrap();
         let mut image = ImageFile::open(&path).unwrap();
-        assert_eq!(image.fill(&mut [0; 3072]).unwrap(), 3072);
+        assert_eq!(image.read(&mut [0; 4096]).unwrap(), 3072);
         fs::write(&path, bytes(4000)).unwrap();
         let cut = read_on(&mut image, 4096, &mut Vec::new()).unwrap_err();
         assert_eq!(cut.kind(), io::ErrorKind::UnexpectedEof);
-    }
-
-    /// As the release did, which read until the file ended.
-    #[test]
-    fn a_file_that_grows_and_one_without_a_size_are_read_to_their_end() {
-        let scratch = Scratch::new();
-        let path = scratch.path("image.png");
-        for (first, whole) in [(10_000, 30_000), (3072, 6144), (3073, 9000)] {
-            let bytes = bytes(whole);
-            fs::write(&path, &bytes[..first]).unwrap();
-            let mut image = ImageFile::open(&path).unwrap();
-            fs::write(&path, &bytes).unwrap();
-            let mut text = Vec::new();
-            read_on(&mut image, 4096, &mut text).unwrap();
-            assert!(text == STANDARD.encode(&bytes).as_bytes(), "{first}");
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            let path = Path::new("/proc/version");
-            assert_eq!(fs::metadata(path).unwrap().len(), 0);
-            let expected = STANDARD.encode(fs::read(path).unwrap());
-            assert_eq!(read_whole(path, 16).unwrap(), expected.as_bytes());
-        }
     }
 }

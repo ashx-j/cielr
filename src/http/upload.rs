@@ -34,8 +34,6 @@ pub struct Upload<'a> {
     /// What goes out before the next piece: the request's head at first, the end of the last
     /// chunk later.
     front: Vec<u8>,
-    /// Body bytes that wait for more to fill a chunk.
-    piece: Vec<u8>,
     /// Chunks queued since the last write.
     queued: usize,
     /// The head of an answer that came before the body was whole, or why the connection broke.
@@ -50,43 +48,36 @@ impl<'a> Upload<'a> {
         Upload {
             connection,
             front: head,
-            piece: Vec::with_capacity(PIECE),
             queued: 0,
             came: None,
             answer: None,
         }
     }
 
-    pub async fn write(&mut self, mut bytes: &[u8]) -> Result<(), Halted> {
-        while self.piece.len() + bytes.len() >= PIECE {
-            let (now, rest) = bytes.split_at(PIECE - self.piece.len());
-            let piece = std::mem::take(&mut self.piece);
-            self.send(&piece, now).await?;
-            self.piece = piece;
-            self.piece.clear();
-            bytes = rest;
+    /// Sends `bytes` in chunks of a `PIECE`, the last one shorter. With enough of them queued it
+    /// waits until the socket took all. A server that starts a good answer may want the whole
+    /// request before it goes on, so an early head ends the body only when it says that the request
+    /// failed.
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), Halted> {
+        for piece in bytes.chunks(PIECE) {
+            if self.queued == PIECES_AT_ONCE {
+                self.send().await?;
+            }
+            let size = format!("{:X}\r\n", piece.len());
+            self.front.extend_from_slice(size.as_bytes());
+            let queued = (self.connection.link).queue(&[&self.front, piece].map(IoSlice::new));
+            self.front.clear();
+            self.front.extend_from_slice(b"\r\n");
+            if let Err(error) = queued {
+                self.came = Some(Err(error));
+                return Err(Halted);
+            }
+            self.queued += 1;
         }
-        self.piece.extend_from_slice(bytes);
         Ok(())
     }
 
-    /// Queues `start` and `rest` as 1 chunk. With enough of them it waits until the socket took
-    /// all. A server that starts a good answer may want the whole request before it goes on, so an
-    /// early head ends the body only when it says that the request failed.
-    async fn send(&mut self, start: &[u8], rest: &[u8]) -> Result<(), Halted> {
-        let size = format!("{:X}\r\n", start.len() + rest.len());
-        self.front.extend_from_slice(size.as_bytes());
-        let queued = (self.connection.link).queue(&[&self.front, start, rest].map(IoSlice::new));
-        self.front.clear();
-        self.front.extend_from_slice(b"\r\n");
-        if let Err(error) = queued {
-            self.came = Some(Err(error));
-            return Err(Halted);
-        }
-        self.queued += 1;
-        if self.queued < PIECES_AT_ONCE {
-            return Ok(());
-        }
+    async fn send(&mut self) -> Result<(), Halted> {
         self.queued = 0;
         // Lets the runtime see an answer first, which Windows drops when a write fails.
         yield_now().await;
@@ -117,13 +108,8 @@ impl<'a> Upload<'a> {
 
     /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the
     /// head of the answer if it came already.
-    pub(super) fn end(mut self) -> io::Result<Option<Head>> {
-        if !self.piece.is_empty() {
-            let size = format!("{:X}\r\n", self.piece.len());
-            self.front.extend_from_slice(size.as_bytes());
-            self.piece.extend_from_slice(b"\r\n");
-        }
-        let parts = [&self.front, &self.piece, b"0\r\n\r\n".as_slice()];
+    pub(super) fn end(self) -> io::Result<Option<Head>> {
+        let parts = [self.front.as_slice(), b"0\r\n\r\n"];
         self.connection.link.queue(&parts.map(IoSlice::new))?;
         self.came.transpose()
     }
