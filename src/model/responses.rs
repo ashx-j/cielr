@@ -44,6 +44,7 @@ use crate::limits::{
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
+use crate::unread;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -1861,6 +1862,7 @@ impl<C: Credentials> Client<C> {
                 .map_err(NoAnswer::Http)?;
             // The end of a refused upload leaves time to classify what the provider said so far.
             let refused_until = first_event - MODEL_REFUSAL_PAUSE;
+            unread::CLIENT.before_request().await;
             let answer = connected.stream(&body, refused_until).await;
             answer.map_err(|why| match why {
                 Unanswered::Http(error) => NoAnswer::Http(error),

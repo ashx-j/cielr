@@ -5,8 +5,9 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
-use crate::limits::{UNREAD_MAX_BYTES, UNREAD_WAIT};
+use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::tools::{CancelSignal, Input};
 
 pub static CLIENT: Client = Client::new();
@@ -14,32 +15,72 @@ pub static CLIENT: Client = Client::new();
 /// What the client has read of the lines sent to it.
 pub struct Client {
     unread_bytes: AtomicUsize,
+    sent_lines: AtomicUsize,
     read_lines: AtomicUsize,
-    /// `read_lines` when a wait last ran out.
+    /// `read_lines` when a wait of `before_call` last ran out.
     stood_at: AtomicUsize,
-    /// Signalled when at most `UNREAD_MAX_BYTES` are unread again.
-    few: Notify,
+    /// `read_lines` when a wait of `before_request` last ran out.
+    passed_at: AtomicUsize,
+    /// The lowest `read_lines` that a `before_request` waits for.
+    awaited: AtomicUsize,
+    /// Signalled when at most `UNREAD_MAX_BYTES` are unread again, and at `awaited`.
+    fewer: Notify,
 }
 
 impl Client {
     const fn new() -> Client {
         Client {
             unread_bytes: AtomicUsize::new(0),
+            sent_lines: AtomicUsize::new(0),
             read_lines: AtomicUsize::new(0),
             stood_at: AtomicUsize::new(usize::MAX),
-            few: Notify::const_new(),
+            passed_at: AtomicUsize::new(usize::MAX),
+            awaited: AtomicUsize::new(usize::MAX),
+            fewer: Notify::const_new(),
         }
     }
 
     fn queued(&self, bytes: usize) {
+        self.sent_lines.fetch_add(1, Ordering::SeqCst);
         self.unread_bytes.fetch_add(bytes, Ordering::SeqCst);
     }
 
     fn read(&self, bytes: usize) {
-        self.read_lines.fetch_add(1, Ordering::SeqCst);
+        let lines = self.read_lines.fetch_add(1, Ordering::SeqCst) + 1;
         let before = self.unread_bytes.fetch_sub(bytes, Ordering::SeqCst);
-        if before > UNREAD_MAX_BYTES && before - bytes <= UNREAD_MAX_BYTES {
-            self.few.notify_waiters();
+        let few = before > UNREAD_MAX_BYTES && before - bytes <= UNREAD_MAX_BYTES;
+        let awaited = lines >= self.awaited.load(Ordering::SeqCst);
+        if awaited {
+            // Whoever waits for a later line hears of this one, and sets it again.
+            self.awaited.store(usize::MAX, Ordering::SeqCst);
+        }
+        if few || awaited {
+            self.fewer.notify_waiters();
+        }
+    }
+
+    /// Before the first byte of a model request, waits until every line sent so far is written, so
+    /// the client hears how a tool call ended before the provider does. The wait ends after
+    /// `TOLD_WAIT`. After one that ran out there is no other until the client reads a line.
+    pub async fn before_request(&self) {
+        let sent = self.sent_lines.load(Ordering::SeqCst);
+        let read = || self.read_lines.load(Ordering::SeqCst);
+        if read() >= sent || self.passed_at.load(Ordering::SeqCst) == read() {
+            return;
+        }
+        let written = async {
+            loop {
+                // Hears of every line read from here on.
+                let fewer = self.fewer.notified();
+                self.awaited.fetch_min(sent, Ordering::SeqCst);
+                if read() >= sent {
+                    return;
+                }
+                fewer.await;
+            }
+        };
+        if timeout(TOLD_WAIT, written).await.is_err() {
+            self.passed_at.store(read(), Ordering::SeqCst);
         }
     }
 
@@ -58,7 +99,7 @@ impl Client {
         let few = async {
             loop {
                 // Hears of every line read from here on.
-                let fewer = self.few.notified();
+                let fewer = self.fewer.notified();
                 if self.unread_bytes.load(Ordering::SeqCst) <= UNREAD_MAX_BYTES {
                     return;
                 }

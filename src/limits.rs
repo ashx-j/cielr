@@ -22,6 +22,10 @@ pub const UNREAD_MAX_BYTES: usize = 256 * KIB;
 /// After such a wait there is no other until the client reads a line.
 pub const UNREAD_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a model request waits until the lines before it are written, in case the client stopped
+/// reading. After such a wait there is no other until the client reads a line.
+pub const TOLD_WAIT: Duration = Duration::from_millis(100);
+
 /// How long `cielr acp` waits, once stdin closed, for its turns to end and its sessions to
 /// close, then for its last lines to be written, then for blocking work still running. A
 /// cancelled turn kills its commands at once, so the process is gone within 1 s.
