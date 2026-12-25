@@ -131,12 +131,8 @@ pub(super) fn read_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot read the session log: {error}"))
 }
 
-/// The JSON of items of a log. Those the page cache holds cost no trip to the blocking pool.
+/// The JSON of items of a log.
 pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<RawValue>>> {
-    let cached: Option<Vec<_>> = slices.iter().map(LogSlice::cached).collect();
-    if let Some(cached) = cached {
-        return Ok(cached);
-    }
     let read = move || slices.iter().map(LogSlice::read).collect();
     match tokio::task::spawn_blocking(read).await {
         Ok(result) => result,

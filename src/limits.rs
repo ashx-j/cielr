@@ -176,6 +176,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a read of the session log waits on Windows while another program has the bytes locked.
+#[cfg(windows)]
+pub const LOG_LOCKED_WAIT: Duration = Duration::from_secs(2);
+
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
