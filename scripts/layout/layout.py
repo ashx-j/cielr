@@ -91,7 +91,7 @@ def cargo(command, *arguments, **profile):
     return next(made["executable"] for made in built if made.get("executable") and made["profile"]["test"] == (command == "test")), linker
 
 
-def shipped():
+def traceable():
     """The shipped binary with its symbols, and where its constants are. The profile stays as it is,
     because cargo hashes it into the names of all crates, and the compiler then makes slightly
     different code."""
@@ -100,7 +100,20 @@ def shipped():
     for name in re.findall(r"\*\((\.(?:data|bss)\.[^ )]+)\)", (ROOT / "build.rs").read_text()):
         if sections and not matching(sections, name):
             raise SystemExit(f"build.rs moves the statics `{name}` out of a thread's way, and none has such a name now. Find the new name with `{MAP}`.")
-    return Program(path), constants(linker)
+    # `shipped` builds to the same path.
+    return Program(shutil.copy(path, FOLDER / "traceable")), constants(linker)
+
+
+def shipped(program):
+    """The path of the binary as it ships. zig names its C library's functions differently when it
+    strips, so this one can lack some of `program`'s listed code."""
+    path, sizes = cargo("build")[0], []
+    for binary in program.path, path:
+        sections = subprocess.run(["readelf", "-SW", binary], check=True, capture_output=True, text=True).stdout
+        sizes.append(int(re.search(r" \.text\.hot +\S+ +\S+ +\S+ +(\S+)", sections)[1], 16))
+    if sizes[0] != sizes[1]:
+        raise SystemExit(f"The listed code has {sizes[0]} bytes, but {sizes[1]} in the shipped binary, where zig names its sections in another way than build.rs expects. See the names with `{MAP}`.")
+    return path
 
 
 # What a symbol says besides the path and the types of a function: a crate's hash, which impl block
@@ -162,11 +175,12 @@ def reads(program, places, what):
     """The names of the constants a session reads, in the order of their first read. Valgrind notes
     every access to memory for this, which takes some minutes."""
     slow, log = FOLDER / "reading", FOLDER / f"{what}.reads"
+    start, end = (f"{address:08x}" for address in (places[0][0], places[-1][0] + places[-1][1]))
     log.unlink(missing_ok=True)
     slow.write_text(f"""#!/bin/bash
 [ "$1" = acp ] || exec {program.path} "$@"
 {{ valgrind --tool=lackey --trace-mem=yes --log-fd=9 {program.path} "$@" 9>&1 >&8 |
-  awk '/^ [LM] 01/ && !seen[$2]++ {{ print $2 }}' >> {log}; }} 8>&1
+  awk '/^ [LM] / && index($2, ",") == {len(start) + 1} && $2 >= "{start}" && $2 < "{end}" && !seen[$2]++ {{ print $2 }}' >> {log}; }} 8>&1
 """)
     slow.chmod(0o755)
     subprocess.run([sys.executable, "-B", HERE / "session.py", slow, what], check=True, stdout=subprocess.DEVNULL)
@@ -177,6 +191,8 @@ def reads(program, places, what):
         for start, size, name in places[max(0, bisect(starts, first) - 1):bisect_left(starts, end)]:
             if first < start + size:
                 ran.setdefault(name)
+    if not ran:
+        raise SystemExit(f"Valgrind saw the session `{what}` read no constant. See whether {slow.relative_to(ROOT)} still understands its lines.")
     return ran
 
 
@@ -218,8 +234,8 @@ def record():
         raise SystemExit("Install valgrind first.")
     if not CLAUDE.exists() or os.environ.get("CIELR_SKIP_CLAUDE_TESTS") == "1":
         raise SystemExit(f"The Claude route has to run, with Claude Code at {CLAUDE}.")
-    before = listed()
-    program, places = shipped()
+    old, before = ORDER.read_text(), listed()
+    program, places = traceable()
     # Quicker to build, and its functions have the names of the shipped ones. At a lower opt-level
     # rustc shares generic code between crates and names it after another crate.
     suite = Program(cargo("test", "--no-run", strip="none", lto="off", codegen_units="16", opt_level="2")[0])
@@ -252,20 +268,27 @@ def record():
     used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
     lines += ["# Constants the sessions read.", *steady(used, before)]
     lines.insert(0, TOTAL.format(sum(not line.startswith("#") for line in lines)))
-    ORDER.write_text("\n".join(lines) + "\n")
-    program, places = shipped()
-    lines[1:1] = [f"# {state}: {size} MiB of the binary in memory" for state, size in held(program).items()]
-    ORDER.write_text("\n".join(lines) + "\n")
-    report(program, places)
+    try:
+        # The builds need the names, and the sizes need the builds.
+        ORDER.write_text("\n".join(lines) + "\n")
+        program, places = traceable()
+        path = shipped(program)
+        lines[1:1] = [f"# {state}: {size} MiB of the binary in memory" for state, size in held(path).items()]
+        ORDER.write_text("\n".join(lines) + "\n")
+        if not report(program, places, path):
+            raise SystemExit("The new list does not fit its own binary.")
+    except BaseException:
+        ORDER.write_text(old)
+        raise
 
 
-def held(program):
+def held(path):
     """The MiB of the binary in memory in each state the sessions show, the median of some plays. Not
     traced, because the breakpoints make the pages the process's own."""
     found = {}
     for play in playable():
         for _ in range(TIMES):
-            played = subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, play], check=True, stdout=subprocess.PIPE, text=True)
+            played = subprocess.run([sys.executable, "-B", HERE / "session.py", path, play], check=True, stdout=subprocess.PIPE, text=True)
             if not (shown := sizes(played.stdout)):
                 break
             for state, size in shown.items():
@@ -277,7 +300,7 @@ def sizes(text):
     return {state: float(size) for state, size in re.findall(r"^(?:# )?(.+): ([\d.]+) MiB of the binary in memory$", text, re.M)}
 
 
-def report(program, places):
+def report(program, places, path):
     """Prints how well the list fits the binary, and returns whether that is good enough."""
     names_of_all = {*listed()}
     constant = {name for name in names_of_all if name.startswith(".")}
@@ -292,8 +315,17 @@ def report(program, places):
         good &= share <= limit
         print(f"{len(bad)} of {len(all_of_them)} ({share:.1f}%, at most {limit}%) {what}.")
     print(f"{len(constant - {name for _, _, name in places})} of {len(constant)} listed constants are not in this binary.")
-    new, now = sizes(ORDER.read_text()), held(program)
-    for state, size in now.items():
+    new, now = sizes(ORDER.read_text()), held(path)
+    if not new:
+        print("The list has no sizes to compare with.")
+        good = False
+    for state in {**new, **now}:
+        if state not in now and "Claude" in state and not CLAUDE.exists():
+            continue
+        if not (size := now.get(state)):
+            print(f"{state}: no play measured it.")
+            good = False
+            continue
         good &= size <= new.get(state, 0) + GROWTH_MAX
         print(f"{state}: {size:.2f} MiB of the binary in memory, {new.get(state, 0):.2f} with a new list (at most {GROWTH_MAX} more).")
     return good
@@ -303,7 +335,8 @@ def check():
     first, whole = ORDER.read_text().partition("\n")[0], TOTAL.format(len(listed()))
     if first != whole:
         print(f"The list lost or got names since `record` wrote it: its first line is `{first}` in place of `{whole}`.")
-    if not report(*shipped()) or first != whole:
+    program, places = traceable()
+    if not report(program, places, shipped(program)) or first != whole:
         raise SystemExit("The list does not fit. Write it again: agent-build python3 -B scripts/layout/layout.py record")
 
 
