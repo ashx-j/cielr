@@ -1,7 +1,7 @@
 //! The session log tests of `PLAN.md` phases 1 and 2. Each runs under its own time limit.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -12,12 +12,14 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
+#[cfg(target_os = "linux")]
+use crate::cached;
 use crate::limits;
 
 /// Runs `test` on its own thread and fails when it takes longer than `limit`.
@@ -394,6 +396,43 @@ fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
     log.read_exact_at(&mut read, 0).unwrap();
     held.join().unwrap();
     assert_eq!(&read, b"a line");
+}
+
+/// Memory pressure takes a log out of the page cache at any time, so also in the middle of a request.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_piece_loads_all_that_a_request_goes_on_to_read() {
+    use std::os::fd::AsRawFd;
+
+    const STEP: usize = 256 * 1024;
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, vec![b'x'; 9 * STEP]).unwrap();
+    let file = File::open(&path).unwrap();
+    file.sync_all().unwrap();
+    let log = LogFile::open(path).unwrap();
+    let evict = || {
+        // SAFETY: the call takes no pointer.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    };
+    let is_cached = |at: usize| cached::read_now(&file, &mut [0], at as u64);
+
+    evict();
+    if !is_cached(0).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+        // A file system that cannot tell, or one that keeps its files in memory.
+        return;
+    }
+    for first in [true, false] {
+        evict();
+        assert!(log.read_ahead(&mut [0; 4096], 0, 9 * STEP, first).unwrap());
+        // A look at a missing page loads some that follow it, so each look is further to the front.
+        let loaded = (1..9).rev().any(|step| {
+            thread::sleep(Duration::from_millis(100));
+            is_cached(step * STEP).is_ok()
+        });
+        assert!(loaded, "first: {first}");
+    }
 }
 
 #[test]

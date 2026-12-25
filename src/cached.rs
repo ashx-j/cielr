@@ -14,8 +14,8 @@ pub fn never_waits(file: &File) -> bool {
     // SAFETY: the call takes no pointer.
     let leaves_time = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 };
     leaves_time
-        && (read_now(file, &mut [0], 0) >= 0
-            || io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
+        && read_now(file, &mut [0], 0)
+            .map_or_else(|error| error.kind() == io::ErrorKind::WouldBlock, |_| true)
 }
 
 /// Reads from `at` on into `buffer` what the page cache holds, and returns how many bytes. That is 0
@@ -26,12 +26,13 @@ pub fn read(file: &File, buffer: &mut [u8], at: u64) -> usize {
     if !rest_is_cached(file, at) {
         return 0;
     }
-    usize::try_from(read_now(file, buffer, at)).unwrap_or(0)
+    read_now(file, buffer, at).unwrap_or(0)
 }
 
-/// `preadv2` with `RWF_NOWAIT`.
+/// Reads from `at` on into `buffer` up to the first page that the page cache lacks, and returns how
+/// many bytes. `WouldBlock` when it lacks the one at `at`. It may wait for the disk's queue.
 #[cfg(target_os = "linux")]
-fn read_now(file: &File, buffer: &mut [u8], at: u64) -> isize {
+pub fn read_now(file: &File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
     let part = libc::iovec {
         iov_base: buffer.as_mut_ptr().cast(),
@@ -39,7 +40,8 @@ fn read_now(file: &File, buffer: &mut [u8], at: u64) -> isize {
     };
     let (file, at) = (file.as_raw_fd(), at as libc::off_t);
     // SAFETY: `part` describes `buffer`, which outlives the call.
-    unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) }
+    let read = unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) };
+    usize::try_from(read).map_err(|_| io::Error::last_os_error())
 }
 
 /// Whether the page cache holds `file` from `at` to its end. `RWF_NOWAIT` does not wait for missing
