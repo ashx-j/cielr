@@ -70,3 +70,33 @@ impl Signals {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::Duration;
+
+    use super::Signals;
+    use crate::tools::test_support::run_test;
+
+    /// The signals are ones that nothing else in the tests' process sends.
+    #[test]
+    fn each_signal_completes_one_next_and_a_wakeup_without_one_none() {
+        run_test(Duration::from_secs(10), async {
+            let mut signals = Signals::handle(&[libc::SIGUSR2, libc::SIGWINCH]).unwrap();
+            let wait = Duration::from_millis(50);
+            for _ in 0..3 {
+                for signal in [libc::SIGUSR2, libc::SIGUSR2, libc::SIGWINCH] {
+                    // SAFETY: the signal has a handler.
+                    assert_eq!(unsafe { libc::raise(signal) }, 0);
+                }
+                signals.next().await;
+                signals.next().await;
+                // What a child does that gets a signal before its exec.
+                let mut wake = super::WAKE.get().unwrap();
+                wake.write_all(&1_u64.to_ne_bytes()).unwrap();
+                assert!(tokio::time::timeout(wait, signals.next()).await.is_err());
+            }
+        });
+    }
+}
