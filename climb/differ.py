@@ -421,9 +421,9 @@ class Agent:
     def answer(self, message):
         found = self.wait(lambda m: m.get("id") == message["id"] and "method" not in m, f"the answer to {message['method']}")
         return found or {}
-    def wait(self, wanted, what, since=0, limit=WAIT):
+    def wait(self, wanted, what, since=0):
         """The first message from number `since` on that `wanted` accepts. `None` after a note when none comes."""
-        end = time.monotonic() + limit
+        end = time.monotonic() + WAIT
         with self.world.news:
             while True:
                 for _, m in self.lines[since:]:
@@ -1829,6 +1829,7 @@ def main():
         problems = [l for t in (a[0], b[0]) for l in t.get("broken", []) + [n for n in t.get("notes", []) if "broke" in n]]
         said = [n for n in a[0].get("notes", []) if n not in shown]; shown.update(said)
         for n in said: print(f"NOTE {where}: {n}")
+        problems += [n for n in a[0].get("notes", []) if n.endswith("never came") and n in b[0].get("notes", [])]  # neither side got to the rest
         if problems: broke += 1; print(f"BROKEN {where}\n{problems[0]}"); continue
         if a[0] == b[0]:
             if args.keep and a[0].get("notes"): args.keep.mkdir(exist_ok=True, parents=True); (args.keep / f"{name}-{seed}.json").write_text(json.dumps(a[0], indent=1))
