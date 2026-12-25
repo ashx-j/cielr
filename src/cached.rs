@@ -59,8 +59,9 @@ pub fn read_now(file: &File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
 }
 
 /// How far past a read its look at the page cache goes. A cached page can carry the kernel's mark to
-/// order the ones after it, as far as the disk reads ahead, which is 128 KiB by default. Btrfs reads
-/// 4 MiB ahead, but a look that far costs more than the read.
+/// order the ones after it, as far as the disk reads ahead, which is 128 KiB by default. This is not
+/// enough for a disk set to read further ahead, as btrfs is with 4 MiB, but a look that far with every
+/// piece costs more than the read.
 #[cfg(target_os = "linux")]
 const LOOK_AHEAD: usize = 1024 * 1024;
 
