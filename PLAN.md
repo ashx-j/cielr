@@ -189,7 +189,7 @@ src/
 
 **Dependencies.** Pin exact versions and commit `Cargo.lock`.
 
-- `tokio`, current-thread runtime, with only the features in use. Shell, file, DNS and lock work stays off the reactor, on at most 4 blocking threads.
+- `tokio`, current-thread runtime, with only the features in use. Shell, file, DNS and lock work stays off the reactor, on at most 4 blocking threads. The exception is an append to a native thread's session log that needs no sync, which is 1 write into the page cache.
 - `reqwest` with `default-features = false` and `rustls-no-provider`, no `http2`. `rustls` with `ring`, installed as the provider at startup. Without this, reqwest pulls in aws-lc, which needs cmake. One client per process, kept, with `pool_idle_timeout(None)`.
 - `tokio-tungstenite` on the same `rustls`, for WebSocket turns.
 - `serde_json` with `raw_value`.

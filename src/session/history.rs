@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde_json::value::RawValue;
 
@@ -112,7 +112,7 @@ impl History {
             .collect();
         let mut unwritten = Vec::new();
         for mut record in made {
-            unwritten.extend_from_slice(&Line::encode(next_seq, &mut record).0);
+            Line::encode_to(&mut unwritten, next_seq, &mut record);
             entries.push(Entry {
                 seq: next_seq,
                 record,
@@ -219,6 +219,7 @@ impl History {
             sessions: self.paths.dir.clone(),
             next_blob: None,
             broken: false,
+            slow: cfg!(windows),
             #[cfg(test)]
             fail_sync: false,
             _lock: lock,
@@ -316,6 +317,7 @@ pub struct LogWriter {
     /// log, where it fails every load, so every later `append` fails. As the last line,
     /// loading ignores it.
     broken: bool,
+    slow: bool,
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
@@ -354,6 +356,22 @@ impl LogWriter {
         })
     }
 
+    /// Whether the next `append` belongs on the blocking pool: the last one took longer than a
+    /// write into the page cache does, as on a network disk or while the disk is behind. Always on
+    /// Windows, where a virus scanner may read along.
+    pub fn is_slow(&self) -> bool {
+        self.slow
+    }
+
+    /// `append` on a disk that is behind.
+    #[cfg(test)]
+    pub fn append_slowly(&mut self, history: &mut History, record: Record) -> io::Result<()> {
+        self.append_with(history, vec![record], |file, lines| {
+            std::thread::sleep(2 * limits::LOG_WRITE_FAST);
+            file.write_all(lines)
+        })
+    }
+
     /// Makes every later `append` fail, as after a failed line that could not be cut off.
     #[cfg(test)]
     pub fn break_now(&mut self) {
@@ -378,9 +396,12 @@ impl LogWriter {
         }
         let mut lines = Vec::new();
         for (seq, record) in (history.next_seq..).zip(&mut records) {
-            lines.append(&mut Line::encode(seq, record).0);
+            Line::encode_to(&mut lines, seq, record);
         }
-        if let Err(error) = write(&mut self.file, &lines) {
+        let start = Instant::now();
+        let written = write(&mut self.file, &lines);
+        self.slow = cfg!(windows) || start.elapsed() > limits::LOG_WRITE_FAST;
+        if let Err(error) = written {
             let cut = self.file.set_len(self.committed);
             let cut = cut.and_then(|()| self.file.seek(SeekFrom::Start(self.committed)));
             self.broken = cut.is_err();

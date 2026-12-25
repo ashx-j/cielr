@@ -171,6 +171,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// A write of a session log that takes longer sends the next one to the blocking pool, so a disk
+/// that stays slow holds up the process's other threads only once.
+pub const LOG_WRITE_FAST: Duration = Duration::from_millis(5);
+
 /// How often `cielr acp` prunes old sessions when it starts.
 pub const SESSION_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
