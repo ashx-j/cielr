@@ -51,6 +51,9 @@ def seal(files):
     BIND, PRIVATE = 4096, (1 << 18) | 16384
     libc.prctl(1, signal.SIGKILL)  # when the parent dies
     mount("none", "/", None, PRIVATE)
+    # All that a play does not mount itself is read-only, or it would change what the next one reads. On GitHub's runners everyone may
+    # write to /opt and /usr/share. This is mount_setattr with AT_RECURSIVE and MOUNT_ATTR_RDONLY, which Python has no name for.
+    sys_call("syscall", 442, -100, b"/", 0x8000, struct.pack("4Q", 1, 0, 0, 0), 32)
     mount("proc", "/proc", "proc")
     hosts = "127.0.0.1 localhost " + " ".join(HOSTS) + "\n"
     mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777,size=3g")
