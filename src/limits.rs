@@ -324,8 +324,12 @@ pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 /// status and what it said so far have to do, since it may wait for the rest, which never comes.
 pub const MODEL_REFUSAL_PAUSE: Duration = Duration::from_millis(500);
 
-/// Bytes of a provider's or MCP server's error answer that are read. The rest is ignored.
-pub const ERROR_BODY_MAX_BYTES: usize = 128 * KIB;
+/// Bytes of a provider's or MCP server's error answer that are waited for. The rest is ignored.
+pub const ERROR_BODY_MAX_BYTES: usize = 64 * KIB;
+
+/// Bytes of a provider's error answer that are read when they are here already, so the words of one
+/// a little over `ERROR_BODY_MAX_BYTES` count, and an endless one holds nothing up.
+pub const ERROR_BODY_ARRIVED_MAX_BYTES: usize = 128 * KIB;
 
 /// Characters of a provider's or MCP server's own words kept in an error message. Longer words
 /// are cut.

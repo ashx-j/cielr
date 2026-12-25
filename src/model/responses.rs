@@ -36,8 +36,9 @@ use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, Usage};
 use crate::http::{self, Answer, Halted, Headers, Unanswered, Upload, Url};
 use crate::limits::{
-    ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
-    MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
+    ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
+    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS,
+    RETRY_AFTER_MAX,
 };
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -1466,10 +1467,13 @@ impl<C: Credentials> Client<C> {
                 (response.headers().get("x-should-retry")).is_some_and(|value| value == b"false");
             let mut body = Vec::new();
             // A body that stops coming is classified with what arrived.
-            while body.len() < ERROR_BODY_MAX_BYTES {
-                let deadline = match response.is_request_cut() {
-                    true => first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE),
-                    false => first_event,
+            while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
+                let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
+                    Instant::now()
+                } else if response.is_request_cut() {
+                    first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
+                } else {
+                    first_event
                 };
                 match timeout_at(deadline, response.chunk()).await {
                     Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
@@ -1729,6 +1733,43 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn a_long_error_answer_counts_if_it_is_here_and_an_endless_one_holds_nothing_up() {
+        let words = "a".repeat(ERROR_BODY_MAX_BYTES);
+        let whole = format!(r#"{{"error":{{"type":"usage_limit_reached","message":"{words}"}}}}"#);
+        let head = "HTTP/1.1 429 No\r\n";
+        let long = format!("{head}content-length: {}\r\n\r\n{whole}", whole.len());
+        let endless = format!("{head}\r\n{words}");
+        for (answer, class) in [
+            (long, ErrorClass::UsageLimit),
+            (endless, ErrorClass::RateLimit),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 5000]);
+                socket.write_all(answer.as_bytes()).unwrap();
+                while class == ErrorClass::RateLimit && socket.write_all(&[b'a'; 1000]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            run(LIMIT, async {
+                let timing = Timing {
+                    first_event: Duration::from_secs(5),
+                    max_retries: 0,
+                    ..fast()
+                };
+                let started = Instant::now();
+                let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
+                assert_eq!(sent.expect_err("it is an error").class, class);
+                assert!(started.elapsed() < Duration::from_secs(1));
+            });
+            server.join().unwrap();
+        }
     }
 
     #[test]
