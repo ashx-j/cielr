@@ -22,6 +22,7 @@ use crate::status::Route;
 
 pub mod anthropic;
 pub mod catalog;
+mod live;
 pub mod responses;
 pub mod schema;
 pub mod sse;

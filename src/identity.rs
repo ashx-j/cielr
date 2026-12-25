@@ -51,6 +51,10 @@ pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 /// Prototype: any value sends the requests of route `chatgpt` over a WebSocket.
 pub const WEBSOCKET_ENV: &str = "CIELR_WEBSOCKET";
 
+/// Prototype: see `model::live`.
+pub const LIVE_ENV: &str = "CIELR_LIVE";
+pub const LIVE_COMPARE_ENV: &str = "CIELR_LIVE_COMPARE";
+
 #[cfg(test)]
 pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 

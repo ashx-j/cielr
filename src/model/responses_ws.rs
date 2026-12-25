@@ -14,6 +14,7 @@ use std::task::Poll;
 use memchr::memmem;
 use tokio::task;
 
+use super::super::live;
 use super::*;
 use crate::http::{Socket, Stop as StopTask, Upgraded};
 
@@ -184,6 +185,7 @@ impl http::Body for Create<'_> {
         writer.write_items(new).await?;
         writer.write(b"]}").await?;
         let Buffer { bytes, filled } = &writer.buffer;
+        live::sends(*filled);
         writer.upload.write_last(&bytes[..*filled]).await?;
         self.whole.store(true, Ordering::Relaxed);
         Ok(())
@@ -223,13 +225,21 @@ impl<C: Credentials> Client<C> {
             };
             let last = last.filter(|last| last.goes_on_in(request));
             let went_on = last.is_some();
+            let began = Instant::now();
             let answered = self.answer_on(&mut socket, last, request, with, on_event, stream);
-            let mut failure = match answered.await {
+            let answered = answered.await;
+            let first = stream.first_output.map(|at| at - began);
+            let ended = answered.as_ref().map_err(|failure| &failure.error);
+            live::note("socket", !went_on, first, began.elapsed(), ended);
+            let mut failure = match answered {
                 Ok(finished) => {
                     let completed = finished.status == Status::Completed;
                     let response = stream.response_id.take().filter(|_| completed);
                     let last = response.map(|id| Last::of(request, &finished, id));
                     sockets.keep(socket, token, last);
+                    if live::compares() {
+                        self.compare(way, request, with).await?;
+                    }
                     return Ok(finished);
                 }
                 Err(failure) => failure,
@@ -248,6 +258,41 @@ impl<C: Credentials> Client<C> {
             }
             return Err(failure);
         }
+    }
+
+    /// Sends `request` again as a whole one over HTTP, whose answer counts for nothing.
+    async fn compare(
+        &self,
+        way: Way<'_>,
+        request: &Request<'_>,
+        with: With<'_>,
+    ) -> Result<(), Failure> {
+        let with = With {
+            first_event: Instant::now() + self.timing.first_event,
+            ..with
+        };
+        let mut stream = Stream::default();
+        self.exchange_noted("compared", way, request, with, &mut |_| {}, &mut stream)
+            .await
+            .map(drop)
+    }
+
+    /// `exchange`, with a line for `live`.
+    pub(super) async fn exchange_noted(
+        &self,
+        name: &str,
+        way: Way<'_>,
+        request: &Request<'_>,
+        with: With<'_>,
+        on_event: &mut impl FnMut(StreamEvent<'_>),
+        stream: &mut Stream,
+    ) -> Result<Finished, Failure> {
+        let began = Instant::now();
+        let answered = self.exchange(way, request, with, on_event, stream).await;
+        let first = stream.first_output.map(|at| at - began);
+        let ended = answered.as_ref().map_err(|failure| &failure.error);
+        live::note(name, true, first, began.elapsed(), ended);
+        answered
     }
 
     async fn open_socket(
@@ -288,6 +333,7 @@ impl<C: Credentials> Client<C> {
         stream: &mut Stream,
     ) -> Result<Finished, Failure> {
         stream.whole.store(false, Ordering::Relaxed);
+        stream.count()?;
         let create = Create {
             request,
             last: last.as_ref(),
@@ -328,7 +374,7 @@ impl<C: Credentials> Client<C> {
             if let Some(finished) = stream.handle(&event, on_event, remedy)? {
                 return Ok(finished);
             }
-            stream.last_event = Some(Instant::now());
+            stream.heard();
         }
     }
 
