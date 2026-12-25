@@ -4,8 +4,12 @@ use std::fs::File;
 use std::io;
 use std::ops::Deref;
 use std::path::Path;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use crate::cached;
+#[cfg(windows)]
+use crate::limits;
 
 /// A file, open to read any part of it from any thread.
 #[derive(Debug)]
@@ -46,7 +50,8 @@ impl StoredFile {
         }
     }
 
-    /// Fills `buffer` from `at` on. Fails when the file ends before.
+    /// Fills `buffer` from `at` on. Fails when the file ends before. On Windows it waits while another
+    /// program, such as a backup, has the bytes locked.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
         let cut = || io::Error::new(io::ErrorKind::UnexpectedEof, "it was cut short meanwhile");
         #[cfg(unix)]
@@ -58,6 +63,9 @@ impl StoredFile {
         );
         #[cfg(windows)]
         {
+            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
+            const LOCKED: i32 = 33;
+            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
             let (mut buffer, mut at) = (buffer, at);
             while !buffer.is_empty() {
                 match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
@@ -67,6 +75,12 @@ impl StoredFile {
                         at += read as u64;
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
+                        if Instant::now() >= give_up {
+                            return Err(io::Error::other("another program keeps it locked"));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     Err(error) => return Err(error),
                 }
             }
