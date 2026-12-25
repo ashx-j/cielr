@@ -3698,7 +3698,7 @@ mod tests {
         with_a_hanging_disk(|release| async move {
             let first_event = Duration::from_millis(100);
             let started = Instant::now();
-            let sent = send_from_a_hanging_disk(first_event, "hangs").await;
+            let sent = send_from_a_hanging_disk(first_event, "read-hangs").await;
             let error = sent.unwrap_err();
             assert_eq!(error.message, "The provider did not answer in time.");
             assert!(started.elapsed() >= 4 * first_event);
