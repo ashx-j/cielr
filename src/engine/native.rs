@@ -100,7 +100,7 @@ use crate::model::catalog::{sent_level, takes_level};
 use crate::model::responses::{
     self, Client, Finished, ItemView, Request, Status, StreamEvent, Timing,
 };
-use crate::model::{Api, Credentials};
+use crate::model::{Api, Credentials, Stored};
 use crate::prompt::environment::environment;
 use crate::prompt::instructions::Homes;
 use crate::prompt::repeats::{Dropped, Latest};
@@ -1115,6 +1115,8 @@ struct Round {
     calls: Vec<Call>,
     outputs: RefCell<Vec<Option<ToolOutput>>>,
     appended: Cell<usize>,
+    /// Read right after the last result was appended.
+    sign_in: Cell<Option<Stored>>,
 }
 
 impl<C: Credentials, S: Sink> Changes<LogItem> for Turn<'_, C, S> {
@@ -1246,6 +1248,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
         let mut unfinished = 0;
+        let mut sign_in = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Ok(Stop::Cancelled);
@@ -1262,7 +1265,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
-            let finished = match on_heap(self.request(&front.bytes)).await {
+            let finished = match on_heap(self.request(&front.bytes, sign_in.take())).await {
                 Err(failure)
                     if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
                 {
@@ -1334,7 +1337,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
-                on_heap(self.run_tools(calls, callees)).await?;
+                sign_in = on_heap(self.run_tools(calls, callees)).await?;
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -1676,7 +1679,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
 
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
     /// `answered` when output began, if the request did not finish.
-    async fn request(&self, front: &[u8]) -> Result<Option<Finished>, Failure> {
+    async fn request(
+        &self,
+        front: &[u8],
+        sign_in: Option<Stored>,
+    ) -> Result<Option<Finished>, Failure> {
         if !self.warmed().await {
             return Ok(None);
         }
@@ -1697,7 +1704,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 prefix: front,
                 items: &items.list,
             };
-            let send = self.thread.client.send(&request, |event| {
+            let send = self.thread.client.send_signed(sign_in, &request, |event| {
                 output_began.set(true);
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
@@ -1854,12 +1861,17 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// order. An interrupt reaches each through the turn's `CancelSignal`. The results are
     /// appended in the model's order: up to a call that is not read-only as soon as it ends,
     /// the rest once all have ended. When that first append fails, the turn interrupts itself,
-    /// so no later call runs, and fails.
-    async fn run_tools(&self, calls: Vec<Call>, callees: Vec<Callee>) -> Result<(), Failure> {
+    /// so no later call runs, and fails. Returns the sign-in for the next request.
+    async fn run_tools(
+        &self,
+        calls: Vec<Call>,
+        callees: Vec<Callee>,
+    ) -> Result<Option<Stored>, Failure> {
         let round = Round {
             calls,
             outputs: RefCell::new(callees.iter().map(|_| None).collect()),
             appended: Cell::new(0),
+            sign_in: Cell::new(None),
         };
         let failed = RefCell::new(None);
         let runs = round
@@ -1887,7 +1899,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             .collect();
         self.thread.shared.scheduler.run_in_order(runs).await;
         let rest = self.append_results(&round).await;
-        failed.into_inner().map_or(rest, Err)
+        failed.into_inner().map_or(rest, Err)?;
+        Ok(round.sign_in.take())
     }
 
     /// Appends the results of the round's ended calls after the last appended one, in the
@@ -1905,7 +1918,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         round.appended.set(start + ended.len());
         let commands = self.thread.context.commands.clone();
-        self.thread
+        let all = round.appended.get() == round.calls.len();
+        let sign_in = all.then(|| self.thread.client.stored_sign_in()).flatten();
+        let sign_in = self
+            .thread
             .with_log(move |log| {
                 let writer = log.writer()?;
                 let mut records = Vec::with_capacity(ended.len());
@@ -1928,10 +1944,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 for command in told {
                     commands.told(&command);
                 }
-                Ok(())
+                Ok(sign_in.and_then(|read| read()))
             })
             .await
             .map_err(log_failure)?;
+        round.sign_in.set(sign_in);
         self.wrote.set(true);
         Ok(())
     }

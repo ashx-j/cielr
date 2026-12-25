@@ -1,16 +1,13 @@
 //! `ls`: one folder's entries, sorted without regard to case, folders ending with `/`. Dotfiles
 //! are listed; what `.gitignore` skips is not.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, resolve, text_output,
-    with_notices,
+    CancelSignal, Private, ToolContext, ToolOutput, count, resolve, text_output, with_notices,
 };
 use crate::limits::{LS_DEFAULT_ENTRIES, TOOL_RESULT_MAX_BYTES};
 
@@ -22,23 +19,9 @@ pub struct Args {
     pub limit: Option<Number>,
 }
 
-pub async fn run(
-    args: Args,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
-    let dir = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let dir = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    let cancel = cancel.clone();
-    blocking(move || ls(&dir, private, &args, &cancel)).await
-}
-
-fn ls(
-    dir: &Path,
-    private: Private,
-    args: &Args,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
     private.check(dir, args.path.as_deref().unwrap_or("."))?;
     let metadata =
         std::fs::metadata(dir).map_err(|_| format!("Path not found: {}", dir.display()))?;
