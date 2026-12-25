@@ -2,9 +2,8 @@
 //! Windows itself puts on `PATH`, which starts WSL: a Linux with other paths and other programs.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
-
-use tokio::process::Command;
 
 #[cfg(windows)]
 use crate::identity::BASH_PATH_ENV;

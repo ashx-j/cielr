@@ -17,12 +17,11 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use tokio::process::Command;
 use tokio::time::Instant;
 
 use super::output::{Counts, Order, OutputFile, Pipes, push_tail};

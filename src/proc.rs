@@ -16,11 +16,12 @@
 //! A command that daemonizes out of its group (or job) is outside every guarantee.
 
 use std::io;
-use std::process::ExitStatus;
-
-use tokio::process::Command;
 #[cfg(unix)]
-pub use tokio::process::{ChildStderr as Stderr, ChildStdin as Stdin, ChildStdout as Stdout};
+use std::mem::ManuallyDrop;
+use std::process::{Command, ExitStatus};
+
+#[cfg(unix)]
+pub use tokio::net::unix::pipe::{Receiver as Stderr, Receiver as Stdout, Sender as Stdin};
 
 /// tokio uses the pipes of a Windows child on the blocking pool, where a read or write that waits
 /// for the child holds 1 of the `limits::BLOCKING_THREADS` threads. A named pipe holds none.
@@ -77,6 +78,9 @@ pub fn secret_env() -> impl Iterator<Item = &'static str> {
 /// Dropping a child that was never reaped by [`Child::wait`] kills its group, so a caller that
 /// gives up on a command (a cancelled future, a failed turn) never leaves it running.
 pub struct Child {
+    #[cfg(unix)]
+    inner: ManuallyDrop<unix::Process>,
+    #[cfg(windows)]
     inner: tokio::process::Child,
     pub stdin: Option<Stdin>,
     pub stdout: Option<Stdout>,
@@ -107,6 +111,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
         command.process_group(0);
         #[cfg(target_os = "linux")]
         {
@@ -129,6 +134,8 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
         }
     }
     #[cfg(windows)]
+    let mut command = tokio::process::Command::from(command);
+    #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
@@ -138,6 +145,9 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     windows::contain_self();
     #[cfg(windows)]
     let job = windows::Job::new()?;
+    #[cfg(unix)]
+    let mut inner = ManuallyDrop::new(unix::Process::spawn(command)?);
+    #[cfg(windows)]
     let mut inner = command.spawn()?;
     #[cfg(windows)]
     {
@@ -175,7 +185,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
 impl Child {
     /// The child's process id, which on Unix is also its process group id.
     pub fn id(&self) -> Option<u32> {
-        self.inner.id()
+        self.inner.id().filter(|_| !self.reaped)
     }
 
     /// Waits for the child itself to exit and reaps it. Cancel-safe. Processes it started may
@@ -194,16 +204,7 @@ impl Child {
     /// reaches what it left running: an unreaped child keeps its group's id taken. Cancel-safe.
     #[cfg(unix)]
     pub async fn exited(&mut self) -> io::Result<()> {
-        use tokio::signal::unix::{SignalKind, signal};
-        let Some(pid) = self.inner.id() else {
-            return Ok(());
-        };
-        // Made before the first look, so an exit right after it still wakes this call.
-        let mut ended = signal(SignalKind::child())?;
-        while runs(pid) {
-            ended.recv().await;
-        }
-        Ok(())
+        self.inner.exited().await
     }
 
     /// Waits for the child itself to exit. Its job still holds what it left running.
@@ -245,21 +246,133 @@ pub fn group_runs(_group: u32) -> bool {
     false
 }
 
-/// Whether child `pid` has not exited yet.
-#[cfg(unix)]
-fn runs(pid: u32) -> bool {
-    // SAFETY: waitid only fills `info`, for which all zeroes is a valid value. WNOWAIT leaves the
-    // child to be reaped by `wait`.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, pid, &mut info, options) == 0 && info.si_pid() == 0
-    }
-}
-
 impl Drop for Child {
     fn drop(&mut self) {
         self.kill_group();
+        #[cfg(unix)]
+        {
+            // SAFETY: nothing uses `inner` after this drop.
+            let mut inner = unsafe { ManuallyDrop::take(&mut self.inner) };
+            // It is not gone yet, and would stay a zombie.
+            if !self.reaped
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(async move { inner.wait().await });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::{Command, ExitStatus};
+    use std::ptr::null_mut;
+    use std::thread;
+
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    use super::{Stderr, Stdin, Stdout};
+
+    /// What `tokio::process::Child` is, without the handling of every signal that comes with it.
+    pub struct Process {
+        child: std::process::Child,
+        pub stdin: Option<Stdin>,
+        pub stdout: Option<Stdout>,
+        pub stderr: Option<Stderr>,
+        /// Readable from the child's exit on.
+        exit: AsyncFd<OwnedFd>,
+    }
+
+    impl Process {
+        pub fn spawn(mut command: Command) -> io::Result<Process> {
+            // SAFETY: no handler is set. Where cielR inherited that SIGCHLD is ignored, the kernel
+            // would reap the children itself, and their ids and exit codes would be lost.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+            let mut child = command.spawn()?;
+            let (stdin, stdout, stderr) =
+                (child.stdin.take(), child.stdout.take(), child.stderr.take());
+            let parts = || {
+                Ok((
+                    stdin
+                        .map(|pipe| Stdin::from_owned_fd(pipe.into()))
+                        .transpose()?,
+                    stdout
+                        .map(|pipe| Stdout::from_owned_fd(pipe.into()))
+                        .transpose()?,
+                    stderr
+                        .map(|pipe| Stderr::from_owned_fd(pipe.into()))
+                        .transpose()?,
+                    exit_of(child.id())?,
+                ))
+            };
+            match parts() {
+                Ok((stdin, stdout, stderr, exit)) => Ok(Process {
+                    child,
+                    stdin,
+                    stdout,
+                    stderr,
+                    exit,
+                }),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(error)
+                }
+            }
+        }
+
+        pub fn id(&self) -> Option<u32> {
+            Some(self.child.id())
+        }
+
+        pub fn start_kill(&mut self) -> io::Result<()> {
+            self.child.kill()
+        }
+
+        /// Leaves the child to be reaped by `wait`.
+        pub async fn exited(&self) -> io::Result<()> {
+            self.exit.readable().await.map(drop)
+        }
+
+        pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+            loop {
+                let mut exit = self.exit.readable().await?;
+                if let Some(status) = self.child.try_wait()? {
+                    return Ok(status);
+                }
+                exit.clear_ready();
+            }
+        }
+    }
+
+    /// Becomes readable when the child `pid`, which nobody reaped yet, exits.
+    fn exit_of(pid: u32) -> io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: the call takes no pointers.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        let exit = if pidfd >= 0 {
+            // SAFETY: the file descriptor is new, so nothing else owns it.
+            unsafe { OwnedFd::from_raw_fd(pidfd as i32) }
+        } else {
+            // Linux before 5.3 lacks the call and some sandboxes refuse it. There a thread waits,
+            // and closes its end of a pipe at the exit.
+            let (exit, held) = io::pipe()?;
+            let wait = move || {
+                let _held = held;
+                let options = libc::WEXITED | libc::WNOWAIT;
+                // SAFETY: Linux takes a null pointer for what the caller does not want to know.
+                while unsafe { libc::waitid(libc::P_PID, pid, null_mut(), options) } != 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                }
+            };
+            thread::Builder::new().spawn(wait)?;
+            exit.into()
+        };
+        // SAFETY: `exit` owns its file descriptor and never changes it.
+        Ok(unsafe { AsyncFd::register_with_interest(exit, Interest::READABLE) }?)
     }
 }
 
@@ -422,11 +535,10 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::process::Command;
 
     use crate::limits::BLOCKING_THREADS;
     #[cfg(target_os = "linux")]
@@ -501,7 +613,7 @@ mod tests {
             let mut command = Command::new(shell);
             command.args(["-c", "true"]);
             super::spawn(command).unwrap().wait().await.unwrap();
-            let suspended = Command::new(shell)
+            let suspended = tokio::process::Command::new(shell)
                 .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED)
                 .spawn()
                 .unwrap();
@@ -516,7 +628,7 @@ mod tests {
         use crate::tools::test_support::dead;
         use tokio::io::{AsyncBufReadExt, BufReader};
         run_test(Duration::from_secs(20), async {
-            let mut cielr = Command::new(std::env::current_exe().unwrap())
+            let mut cielr = tokio::process::Command::new(std::env::current_exe().unwrap())
                 .args(["proc::tests::leaves_a_suspended_child", "--exact"])
                 .args(["--ignored", "--nocapture"])
                 .stdout(Stdio::piped())

@@ -43,6 +43,8 @@ use crate::mcp::toolbox::HttpServer;
 use crate::prompt::catalog::Catalog;
 use crate::prompt::instructions::Homes;
 use crate::session::prune;
+#[cfg(unix)]
+use crate::signals::Signals;
 use crate::status::Route;
 
 /// The process's state: its engine, the client, and the open sessions by id.
@@ -464,9 +466,8 @@ impl<E: Engine + 'static> Agent<E> {
 /// Completes at a SIGTERM, which by itself would end cielR and leave what its commands started.
 #[cfg(unix)]
 async fn terminated() {
-    use tokio::signal::unix::{SignalKind, signal};
-    match signal(SignalKind::terminate()) {
-        Ok(mut signal) => drop(signal.recv().await),
+    match Signals::handle(&[libc::SIGTERM]) {
+        Ok(mut signals) => signals.next().await,
         Err(_) => std::future::pending().await,
     }
 }
