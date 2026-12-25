@@ -199,11 +199,11 @@ impl Search {
         while let Some(piece) = pieces.next()? {
             let nul = memchr(0, piece);
             let text = &piece[..nul.map_or(piece.len(), |nul| line_start(piece, nul))];
-            let mut at = 0;
+            let (mut at, mut block) = (0, Block::default());
             while at < text.len() {
                 let hit = match matches.at_limit() {
                     true => text.len(),
-                    false => self.pattern.next_line(text, at),
+                    false => self.pattern.next_line(text, at, &mut block),
                 };
                 let context = context_start(text, at, hit, self.context);
                 while at <= hit && at < text.len() {
@@ -364,6 +364,16 @@ enum SpansLines {
     Never,
 }
 
+/// The lines `Pattern::next_line` searched at once last.
+#[derive(Default)]
+struct Block {
+    /// The end of the line with the byte at `from`.
+    end: usize,
+    from: usize,
+    /// Whether 1 search can tell that none of them matches.
+    at_once: bool,
+}
+
 impl Pattern {
     fn new(args: &Args) -> Result<Pattern, String> {
         let literal = args.literal == Some(true) || !args.pattern.contains(REGEX_SYNTAX);
@@ -391,24 +401,32 @@ impl Pattern {
         }
     }
 
-    /// Whether no line of `lines` matches. `false` when only a look at each of them can tell.
-    fn matches_none(&self, lines: &[u8]) -> bool {
-        let spans = match self {
+    /// Whether a search of `lines` at once finds something if 1 of them matches alone. Then it is
+    /// so for each part of them too.
+    fn searches_at_once(&self, lines: &[u8]) -> bool {
+        match self {
             Pattern::Literal(_) | Pattern::Regex(_, SpansLines::Always) => true,
             Pattern::Regex(_, SpansLines::InPlainText) => {
                 lines.is_ascii() && memchr(b'\r', lines).is_none()
             }
             Pattern::Regex(_, SpansLines::Never) => false,
-        };
-        spans && !self.matches(lines)
+        }
     }
 
     /// Where the first line that matches starts, from the line at `at` on, or the end of `text`.
-    fn next_line(&self, text: &[u8], mut at: usize) -> usize {
+    /// `block` is the one of the last call for the same `text`. With it a long line is scanned once,
+    /// not again for each of the short ones before it that match.
+    fn next_line(&self, text: &[u8], mut at: usize, block: &mut Block) -> usize {
         while at < text.len() {
-            let end = lines_end(text, at + SEARCH_BYTES);
+            let from = at + SEARCH_BYTES;
+            if !(block.from..block.end).contains(&from) {
+                let end = lines_end(text, from);
+                let at_once = self.searches_at_once(&text[at..end]);
+                *block = Block { end, from, at_once };
+            }
+            let end = block.end;
             let lines = &text[at..end];
-            if self.matches_none(lines.strip_suffix(b"\n").unwrap_or(lines)) {
+            if block.at_once && !self.matches(lines.strip_suffix(b"\n").unwrap_or(lines)) {
                 at = end;
             }
             while at < end {
@@ -752,15 +770,39 @@ mod tests {
                 );
                 for ending in ["\n", "\r\n"] {
                     let text = ["-", line, "-"].join(ending);
-                    let none = search.matches_none(text.as_bytes());
+                    let text = text.as_bytes();
+                    let none = search.searches_at_once(text) && !search.matches(text);
                     assert!(!(none && matches), "{pattern:?} {line:?} {ending:?}");
                 }
             }
         }
         // It is of use only when it can say no.
         for pattern in ["foo", "foo+", "^fn", r"\bfoo$"] {
-            assert!(parse(pattern).matches_none(b"a fn\nfo o\n-"), "{pattern}");
+            let (search, text) = (parse(pattern), b"a fn\nfo o\n-");
+            assert!(
+                search.searches_at_once(text) && !search.matches(text),
+                "{pattern}"
+            );
         }
+    }
+
+    #[test]
+    fn a_long_line_after_short_ones_that_match_is_scanned_once() {
+        let text = format!("{}{}\n", "x\n".repeat(2000), "a".repeat(60_000));
+        let args = json!({"pattern": "^x"});
+        let pattern = super::Pattern::new(&serde_json::from_value(args).unwrap()).unwrap();
+        let mut block = super::Block::default();
+        for line in 0..2000 {
+            assert_eq!(
+                pattern.next_line(text.as_bytes(), 2 * line, &mut block),
+                2 * line
+            );
+            assert_eq!((block.from, block.end), (super::SEARCH_BYTES, text.len()));
+        }
+        assert_eq!(
+            pattern.next_line(text.as_bytes(), 4000, &mut block),
+            text.len()
+        );
     }
 
     #[test]
