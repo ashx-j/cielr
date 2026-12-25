@@ -12,6 +12,8 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
+#[cfg(windows)]
+use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -367,6 +369,31 @@ fn a_thread_without_a_prompt_holds_no_file_open() {
             history.lock().unwrap();
         }
     });
+}
+
+/// A backup or a virus scanner does that for moments.
+#[cfg(windows)]
+#[test]
+fn a_read_waits_for_a_lock_of_another_program_on_the_log() {
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, "a line").unwrap();
+    let log = LogFile::open(path.clone()).unwrap();
+    let other = File::open(&path).unwrap();
+    let mut read = [0; 6];
+
+    other.lock().unwrap();
+    let error = log.read_exact_at(&mut read, 0).unwrap_err();
+    assert_eq!(error.to_string(), "another program keeps it locked");
+
+    let held = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        drop(other);
+    });
+    log.read_exact_at(&mut read, 0).unwrap();
+    held.join().unwrap();
+    assert_eq!(&read, b"a line");
 }
 
 #[test]
