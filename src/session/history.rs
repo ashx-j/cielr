@@ -19,6 +19,7 @@ use super::record::{
 };
 #[cfg(target_arch = "x86_64")]
 use super::scan;
+use super::stored::StoredFile;
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
@@ -35,10 +36,7 @@ pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 #[derive(Debug)]
 pub struct LogFile {
     path: PathBuf,
-    file: File,
-    /// Whether `read_cached` may read it.
-    #[cfg(target_os = "linux")]
-    never_waits: bool,
+    file: StoredFile,
     /// A read found that something else changed or cut the file.
     changed: AtomicBool,
 }
@@ -49,18 +47,10 @@ impl LogFile {
         Ok(LogFile::new(path, file))
     }
 
-    /// A read that writes the file's access time waits for the disk, up to 585 ms on a busy ext4,
-    /// also with `RWF_NOWAIT`. Linux leaves that write out only for the owner of the file.
     fn new(path: PathBuf, file: File) -> LogFile {
         LogFile {
             path,
-            #[cfg(target_os = "linux")]
-            never_waits: {
-                use std::os::fd::AsRawFd;
-                // SAFETY: the call takes no pointer.
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 }
-            },
-            file,
+            file: StoredFile::from(file),
             changed: AtomicBool::new(false),
         }
     }
@@ -69,30 +59,9 @@ impl LogFile {
         &self.path
     }
 
-    /// Reads from `at` on what the page cache holds, so it never waits for a disk. Returns how many
-    /// bytes, 0 when there are none, when the system or the file system has no such read, and when
-    /// the read would write the access time.
+    /// Reads from `at` on what is there without a wait, as `StoredFile` does.
     pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            if !self.never_waits {
-                return 0;
-            }
-            let part = libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            };
-            let (file, at) = (self.file.as_raw_fd(), at as libc::off_t);
-            // SAFETY: `part` describes `buffer`, which outlives the call.
-            let read = unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) };
-            usize::try_from(read).unwrap_or(0)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (buffer, at);
-            0
-        }
+        self.file.read_cached(buffer, at)
     }
 
     /// Asks Linux to load `len` bytes from `at` on into the page cache, all at once. For the
@@ -119,12 +88,12 @@ impl LogFile {
     /// Writes `bytes` from `at` on.
     fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
-        return std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at);
+        return std::os::unix::fs::FileExt::write_all_at(&*self.file, bytes, at);
         #[cfg(windows)]
         {
             let (mut bytes, mut at) = (bytes, at);
             while !bytes.is_empty() {
-                match std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at) {
+                match std::os::windows::fs::FileExt::seek_write(&*self.file, bytes, at) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(written) => {
                         bytes = &bytes[written..];
@@ -164,34 +133,11 @@ impl LogFile {
 
     /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
-        let read = self.fill(buffer, at);
+        let read = self.file.read_exact_at(buffer, at);
         read.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => self.has_changed(),
             _ => error,
         })
-    }
-
-    fn fill(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
-        #[cfg(unix)]
-        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at);
-        #[cfg(windows)]
-        {
-            let (mut buffer, mut at) = (buffer, at);
-            while !buffer.is_empty() {
-                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
-                    Ok(0) => {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    Ok(read) => {
-                        buffer = &mut buffer[read..];
-                        at += read as u64;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(())
-        }
     }
 }
 
