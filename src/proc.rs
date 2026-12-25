@@ -112,7 +112,8 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
         {
             let parent = std::process::id();
             // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
-            // functions (prctl, getppid, raise).
+            // functions (prctl, getppid, raise). One that allocates hangs when another thread was in
+            // the heap at the fork.
             unsafe {
                 command.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
