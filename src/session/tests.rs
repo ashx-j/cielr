@@ -424,8 +424,13 @@ fn a_missing_piece_loads_all_that_a_request_goes_on_to_read() {
         return;
     }
     for first in [true, false] {
-        evict();
-        assert!(log.read_ahead(&mut [0; 4096], 0, 9 * STEP, first).unwrap());
+        // Linux keeps a page that it still loads, as it may after the last look.
+        let asked = (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            evict();
+            log.read_ahead(&mut [0; 4096], 0, 9 * STEP, first).unwrap()
+        });
+        assert!(asked, "first: {first}");
         // A look at a missing page loads some that follow it, so each look is further to the front.
         let loaded = (1..9).rev().any(|step| {
             thread::sleep(Duration::from_millis(100));

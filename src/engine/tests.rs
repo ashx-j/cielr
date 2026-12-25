@@ -571,7 +571,7 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
         let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
         let server = FakeServer::start(answers).await;
         let timing = Timing {
-            first_event: Duration::from_millis(150),
+            max_retries: 0,
             ..fast()
         };
         let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
@@ -589,7 +589,10 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
                 () = async {} => {}
             }
             // Past the turn's end, since what it does then needs the pool too.
-            let held = hold_files(Duration::from_secs(1));
+            let held = hold_files(match stops {
+                true => Duration::from_secs(1),
+                false => timing.first_event + Duration::from_secs(1),
+            });
             if stops {
                 assert!(
                     timeout(Duration::from_millis(50), &mut hanging)
