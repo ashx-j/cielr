@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::frontmatter::{self, Frontmatter};
 use super::guard::Guard;
-use super::instructions::{Homes, read_start, real};
+use super::instructions::{Homes, read_start};
 use crate::acp::{AvailableCommand, CommandInput};
 use crate::identity::NAME;
 use crate::limits::{
@@ -95,8 +95,8 @@ impl Catalog {
     pub fn read(cwd: &Path, homes: &Homes) -> Catalog {
         let guard = Guard::new(cwd, homes);
         Catalog {
-            skills: skills(cwd, homes, &guard),
-            commands: commands(cwd, homes, &guard),
+            skills: skills(&guard),
+            commands: commands(&guard),
             cwd: cwd.to_owned(),
             homes: homes.clone(),
         }
@@ -206,22 +206,20 @@ impl Catalog {
     }
 }
 
-/// The skills of a thread in `cwd`, from `<cielR home>/skills`, `~/.claude/skills`,
+/// The skills of a thread, from `<cielR home>/skills`, `~/.claude/skills`,
 /// `~/.agents/skills`, `<cwd>/.claude/skills` and `<cwd>/.agents/skills`, in that order.
 /// Reads files and blocks.
-pub fn skills(cwd: &Path, homes: &Homes, guard: &Guard) -> Skills {
-    let cwd = real(cwd);
-    let mut roots = vec![real(&homes.cielr).join("skills")];
-    if let Some(user) = &homes.user {
-        let user = real(user);
+pub fn skills(guard: &Guard) -> Skills {
+    let mut roots = vec![guard.cielr.join("skills")];
+    if let Some(user) = &guard.user {
         roots.extend([
             user.join(".claude").join("skills"),
             user.join(".agents").join("skills"),
         ]);
     }
     roots.extend([
-        cwd.join(".claude").join("skills"),
-        cwd.join(".agents").join("skills"),
+        guard.cwd.join(".claude").join("skills"),
+        guard.cwd.join(".agents").join("skills"),
     ]);
     let read = |folder: &Path| read_skill(folder, guard);
     let (mut list, more) = collect(&roots, SKILLS_MAX, read, |skill| &skill.name);
@@ -229,17 +227,16 @@ pub fn skills(cwd: &Path, homes: &Homes, guard: &Guard) -> Skills {
     Skills { list, more }
 }
 
-/// The user commands of a thread in `cwd`, from `<cielR home>/commands`, `~/.claude/commands`,
+/// The user commands of a thread, from `<cielR home>/commands`, `~/.claude/commands`,
 /// `<cwd>/.cielr/commands` and `<cwd>/.claude/commands`, in that order. Reads files and blocks.
-fn commands(cwd: &Path, homes: &Homes, guard: &Guard) -> Vec<Command> {
-    let cwd = real(cwd);
-    let mut roots = vec![real(&homes.cielr).join("commands")];
-    if let Some(user) = &homes.user {
-        roots.push(real(user).join(".claude").join("commands"));
+fn commands(guard: &Guard) -> Vec<Command> {
+    let mut roots = vec![guard.cielr.join("commands")];
+    if let Some(user) = &guard.user {
+        roots.push(user.join(".claude").join("commands"));
     }
     roots.extend([
-        cwd.join(".cielr").join("commands"),
-        cwd.join(".claude").join("commands"),
+        guard.cwd.join(".cielr").join("commands"),
+        guard.cwd.join(".claude").join("commands"),
     ]);
     let read = |file: &Path| read_command(file, guard);
     let (mut list, _) = collect(&roots, COMMANDS_MAX, read, |command| &command.name);

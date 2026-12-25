@@ -505,7 +505,7 @@ fn a_block_is_compared_with_the_latest_of_its_name_in_the_same_prompt() {
 
 /// Writes a skill folder with a `SKILL.md` of the given description.
 fn skills(cwd: &Path, homes: &Homes) -> Skills {
-    catalog::skills(cwd, homes, &Guard::new(cwd, homes))
+    catalog::skills(&Guard::new(cwd, homes))
 }
 
 fn skill(tmp: &TempDir, folder: &str, name: &str, description: &str) -> PathBuf {

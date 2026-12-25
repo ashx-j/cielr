@@ -21,7 +21,7 @@ use crate::acp::ErrorClass;
 use crate::limits;
 use crate::status::Route;
 
-mod anthropic;
+pub mod anthropic;
 pub mod catalog;
 pub mod responses;
 mod responses_ws;
