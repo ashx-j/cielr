@@ -74,7 +74,13 @@ impl Input {
                 let read = polled.async_io_mut(Interest::READABLE, Lines::read).await;
                 match read {
                     Ok(Some(lines)) if lines.is_empty() => {}
-                    read => return read.ok().flatten(),
+                    Ok(Some(lines)) => return Some(lines),
+                    // The end can follow the last batch at once, and its requests start only when
+                    // the runtime turns to their tasks.
+                    Ok(None) | Err(_) => {
+                        tokio::task::yield_now().await;
+                        return None;
+                    }
                 }
             },
             Input::Thread(lines) => lines.recv().await,
