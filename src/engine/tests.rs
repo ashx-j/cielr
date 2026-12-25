@@ -601,25 +601,26 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
                 _ = &mut hanging => panic!("the turn waits for the lock"),
                 () = async {} => {}
             }
-            // Past the turn's end, since what it does then needs the pool too.
-            let held = hold_files(match stops {
-                true => Duration::from_secs(1),
+            // Not by the clock, which a busy machine may pass before the turn runs again.
+            let held = hold_files(LIMIT);
+            let before = match stops {
+                true => Duration::from_millis(50),
                 false => timing.first_event + Duration::from_secs(1),
-            });
+            };
+            // A turn that failed still waits here, since its end needs the pool too.
+            assert!(timeout(before, &mut hanging).await.is_err());
             if stops {
-                assert!(
-                    timeout(Duration::from_millis(50), &mut hanging)
-                        .await
-                        .is_err()
-                );
                 thread.interrupt();
-                assert_eq!(hanging.await.0, Ok(Stop::Cancelled));
+            }
+            drop(held);
+            let result = hanging.await.0;
+            if stops {
+                assert_eq!(result, Ok(Stop::Cancelled));
             } else {
-                let failure = hanging.await.0.unwrap_err();
+                let failure = result.unwrap_err();
                 assert_eq!(failure.message, "The provider did not answer in time.");
                 assert!(failure.retryable);
             }
-            drop(held);
         }
         assert_eq!(server.seen().len(), 1);
         assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
