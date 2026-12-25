@@ -1,0 +1,24 @@
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+
+  1.99.1-x86_64-unknown-linux-gnu installed - rustc 1.99.1 (58cf8f9c3 2026-10-13)
+
+main looks 0
+heap looks 0
+old looks 1
+new looks 1
+total 158620
+drwxr-xr-x  2 runner runner     4096 Dec 24 23:58 .
+drwxrwxrwt 16 root   root       4096 Dec 24 23:58 ..
+-rwxr-xr-x  1 runner runner 40617528 Dec 24 23:54 heap
+-rwxr-xr-x  1 runner runner 40530512 Dec 24 23:52 main
+-rwxr-xr-x  1 runner runner 40667880 Dec 24 23:58 new
+-rwxr-xr-x  1 runner runner 40656952 Dec 24 23:56 old
+main PROBE 400 KB, body after 0 ms, close after 0 ms, reads on false: named 100 requests 174
+main PROBE 400 KB, body after 0 ms, close after 1 ms, reads on false: named 100 requests 100
+main PROBE 4000 KB, body after 0 ms, close after 0 ms, reads on false: named 27 requests 377
+main PROBE 4000 KB, body after 0 ms, close after 1 ms, reads on false: named 100 requests 100
+main PROBE 4000 KB, body after 0 ms, close after 0 ms, reads on true: named 100 requests 100
+main PROBE 400 KB, body after 5 ms, close after 0 ms, reads on true: named 100 requests 114
+main PROBE 4000 KB, body after 5 ms, close after 0 ms, reads on true: named 15 requests 341
