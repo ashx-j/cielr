@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -471,10 +471,6 @@ impl Credentials for FakeCredentials {
 
 /// Runs a test on a current-thread runtime, as cielR runs, and fails it after `limit`.
 pub fn run<F: Future>(limit: Duration, test: F) -> F::Output {
-    static CRYPTO: Once = Once::new();
-    CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
