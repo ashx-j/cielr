@@ -32,6 +32,16 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::{Credentials, ErrorClass, ModelError};
 
+/// Answers with an event stream of `start` and then comments, until the client goes away. Windows
+/// has the next ones ready at each read. On Linux a client finds short pauses.
+pub fn send_comments(mut stream: std::net::TcpStream, start: &str) {
+    use std::io::Write;
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+    let _ = write!(stream, "{head}{start}");
+    let comments = ":\n".repeat(50_000);
+    while stream.write_all(comments.as_bytes()).is_ok() {}
+}
+
 /// What the server answers to one request.
 pub enum Reply {
     /// 200 with an event stream, sent as these parts, then the end of the body.

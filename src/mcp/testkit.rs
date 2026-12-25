@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
-use crate::model::testkit::read_request;
+use crate::model::testkit::{read_request, send_comments};
 
 /// The protocol version `standard` answers with, which differs from the one cielR asks for.
 pub const SERVER_VERSION: &str = "2025-03-26";
@@ -220,16 +220,9 @@ async fn serve(stream: TcpStream, shared: Arc<Mutex<Shared>>) {
             Reply::Close => return,
             Reply::Endless => {
                 let stream = read.into_inner().reunite(write).unwrap();
-                let mut stream = stream.into_std().unwrap();
+                let stream = stream.into_std().unwrap();
                 stream.set_nonblocking(false).unwrap();
-                // On a thread of its own, or the client would find pauses.
-                std::thread::spawn(move || {
-                    use std::io::Write;
-                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
-                    let comments = ": ping\n\n".repeat(10_000);
-                    let _ = stream.write_all(head.as_bytes());
-                    while stream.write_all(comments.as_bytes()).is_ok() {}
-                });
+                std::thread::spawn(move || send_comments(stream, ""));
                 return;
             }
             Reply::Hang => std::future::pending().await,

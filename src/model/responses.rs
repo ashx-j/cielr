@@ -1504,7 +1504,9 @@ mod tests {
 
     use super::*;
     use crate::identity;
-    use crate::model::testkit::{FakeCredentials, FakeServer, Part, Reply, join2, run, sse_body};
+    use crate::model::testkit::{
+        FakeCredentials, FakeServer, Part, Reply, join2, run, send_comments, sse_body,
+    };
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -2068,17 +2070,15 @@ mod tests {
 
     #[test]
     fn keep_alives_without_a_pause_do_not_hold_the_deadline_up() {
-        for (start, says) in [("", "no event in time"), (CREATED, "mid-stream")] {
+        let first = format!("data: {CREATED}\n\n");
+        for (start, says) in [("", "no event in time"), (&*first, "mid-stream")] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
+            let start = start.to_owned();
             let server = std::thread::spawn(move || {
-                use std::io::{Read, Write};
                 let (mut socket, _) = listener.accept().unwrap();
-                let _ = socket.read(&mut [0; 5000]);
-                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
-                write!(socket, "{head}data: {start}\n\n").unwrap();
-                let pings = ": ping\n\n".repeat(10_000);
-                while socket.write_all(pings.as_bytes()).is_ok() {}
+                let _ = std::io::Read::read(&mut socket, &mut [0; 5000]);
+                send_comments(socket, &start);
             });
             run(LIMIT, async {
                 let timing = Timing {
