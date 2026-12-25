@@ -26,9 +26,7 @@ use serde_json::value::RawValue;
 
 use super::agent::PermissionOptionKind;
 use super::common::{CielrMeta, ContentBlock, Empty, SessionId, TurnId};
-
-/// A shorter line has no image worth cutting out (`take_images`).
-const TAKE_IMAGES_FROM_BYTES: usize = 64 * 1024;
+use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
 /// A request from the client, read by its method with `parse`.
 #[cfg_attr(test, derive(Serialize))]
@@ -403,7 +401,7 @@ fn image_places(line: &[u8]) -> Vec<Range<usize>> {
         #[serde(borrow, default)]
         data: Cow<'a, str>,
     }
-    if line.len() < TAKE_IMAGES_FROM_BYTES {
+    if line.len() < ACP_IMAGES_CUT_FROM_BYTES {
         return Vec::new();
     }
     // A text in a prompt has its quotes escaped, so only an image has this.
@@ -541,8 +539,9 @@ pub enum Answer {
 
 #[cfg(test)]
 mod tests {
-    use super::{McpServer, PromptRequest, TAKE_IMAGES_FROM_BYTES, take_images, uncut};
+    use super::{McpServer, PromptRequest, take_images, uncut};
     use crate::acp::jsonrpc::Envelope;
+    use crate::limits::ACP_IMAGES_CUT_FROM_BYTES;
 
     /// The params of a prompt line, read as the server reads them, and how many images were cut.
     fn read(line: &str) -> (serde_json::Value, usize) {
@@ -562,7 +561,7 @@ mod tests {
 
     #[test]
     fn images_cut_out_of_a_line_come_back_in_their_places() {
-        let long = "QUJD".repeat(TAKE_IMAGES_FROM_BYTES / 4);
+        let long = "QUJD".repeat(ACP_IMAGES_CUT_FROM_BYTES / 4);
         let text = r#"{"type":"text","text":"\"data\":\"x\" ü"}"#;
         let image =
             |data: &str| format!(r#"{{"type":"image","data":"{data}","mimeType":"image/png"}}"#);
