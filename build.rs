@@ -12,19 +12,24 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
         return;
     }
-    // Code that LLVM thinks rarely runs is in a section with a prefix. Assembly has 1 section for
-    // each file, `.text`, and most of what is linked of it runs too.
-    let functions: String = fs::read_to_string(ORDER)
-        .expect("the order is readable")
+    let order = fs::read_to_string(ORDER).expect("the order is readable");
+    let (tables, functions): (Vec<&str>, Vec<&str>) = order
         .lines()
         .filter(|line| !line.starts_with('#'))
+        .partition(|name| name.starts_with('.'));
+    // Code that LLVM thinks rarely runs is in a section with a prefix. Assembly has 1 section for
+    // each file, `.text`.
+    let functions: String = functions
+        .iter()
         .map(|name| format!("*(.text.{name} .text.unlikely.{name})\n"))
         .collect();
-    let script = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
-    fs::write(
-        &script,
-        format!("SECTIONS {{ .text.hot : {{\n{functions}*(.text)\n}} }} INSERT BEFORE .text;\n"),
-    )
-    .expect("the linker script is writable");
-    println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", script.display());
+    // Only opening a connection reads the 180 KiB of ring's constants.
+    let script = format!(
+        "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;\n\
+         SECTIONS {{ .rodata.cold : {{ *libring*:*(.rodata .rodata.*) *({}) }} }} INSERT AFTER .rodata;\n",
+        tables.join(" ")
+    );
+    let path = Path::new(&env::var_os("OUT_DIR").expect("cargo sets it")).join("order.ld");
+    fs::write(&path, script).expect("the linker script is writable");
+    println!("cargo::rustc-link-arg-bins=-Wl,-T,{}", path.display());
 }

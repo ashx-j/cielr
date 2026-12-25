@@ -4147,3 +4147,6 @@ _RNvX*NtNtNtCs*_14regex_automata4util9prefilter6memchrNtB*_6MemchrNtB*_10Prefilt
 _RNvX*NvNtCs*_3std9panicking13panic_handlerNtB*_19FormatStringPayloadNtNtCs*_4core5panic12PanicPayload3get
 _RNvX*NvNtCs*_3std9panicking13panic_handlerNtB*_19FormatStringPayloadNtNtCs*_4core5panic12PanicPayload8take_box
 _RNvYNvNtNtNtCs*_3std3sys2fs4unix8readlinkINtNtNtCs*_4core3ops8function2FnTRNtNtNtB*_3ffi5c_str4CStrEE4callB*_
+# Unicode tables, which go behind all other constants.
+.rodata..Lanon.bc45c80e23eaa7443835fa8a6de9fce1.*
+.rodata..Lanon.65ade3ce7d0c65df4b629e55e92fca38.*
