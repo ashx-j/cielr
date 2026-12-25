@@ -619,7 +619,8 @@ impl BodyWriter<'_, '_> {
             let mut len = 0;
             if let Some(image) = &mut open {
                 len = image.read_cached(image::raw(self.buffer.free(room)));
-                let at_end = image.at_end();
+                // Without a cached read the size may have to come from a server, as with NFS.
+                let at_end = if len > 0 { image.at_end() } else { Ok(false) };
                 ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
                 if !ended && len < room / 4 * 3 {
                     self.piece = POOLED_PIECE;

@@ -1,15 +1,21 @@
 //! Reads of a file that never wait for a disk, for the thread that every session runs on.
 
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io;
 
 /// Has the reads of `file` leave its access time alone, which `read` needs: writing that time waits
 /// for the journal, up to 585 ms on a busy ext4. `false` when Linux refuses, as it does unless we
-/// own the file, and on other systems.
+/// own the file, on a file system without reads that never wait, such as NFS, where even the size
+/// of a file can be a question to the server, and on other systems. May wait for the disk itself.
 #[cfg(target_os = "linux")]
 pub fn never_waits(file: &File) -> bool {
     use std::os::fd::AsRawFd;
     // SAFETY: the call takes no pointer.
-    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 }
+    let leaves_time = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 };
+    leaves_time
+        && (read_now(file, &mut [0], 0) >= 0
+            || io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
 }
 
 /// Reads from `at` on into `buffer` what the page cache holds, and returns how many bytes. That is 0
@@ -17,25 +23,23 @@ pub fn never_waits(file: &File) -> bool {
 /// `never_waits`.
 #[cfg(target_os = "linux")]
 pub fn read(file: &File, buffer: &mut [u8], at: u64) -> usize {
-    use std::os::fd::AsRawFd;
     if !rest_is_cached(file, at) {
         return 0;
     }
+    usize::try_from(read_now(file, buffer, at)).unwrap_or(0)
+}
+
+/// `preadv2` with `RWF_NOWAIT`.
+#[cfg(target_os = "linux")]
+fn read_now(file: &File, buffer: &mut [u8], at: u64) -> isize {
+    use std::os::fd::AsRawFd;
     let part = libc::iovec {
         iov_base: buffer.as_mut_ptr().cast(),
         iov_len: buffer.len(),
     };
+    let (file, at) = (file.as_raw_fd(), at as libc::off_t);
     // SAFETY: `part` describes `buffer`, which outlives the call.
-    let read = unsafe {
-        libc::preadv2(
-            file.as_raw_fd(),
-            &part,
-            1,
-            at as libc::off_t,
-            libc::RWF_NOWAIT,
-        )
-    };
-    usize::try_from(read).unwrap_or(0)
+    unsafe { libc::preadv2(file, &part, 1, at, libc::RWF_NOWAIT) }
 }
 
 /// Whether the page cache holds `file` from `at` to its end. `RWF_NOWAIT` does not wait for missing
@@ -105,10 +109,9 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let file = File::open(&path).unwrap();
         file.sync_all().unwrap();
-        assert!(never_waits(&file));
         let mut buffer = [0; 5000];
-        if read(&file, &mut buffer, 0) == 0 {
-            // A system before Linux 6.5, or a file system without such reads.
+        if !never_waits(&file) || read(&file, &mut buffer, 0) == 0 {
+            // A file system without such reads, or a system before Linux 6.5.
             return;
         }
         assert_eq!(buffer, bytes[..5000]);
@@ -137,7 +140,7 @@ mod tests {
             .set_times(FileTimes::new().set_accessed(day))
             .unwrap();
         let file = File::open(&path).unwrap();
-        assert!(never_waits(&file));
+        never_waits(&file);
         std::io::Read::read_to_end(&mut &file, &mut Vec::new()).unwrap();
         read(&file, &mut [0; 4], 0);
         assert_eq!(fs::metadata(&path).unwrap().accessed().unwrap(), day);
