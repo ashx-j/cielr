@@ -1,5 +1,9 @@
 //! What decides whether the end of a background command starts a turn that sends a request.
 
+use std::future::poll_fn;
+use std::pin::{Pin, pin};
+use std::task::Poll;
+
 use super::*;
 use crate::limits::BACKGROUND_WAKES_IN_A_ROW;
 
@@ -128,4 +132,82 @@ fn a_close_leaves_the_exit_to_the_stop_that_waits_for_it() {
         closed.unwrap();
         assert!(exit.unwrap().is_some());
     });
+}
+
+/// Runs `turn` until `reached`, and leaves it there.
+async fn until(mut turn: Pin<&mut impl Future>, reached: impl Fn() -> bool) {
+    poll_fn(|context| {
+        if reached() {
+            return Poll::Ready(());
+        }
+        assert!(turn.as_mut().poll(context).is_pending(), "the turn ended");
+        Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn commands_that_end_one_after_another_are_not_told_again_after_a_compaction() {
+    // At random the turn told of the last one before it logged that exit, and the compaction could
+    // cut between the 2 lines.
+    for _ in 0..8 {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let waits = |name| format!("until [ -e {name} ]; do sleep 0.01; done");
+            let starts = ["one", "two", "three"].map(|name| {
+                let start = json!({"command": waits(name), "background": true});
+                call(name, "bash", start)
+            });
+            let server = FakeServer::start(vec![
+                answer(&starts),
+                answer(&[call("round", "bash", json!({"command": waits("round")}))]),
+                text_answer("All ", "ended."),
+                text_answer("SUM", "MARY"),
+                text_answer("I ", "know."),
+            ])
+            .await;
+            let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+            let commands = &thread.context.commands;
+            let end = |name: &str| fs::write(thread.cwd().join(name), "").unwrap();
+            let ended = async |task: &str| {
+                while commands.runs(task) {
+                    commands.changed().await;
+                }
+            };
+            let log = scratch
+                .home()
+                .join(format!("sessions/{}.jsonl", thread.id()));
+            let logged = |task: &str| {
+                let exit = format!("{{\"commandId\":\"{task}\",\"exitCode\"");
+                fs::read_to_string(&log).unwrap().contains(&exit)
+            };
+
+            {
+                let mut telling = pin!(turn(&thread, "Start them."));
+                until(telling.as_mut(), || server.seen().len() == 2).await;
+                let tasks: Vec<String> = (commands.running().into_iter())
+                    .map(|(task, _)| task)
+                    .collect();
+                // Each ends while the turn waits for the log to take the one before it.
+                end("one");
+                until(telling.as_mut(), || logged(&tasks[0])).await;
+                end("two");
+                ended(&tasks[1]).await;
+                end("round");
+                until(telling.as_mut(), || logged(&tasks[1])).await;
+                end("three");
+                ended(&tasks[2]).await;
+                telling.await.0.unwrap();
+            }
+            let compacted = thread.compact(None, &Listen::new(|_| {})).await;
+            compacted.result.unwrap();
+            turn(&thread, "Go on.").await.0.unwrap();
+
+            let notices = |index: usize| {
+                let request = String::from_utf8(body(&server, index)).unwrap();
+                request.matches("Background command ").count()
+            };
+            assert_eq!((notices(2), notices(4)), (3, 0));
+        });
+    }
 }

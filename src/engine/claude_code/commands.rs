@@ -25,21 +25,23 @@ use crate::session::record::Record;
 use crate::tools::Input;
 
 impl Inner {
-    /// Writes the exits of background commands the log does not hold yet.
+    /// Writes the exits of background commands the log does not hold yet, and those that come
+    /// meanwhile, because the caller then tells of every command that ended.
     pub(super) async fn log_exits(&self) -> Result<(), Failure> {
         let _alone = self.logging_exits.lock().await;
         let commands = &self.context.commands;
-        let exits = commands.unlogged();
-        if exits.is_empty() {
-            return Ok(());
+        loop {
+            let exits = commands.unlogged();
+            if exits.is_empty() {
+                return Ok(());
+            }
+            let ids: Vec<String> = exits.iter().map(|exit| exit.command_id.clone()).collect();
+            let records = exits.into_iter().map(Record::BackgroundExit).collect();
+            self.with_log(move |log| log.append(records, true))
+                .await
+                .map_err(log_failure)?;
+            commands.logged(&ids);
         }
-        let ids: Vec<String> = exits.iter().map(|exit| exit.command_id.clone()).collect();
-        let records = exits.into_iter().map(Record::BackgroundExit).collect();
-        self.with_log(move |log| log.append(records, true))
-            .await
-            .map_err(log_failure)?;
-        commands.logged(&ids);
-        Ok(())
     }
 
     /// Stops the background commands and logs their exits. A resume takes a command without a
