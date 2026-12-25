@@ -90,6 +90,7 @@ use super::{
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Owner, Rejections, ReviewModel, Target, Verdict};
 use crate::http::{self, Ahead, Url};
+use crate::identity;
 use crate::limits::{
     ANTHROPIC_PAUSES_MAX, MODEL_PAID_RESENDS, STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES,
 };
@@ -202,6 +203,11 @@ impl<C: Credentials> Native<C> {
         )
         .on(config.api)
         .for_session(header.cache_session());
+        let socket = config.api == Api::ChatGpt;
+        let client = match socket && std::env::var_os(identity::WEBSOCKET_ENV).is_some() {
+            true => client.over_websocket(),
+            false => client,
+        };
         let paths = history.paths().clone();
         let cwd = PathBuf::from(&header.cwd);
         let logged = Logged::read(&history);
@@ -741,7 +747,7 @@ impl<C: Credentials> NativeThread<C> {
     fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
         let url = Url::parse(&self.shared.config.url).ok()?;
-        if warming || self.shared.http.is_connected(&url) {
+        if warming || self.client.holds_socket() || self.shared.http.is_connected(&url) {
             return None;
         }
         let read = self.client.stored_sign_in();
@@ -1020,7 +1026,7 @@ impl<C: Credentials> Thread for NativeThread<C> {
     /// which carries no credentials. Does nothing while a turn runs or an earlier prewarm still
     /// connects.
     fn prewarm(&self) {
-        if self.state.borrow().turn.is_some() {
+        if self.state.borrow().turn.is_some() || self.client.holds_socket() {
             return;
         }
         let mut warming = self.warming.borrow_mut();

@@ -48,6 +48,9 @@ pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 #[cfg(windows)]
 pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 
+/// Prototype: any value sends the requests of route `chatgpt` over a WebSocket.
+pub const WEBSOCKET_ENV: &str = "CIELR_WEBSOCKET";
+
 #[cfg(test)]
 pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 
