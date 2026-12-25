@@ -841,7 +841,7 @@ fn last_blob_number(dir: &Path) -> io::Result<u64> {
 }
 
 /// The history of a native thread that may take memory in vain, for a compaction that follows.
-pub(super) const MANY_ENTRIES: usize = 4096;
+pub(super) const MANY_ENTRIES: usize = 2048;
 
 /// More than the start of a line that `start_kind` needs to tell a compaction.
 const KIND_MAX: usize = 64;
@@ -1051,18 +1051,16 @@ impl LogReader {
             return Ok(false);
         }
         self.line.start = self.line.end;
-        loop {
-            let mut unread = &self.buffer[self.line.end..self.filled];
-            self.line.end += unread.skip_until(b'\n').expect("memory reads");
-            if self.line().last() == Some(&b'\n') {
-                break;
-            }
+        while self.line.end >= self.whole {
+            self.line.end = self.filled;
             let read = self.fill();
             if read.map_err(|error| unreadable(&self.path, &error))? == 0 {
                 self.limit = self.next.offset;
                 return Ok(false);
             }
         }
+        let mut unread = &self.buffer[self.line.end..self.whole];
+        self.line.end += unread.skip_until(b'\n').expect("memory reads");
         self.took_line();
         Ok(true)
     }
@@ -1098,15 +1096,20 @@ impl LogReader {
     /// Reads on in the file, behind the start of a line in `line`, which it moves to the front of
     /// `buffer`. Returns how many bytes, 0 at the end of the file.
     fn fill(&mut self) -> io::Result<usize> {
-        self.buffer.copy_within(self.line.clone(), 0);
-        self.filled = self.line.len();
-        self.line = 0..self.filled;
+        // A move onto itself would copy a long line for every piece of it.
+        if self.line.start > 0 {
+            self.buffer.copy_within(self.line.clone(), 0);
+            self.filled = self.line.len();
+            self.line = 0..self.filled;
+        }
         if self.filled == self.buffer.len() {
             // The capacity doubles, but only what a read fills takes memory.
             self.buffer.resize(self.filled + LOG_READ, 0);
         }
+        // The start of the next line moves to the front, so no more than a piece.
+        let end = self.buffer.len().min(self.filled + LOG_READ);
         let read = loop {
-            match self.file.read(&mut self.buffer[self.filled..]) {
+            match self.file.read(&mut self.buffer[self.filled..end]) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 read => break read?,
             }
