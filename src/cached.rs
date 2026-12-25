@@ -3,14 +3,28 @@
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io;
+#[cfg(target_os = "linux")]
+use std::sync::LazyLock;
+
+/// Whether a filter may stop this process for a system call. No systemd knows `cachestat`, so a
+/// service with `SystemCallFilter=@system-service` dies at the first one.
+#[cfg(target_os = "linux")]
+static FILTERED: LazyLock<bool> = LazyLock::new(|| {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    !status.lines().any(|line| line == "Seccomp:\t0")
+});
 
 /// Has the reads of `file` leave its access time alone, which `read` needs: writing that time waits
 /// for the journal, up to 585 ms on a busy ext4. `false` when Linux refuses, as it does unless we
 /// own the file, on a file system without reads that never wait, such as NFS, where even the size
-/// of a file can be a question to the server, and on other systems. May wait for the disk itself.
+/// of a file can be a question to the server, under a filter of system calls, and on other systems.
+/// May wait for the disk itself.
 #[cfg(target_os = "linux")]
 pub fn never_waits(file: &File) -> bool {
     use std::os::fd::AsRawFd;
+    if *FILTERED {
+        return false;
+    }
     // SAFETY: the call takes no pointer.
     let leaves_time = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, libc::O_NOATIME) == 0 };
     leaves_time
@@ -51,7 +65,6 @@ pub fn read_now(file: &File, buffer: &mut [u8], at: u64) -> io::Result<usize> {
 #[cfg(target_os = "linux")]
 fn rest_is_cached(file: &File, at: u64) -> bool {
     use std::os::fd::AsRawFd;
-    use std::sync::LazyLock;
 
     // The number of `cachestat` on every processor we build for. `libc` lacks it for musl.
     const CACHESTAT: libc::c_long = 451;
