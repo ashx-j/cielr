@@ -1,0 +1,47 @@
+===== cut
+same  dead between 2 requests, for good
+      own     200 40B head 9.4 end 9.5 gap 0.0 tls 1/0
+      own     0 0B head None end 30277.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | Operation timed out (os error 110)
+      own     0 0B head None end 5008.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 200 40B head 722.6 end 722.7 gap 0.0 tls 1/0
+      release 0 0B head None end 30220.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | Operation timed out (os error 110)
+      release 0 0B head None end 5009.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+same  dead for 10 s between 2 requests
+      own     200 40B head 47.2 end 47.2 gap 0.0 tls 1/0
+      own     0 0B head None end 10624.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 5.7 end 5.7 gap 0.0 tls 1/1
+      release 200 40B head 8.3 end 8.3 gap 0.0 tls 1/0
+      release 0 0B head None end 10579.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 12.2 end 12.2 gap 0.0 tls 1/1
+same  dead for 80 s while idle
+      own     200 40B head 7.8 end 7.8 gap 0.0 tls 1/0
+      own     200 40B head 26.6 end 26.6 gap 0.0 tls 1/1
+      release 200 40B head 8.9 end 8.9 gap 0.0 tls 1/0
+      release 200 40B head 7.8 end 7.8 gap 0.0 tls 1/1
+same  the server closed while the wire was dead
+      own     200 40B head 167.9 end 167.9 gap 0.0 tls 1/0
+      own     200 40B head 3.9 end 3.9 gap 0.0 tls 1/1
+      own     200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 40B head 5.5 end 5.5 gap 0.0 tls 1/0
+      release 200 40B head 3.3 end 3.3 gap 0.0 tls 1/1
+      release 200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  dead during an upload, for good
+      own     0 0B head None end 32284.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | Operation timed out (os error 110)
+      own     0 0B head None end 5005.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 32278.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | Operation timed out (os error 110)
+      release 0 0B head None end 5005.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+same  dead for 8 s during an upload
+      own     200 43B head 17861.4 end 17861.4 gap 0.0 tls 1/0
+      own     200 40B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 43B head 16749.2 end 16749.2 gap 0.0 tls 1/0
+      release 200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  dead during a stream, for good
+      own     200 126B head 1019.5 end 33161.9 gap 1005.0 tls 1/0 ERROR error decoding response body | Operation timed out (os error 110)
+      own     0 0B head None end 5006.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 200 126B head 1007.3 end 33368.9 gap 1002.0 tls 1/0 ERROR error decoding response body | Operation timed out (os error 110)
+      release 0 0B head None end 5006.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+same  dead for 7 s during a stream
+      own     200 520B head 1007.9 end 17496.4 gap 14486.6 tls 1/0
+      own     200 40B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 520B head 1009.4 end 17373.2 gap 14359.7 tls 1/0
+      release 200 40B head 0.7 end 0.7 gap 0.0 tls 0/0

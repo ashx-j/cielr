@@ -1,0 +1,26 @@
+===== broken6
+same  DNS both
+      own     200 40B head 52.1 end 52.1 gap 0.0 tls 1/0
+      own     200 40B head 7.9 end 7.9 gap 0.0 tls 0/0
+      release 200 40B head 32.8 end 32.9 gap 0.0 tls 1/0
+      release 200 40B head 6.7 end 6.7 gap 0.0 tls 0/0
+same  DNS dead6
+      own     200 40B head 316.3 end 316.4 gap 0.0 tls 1/0
+      own     200 40B head 7.3 end 7.3 gap 0.0 tls 0/0
+      release 200 40B head 348.1 end 348.3 gap 0.2 tls 1/0
+      release 200 40B head 3.0 end 3.0 gap 0.0 tls 0/0
+same  DNS refused6
+      own     200 40B head 41.1 end 41.1 gap 0.0 tls 1/0
+      own     200 40B head 6.1 end 6.1 gap 0.0 tls 0/0
+      release 200 40B head 34.7 end 34.7 gap 0.0 tls 1/0
+      release 200 40B head 4.7 end 4.7 gap 0.0 tls 0/0
+same  DNS only6
+      own     200 40B head 33.5 end 33.5 gap 0.0 tls 1/0
+      own     200 40B head 11.0 end 11.1 gap 0.0 tls 0/0
+      release 200 40B head 75.7 end 75.7 gap 0.0 tls 1/0
+      release 200 40B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  DNS deadboth
+      own     0 0B head None end 10003.1 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10001.4 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10000.9 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10000.8 gap 0.0 tls 0/0 ERROR connect

@@ -1,0 +1,16 @@
+===== mtu
+same  small packets only: a small request
+      own     200 39B head 2.5 end 2.5 gap 0.0 tls 1/0
+      own     200 39B head 0.1 end 0.1 gap 0.0 tls 0/0
+      release 200 39B head 1.5 end 1.5 gap 0.0 tls 1/0
+      release 200 39B head 0.1 end 0.1 gap 0.0 tls 0/0
+same  small packets only: 200 KB
+      own     0 0B head None end 30001.0 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30001.2 gap 0.0 tls 1/1 ERROR answer
+      release 0 0B head None end 30002.3 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30000.7 gap 0.0 tls 1/1 ERROR answer
+same  small packets only, and Linux probes: 200 KB
+      own     200 42B head 3288.0 end 3288.0 gap 0.0 tls 1/0
+      own     200 42B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 42B head 3280.7 end 3280.7 gap 0.0 tls 1/0
+      release 200 42B head 0.9 end 0.9 gap 0.0 tls 0/0

@@ -1,0 +1,122 @@
+===== names
+same  DNS ok
+      own     200 40B head 198.7 end 198.8 gap 0.0 tls 1/0
+      own     200 40B head 7.7 end 7.7 gap 0.0 tls 0/0
+      release 200 40B head 23.9 end 24.0 gap 0.0 tls 1/0
+      release 200 40B head 7.9 end 7.9 gap 0.0 tls 0/0
+same  DNS both
+      own     200 40B head 18.0 end 18.0 gap 0.0 tls 1/0
+      own     200 40B head 2.6 end 2.6 gap 0.0 tls 0/0
+      release 200 40B head 5.6 end 5.6 gap 0.0 tls 1/0
+      release 200 40B head 2.4 end 2.4 gap 0.0 tls 0/0
+same  DNS slow2
+      own     200 40B head 2011.8 end 2011.8 gap 0.0 tls 1/0
+      own     200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 40B head 2009.5 end 2009.5 gap 0.0 tls 1/0
+      release 200 40B head 1.8 end 1.8 gap 0.0 tls 0/0
+same  DNS slow7
+      own     0 0B head None end 5007.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+      own     0 0B head None end 5006.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5006.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5005.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+same  DNS slow12
+      own     0 0B head None end 5010.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+      own     0 0B head None end 5004.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5008.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5007.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+same  DNS dead1
+      own     0 0B head None end 10001.2 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10002.3 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10004.4 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10001.9 gap 0.0 tls 0/0 ERROR connect
+same  DNS dead2
+      own     0 0B head None end 10001.2 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10001.2 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10000.6 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10001.0 gap 0.0 tls 0/0 ERROR connect
+same  DNS deadall
+      own     0 0B head None end 10001.9 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10001.5 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10008.0 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10001.9 gap 0.0 tls 0/0 ERROR connect
+same  DNS refused1
+      own     200 40B head 79.1 end 79.2 gap 0.0 tls 1/0
+      own     200 40B head 123.4 end 123.4 gap 0.0 tls 0/0
+      release 200 40B head 25.5 end 25.6 gap 0.0 tls 1/0
+      release 200 40B head 6.6 end 6.6 gap 0.0 tls 0/0
+same  DNS refusedall
+      own     0 0B head None end 1.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://refusedall.duel.test:18401/echo) | Connection refused (os error 111)
+      own     0 0B head None end 1.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://refusedall.duel.test:18401/echo) | Connection refused (os error 111)
+      release 0 0B head None end 8.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://refusedall.duel.test:18401/echo) | Connection refused (os error 111)
+      release 0 0B head None end 3.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://refusedall.duel.test:18401/echo) | Connection refused (os error 111)
+same  DNS dead6
+      own     200 40B head 15.2 end 15.2 gap 0.0 tls 1/0
+      own     200 40B head 4.0 end 4.0 gap 0.0 tls 0/0
+      release 200 40B head 10.1 end 10.1 gap 0.0 tls 1/0
+      release 200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  DNS only6
+      own     200 40B head 17.3 end 17.3 gap 0.0 tls 1/0
+      own     200 40B head 7.5 end 7.5 gap 0.0 tls 0/0
+      release 200 40B head 10.0 end 10.0 gap 0.0 tls 1/0
+      release 200 40B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  DNS refused6
+      own     200 40B head 9.7 end 9.7 gap 0.0 tls 1/0
+      own     200 40B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 40B head 8.8 end 8.8 gap 0.0 tls 1/0
+      release 200 40B head 8.3 end 8.3 gap 0.0 tls 0/0
+same  DNS deadboth
+      own     0 0B head None end 10004.3 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10001.2 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10001.8 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 10003.6 gap 0.0 tls 0/0 ERROR connect
+same  DNS dead4
+      own     200 40B head 379.2 end 379.3 gap 0.0 tls 1/0
+      own     200 40B head 1.1 end 1.2 gap 0.0 tls 0/0
+      release 200 40B head 317.6 end 317.7 gap 0.0 tls 1/0
+      release 200 40B head 4.4 end 4.4 gap 0.0 tls 0/0
+same  DNS many
+      own     200 40B head 26.1 end 26.1 gap 0.0 tls 1/0
+      own     200 40B head 2.1 end 2.1 gap 0.0 tls 0/0
+      release 200 40B head 21.0 end 21.0 gap 0.0 tls 1/0
+      release 200 40B head 2.1 end 2.1 gap 0.0 tls 0/0
+same  DNS empty
+      own     0 0B head None end 8.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://empty.duel.test:18401/echo) | failed to lookup address information: Name has no usable address
+      own     0 0B head None end 6.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://empty.duel.test:18401/echo) | failed to lookup address information: Name has no usable address
+      release 0 0B head None end 4.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://empty.duel.test:18401/echo) | failed to lookup address information: Name has no usable address
+      release 0 0B head None end 14.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://empty.duel.test:18401/echo) | failed to lookup address information: Name has no usable address
+same  DNS fail
+      own     0 0B head None end 5013.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://fail.duel.test:18401/echo) | failed to lookup address information: Try again
+      own     0 0B head None end 5014.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://fail.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5010.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://fail.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5013.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://fail.duel.test:18401/echo) | failed to lookup address information: Try again
+same  DNS slow6
+      own     200 40B head 3031.0 end 3031.0 gap 0.0 tls 1/0
+      own     200 40B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 200 40B head 3006.1 end 3006.1 gap 0.0 tls 1/0
+      release 200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  DNS unknown
+      own     0 0B head None end 6.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://unknown.duel.test:18401/echo) | failed to lookup address information: Name does not resolve
+      own     0 0B head None end 2.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://unknown.duel.test:18401/echo) | failed to lookup address information: Name does not resolve
+      release 0 0B head None end 1.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://unknown.duel.test:18401/echo) | failed to lookup address information: Name does not resolve
+      release 0 0B head None end 0.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://unknown.duel.test:18401/echo) | failed to lookup address information: Name does not resolve
+same  DNS deadall, sign-in with 30 s for all
+      own     0 0B head None end 30012.0 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 30001.3 gap 0.0 tls 0/0 ERROR answer
+same  DNS slow12, sign-in with 30 s for all
+      own     0 0B head None end 5008.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5009.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow12.duel.test:18401/echo) | failed to lookup address information: Try again
+same  DNS slow7, sign-in with 30 s for all
+      own     0 0B head None end 5005.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5198.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://slow7.duel.test:18401/echo) | failed to lookup address information: Try again
+same  the first name server says NXDOMAIN
+      own     200 40B head 50.7 end 50.7 gap 0.0 tls 1/0
+      release 200 40B head 13.9 end 13.9 gap 0.0 tls 1/0
+same  the first name server is dead
+      own     200 40B head 11.1 end 11.1 gap 0.0 tls 1/0
+      release 200 40B head 10.1 end 10.2 gap 0.0 tls 1/0
+same  NXDOMAIN in the first search domain
+      own     0 0B head None end 15.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://ok:18401/echo) | invalid peer certificate: certificate not valid for name "ok"; certificate is only valid for DnsName("localhost"), DnsName("duel.test"), DnsName("*.duel.test"), IpAddress(127.0.0.1), IpAddress(0::1) or IpAddress(10.77.0.1)
+      release 0 0B head None end 56.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://ok:18401/echo) | invalid peer certificate: certificate not valid for name "ok"; certificate is only valid for DnsName("localhost"), DnsName("duel.test"), DnsName("*.duel.test"), IpAddress(127.0.0.1), IpAddress(0::1) or IpAddress(10.77.0.1)
+same  no name server answers
+      own     0 0B head None end 5008.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again
+      release 0 0B head None end 5014.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://ok.duel.test:18401/echo) | failed to lookup address information: Try again

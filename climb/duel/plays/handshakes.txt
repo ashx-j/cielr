@@ -1,0 +1,132 @@
+===== handshakes
+same  a server with RSA 2048
+      own     200 4414B head 7.5 end 7.5 gap 0.0 tls 1/0
+      own     200 4142B head 0.9 end 0.9 gap 0.0 tls 1/1
+      release 200 4414B head 13.9 end 14.0 gap 0.0 tls 1/0
+      release 200 4142B head 0.8 end 0.8 gap 0.0 tls 1/1
+same  a server with RSA 4096
+      own     200 4414B head 30.8 end 30.8 gap 0.0 tls 1/0
+      own     200 4142B head 1.7 end 1.8 gap 0.0 tls 1/1
+      release 200 4414B head 12.7 end 12.7 gap 0.0 tls 1/0
+      release 200 4142B head 5.5 end 5.6 gap 0.0 tls 1/1
+same  a server with Ed25519
+      own     200 4414B head 5.2 end 5.3 gap 0.0 tls 1/0
+      own     200 4142B head 5.6 end 5.6 gap 0.0 tls 1/1
+      release 200 4414B head 7.7 end 7.8 gap 0.0 tls 1/0
+      release 200 4142B head 1.0 end 1.1 gap 0.0 tls 1/1
+same  a server with P-384
+      own     200 4414B head 10.8 end 10.9 gap 0.0 tls 1/0
+      own     200 4142B head 7.8 end 7.9 gap 0.0 tls 1/1
+      release 200 4414B head 6.3 end 6.3 gap 0.0 tls 1/0
+      release 200 4142B head 3.9 end 4.0 gap 0.0 tls 1/1
+same  a server with P-521
+      own     0 0B head None end 2.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 1.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 2.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 0.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+same  a server with RSA-PSS
+      own     0 0B head None end 2.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 1.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 3.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 0.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+same  a server with asks for P-384, which starts the handshake anew
+      own     200 4387B head 15.9 end 16.0 gap 0.0 tls 1/0
+      own     200 4115B head 2.5 end 2.6 gap 0.0 tls 1/1
+      release 200 4387B head 9.2 end 9.2 gap 0.0 tls 1/0
+      release 200 4115B head 8.4 end 8.4 gap 0.0 tls 1/1
+same  a server with asks for P-256 only
+      own     200 4387B head 7.5 end 7.6 gap 0.0 tls 1/0
+      own     200 4115B head 1.1 end 1.1 gap 0.0 tls 1/1
+      release 200 4387B head 8.3 end 8.4 gap 0.0 tls 1/0
+      release 200 4115B head 1.4 end 1.5 gap 0.0 tls 1/1
+same  a server with only P-521, which neither client has
+      own     0 0B head None end 1.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 3.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+same  a server with only X25519MLKEM768
+      own     0 0B head None end 3.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      own     0 0B head None end 0.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      release 0 0B head None end 2.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      release 0 0B head None end 0.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      the server did not run: Call to SSL_CONF_cmd(-groups, X25519MLKEM768) failed
+403795D8AA7C0000:error:0A080106:SSL routines:gid_cb:passed invalid argument:../ssl/t1_lib.c:750:group 'X25519MLKEM768' cannot be set
+
+same  a server with 10 tickets
+      own     200 4406B head 7.3 end 7.4 gap 0.0 tls 1/0
+      own     200 4134B head 0.7 end 3.0 gap 0.0 tls 1/1
+      release 200 4406B head 7.5 end 7.5 gap 0.0 tls 1/0
+      release 200 4134B head 1.1 end 1.2 gap 0.0 tls 1/1
+same  a server with no tickets
+      own     200 4245B head 12.4 end 12.5 gap 0.0 tls 1/0
+      own     200 4245B head 5.2 end 5.4 gap 0.0 tls 1/0
+      release 200 4245B head 6.9 end 7.0 gap 0.0 tls 1/0
+      release 200 4245B head 2.9 end 3.0 gap 0.0 tls 1/0
+same  a server with padded records
+      own     200 4411B head 4.6 end 4.7 gap 0.0 tls 1/0
+      own     200 4139B head 2.9 end 2.9 gap 0.0 tls 1/1
+      release 200 4411B head 13.6 end 13.8 gap 0.0 tls 1/0
+      release 200 4139B head 0.7 end 0.8 gap 0.0 tls 1/1
+same  a server with records of 512 bytes
+      own     200 4430B head 9.8 end 9.9 gap 0.0 tls 1/0
+      own     200 4158B head 6.8 end 6.8 gap 0.0 tls 1/1
+      release 200 4430B head 23.7 end 26.6 gap 0.0 tls 1/0
+      release 200 4158B head 1.8 end 1.9 gap 0.0 tls 1/1
+same  a server with would like a certificate of the client
+      own     200 4400B head 5.9 end 6.0 gap 0.0 tls 1/0
+      own     200 4128B head 1.1 end 1.3 gap 0.0 tls 1/1
+      release 200 4400B head 3.6 end 3.6 gap 0.0 tls 1/0
+      release 200 4128B head 9.6 end 9.7 gap 0.0 tls 1/1
+same  a server with needs a certificate of the client
+      own     0 0B head None end 12.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: CertificateRequired
+      own     0 0B head None end 12.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: CertificateRequired
+      release 0 0B head None end 3.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: CertificateRequired
+      release 0 0B head None end 1.0 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: CertificateRequired
+same  a server with TLS 1.2
+      own     200 4323B head 2.6 end 2.6 gap 0.0 tls 1/0
+      own     200 3723B head 0.6 end 0.6 gap 0.0 tls 1/1
+      release 200 4323B head 1.8 end 1.9 gap 0.0 tls 1/0
+      release 200 3723B head 3.3 end 3.4 gap 0.0 tls 1/1
+same  a server with TLS 1.2, ChaCha20
+      own     200 2041B head 4.1 end 4.2 gap 0.0 tls 1/0
+      own     200 1585B head 1.1 end 1.2 gap 0.0 tls 1/1
+      release 200 2041B head 2.1 end 2.1 gap 0.0 tls 1/0
+      release 200 1585B head 0.4 end 0.4 gap 0.0 tls 1/1
+same  a server with TLS 1.2, AES-CBC only
+      own     0 0B head None end 1.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 0.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 0.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: HandshakeFailure
+same  a server with TLS 1.2, no session tickets
+      own     200 4398B head 4.0 end 4.0 gap 0.0 tls 1/0
+      own     200 3734B head 1.9 end 2.0 gap 0.0 tls 1/1
+      release 200 4398B head 1.9 end 2.0 gap 0.0 tls 1/0
+      release 200 3734B head 0.8 end 0.9 gap 0.0 tls 1/1
+same  a server with TLS 1.2 without extended master secret
+      own     0 0B head None end 2.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      own     0 0B head None end 0.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      release 0 0B head None end 1.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      release 0 0B head None end 1.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | Connection refused (os error 111)
+      the server did not run: s_server: Unknown option: -no_ems
+s_server: Use -help for summary.
+
+same  a server with TLS 1.3, ChaCha20
+      own     200 4282B head 1.8 end 1.9 gap 0.0 tls 1/0
+      own     200 4010B head 1.0 end 1.0 gap 0.0 tls 1/1
+      release 200 4282B head 1.9 end 1.9 gap 0.0 tls 1/0
+      release 200 4010B head 1.6 end 1.6 gap 0.0 tls 1/1
+same  a server with TLS 1.1
+      own     0 0B head None end 1.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: ProtocolVersion
+      own     0 0B head None end 6.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: ProtocolVersion
+      release 0 0B head None end 2.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: ProtocolVersion
+      release 0 0B head None end 0.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: ProtocolVersion
+same  a server with speaks h2 only
+      own     0 0B head None end 0.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: NoApplicationProtocol
+      own     0 0B head None end 0.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: NoApplicationProtocol
+      release 0 0B head None end 2.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: NoApplicationProtocol
+      release 0 0B head None end 0.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18490/) | received fatal alert: NoApplicationProtocol
+same  a server with speaks http/1.1
+      own     200 4405B head 6.5 end 6.5 gap 0.0 tls 1/0
+      own     200 4133B head 0.7 end 0.7 gap 0.0 tls 1/1
+      release 200 4405B head 2.2 end 2.2 gap 0.0 tls 1/0
+      release 200 4133B head 0.7 end 0.7 gap 0.0 tls 1/1

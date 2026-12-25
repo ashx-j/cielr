@@ -1,0 +1,376 @@
+DIFF  b'[after] HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nok' (72 bytes, by 1048576)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\nhello' (62 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551615',)  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/76) | message head is too large
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551614\r\n\r\nhello' (62 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551614',)  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/78) | message head is too large
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n' (78 bytes, by 1048576)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+DIFF  b'[after] HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n' (86 bytes, by 1048576)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n2\r\nok\r\n0\r\n\r\n' (78 bytes, by 1048576)
+    ! headers: own ('transfer-encoding: chunked', 'content-length: 5')  release ('transfer-encoding: chunked',)
+DIFF  b'[after] HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n2\r\nok\r\n0\r\n\r\n' (86 bytes, by 1048576)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: identity\r\ncontent-length: 5\r\n\r\nplain' (72 bytes, by 1048576)
+    ! headers: own ('transfer-encoding: identity', 'content-length: 5')  release ('transfer-encoding: identity',)
+DIFF  b'HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70045 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/232) | message head is too large
+DIFF  b'[after] HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70053 bytes, by 1048576)
+    ! came on a kept connection: own True  release False
+DIFF  b'[after] HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nok' (72 bytes, by 7)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\nhello' (62 bytes, by 7)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551615',)  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/76) | message head is too large
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551614\r\n\r\nhello' (62 bytes, by 7)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551614',)  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/78) | message head is too large
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n' (78 bytes, by 7)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+DIFF  b'[after] HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n' (86 bytes, by 7)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n2\r\nok\r\n0\r\n\r\n' (78 bytes, by 7)
+    ! headers: own ('transfer-encoding: chunked', 'content-length: 5')  release ('transfer-encoding: chunked',)
+DIFF  b'[after] HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n2\r\nok\r\n0\r\n\r\n' (86 bytes, by 7)
+    ! came on a kept connection: own False  release True
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: identity\r\ncontent-length: 5\r\n\r\nplain' (72 bytes, by 7)
+    ! headers: own ('transfer-encoding: identity', 'content-length: 5')  release ('transfer-encoding: identity',)
+DIFF  b'HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70045 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/232) | message head is too large
+DIFF  b'[after] HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70053 bytes, by 7)
+    ! came on a kept connection: own True  release False
+random
+2100 random answers, 157 read differently, in 90 ways
+34x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding:\r\n\r\nplain' (63 bytes, by 1048576)
+    ! headers: own ('content-length: 5', 'transfer-encoding: ')  release ('transfer-encoding: ',)
+13x
+DIFF  b'[after] HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n2\r\nok\r\n0\r\n\r\n' (105 bytes, by 5)
+    ! came on a kept connection: own False  release True
+9x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n: b\r\n' (78 bytes, by 1048576)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+4x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\n0\r\n\r\n' (77 bytes, by 1048576)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+3x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n5\r\nok' (71 bytes, by 5)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+2x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n0000000000000000000000000' (91 bytes, by 5)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+2x
+DIFF  b'HTTP/1.1 200 OK\r\ntrai200 OK\r\ntrailer: x' (39 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/52) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/52) | connection closed before message completed
+2x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\na: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'... (17083 bytes, by 1048576)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+2x
+DIFF  b'HTTP/1.1 \ncontent-le\xe9ngth: 2' (28 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/194) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/194) | connection closed before message completed
+2x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\nfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\na: b\n\n' (105 bytes, by 1048576)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked', 'fer-encoding: chunked')  release ('fer-encoding: chunked', 'transfer-encoding: chunked')
+2x
+DIFF  b'HTTP/1.1 204 No Content\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n0\xff\n\r\n' (79 bytes, by 1048576)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+2x
+DIFF  b'HTTP/1.1 200 OchunkedK\r\ncontent-length\n: 5' (42 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/108) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/108) | connection closed before message completed
+2x
+DIFF  b'HTTP/1.1 a00 OK\r\nc' (18 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/118) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/118) | connection closed before message completed
+2x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\nencoding: chunked\r\n\r\n2\r\nok\n0\r\n\r\n' (98 bytes, by 1048576)
+    ! headers: own ('content-length: 5', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+1x
+DIFF  b'HTTP/1P/1' (9 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/0) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/0) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 2001.1 200 OKTP/1.1 200 OK\r\nx: a\rb\r\ncontent-length: ' (61 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/54) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/54) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: gz\nip\r\nx: y y' (49 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/102) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/102) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 999 Odd\r\ntransfer-encoding: gzip\r\ncontent-length: 2\r\n\r\nok' (66 bytes, by 5)
+    ! headers: own ('transfer-encoding: gzip', 'content-length: 2')  release ('transfer-encoding: gzip',)
+1x
+DIFF  b'HTTP/1.1 \r\ncontent-length: 52' (29 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/206) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/206) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\n(x): a\r\ncon a\r\ncon' (35 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/114) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/114) | connection closed before message completed
+1x
+DIFF  b'HTTP/1chun1chunked.1' (20 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/124) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/124) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\n: a\r\ncontent-length: 2\r\n\r \nok' (46 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/128) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/128) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 \r\ntrailer: x\r\ncontent-length: 2\r\n\r\xe9\nokth: 2\r\n\r\xe9\nok' (63 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/132) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/132) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 600 Odd\r\nconnection: close\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\nok' (88 bytes, by 5)
+    ! headers: own ('connection: close', 'transfer-encoding: chunked', 'content-length: 2')  release ('connection: close', 'transfer-encoding: chunked')
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\nhehello' (64 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551615',)  release ()
+    ! length: own 7  release 0
+    ! body: own 41b788bbaae288b5  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/182) | message head is too large
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n2\t;x="\r"\r' (75 bytes, by 1048576)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+1x
+DIFF  b'HTTP/1.1 200 OK\t\r\n\xc3\xa4: a\r\ncontnt-le' (34 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/188) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/188) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntr0nsfer-encoding: c\run' (40 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/248) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/248) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 O\nK\r\ncontent-lenontent-len' (39 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/266) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/266) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 6600 Odd\r\ncontent-length' (33 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/290) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/290) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 999 Odd\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\nok' (69 bytes, by 1048576)
+    ! headers: own ('transfer-encoding: chunked', 'content-length: 2')  release ('transfer-encoding: chunked',)
+1x
+DIFF  b'HTTP/1.1 200 OK\r\n\xe9(x):\xffa\r' (25 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/172) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/172) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\n\xc3\xa4: a\r\ncontent-lengt' (37 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/178) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/178) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-lengt5\r\nconnection: Keep-Al' (52 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/270) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/270) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200K\r' (14 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/64) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/64) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1  200 OK\r\nco' (20 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/82) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/82) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\rr-encodi' (52 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/118) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/118) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx-0: y\r\nx-1: y\r\nx-2: y\r\nx-3: y\r\nx-4: y\r\nx-5: y\r\nx-6: y\r\nx-7: y\r\n,x-8: y\r\nx-9: y\r\nx-10: y\r\nx-11: y\r\nx-12: y\r\nx-13: y\r\nx-14: y\r\nx-15: y\r\nx-16: y\r'... (181 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/142) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/142) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\nhel0l8446744073709551615\r\n\r\nhel0lo' (91 bytes, by 5)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551615',)  release ()
+    ! length: own 34  release 0
+    ! body: own 706bd28aae706be8  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/158) | message head is too large
+1x
+DIFF  b'HTTP/1.1 2\x800 OK\r\nx: a\x071 200 OK\r\nx: a\x07b\r\nc' (41 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/202) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/202) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.0 200 OK\rf\r\nuntil close' (30 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/80) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/80) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.109 OK\r\nt' (16 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/276) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/276) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200K\r\nTransfer' (23 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/286) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/286) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\ncontent-lengtcloseh: 2\n,\nok' (43 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/16) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/16) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx: a\x07b\r' (24 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/40) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/40) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.0 200 OK\r\ncon\nnzction: keep-alive\r\ncontent-length: 2\r\n\r\x7fok' (65 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/56) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/56) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1\r\nconnection: keep\r\n-alive ' (35 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/58) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/58) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-\rlength' (32 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/106) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/106) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\n(x): ' (22 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/222) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/222) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 2\r\n00 OK\r' (18 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/12) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/12) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.\r1 200 OK\r\n: a\r\ncontent' (30 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/120) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/120) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 99\r\nc' (14 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/134) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/134) | connection closed before message completed
+1x
+DIFF  b'HTTP/1\x7f1 200 OK\r\ntransfer' (25 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/220) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/220) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-\rncoding: chunked\r\n\r' (46 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/268) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/268) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntrailer: x\r\nx: y\r\ncontent-length: 18446744073709551615\r\n\r\nhello' (80 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('trailer: x', 'x: y', 'content-length: 18446744073709551615')  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/56) | message head is too large
+1x
+DIFF  b'HTTP/\x7f.1 304 Not Modifiee' (25 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/116) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/116) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OcloseK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70050 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/142) | message head is too large
+1x
+DIFF  b'HTTP/1.1 200K\r\nx: y\r\ncontent' (28 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/148) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/148) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.00 OK\r\ncontent-length: 5\r\ncontent-length: 5\r\n\r\r\nhello' (60 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/172) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/172) | connection closed before message completed
+1x
+DIFF  b'HTTP/1\r\ntransfer-encoding: chunked.' (35 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/196) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/196) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\n'... (684 bytes, by 1048576)
+    ! headers: own ('content-length: 2', 'transfer-encoding: chunked')  release ('transfer-encoding: chunked',)
+1x
+DIFF  b'HTTP/1.1 201.1 20' (17 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/274) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/274) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nt\ransfer-encoding: chunk\n\r' (43 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/2) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/2) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70041 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/60) | message head is too large
+1x
+DIFF  b'HTTP/1.00 OK\r' (13 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/62) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/62) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200K\r\ntransfer-encodi' (30 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/68) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/68) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 2\n00 OK\r\ncontent-length: 99999999999999999999\r\n\r\xe9\nhello' (64 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/72) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/72) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-lengtP/1.1 ' (36 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/92) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/92) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n2\r\nok\r\n0\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: b\r\na: ' (148 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/116) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/116) | connection closed before message completed
+1x
+DIFF  b'HTTP/\r\n1.1 200 OK\r\ncontent-length: 5\r\ntransferfer' (49 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/146) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/146) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\xc3\xa4: a\r\ncontent-le' (58 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/62) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/62) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1a200 OK\r\na200 OK\r\ntransfer' (34 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/82) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/82) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.\r1 200 OK\r\nc' (19 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/110) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/110) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.\r\nx: y1\r\nx: y1' (21 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/122) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/122) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-\tle9gth: 50\r\n9\nshort' (45 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/124) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/124) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx: y\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70051 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/10) | message head is too large
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx: a\r\n folded\r\ncontent-length: 2\r\n\r0ok' (55 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/70) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/70) | connection closed before message completed
+1x
+DIFF  b'HTTP/200 ' (9 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/166) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/166) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ntransfer-encoding: chunked2\r\nok\r\n' (50 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/218) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/218) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1  200 OK\r\nx: y\r\nconten\tt' (32 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/98) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/98) | connection closed before message completed
+1x
+DIFF  b'HTTP/TTP/' (9 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/150) | invalid HTTP version parsed  release error sending request for url (http://127.0.0.1/150) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70044 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/188) | message head is too large
+1x
+DIFF  b'HTTP/1.1 2\xff' (11 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/4) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/4) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx: y\r\ncontent-legthK\r\nx: y\r\ncontent-legth: 2\r\n' (63 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/18) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/18) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nx: y\r\ncontent-length: 18446744073709551614\r\n\r\nhello' (68 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('x: y', 'content-length: 18446744073709551614')  release ()
+    ! length: own 5  release 0
+    ! body: own 2cf24dba5fb0a30e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/38) | message head is too large
+1x
+DIFF  b'HTTP/1.1 200 OK\r\nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn'... (70058 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn: y', 'content-length: 2')  release ()
+    ! length: own 2  release 0
+    ! body: own 2689367b205c16ce  release e3b0c44298fc1c14
+    ! error: own   release error sending request for url (http://127.0.0.1/134) | message head is too large
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 5\r"\r\nhelloHTTP/1.1 200 OK\r\ncontent-l' (69 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/148) | invalid HTTP header parsed  release error sending request for url (http://127.0.0.1/148) | connection closed before message completed
+1x
+DIFF  b'HTTP/1.1 205 Reset\r\ncontent-length: 2\r\ntransfer-encoding: gzip\r\n\r\n' (66 bytes, by 5)
+    ! headers: own ('content-length: 2', 'transfer-encoding: gzip')  release ('transfer-encoding: gzip',)
+1x
+DIFF  b'HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\nhello551615\r\n\r\nhello' (77 bytes, by 1048576)
+    ! status: own 200  release 0
+    ! headers: own ('content-length: 18446744073709551615',)  release ()
+    ! length: own 20  release 0
+    ! body: own aa75706149c41a1e  release e3b0c44298fc1c14
+    ! error: own error decoding response body | end of file before message length reached  release error sending request for url (http://127.0.0.1/190) | message head is too large
+1x
+DIFF  b'HTTP/1.1 \x8000 ' (13 bytes, by 5)
+    ! error: own error sending request for url (http://127.0.0.1/266) | invalid HTTP status-code parsed  release error sending request for url (http://127.0.0.1/266) | connection closed before message completed

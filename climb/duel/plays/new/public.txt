@@ -1,0 +1,100 @@
+same  www.anthropic.com
+      own     200 182266B head 51.7 end 63.9 gap 6.8 tls 1/0
+      own     200 182266B head 26.5 end 31.2 gap 2.8 tls 0/0
+      release 200 182266B head 37.2 end 48.4 gap 4.9 tls 1/0
+      release 200 182266B head 16.0 end 19.2 gap 0.5 tls 0/0
+DIFF  platform.openai.com
+      own     200 16643B head 547.0 end 547.1 gap 0.0 tls 1/0
+      own     200 16643B head 174.2 end 217.1 gap 42.8 tls 0/0
+      release 200 16643B head 214.7 end 215.0 gap 0.2 tls 1/0
+      release 200 16643B head 189.2 end 189.2 gap 0.0 tls 0/0
+    ! 0.body: own 16643  release 16643
+    ! 1.body: own 16643  release 16643
+same  help.openai.com
+      own     302 0B head 313.2 end 313.2 gap 0.0 tls 1/0
+      own     302 0B head 301.4 end 301.4 gap 0.0 tls 0/0
+      release 302 0B head 301.9 end 301.9 gap 0.0 tls 1/0
+      release 302 0B head 288.9 end 288.9 gap 0.0 tls 0/0
+same  news.ycombinator.com
+      own     200 33387B head 465.1 end 614.8 gap 149.7 tls 1/0
+      own     200 33387B head 147.7 end 295.1 gap 147.3 tls 0/0
+      release 200 33387B head 451.3 end 597.4 gap 146.0 tls 1/0
+      release 200 33387B head 147.8 end 296.8 gap 148.9 tls 0/0
+DIFF  stackoverflow.com
+      own     403 5163B head 34.5 end 34.6 gap 0.0 tls 1/0
+      own     403 5162B head 21.6 end 21.7 gap 0.0 tls 1/1
+      release 403 5163B head 25.5 end 25.5 gap 0.0 tls 1/0
+      release 403 5163B head 20.8 end 20.8 gap 0.0 tls 1/1
+    ! 0.body: own 5163  release 5163
+    ! 1.body: own 5162  release 5163
+DIFF  www.bbc.com
+      own     200 664785B head 32.3 end 46.1 gap 2.5 tls 1/0
+      own     200 664785B head 5.5 end 7.0 gap 0.2 tls 0/0
+      release 200 664785B head 21.4 end 36.7 gap 2.2 tls 1/0
+      release 200 664785B head 4.9 end 8.3 gap 2.1 tls 0/0
+    ! 0.headers: own ['connection', 'content-length', 'content-type', 'belfrage-cache-status', 'bid', 'brequestid', 'bsig', 'etag', 'referrer-policy', 'req-svc-chain', 'via', 'x-content-type-options', 'x-correlation-id', 'x-frame-options', 'origin-agent-cluster', 'nel', 'x-bbc-edge-cache-status', 'x-bbc-origin-response-  release ['connection', 'content-length', 'content-type', 'belfrage-cache-status', 'bid', 'brequestid', 'bsig', 'etag', 'referrer-policy', 'req-svc-chain', 'via', 'x-content-type-options', 'x-correlation-id', 'x-frame-options', 'origin-agent-cluster', 'nel', 'x-bbc-edge-cache-status', 'report-to', 'server', 
+    ! 1.headers: own ['connection', 'content-length', 'content-type', 'belfrage-cache-status', 'bid', 'brequestid', 'bsig', 'etag', 'referrer-policy', 'req-svc-chain', 'via', 'x-content-type-options', 'x-correlation-id', 'x-frame-options', 'origin-agent-cluster', 'nel', 'x-bbc-edge-cache-status', 'x-bbc-origin-response-  release ['connection', 'content-length', 'content-type', 'belfrage-cache-status', 'bid', 'brequestid', 'bsig', 'etag', 'referrer-policy', 'req-svc-chain', 'via', 'x-content-type-options', 'x-correlation-id', 'x-frame-options', 'origin-agent-cluster', 'nel', 'x-bbc-edge-cache-status', 'report-to', 'server', 
+    ! 0.body: own 664785  release 664785
+    ! 1.body: own 664785  release 664785
+DIFF  www.mozilla.org
+      own     200 48532B head 19.9 end 24.7 gap 2.8 tls 1/0
+      own     200 48532B head 7.5 end 7.6 gap 0.0 tls 0/0
+      release 200 48532B head 21.3 end 24.7 gap 2.3 tls 1/0
+      release 200 48532B head 3.9 end 4.6 gap 0.7 tls 0/0
+    ! 0.headers: own ['connection', 'content-length', 'cache-control', 'via', 'x-content-type-options', 'expires', 'strict-transport-security', 'content-security-policy', 'server', 'x-frame-options', 'referrer-policy', 'x-clacks-overhead', 'content-type', 'x-backend-server', 'etag', 'cross-origin-opener-policy', 'accept  release ['connection', 'content-length', 'cache-control', 'via', 'x-content-type-options', 'expires', 'strict-transport-security', 'content-security-policy', 'server', 'x-frame-options', 'referrer-policy', 'x-clacks-overhead', 'content-type', 'x-backend-server', 'etag', 'cross-origin-opener-policy', 'accept
+same  www.shopify.com
+      own     200 696526B head 49.2 end 83.0 gap 8.0 tls 1/0
+      own     200 696526B head 28.2 end 33.4 gap 0.4 tls 0/0
+      release 200 696526B head 73.1 end 96.4 gap 4.8 tls 1/0
+      release 200 696526B head 37.3 end 47.9 gap 2.1 tls 0/0
+DIFF  slack.com
+      own     200 249368B head 140.8 end 232.8 gap 68.8 tls 1/0
+      own     200 252423B head 119.3 end 497.4 gap 76.2 tls 0/0
+      release 200 252460B head 137.4 end 213.6 gap 55.6 tls 1/0
+      release 200 252434B head 130.2 end 207.6 gap 74.2 tls 0/0
+    ! 0.headers: own ['content-type', 'transfer-encoding', 'connection', 'date', 'server', 'vary', 'content-security-policy', 'reporting-endpoints', 'x-xss-protection', 'cross-origin-opener-policy', 'strict-transport-security', 'referrer-policy', 'x-slack-unique-id', 'x-frame-options', 'set-cookie', 'set-cookie', 'via',  release ['content-type', 'transfer-encoding', 'connection', 'date', 'server', 'vary', 'content-security-policy', 'reporting-endpoints', 'x-xss-protection', 'cross-origin-opener-policy', 'strict-transport-security', 'referrer-policy', 'x-slack-unique-id', 'x-frame-options', 'set-cookie', 'set-cookie', 'via',
+    ! 1.headers: own ['content-type', 'transfer-encoding', 'connection', 'date', 'server', 'vary', 'content-security-policy', 'reporting-endpoints', 'x-xss-protection', 'cross-origin-opener-policy', 'strict-transport-security', 'referrer-policy', 'x-slack-unique-id', 'x-frame-options', 'set-cookie', 'set-cookie', 'via',  release ['content-type', 'transfer-encoding', 'connection', 'date', 'server', 'vary', 'content-security-policy', 'reporting-endpoints', 'x-xss-protection', 'cross-origin-opener-policy', 'strict-transport-security', 'referrer-policy', 'x-slack-unique-id', 'x-frame-options', 'set-cookie', 'set-cookie', 'via',
+    ! 0.body: own 249368  release 252460
+    ! 1.body: own 252423  release 252434
+same  www.notion.so
+      own     307 0B head 48.0 end 48.0 gap 0.0 tls 1/0
+      own     307 0B head 22.4 end 22.4 gap 0.0 tls 0/0
+      release 307 0B head 36.4 end 36.4 gap 0.0 tls 1/0
+      release 307 0B head 16.9 end 16.9 gap 0.0 tls 0/0
+DIFF  www.bing.com
+      own     200 237795B head 81.6 end 101.3 gap 4.2 tls 1/0
+      own     200 237902B head 93.5 end 97.6 gap 0.9 tls 0/0
+      release 200 237726B head 85.2 end 104.0 gap 4.4 tls 1/0
+      release 200 237864B head 139.5 end 143.6 gap 2.3 tls 0/0
+    ! 0.body: own 237795  release 237726
+    ! 1.body: own 237902  release 237864
+DIFF  www.ebay.com
+      own     403 1739B head 79.0 end 79.0 gap 0.0 tls 1/0
+      own     403 1739B head 46.6 end 46.6 gap 0.0 tls 0/0
+      release 403 1739B head 47.1 end 47.1 gap 0.0 tls 1/0
+      release 403 1739B head 34.2 end 34.2 gap 0.0 tls 0/0
+    ! 0.body: own 1739  release 1739
+    ! 1.body: own 1739  release 1739
+DIFF  www.nasa.gov
+      own     200 359358B head 53.3 end 83.2 gap 11.4 tls 1/0
+      own     200 359358B head 11.0 end 16.0 gap 2.9 tls 0/0
+      release 200 359358B head 26.8 end 53.5 gap 5.4 tls 1/0
+      release 200 359358B head 10.0 end 11.3 gap 0.6 tls 0/0
+    ! 0.headers: own ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-launch-status', 'x-frame-options', 'link', 'link', 'link', 'x-rq', 'accept-ranges', 'x-cache', 'cache-control', 'strict-transport-security']  release ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-launch-status', 'x-frame-options', 'link', 'link', 'link', 'cache-control', 'accept-ranges', 'x-rq', 'x-cache', 'strict-transport-security']
+    ! 1.headers: own ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-launch-status', 'x-frame-options', 'link', 'link', 'link', 'x-rq', 'accept-ranges', 'x-cache', 'cache-control', 'strict-transport-security']  release ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-launch-status', 'x-frame-options', 'link', 'link', 'link', 'cache-control', 'accept-ranges', 'x-rq', 'x-cache', 'strict-transport-security']
+same  www.php.net
+      own     200 69572B head 46.5 end 64.3 gap 7.9 tls 1/0
+      own     200 69572B head 15.3 end 18.3 gap 1.7 tls 0/0
+      release 200 69572B head 37.9 end 52.7 gap 8.1 tls 1/0
+      release 200 69572B head 9.9 end 16.5 gap 4.9 tls 0/0
+same  duckduckgo.com
+      own     200 379403B head 75.9 end 161.1 gap 18.2 tls 1/0
+      own     200 379403B head 20.0 end 34.4 gap 14.0 tls 0/0
+      release 200 379403B head 72.8 end 144.0 gap 17.1 tls 1/0
+      release 200 379403B head 20.2 end 36.0 gap 15.4 tls 0/0
+DIFF  www.gov.uk
+      own     200 85544B head 26.9 end 39.3 gap 5.1 tls 1/0
+      own     200 85544B head 8.5 end 14.7 gap 4.0 tls 0/0
+      release 200 85544B head 29.7 end 43.0 gap 4.6 tls 1/0
+      release 200 85544B head 8.1 end 9.3 gap 0.9 tls 0/0
+    ! 0.headers: own ['connection', 'content-length', 'content-type', 'server', 'cache-control', 'content-security-policy', 'etag', 'link', 'permissions-policy', 'referrer-policy', 'via', 'x-content-type-options', 'x-frame-options', 'x-permitted-cross-domain-policies', 'x-request-id', 'x-runtime', 'x-xss-protection', 'f  release ['connection', 'content-length', 'content-type', 'server', 'cache-control', 'content-security-policy', 'etag', 'link', 'permissions-policy', 'referrer-policy', 'via', 'x-content-type-options', 'x-frame-options', 'x-permitted-cross-domain-policies', 'x-request-id', 'x-runtime', 'x-xss-protection', 'f

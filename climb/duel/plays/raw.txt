@@ -1,0 +1,74 @@
+same  tickets that come late, whole 300
+same  tickets that come late, stream 3000000
+same  key updates during and between answers, whole 300
+same  key updates during and between answers, stream 3000000
+same  200 key updates in 1 answer, whole 300
+same  200 key updates in 1 answer, stream 3000000
+same  TLS 1.2 renegotiation, whole 300
+      own       5x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 6000B d878 tls1
+      own       1x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 3000B 556a tls1 error decoding response body | received fatal alert: HandshakeFailure
+      release   5x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 6000B d878 tls1
+      release   1x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 3000B 556a tls1 error decoding response body | received fatal alert: HandshakeFailure
+DIFF  TLS 1.2 renegotiation, stream 3000000
+      own       5x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 6000B d878 tls1
+      own       1x 200 3000B 556a tls1 error decoding response body | received fatal alert: HandshakeFailure / 200 6000B d878 tls1 / 200 6000B d878 tls1
+      release   5x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 6000B d878 tls1
+      release   1x 200 6000B d878 tls1 / 200 6000B d878 tls1 / 200 3000B 556a tls1 error decoding response body | received fatal alert: HandshakeFailure
+same  closes in order after each answer, whole 300
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+same  closes in order after each answer, stream 3000000
+same  close_notify, and the TCP connection stays, whole 300
+same  close_notify, and the TCP connection stays, stream 3000000
+same  FIN without close_notify after an answer, whole 300
+same  FIN without close_notify after an answer, stream 3000000
+same  RST after an answer, whole 300
+same  RST after an answer, stream 3000000
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+same  closes 100 ms after each answer, whole 300
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+same  closes 100 ms after each answer, stream 3000000
+      server: [Errno 107] Transport endpoint is not connected
+same  RST 100 ms after each answer, whole 300
+same  RST 100 ms after each answer, stream 3000000
+same  until close, in order, whole 300
+same  until close, in order, stream 3000000
+same  until close, close_notify only, whole 300
+same  until close, close_notify only, stream 3000000
+same  until close, FIN without close_notify, whole 300
+same  until close, FIN without close_notify, stream 3000000
+same  until close, RST, whole 300
+same  until close, RST, stream 3000000
+same  until close, FIN without close_notify, TLS 1.2, whole 300
+same  until close, FIN without close_notify, TLS 1.2, stream 3000000
+same  an answer in single bytes, whole 300
+same  an answer in single bytes, stream 3000000
+same  FIN at the second request, whole 300
+same  FIN at the second request, stream 3000000
+same  RST at the second request, whole 300
+same  RST at the second request, stream 3000000

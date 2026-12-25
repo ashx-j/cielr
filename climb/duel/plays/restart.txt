@@ -1,0 +1,162 @@
+===== restart
+same  nginx restarts between 2 requests
+      own     200 40B head 6.0 end 6.0 gap 0.0 tls 1/0
+      own     200 40B head 9.0 end 9.0 gap 0.0 tls 1/1
+      own     200 40B head 1.5 end 1.5 gap 0.0 tls 0/0
+      release 200 40B head 5.9 end 5.9 gap 0.0 tls 1/0
+      release 200 40B head 7.5 end 7.5 gap 0.0 tls 1/1
+      release 200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  nginx dies between 2 requests and comes back
+      own     200 40B head 5.2 end 5.3 gap 0.0 tls 1/0
+      own     200 40B head 5.5 end 5.5 gap 0.0 tls 1/1
+      own     200 40B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 40B head 4.4 end 4.5 gap 0.0 tls 1/0
+      release 200 40B head 7.0 end 7.0 gap 0.0 tls 1/1
+      release 200 40B head 0.2 end 0.2 gap 0.0 tls 0/0
+same  nginx is down at the second request
+      own     200 40B head 5.1 end 5.1 gap 0.0 tls 1/0
+      own     0 0B head None end 0.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18411/echo) | Connection refused (os error 111)
+      own     200 40B head 11.4 end 11.4 gap 0.0 tls 1/1
+      release 200 40B head 4.3 end 4.3 gap 0.0 tls 1/0
+      release 0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18411/echo) | Connection refused (os error 111)
+      release 200 40B head 10.4 end 10.4 gap 0.0 tls 1/1
+same  nginx dies during a stream
+      own     200 210B head 576.0 end 3066.9 gap 502.5 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 5.9 end 5.9 gap 0.0 tls 1/1
+      release 200 210B head 576.6 end 3066.0 gap 501.0 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 5.4 end 5.5 gap 0.0 tls 1/1
+same  nginx stops in order during a stream
+      own     200 606B head 506.5 end 7017.1 gap 502.6 tls 1/0
+      own     200 40B head 7.0 end 7.0 gap 0.0 tls 1/1
+      release 200 606B head 504.5 end 7014.1 gap 503.6 tls 1/0
+      release 200 40B head 13.9 end 13.9 gap 0.0 tls 1/1
+same  nginx dies during an upload
+      own     0 0B head None end 2027.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18411/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 3.1 end 3.1 gap 0.0 tls 1/1
+      release 0 0B head None end 1965.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18411/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 5.4 end 5.4 gap 0.0 tls 1/1
+same  caddy restarts between 2 requests
+      own     200 40B head 57.3 end 57.3 gap 0.0 tls 1/0
+      own     200 40B head 13.8 end 13.8 gap 0.0 tls 1/1
+      own     200 40B head 2.4 end 2.4 gap 0.0 tls 0/0
+      release 200 40B head 58.3 end 58.3 gap 0.0 tls 1/0
+      release 200 40B head 12.9 end 12.9 gap 0.0 tls 1/1
+      release 200 40B head 1.8 end 1.9 gap 0.0 tls 0/0
+same  caddy dies between 2 requests and comes back
+      own     200 40B head 4.9 end 4.9 gap 0.0 tls 1/0
+      own     200 40B head 7.2 end 7.2 gap 0.0 tls 1/1
+      own     200 40B head 2.0 end 2.1 gap 0.0 tls 0/0
+      release 200 40B head 3.6 end 3.6 gap 0.0 tls 1/0
+      release 200 40B head 10.2 end 10.2 gap 0.0 tls 1/1
+      release 200 40B head 3.2 end 3.2 gap 0.0 tls 0/0
+same  caddy is down at the second request
+      own     200 40B head 3.7 end 3.7 gap 0.0 tls 1/0
+      own     0 0B head None end 0.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18421/echo) | Connection refused (os error 111)
+      own     200 40B head 8.9 end 9.0 gap 0.0 tls 1/1
+      release 200 40B head 3.6 end 3.6 gap 0.0 tls 1/0
+      release 0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18421/echo) | Connection refused (os error 111)
+      release 200 40B head 8.2 end 8.2 gap 0.0 tls 1/1
+same  caddy dies during a stream
+      own     200 252B head 509.3 end 3045.9 gap 501.1 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 10.2 end 10.3 gap 0.0 tls 1/1
+      release 200 252B head 505.5 end 3045.5 gap 501.4 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 3.9 end 3.9 gap 0.0 tls 1/1
+same  caddy stops in order during a stream
+      own     200 606B head 504.6 end 7017.4 gap 504.4 tls 1/0
+      own     200 40B head 3.1 end 3.1 gap 0.0 tls 1/1
+      release 200 606B head 503.4 end 7017.7 gap 504.8 tls 1/0
+      release 200 40B head 4.3 end 4.3 gap 0.0 tls 1/1
+same  caddy dies during an upload
+      own     0 0B head None end 2033.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 12.6 end 12.6 gap 0.0 tls 1/1
+      release 0 0B head None end 2003.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 4.9 end 5.0 gap 0.0 tls 1/1
+same  haproxy restarts between 2 requests
+      own     200 40B head 11.5 end 11.6 gap 0.0 tls 1/0
+      own     200 40B head 3.8 end 3.8 gap 0.0 tls 1/1
+      own     200 40B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 200 40B head 11.2 end 11.2 gap 0.0 tls 1/0
+      release 200 40B head 3.1 end 3.1 gap 0.0 tls 1/1
+      release 200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  haproxy dies between 2 requests and comes back
+      own     200 40B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     200 40B head 6.4 end 6.5 gap 0.0 tls 1/1
+      own     200 40B head 2.0 end 2.1 gap 0.0 tls 0/0
+      release 200 40B head 4.0 end 4.0 gap 0.0 tls 1/0
+      release 200 40B head 4.7 end 4.7 gap 0.0 tls 1/1
+      release 200 40B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  haproxy is down at the second request
+      own     200 40B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     0 0B head None end 4.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18431/echo) | Connection refused (os error 111)
+      own     200 40B head 4.0 end 4.0 gap 0.0 tls 1/1
+      release 200 40B head 2.1 end 2.1 gap 0.0 tls 1/0
+      release 0 0B head None end 1.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18431/echo) | Connection refused (os error 111)
+      release 200 40B head 3.0 end 3.0 gap 0.0 tls 1/1
+same  haproxy dies during a stream
+      own     200 252B head 504.0 end 3034.7 gap 501.6 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 6.2 end 6.2 gap 0.0 tls 1/1
+      release 200 252B head 504.7 end 3035.4 gap 502.4 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 6.6 end 6.6 gap 0.0 tls 1/1
+same  haproxy stops in order during a stream
+      own     200 606B head 503.1 end 7013.5 gap 503.9 tls 1/0
+      own     200 40B head 2.9 end 2.9 gap 0.0 tls 1/1
+      release 200 606B head 504.1 end 7012.3 gap 502.1 tls 1/0
+      release 200 40B head 4.1 end 4.1 gap 0.0 tls 1/1
+same  haproxy dies during an upload
+      own     0 0B head None end 2028.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18431/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 3.1 end 3.1 gap 0.0 tls 1/1
+      release 0 0B head None end 1984.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18431/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 6.8 end 6.8 gap 0.0 tls 1/1
+same  envoy restarts between 2 requests
+      own     200 40B head 131.4 end 131.4 gap 0.0 tls 1/0
+      own     200 40B head 2.8 end 2.8 gap 0.0 tls 1/1
+      own     200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 40B head 131.2 end 131.3 gap 0.0 tls 1/0
+      release 200 40B head 2.5 end 2.5 gap 0.0 tls 1/1
+      release 200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  envoy dies between 2 requests and comes back
+      own     200 40B head 1.3 end 1.3 gap 0.0 tls 1/0
+      own     200 40B head 3.6 end 3.7 gap 0.0 tls 1/1
+      own     200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 40B head 1.5 end 1.5 gap 0.0 tls 1/0
+      release 200 40B head 3.4 end 3.4 gap 0.0 tls 1/1
+      release 200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  envoy is down at the second request
+      own     200 40B head 2.6 end 2.6 gap 0.0 tls 1/0
+      own     0 0B head None end 0.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18441/echo) | Connection refused (os error 111)
+      own     200 40B head 6.2 end 6.3 gap 0.0 tls 1/1
+      release 200 40B head 1.9 end 1.9 gap 0.0 tls 1/0
+      release 0 0B head None end 0.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18441/echo) | Connection refused (os error 111)
+      release 200 40B head 4.8 end 4.8 gap 0.0 tls 1/1
+same  envoy dies during a stream
+      own     200 252B head 501.3 end 3033.0 gap 501.7 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 11.1 end 11.1 gap 0.0 tls 1/1
+      release 200 252B head 501.0 end 3036.0 gap 500.9 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 8.2 end 8.2 gap 0.0 tls 1/1
+same  envoy stops in order during a stream
+      own     200 252B head 502.5 end 3027.5 gap 500.2 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 40B head 4.1 end 4.1 gap 0.0 tls 1/1
+      release 200 252B head 503.6 end 3026.8 gap 501.1 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 40B head 3.8 end 3.9 gap 0.0 tls 1/1
+same  envoy dies during an upload
+      own     0 0B head None end 2026.0 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18441/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 40B head 1.8 end 1.9 gap 0.0 tls 1/0
+      release 0 0B head None end 1986.6 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18441/echo) | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 40B head 3.5 end 3.5 gap 0.0 tls 1/0
+same  nginx reads its settings anew between 2 requests
+      own     200 40B head 15.1 end 15.1 gap 0.0 tls 1/0
+      own     200 40B head 2.6 end 2.6 gap 0.0 tls 1/1
+      own     200 40B head 0.2 end 0.2 gap 0.0 tls 0/0
+      release 200 40B head 15.1 end 15.1 gap 0.0 tls 1/0
+      release 200 40B head 2.7 end 2.7 gap 0.0 tls 1/1
+      release 200 40B head 0.2 end 0.2 gap 0.0 tls 0/0
+same  nginx reads its settings anew during a stream
+      own     200 606B head 502.3 end 7010.1 gap 502.1 tls 1/0
+      own     200 40B head 2.3 end 2.3 gap 0.0 tls 1/1
+      release 200 606B head 502.4 end 7011.5 gap 502.1 tls 1/0
+      release 200 40B head 1.7 end 1.8 gap 0.0 tls 1/1
+same  nginx reads its settings anew during an upload
+      own     200 43B head 6489.3 end 6489.4 gap 0.0 tls 1/0
+      own     200 40B head 1.7 end 1.7 gap 0.0 tls 1/1
+      release 200 43B head 6403.9 end 6404.0 gap 0.0 tls 1/0
+      release 200 40B head 23.9 end 24.0 gap 0.0 tls 1/1

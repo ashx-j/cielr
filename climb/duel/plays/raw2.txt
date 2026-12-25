@@ -1,0 +1,32 @@
+same  key updates during and between answers, whole 300
+      both 200 6000B d878 tls1 / 200 6000B d878 tls0 / 200 6000B d878 tls0
+same  key updates during and between answers, stream 3000000
+      both 200 6000B d878 tls1 / 200 6000B d878 tls0 / 200 6000B d878 tls0
+same  RST after an answer, whole 300
+      both 200 5B 2cf2 tls1 / 200 5B 2cf2 tls1 / 200 5B 2cf2 tls1
+same  RST after an answer, stream 3000000
+      both 200 5B 2cf2 tls1 / 200 5B 2cf2 tls1 / 200 5B 2cf2 tls1
+same  a body that breaks off, then a good one, whole 300
+      both 200 4B 37a6 tls1 error decoding response body | end of file before message length reached / 200 5B 2cf2 tls1 / 0 0B e3b0 tls0 answer
+same  a body that breaks off, then a good one, stream 3000000
+      both 200 4B 37a6 tls1 error decoding response body | end of file before message length reached / 200 5B 2cf2 tls1 / 0 0B e3b0 tls0 answer
+      server: [Errno 107] Transport endpoint is not connected
+same  connection: close during a stream, whole 300
+      both 200 30B 9918 tls1 / 200 30B 9918 tls1 / 200 30B 9918 tls1
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+      server: [Errno 107] Transport endpoint is not connected
+same  connection: close during a stream, stream 3000000
+      both 200 30B 9918 tls1 / 200 30B 9918 tls1 / 200 30B 9918 tls1
+      server: [Errno 107] Transport endpoint is not connected
+same  answers and half-closes during the upload, whole 300
+      both 200 4B a4c3 tls1 / 200 4B a4c3 tls1 / 200 4B a4c3 tls1
+same  answers and half-closes during the upload, stream 3000000
+      both 200 4B a4c3 tls1 / 200 4B a4c3 tls1 / 200 4B a4c3 tls1

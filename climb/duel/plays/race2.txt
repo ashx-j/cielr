@@ -1,0 +1,24 @@
+haproxy, whole, rests 2994..3007 ms, busy 0 ms
+      own     {'kept connection': 49, 'failed: connection closed before message completed': 11, 'new connection': 108}  failed at {2994: 2, 2998: 5, 2999: 3, 3000: 1}
+      release {'kept connection': 49, 'failed: connection closed before message completed': 10, 'new connection': 109}  failed at {2998: 8, 2999: 2}
+nginx, whole, rests 994..1007 ms, busy 0 ms
+      own     {'kept connection': 57, 'new connection': 110, 'failed: connection closed before message completed': 1}  failed at {999: 1}
+      release {'kept connection': 59, 'new connection': 106, 'failed: connection closed before message completed': 3}  failed at {998: 1, 999: 2}
+haproxy, whole, rests 2960..2995 ms, busy 45 ms
+      own     {'failed: connection closed before message completed': 96}  failed at {2960: 12, 2965: 12, 2970: 12, 2975: 12, 2980: 12, 2985: 12, 2990: 12, 2995: 12}
+      release {'failed: connection closed before message completed': 96}  failed at {2960: 12, 2965: 12, 2970: 12, 2975: 12, 2980: 12, 2985: 12, 2990: 12, 2995: 12}
+nginx, whole, rests 960..995 ms, busy 45 ms
+      own     {'failed: connection closed before message completed': 96}  failed at {960: 12, 965: 12, 970: 12, 975: 12, 980: 12, 985: 12, 990: 12, 995: 12}
+      release {'failed: connection closed before message completed': 96}  failed at {960: 12, 965: 12, 970: 12, 975: 12, 980: 12, 985: 12, 990: 12, 995: 12}
+haproxy, stream, rests 2994..3007 ms, busy 0 ms
+      own     {'kept connection': 41, 'new connection': 120, 'failed: connection closed before message completed': 7}  failed at {2998: 7}
+      release {'new connection': 121, 'failed: connection closed before message completed': 6, 'kept connection': 41}  failed at {2997: 2, 2998: 3, 2999: 1}
+nginx, stream, rests 994..1007 ms, busy 0 ms
+      own     {'kept connection': 54, 'failed: connection closed before message completed': 5, 'new connection': 109}  failed at {996: 1, 997: 1, 998: 2, 1000: 1}
+      release {'kept connection': 53, 'new connection': 112, 'failed: connection closed before message completed': 3}  failed at {997: 1, 998: 1, 1000: 1}
+haproxy, stream, rests 2960..2995 ms, busy 45 ms
+      own     {'failed: connection closed before message completed': 95, 'new connection': 1}  failed at {2960: 12, 2965: 12, 2970: 12, 2975: 12, 2980: 12, 2985: 12, 2990: 12, 2995: 11}
+      release {'failed: connection closed before message completed': 95, 'new connection': 1}  failed at {2960: 12, 2965: 12, 2970: 12, 2975: 12, 2980: 12, 2985: 12, 2990: 12, 2995: 11}
+nginx, stream, rests 960..995 ms, busy 45 ms
+      own     {'failed: connection closed before message completed': 96}  failed at {960: 12, 965: 12, 970: 12, 975: 12, 980: 12, 985: 12, 990: 12, 995: 12}
+      release {'failed: connection closed before message completed': 96}  failed at {960: 12, 965: 12, 970: 12, 975: 12, 980: 12, 985: 12, 990: 12, 995: 12}

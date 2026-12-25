@@ -1,0 +1,526 @@
+same  anthropic-api
+      own     404 0B head 124.7 end 124.8 gap 0.0 tls 1/0
+      own     404 0B head 102.8 end 102.8 gap 0.0 tls 0/0
+      release 404 0B head 130.3 end 130.3 gap 0.0 tls 1/0
+      release 404 0B head 98.0 end 98.1 gap 0.0 tls 0/0
+same  openai-api
+      own     421 124B head 32.6 end 32.7 gap 0.0 tls 1/0
+      own     421 124B head 10.2 end 10.2 gap 0.0 tls 0/0
+      release 421 124B head 31.0 end 31.1 gap 0.0 tls 1/0
+      release 421 124B head 12.8 end 12.8 gap 0.0 tls 0/0
+DIFF  chatgpt
+      own     200 926463B head 173.1 end 196.6 gap 2.5 tls 1/0
+      own     200 926473B head 140.4 end 153.7 gap 3.7 tls 0/0
+      release 200 926571B head 152.7 end 182.9 gap 8.0 tls 1/0
+      release 200 926222B head 159.0 end 167.0 gap 3.5 tls 0/0
+    ! 0.length: own 926463  release 926571
+    ! 0.sha: own c03104702b9c04c4  release 9baf1c7f7358b5e7
+    ! 1.length: own 926473  release 926222
+    ! 1.sha: own 015adaa99f24380c  release 70f33e58346429c1
+DIFF  openai-auth
+      own     200 61369B head 488.2 end 556.1 gap 36.9 tls 1/0
+      own     200 61991B head 334.8 end 487.2 gap 86.9 tls 0/0
+      release 200 61380B head 422.7 end 571.9 gap 82.6 tls 1/0
+      release 200 61146B head 452.9 end 519.0 gap 44.8 tls 0/0
+    ! 0.names: own ['date', 'content-type', 'transfer-encoding', 'connection', 'x-powered-by', 'x-content-type-options', 'x-request-id', 'cache-control', 'content-security-policy', 'reporting-endpoints', 'server-timing', 'x-openai-document-navigation-id', 'x-robots-tag', 'x-openai-proxy-wasm', 'server', 'cf-cache-stat  release ['date', 'content-type', 'transfer-encoding', 'connection', 'x-powered-by', 'x-content-type-options', 'x-request-id', 'cache-control', 'content-security-policy', 'reporting-endpoints', 'server-timing', 'x-openai-document-navigation-id', 'x-robots-tag', 'x-openai-proxy-wasm', 'server', 'set-cookie', 
+    ! 0.length: own 61369  release 61380
+    ! 0.sha: own c8309f6b3fcb0205  release 56fb53ecb8f5e7b5
+    ! 1.length: own 61991  release 61146
+    ! 1.sha: own fa00349f3481db43  release 57da617b56529245
+same  claude
+      own     302 0B head 45.1 end 45.2 gap 0.0 tls 1/0
+      own     302 0B head 16.9 end 16.9 gap 0.0 tls 0/0
+      release 302 0B head 32.6 end 32.6 gap 0.0 tls 1/0
+      release 302 0B head 15.3 end 15.3 gap 0.0 tls 0/0
+same  cloudflare
+      own     200 1099B head 47.1 end 47.2 gap 0.0 tls 1/0
+      own     200 1099B head 23.9 end 24.9 gap 0.0 tls 0/0
+      release 200 1099B head 47.2 end 47.2 gap 0.0 tls 1/0
+      release 200 1099B head 21.8 end 21.9 gap 0.0 tls 0/0
+same  cloudflare-dns
+      own     200 56614B head 43.2 end 46.2 gap 2.8 tls 1/0
+      own     200 56614B head 19.1 end 24.4 gap 4.6 tls 0/0
+      release 200 56614B head 49.9 end 54.3 gap 4.2 tls 1/0
+      release 200 56614B head 29.4 end 33.9 gap 4.5 tls 0/0
+same  cloudflare-cdnjs
+      own     200 87533B head 38.2 end 45.1 gap 5.0 tls 1/0
+      own     200 87533B head 13.8 end 15.8 gap 1.0 tls 0/0
+      release 200 87533B head 33.5 end 40.4 gap 4.4 tls 1/0
+      release 200 87533B head 16.9 end 17.1 gap 0.1 tls 0/0
+same  fastly
+      own     200 398B head 24.5 end 24.6 gap 0.0 tls 1/0
+      own     200 398B head 5.5 end 5.5 gap 0.0 tls 0/0
+      release 200 398B head 17.0 end 17.0 gap 0.0 tls 1/0
+      release 200 398B head 5.3 end 5.4 gap 0.0 tls 0/0
+same  fastly-python
+      own     200 537B head 24.1 end 24.2 gap 0.0 tls 1/0
+      own     200 537B head 3.8 end 3.8 gap 0.0 tls 0/0
+      release 200 537B head 16.4 end 16.4 gap 0.0 tls 1/0
+      release 200 537B head 3.8 end 3.8 gap 0.0 tls 0/0
+same  fastly-pypi
+      own     200 16337B head 17.9 end 17.9 gap 0.0 tls 1/0
+      own     200 16337B head 3.8 end 3.8 gap 0.0 tls 0/0
+      release 200 16337B head 19.7 end 19.8 gap 0.1 tls 1/0
+      release 200 16337B head 4.3 end 4.4 gap 0.1 tls 0/0
+same  fastly-crates
+      own     200 165482B head 29.5 end 37.5 gap 1.7 tls 1/0
+      own     200 165482B head 5.5 end 5.8 gap 0.1 tls 0/0
+      release 200 165482B head 15.7 end 30.2 gap 7.0 tls 1/0
+      release 200 165482B head 4.0 end 5.0 gap 0.4 tls 0/0
+DIFF  akamai
+      own     403 382B head 68.0 end 68.2 gap 0.0 tls 1/0
+      own     403 382B head 43.9 end 44.0 gap 0.0 tls 1/2
+      release 403 382B head 50.2 end 50.3 gap 0.0 tls 1/0
+      release 403 380B head 43.7 end 43.7 gap 0.0 tls 1/2
+    ! 0.sha: own 1938a2ff0e2a484d  release a998567bd5de033b
+    ! 1.length: own 382  release 380
+    ! 1.sha: own ba9de166b3c2fd9c  release d4ad0fcacaf9e1bd
+same  akamai-apple
+      own     200 1158B head 28.7 end 28.7 gap 0.0 tls 1/0
+      own     200 1158B head 6.6 end 6.7 gap 0.0 tls 0/0
+      release 200 1158B head 21.9 end 21.9 gap 0.0 tls 1/0
+      release 200 1158B head 7.1 end 7.1 gap 0.0 tls 0/0
+same  google
+      own     200 12526B head 33.1 end 34.2 gap 0.8 tls 1/0
+      own     200 12526B head 10.2 end 15.1 gap 4.9 tls 0/0
+      release 200 12526B head 29.9 end 30.1 gap 0.2 tls 1/0
+      release 200 12526B head 10.9 end 12.5 gap 0.8 tls 0/0
+same  google-storage
+      own     400 183B head 38.5 end 38.5 gap 0.0 tls 1/0
+      own     400 183B head 21.8 end 21.8 gap 0.0 tls 0/0
+      release 400 183B head 29.3 end 29.4 gap 0.0 tls 1/0
+      release 400 183B head 10.4 end 10.4 gap 0.0 tls 0/0
+same  google-dl
+      own     200 19640B head 34.3 end 39.5 gap 2.7 tls 1/0
+      own     200 19640B head 21.6 end 24.1 gap 1.2 tls 0/0
+      release 200 19640B head 35.1 end 42.8 gap 6.1 tls 1/0
+      release 200 19640B head 16.0 end 18.0 gap 1.9 tls 0/0
+same  google-204
+      own     204 0B head 34.1 end 34.1 gap 0.0 tls 1/0
+      own     204 0B head 4.9 end 4.9 gap 0.0 tls 0/0
+      release 204 0B head 23.5 end 23.5 gap 0.0 tls 1/0
+      release 204 0B head 5.5 end 5.5 gap 0.0 tls 0/0
+same  aws-cloudfront
+      own     200 13929B head 119.4 end 120.0 gap 0.1 tls 1/0
+      own     200 13929B head 96.7 end 96.8 gap 0.0 tls 0/0
+      release 200 13929B head 110.1 end 110.7 gap 0.0 tls 1/0
+      release 200 13929B head 97.5 end 97.9 gap 0.0 tls 0/0
+same  aws-s3
+      own     307 0B head 263.7 end 263.8 gap 0.0 tls 1/0
+      own     307 0B head 88.7 end 88.8 gap 0.0 tls 0/0
+      release 307 0B head 270.3 end 270.3 gap 0.0 tls 1/0
+      release 307 0B head 91.0 end 91.0 gap 0.0 tls 0/0
+same  aws-s3-region
+      own     307 0B head 43.2 end 43.2 gap 0.0 tls 1/0
+      own     307 0B head 12.6 end 12.6 gap 0.0 tls 0/0
+      release 307 0B head 41.0 end 41.0 gap 0.0 tls 1/0
+      release 307 0B head 12.9 end 12.9 gap 0.0 tls 0/0
+same  aws-checkip
+      own     200 11B head 58.1 end 58.1 gap 0.0 tls 1/0
+      own     200 11B head 16.9 end 16.9 gap 0.0 tls 0/0
+      release 200 11B head 56.3 end 56.3 gap 0.0 tls 1/0
+      release 200 11B head 17.6 end 17.6 gap 0.0 tls 0/0
+same  azure
+      own     200 1284B head 3317.8 end 3317.9 gap 0.0 tls 1/0
+      own     200 1284B head 1012.0 end 1012.0 gap 0.0 tls 0/0
+      release 200 1284B head 1034.3 end 1034.3 gap 0.0 tls 1/0
+      release 200 1284B head 3013.9 end 3013.9 gap 0.0 tls 0/0
+same  azure-learn
+      own     200 765B head 47.4 end 47.4 gap 0.0 tls 1/0
+      own     200 765B head 15.6 end 16.1 gap 0.0 tls 0/0
+      release 200 765B head 47.1 end 47.1 gap 0.0 tls 1/0
+      release 200 765B head 13.6 end 13.6 gap 0.0 tls 0/0
+DIFF  azure-blob
+      own     400 341B head 78.4 end 79.3 gap 0.0 tls 1/0
+      own     400 341B head 11.8 end 11.8 gap 0.0 tls 0/0
+      release 400 341B head 60.5 end 60.6 gap 0.0 tls 1/0
+      release 400 341B head 11.1 end 11.1 gap 0.0 tls 0/0
+    ! 0.sha: own 1c20d7ed82859e0e  release d81eaf1d31de2164
+    ! 1.sha: own 1974e6b606d29613  release f56529f4c7886035
+same  nginx
+      own     200 72B head 61.7 end 61.8 gap 0.0 tls 1/0
+      own     200 72B head 14.9 end 14.9 gap 0.0 tls 0/0
+      release 200 72B head 75.2 end 75.3 gap 0.0 tls 1/0
+      release 200 72B head 18.3 end 18.3 gap 0.0 tls 0/0
+skip  nginx-plain: nginx.org had 2 requests
+same  openresty
+      own     200 46042B head 241.0 end 252.0 gap 10.9 tls 1/0
+      own     200 46042B head 26.7 end 26.8 gap 0.0 tls 0/0
+      release 200 46042B head 75.0 end 82.0 gap 4.5 tls 1/0
+      release 200 46042B head 42.2 end 42.3 gap 0.0 tls 0/0
+DIFF  apache
+      own     200 8683B head 80.0 end 80.1 gap 0.0 tls 1/0
+      own     200 8683B head 6.5 end 6.5 gap 0.0 tls 0/0
+      release 200 8683B head 26.0 end 26.1 gap 0.0 tls 1/0
+      release 200 8683B head 7.1 end 7.1 gap 0.0 tls 0/0
+    ! 0.names: own ['connection', 'content-length', 'server', 'last-modified', 'etag', 'access-control-allow-origin', 'content-security-policy', 'content-type', 'via', 'accept-ranges', 'age', 'date', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'strict-transport-security']  release ['connection', 'content-length', 'server', 'last-modified', 'etag', 'access-control-allow-origin', 'content-security-policy', 'content-type', 'via', 'accept-ranges', 'date', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'strict-transport-security']
+same  apache-debian
+      own     200 15863B head 98.0 end 102.2 gap 4.1 tls 1/0
+      own     200 15863B head 11.7 end 14.4 gap 2.6 tls 0/0
+      release 200 15863B head 187.9 end 193.6 gap 5.8 tls 1/0
+      release 200 15863B head 13.8 end 13.9 gap 0.0 tls 0/0
+DIFF  apache-gnu
+      own     0 0B head None end 10001.1 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 10001.8 gap 0.0 tls 0/0 ERROR connect
+      release 0 0B head None end 25001.3 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 25002.9 gap 0.0 tls 0/0 ERROR answer
+    ! 0.error: own connect  release answer
+    ! 1.error: own connect  release answer
+same  apache-plain
+      own     301 0B head 26.5 end 26.6 gap 0.0 tls 0/0
+      own     301 0B head 10.9 end 10.9 gap 0.0 tls 0/0
+      release 301 0B head 12.4 end 12.4 gap 0.0 tls 0/0
+      release 301 0B head 17.6 end 17.7 gap 0.0 tls 0/0
+DIFF  caddy
+      own     200 72983B head 509.7 end 784.0 gap 146.3 tls 1/0
+      own     200 72979B head 154.8 end 155.0 gap 0.0 tls 0/0
+      release 200 72991B head 527.2 end 822.7 gap 146.3 tls 1/0
+      release 200 72971B head 162.6 end 162.8 gap 0.1 tls 0/0
+    ! 0.length: own 72983  release 72991
+    ! 0.sha: own a7ac5980309e85fc  release dd75d4571bf366e5
+    ! 1.length: own 72979  release 72971
+    ! 1.sha: own b908439236468686  release e0383fbb4c1063b1
+same  iis
+      own     200 25092B head 640.7 end 780.1 gap 136.1 tls 1/0
+      own     200 25092B head 149.4 end 151.5 gap 1.8 tls 0/0
+      release 200 25092B head 608.2 end 745.7 gap 137.4 tls 1/0
+      release 200 25092B head 152.1 end 152.2 gap 0.1 tls 0/0
+same  haproxy
+      own     200 87235B head 101.6 end 120.7 gap 14.6 tls 1/0
+      own     200 87235B head 15.3 end 16.8 gap 1.3 tls 0/0
+      release 200 87235B head 76.2 end 90.7 gap 10.1 tls 1/0
+      release 200 87235B head 15.5 end 15.6 gap 0.1 tls 0/0
+same  haproxy-codeberg
+      own     200 2192B head 77.9 end 77.9 gap 0.0 tls 1/0
+      own     200 2192B head 20.0 end 20.0 gap 0.0 tls 0/0
+      release 200 2192B head 112.0 end 112.0 gap 0.0 tls 1/0
+      release 200 2192B head 21.2 end 21.3 gap 0.0 tls 0/0
+same  node
+      own     200 199B head 60.7 end 60.8 gap 0.0 tls 1/0
+      own     200 199B head 35.4 end 35.5 gap 0.0 tls 0/0
+      release 200 199B head 57.6 end 57.7 gap 0.0 tls 1/0
+      release 200 199B head 30.2 end 30.3 gap 0.0 tls 0/0
+same  node-npm
+      own     200 36183B head 59.3 end 59.6 gap 0.2 tls 1/0
+      own     200 36183B head 15.9 end 16.0 gap 0.1 tls 0/0
+      release 200 36183B head 42.2 end 42.4 gap 0.1 tls 1/0
+      release 200 36183B head 21.4 end 21.5 gap 0.1 tls 0/0
+DIFF  heroku
+      own     200 485B head 566.3 end 566.3 gap 0.0 tls 1/0
+      own     200 485B head 6.4 end 6.5 gap 0.0 tls 0/0
+      release 200 485B head 50.7 end 50.8 gap 0.0 tls 1/0
+      release 200 485B head 6.2 end 6.3 gap 0.0 tls 0/0
+    ! 0.names: own ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-xss-protection', 'x-frame-options', 'x-content-type-options', 'content-security-policy', 'referrer-policy', 'permissions-policy', 'x-robots-tag', 'x-rq', 'accept-ranges', 'cache-control', 'x-cache', 'stri  release ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-xss-protection', 'x-frame-options', 'x-content-type-options', 'content-security-policy', 'referrer-policy', 'permissions-policy', 'x-robots-tag', 'x-rq', 'accept-ranges', 'x-cache', 'cache-control', 'stri
+    ! 1.names: own ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-xss-protection', 'x-frame-options', 'x-content-type-options', 'content-security-policy', 'referrer-policy', 'permissions-policy', 'x-robots-tag', 'x-cache', 'accept-ranges', 'cache-control', 'x-rq', 'stri  release ['server', 'date', 'content-type', 'transfer-encoding', 'connection', 'vary', 'host-header', 'x-xss-protection', 'x-frame-options', 'x-content-type-options', 'content-security-policy', 'referrer-policy', 'permissions-policy', 'x-robots-tag', 'x-rq', 'accept-ranges', 'x-cache', 'cache-control', 'stri
+same  vercel
+      own     200 795B head 45.0 end 45.0 gap 0.0 tls 1/0
+      own     200 795B head 145.8 end 145.8 gap 0.0 tls 0/0
+      release 200 795B head 45.4 end 45.4 gap 0.0 tls 1/0
+      release 200 795B head 22.6 end 22.6 gap 0.0 tls 0/0
+same  netlify
+      own     200 937B head 58.4 end 58.5 gap 0.0 tls 1/0
+      own     200 937B head 14.3 end 14.3 gap 0.0 tls 0/0
+      release 200 937B head 48.2 end 48.2 gap 0.0 tls 1/0
+      release 200 937B head 14.0 end 14.0 gap 0.0 tls 0/0
+same  fly
+      own     200 191B head 65.4 end 65.5 gap 0.0 tls 1/0
+      own     200 191B head 19.6 end 19.6 gap 0.0 tls 0/0
+      release 200 191B head 48.7 end 48.8 gap 0.0 tls 1/0
+      release 200 191B head 10.4 end 10.5 gap 0.0 tls 0/0
+same  github
+      own     200 30190B head 41.4 end 49.9 gap 8.3 tls 1/0
+      own     200 30190B head 10.4 end 10.5 gap 0.0 tls 0/0
+      release 200 30190B head 40.5 end 48.4 gap 7.8 tls 1/0
+      release 200 30190B head 12.1 end 12.2 gap 0.0 tls 0/0
+same  github-api
+      own     200 2262B head 57.0 end 57.0 gap 0.0 tls 1/0
+      own     200 2262B head 25.8 end 25.8 gap 0.0 tls 0/0
+      release 200 2262B head 64.7 end 64.8 gap 0.0 tls 1/0
+      release 200 2262B head 21.1 end 21.1 gap 0.0 tls 0/0
+same  github-raw
+      own     200 18765B head 29.1 end 30.0 gap 0.8 tls 1/0
+      own     200 18765B head 6.1 end 6.2 gap 0.0 tls 0/0
+      release 200 18765B head 22.2 end 22.4 gap 0.1 tls 1/0
+      release 200 18765B head 7.3 end 7.5 gap 0.1 tls 0/0
+same  gitlab
+      own     200 3230B head 85.8 end 85.9 gap 0.0 tls 1/0
+      own     200 3230B head 60.8 end 60.8 gap 0.0 tls 0/0
+      release 200 3230B head 79.3 end 79.4 gap 0.0 tls 1/0
+      release 200 3230B head 52.9 end 52.9 gap 0.0 tls 0/0
+same  wikipedia
+      own     200 28297B head 65.1 end 80.3 gap 15.1 tls 1/0
+      own     200 28297B head 22.2 end 25.3 gap 2.9 tls 0/0
+      release 200 28297B head 66.2 end 80.5 gap 14.2 tls 1/0
+      release 200 28297B head 22.5 end 22.6 gap 0.0 tls 0/0
+DIFF  kernel
+      own     404 146B head 63.9 end 63.9 gap 0.0 tls 1/0
+      own     404 146B head 4.6 end 4.7 gap 0.0 tls 0/0
+      release 404 146B head 26.1 end 26.2 gap 0.0 tls 1/0
+      release 404 146B head 9.1 end 9.1 gap 0.0 tls 0/0
+    ! 0.names: own ['connection', 'content-length', 'server', 'content-type', 'accept-ranges', 'age', 'date', 'via', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'strict-transport-security', 'alt-svc']  release ['connection', 'content-length', 'server', 'content-type', 'accept-ranges', 'date', 'via', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'strict-transport-security', 'alt-svc']
+same  openbsd
+      own     200 60B head 621.9 end 813.6 gap 191.6 tls 1/0
+      own     200 60B head 159.5 end 346.0 gap 186.5 tls 0/0
+      release 200 60B head 629.0 end 823.7 gap 194.6 tls 1/0
+      release 200 60B head 155.3 end 350.8 gap 195.5 tls 0/0
+same  lighttpd
+      own     200 55508B head 110.5 end 132.1 gap 13.4 tls 1/0
+      own     200 55508B head 17.4 end 24.9 gap 3.5 tls 0/0
+      release 200 55508B head 62.8 end 83.9 gap 13.4 tls 1/0
+      release 200 55508B head 15.8 end 24.7 gap 2.9 tls 0/0
+same  litespeed
+      own     200 1587B head 270.8 end 270.9 gap 0.0 tls 1/0
+      own     200 1587B head 88.6 end 88.6 gap 0.0 tls 0/0
+      release 200 1587B head 270.2 end 270.2 gap 0.0 tls 1/0
+      release 200 1587B head 86.8 end 86.9 gap 0.0 tls 0/0
+same  h2o
+      own     200 5997B head 1641.9 end 1641.9 gap 0.0 tls 1/0
+      own     200 5997B head 241.7 end 241.8 gap 0.0 tls 0/0
+      release 200 5997B head 727.3 end 727.3 gap 0.0 tls 1/0
+      release 200 5997B head 236.1 end 236.2 gap 0.0 tls 0/0
+DIFF  envoy-lyft
+      own     403 919B head 36.9 end 36.9 gap 0.0 tls 1/0
+      own     403 919B head 5.8 end 5.8 gap 0.0 tls 0/0
+      release 403 919B head 31.8 end 31.8 gap 0.0 tls 1/0
+      release 403 919B head 6.6 end 6.6 gap 0.0 tls 0/0
+    ! 0.sha: own 60e48dbbdb4b2ac5  release 6f44eecf81834194
+    ! 1.sha: own a1ab9e06dea54975  release cd23bfa3e7d59c05
+same  letsencrypt
+      own     200 14B head 67.0 end 67.1 gap 0.0 tls 1/0
+      own     200 14B head 12.6 end 12.6 gap 0.0 tls 0/0
+      release 200 14B head 45.4 end 45.4 gap 0.0 tls 1/0
+      release 200 14B head 14.6 end 14.6 gap 0.0 tls 0/0
+same  alibaba
+      own     200 5406B head 164.4 end 164.5 gap 0.0 tls 1/0
+      own     200 5406B head 141.7 end 141.8 gap 0.0 tls 0/0
+      release 200 5406B head 148.2 end 148.2 gap 0.0 tls 1/0
+      release 200 5406B head 132.2 end 132.3 gap 0.0 tls 0/0
+same  facebook
+      own     200 85609B head 24.7 end 38.9 gap 4.5 tls 1/0
+      own     200 85609B head 5.2 end 10.0 gap 3.7 tls 0/0
+      release 200 85609B head 26.3 end 41.6 gap 4.2 tls 1/0
+      release 200 85609B head 6.1 end 7.1 gap 0.8 tls 0/0
+DIFF  x
+      own     200 3082B head 146.0 end 146.0 gap 0.0 tls 1/0
+      own     200 3082B head 120.7 end 120.8 gap 0.0 tls 0/0
+      release 200 3082B head 148.5 end 148.6 gap 0.0 tls 1/0
+      release 200 3082B head 112.8 end 112.8 gap 0.0 tls 0/0
+    ! 0.names: own ['date', 'content-type', 'transfer-encoding', 'connection', 'perf', 'server', 'cache-control', 'x-transaction-id', 'x-response-time', 'origin-cf-ray', 'strict-transport-security', 'x-served-by', 'vary', 'cf-cache-status', 'set-cookie', 'set-cookie', 'cf-ray', 'alt-svc']  release ['date', 'content-type', 'transfer-encoding', 'connection', 'perf', 'server', 'set-cookie', 'set-cookie', 'cache-control', 'x-transaction-id', 'x-response-time', 'origin-cf-ray', 'strict-transport-security', 'x-served-by', 'vary', 'cf-cache-status', 'cf-ray', 'alt-svc']
+same  cern-plain
+      own     200 646B head 79.8 end 79.8 gap 0.0 tls 0/0
+      own     200 646B head 40.2 end 40.3 gap 0.0 tls 0/0
+      release 200 646B head 46.2 end 46.2 gap 0.0 tls 0/0
+      release 200 646B head 43.1 end 43.1 gap 0.0 tls 0/0
+same  example
+      own     200 577B head 34.1 end 34.2 gap 0.0 tls 1/0
+      own     200 577B head 14.2 end 14.2 gap 0.0 tls 0/0
+      release 200 577B head 28.2 end 28.2 gap 0.0 tls 1/0
+      release 200 577B head 10.8 end 10.9 gap 0.0 tls 0/0
+same  ietf
+      own     200 51B head 47.2 end 47.2 gap 0.0 tls 1/0
+      own     200 51B head 12.2 end 12.2 gap 0.0 tls 0/0
+      release 200 51B head 50.8 end 50.9 gap 0.0 tls 1/0
+      release 200 51B head 23.5 end 23.5 gap 0.0 tls 0/0
+same  sourcehut
+      own     200 2624B head 39.2 end 39.2 gap 0.0 tls 1/0
+      own     200 2624B head 7.1 end 7.1 gap 0.0 tls 0/0
+      release 200 2624B head 32.1 end 32.1 gap 0.0 tls 1/0
+      release 200 2624B head 6.8 end 6.9 gap 0.0 tls 0/0
+same  ipv6-only
+      own     200 12526B head 53.2 end 56.0 gap 2.8 tls 1/0
+      own     200 12526B head 12.7 end 12.8 gap 0.1 tls 0/0
+      release 200 12526B head 34.1 end 34.2 gap 0.1 tls 1/0
+      release 200 12526B head 10.7 end 14.1 gap 3.4 tls 0/0
+DIFF  ipv6-only-2
+      own     200 3000B head 67.3 end 67.3 gap 0.0 tls 1/0
+      own     200 2998B head 16.5 end 16.5 gap 0.0 tls 0/0
+      release 200 3000B head 64.8 end 64.9 gap 0.0 tls 1/0
+      release 200 3002B head 16.7 end 16.8 gap 0.0 tls 0/0
+    ! 0.sha: own 05a96c35e08052d5  release edb721d9495176d6
+    ! 1.length: own 2998  release 3002
+    ! 1.sha: own 5353094b16fdcf85  release 90b9a3f756fec12e
+same  redirect-plain
+      own     301 0B head 44.0 end 44.1 gap 0.0 tls 0/0
+      own     301 0B head 34.1 end 34.2 gap 0.0 tls 0/0
+      release 301 0B head 35.7 end 35.7 gap 0.0 tls 0/0
+      release 301 0B head 34.2 end 34.2 gap 0.0 tls 0/0
+same  redirect
+      own     301 220B head 39.8 end 39.8 gap 0.0 tls 1/0
+      own     301 220B head 13.7 end 13.8 gap 0.0 tls 0/0
+      release 301 220B head 41.3 end 41.3 gap 0.0 tls 1/0
+      release 301 220B head 19.4 end 19.5 gap 0.0 tls 0/0
+same  tls12-badssl
+      own     200 502B head 450.4 end 450.5 gap 0.0 tls 1/0
+      own     200 502B head 107.4 end 107.4 gap 0.0 tls 0/0
+      release 200 502B head 440.7 end 440.7 gap 0.0 tls 1/0
+      release 200 502B head 111.1 end 111.1 gap 0.0 tls 0/0
+same  badssl-sha256
+      own     200 498B head 630.3 end 630.4 gap 0.0 tls 1/0
+      own     200 498B head 109.7 end 109.7 gap 0.0 tls 0/0
+      release 200 498B head 4716.7 end 4716.8 gap 0.0 tls 1/0
+      release 200 498B head 106.6 end 106.6 gap 0.0 tls 0/0
+same  badssl-ecc256
+      own     200 684B head 952.2 end 952.3 gap 0.0 tls 1/0
+      own     200 684B head 108.7 end 108.7 gap 0.0 tls 0/0
+      release 200 684B head 3694.9 end 3695.0 gap 0.0 tls 1/0
+      release 200 684B head 109.1 end 109.1 gap 0.0 tls 0/0
+same  badssl-ecc384
+      own     200 684B head 620.5 end 620.6 gap 0.0 tls 1/0
+      own     200 684B head 107.1 end 107.1 gap 0.0 tls 0/0
+      release 200 684B head 620.9 end 620.9 gap 0.0 tls 1/0
+      release 200 684B head 107.8 end 107.9 gap 0.0 tls 0/0
+DIFF  badssl-rsa8192
+      own     0 0B head None end 479.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183380 (UNIX), but certificate is not valid after 1711583999 (86599381 seconds ago)
+      own     0 0B head None end 435.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183380 (UNIX), but certificate is not valid after 1711583999 (86599381 seconds ago)
+      release 0 0B head None end 25001.3 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 459.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183406 (UNIX), but certificate is not valid after 1711583999 (86599407 seconds ago)
+    ! 0.error: own error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183380 (UNIX), but certificate is not valid after 1711583999 (86599381 seconds ago)  release answer
+    ! 0.handshakes: own ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256']  release []
+    ! 0.alpn: own ['ALPN protocol is Some(b"http/1.1")']  release []
+    ! 1.error: own error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183380 (UNIX), but certificate is not valid after 1711583999 (86599381 seconds ago)  release error sending request for url (https://rsa8192.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183406 (UNIX), but certificate is not valid after 1711583999 (86599407 seconds ago)
+DIFF  badssl-1000-sans
+      own     0 0B head None end 10001.5 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 823.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183416 (UNIX), but certificate is not valid after 1634126400 (164057016 seconds ago)
+      release 0 0B head None end 3574.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183420 (UNIX), but certificate is not valid after 1634126400 (164057020 seconds ago)
+      release 0 0B head None end 8320.0 gap 0.0 tls 1/0 ERROR error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183428 (UNIX), but certificate is not valid after 1634126400 (164057028 seconds ago)
+    ! 0.error: own connect  release error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183420 (UNIX), but certificate is not valid after 1634126400 (164057020 seconds ago)
+    ! 0.handshakes: own []  release ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256']
+    ! 0.alpn: own []  release ['ALPN protocol is Some(b"http/1.1")']
+    ! 1.error: own error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183416 (UNIX), but certificate is not valid after 1634126400 (164057016 seconds ago)  release error sending request for url (https://1000-sans.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183428 (UNIX), but certificate is not valid after 1634126400 (164057028 seconds ago)
+same  badssl-10000-sans
+      own     0 0B head None end 2539.6 gap 0.0 tls 1/0 ERROR error sending request for url (https://10000-sans.badssl.com/) | received corrupt message of type HandshakePayloadTooLarge
+      own     0 0B head None end 487.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://10000-sans.badssl.com/) | received corrupt message of type HandshakePayloadTooLarge
+      release 0 0B head None end 2535.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://10000-sans.badssl.com/) | received corrupt message of type HandshakePayloadTooLarge
+      release 0 0B head None end 503.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://10000-sans.badssl.com/) | received corrupt message of type HandshakePayloadTooLarge
+DIFF  badssl-expired
+      own     0 0B head None end 2982.3 gap 0.0 tls 1/0 ERROR error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183437 (UNIX), but certificate is not valid after 1428883199 (369300238 seconds ago)
+      own     0 0B head None end 1767.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183439 (UNIX), but certificate is not valid after 1428883199 (369300240 seconds ago)
+      release 0 0B head None end 387.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183440 (UNIX), but certificate is not valid after 1428883199 (369300241 seconds ago)
+      release 0 0B head None end 4001.3 gap 0.0 tls 1/0 ERROR error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183444 (UNIX), but certificate is not valid after 1428883199 (369300245 seconds ago)
+    ! 0.error: own error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183437 (UNIX), but certificate is not valid after 1428883199 (369300238 seconds ago)  release error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183440 (UNIX), but certificate is not valid after 1428883199 (369300241 seconds ago)
+    ! 1.error: own error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183439 (UNIX), but certificate is not valid after 1428883199 (369300240 seconds ago)  release error sending request for url (https://expired.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183444 (UNIX), but certificate is not valid after 1428883199 (369300245 seconds ago)
+DIFF  badssl-wrong-host
+      own     0 0B head None end 10001.3 gap 0.0 tls 0/0 ERROR connect
+      own     0 0B head None end 1402.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://wrong.host.badssl.com/) | invalid peer certificate: certificate not valid for name "wrong.host.badssl.com"; certificate is only valid for DnsName("*.badssl.com") or DnsName("badssl.com")
+      release 0 0B head None end 2436.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://wrong.host.badssl.com/) | invalid peer certificate: certificate not valid for name "wrong.host.badssl.com"; certificate is only valid for DnsName("*.badssl.com") or DnsName("badssl.com")
+      release 0 0B head None end 6200.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://wrong.host.badssl.com/) | invalid peer certificate: certificate not valid for name "wrong.host.badssl.com"; certificate is only valid for DnsName("*.badssl.com") or DnsName("badssl.com")
+    ! 0.error: own connect  release error sending request for url (https://wrong.host.badssl.com/) | invalid peer certificate: certificate not valid for name "wrong.host.badssl.com"; certificate is only valid for DnsName("*.badssl.com") or DnsName("badssl.com")
+    ! 0.handshakes: own []  release ['TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256']
+    ! 0.alpn: own []  release ['ALPN protocol is Some(b"http/1.1")']
+same  badssl-self-signed
+      own     0 0B head None end 411.3 gap 0.0 tls 1/0 ERROR error sending request for url (https://self-signed.badssl.com/) | invalid peer certificate: UnknownIssuer
+      own     0 0B head None end 3797.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://self-signed.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 3823.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://self-signed.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 23884.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://self-signed.badssl.com/) | invalid peer certificate: UnknownIssuer
+same  badssl-untrusted-root
+      own     0 0B head None end 7586.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://untrusted-root.badssl.com/) | invalid peer certificate: UnknownIssuer
+      own     0 0B head None end 394.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://untrusted-root.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 1455.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://untrusted-root.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 1038.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://untrusted-root.badssl.com/) | invalid peer certificate: UnknownIssuer
+same  badssl-revoked
+      own     200 575B head 1731.1 end 1731.2 gap 0.0 tls 1/0
+      own     200 575B head 109.7 end 109.7 gap 0.0 tls 0/0
+      release 200 575B head 1346.2 end 1346.2 gap 0.0 tls 1/0
+      release 200 575B head 107.8 end 107.8 gap 0.0 tls 0/0
+same  badssl-incomplete-chain
+      own     0 0B head None end 2145.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://incomplete-chain.badssl.com/) | invalid peer certificate: UnknownIssuer
+      own     0 0B head None end 4235.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://incomplete-chain.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 1449.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://incomplete-chain.badssl.com/) | invalid peer certificate: UnknownIssuer
+      release 0 0B head None end 4854.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://incomplete-chain.badssl.com/) | invalid peer certificate: UnknownIssuer
+DIFF  badssl-no-common-name
+      own     0 0B head None end 1764.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183524 (UNIX), but certificate is not valid after 1592870399 (205313125 seconds ago)
+      own     0 0B head None end 4113.6 gap 0.0 tls 1/0 ERROR error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183528 (UNIX), but certificate is not valid after 1592870399 (205313129 seconds ago)
+      release 0 0B head None end 720.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183529 (UNIX), but certificate is not valid after 1592870399 (205313130 seconds ago)
+      release 0 0B head None end 388.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183530 (UNIX), but certificate is not valid after 1592870399 (205313131 seconds ago)
+    ! 0.error: own error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183524 (UNIX), but certificate is not valid after 1592870399 (205313125 seconds ago)  release error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183529 (UNIX), but certificate is not valid after 1592870399 (205313130 seconds ago)
+    ! 1.error: own error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183528 (UNIX), but certificate is not valid after 1592870399 (205313129 seconds ago)  release error sending request for url (https://no-common-name.badssl.com/) | invalid peer certificate: certificate expired: verification time 1798183530 (UNIX), but certificate is not valid after 1592870399 (205313131 seconds ago)
+same  badssl-dh1024
+      own     0 0B head None end 1443.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh1024.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 2425.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh1024.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 3465.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh1024.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 8710.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh1024.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-dh2048
+      own     0 0B head None end 720.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh2048.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 7726.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh2048.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 5861.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh2048.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 1412.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://dh2048.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-static-rsa
+      own     0 0B head None end 3501.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://static-rsa.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 4104.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://static-rsa.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 1409.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://static-rsa.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 7637.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://static-rsa.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-cbc
+      own     0 0B head None end 2453.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://cbc.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 410.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://cbc.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 8263.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://cbc.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 3178.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://cbc.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-3des
+      own     0 0B head None end 1759.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://3des.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 1432.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://3des.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 1779.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://3des.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 1404.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://3des.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-rc4
+      own     0 0B head None end 4844.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://rc4.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 1395.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://rc4.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 1685.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://rc4.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 2492.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://rc4.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-null
+      own     0 0B head None end 2423.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://null.badssl.com/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 2458.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://null.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 712.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://null.badssl.com/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 2424.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://null.badssl.com/) | received fatal alert: HandshakeFailure
+same  badssl-tls10
+      own     0 0B head None end 238.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-0.badssl.com:1010/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 221.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-0.badssl.com:1010/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 225.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-0.badssl.com:1010/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 225.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-0.badssl.com:1010/) | received fatal alert: HandshakeFailure
+same  badssl-tls11
+      own     0 0B head None end 241.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-1.badssl.com:1011/) | received fatal alert: HandshakeFailure
+      own     0 0B head None end 221.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-1.badssl.com:1011/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 233.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-1.badssl.com:1011/) | received fatal alert: HandshakeFailure
+      release 0 0B head None end 224.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://tls-v1-1.badssl.com:1011/) | received fatal alert: HandshakeFailure
+same  badssl-client-cert
+      own     400 262B head 616.2 end 616.4 gap 0.0 tls 1/0
+      own     400 262B head 1518.1 end 1518.5 gap 0.0 tls 1/1
+      release 400 262B head 3675.1 end 3675.4 gap 0.2 tls 1/0
+      release 400 262B head 1919.4 end 1919.4 gap 0.0 tls 1/1
+same  badssl-long-name
+      own     200 619B head 3084.3 end 3084.3 gap 0.0 tls 1/0
+      own     200 619B head 108.5 end 108.5 gap 0.0 tls 0/0
+      release 200 619B head 1651.3 end 1651.3 gap 0.0 tls 1/0
+      release 200 619B head 107.6 end 107.7 gap 0.0 tls 0/0
+DIFF  head
+      own     301 0B head 40.7 end 40.7 gap 0.0 tls 1/0
+      own     301 0B head 5.2 end 5.2 gap 0.0 tls 0/0
+      release 301 0B head 20.1 end 20.2 gap 0.0 tls 1/0
+      release 301 0B head 4.4 end 4.4 gap 0.0 tls 0/0
+    ! 0.names: own ['connection', 'content-length', 'server', 'content-type', 'location', 'x-github-request-id', 'x-github-edge-region', 'accept-ranges', 'age', 'date', 'via', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'x-fastly-request-id']  release ['connection', 'content-length', 'server', 'content-type', 'location', 'x-github-request-id', 'x-github-edge-region', 'accept-ranges', 'date', 'via', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary', 'x-fastly-request-id']
+DIFF  head-size
+      own     200 0B head 32.6 end 32.6 gap 0.0 tls 1/0
+      own     200 0B head 5.8 end 5.9 gap 0.0 tls 0/0
+      release 200 0B head 27.1 end 27.1 gap 0.0 tls 1/0
+      release 200 0B head 5.0 end 5.1 gap 0.0 tls 0/0
+    ! 0.names: own ['connection', 'content-length', 'server', 'content-type', 'last-modified', 'x-frame-options', 'x-content-type-options', 'referrer-policy', 'content-security-policy', 'accept-ranges', 'age', 'date', 'via', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'strict-transport-security', 'alt-svc']  release ['connection', 'content-length', 'server', 'content-type', 'last-modified', 'x-frame-options', 'x-content-type-options', 'referrer-policy', 'content-security-policy', 'accept-ranges', 'date', 'via', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'strict-transport-security', 'alt-svc']
+DIFF  304
+      own     301 288B head 126.1 end 126.1 gap 0.0 tls 1/0
+      own     301 288B head 14.7 end 14.7 gap 0.0 tls 0/0
+      release 301 288B head 37.1 end 37.3 gap 0.0 tls 1/0
+      release 301 288B head 20.6 end 20.7 gap 0.0 tls 0/0
+    ! 0.names: own ['date', 'content-type', 'transfer-encoding', 'connection', 'location', 'x-backend', 'x-request-id', 'strict-transport-security', 'content-security-policy', 'x-content-type-options', 'set-cookie', 'cf-cache-status', 'vary', 'server', 'cf-ray', 'alt-svc']  release ['date', 'content-type', 'transfer-encoding', 'connection', 'location', 'x-backend', 'x-request-id', 'strict-transport-security', 'content-security-policy', 'x-content-type-options', 'set-cookie', 'age', 'cf-cache-status', 'vary', 'server', 'cf-ray', 'alt-svc']
+DIFF  trailers
+      own     200 782B head 153.3 end 153.9 gap 0.0 tls 1/0
+      own     200 670B head 119.5 end 119.6 gap 0.0 tls 0/0
+      release 200 782B head 156.9 end 159.7 gap 0.0 tls 1/0
+      release 200 670B head 123.6 end 123.6 gap 0.0 tls 0/0
+    ! 0.sha: own 6a9f6d7ee2147e7f  release 859fb9bcfb4444c5
+    ! 1.sha: own 607b6d8f9511e6e9  release c066ee5344c6dfd9
+same  large-chunked
+      own     200 23090B head 264.8 end 349.0 gap 83.9 tls 1/0
+      own     204 0B head 83.3 end 83.4 gap 0.0 tls 0/0
+      release 200 23090B head 252.9 end 333.2 gap 80.1 tls 1/0
+      release 204 0B head 83.2 end 83.2 gap 0.0 tls 0/0
+same  large-headers
+      own     200 6010B head 142.4 end 142.5 gap 0.0 tls 1/0
+      own     200 244B head 102.3 end 102.4 gap 0.0 tls 0/0
+      release 200 6010B head 131.2 end 131.3 gap 0.1 tls 1/0
+      release 200 244B head 99.5 end 99.5 gap 0.0 tls 0/0

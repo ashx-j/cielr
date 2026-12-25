@@ -1,0 +1,35 @@
+same  node: 10 minutes of events, then a request
+      own     200 2912B head 162.8 end 601716.9 gap 270008.4 tls 1/0
+      own     200 40B head 18.5 end 18.5 gap 0.0 tls 0/0
+      release 200 2912B head 173.1 end 601728.5 gap 270007.8 tls 1/0
+      release 200 40B head 18.1 end 18.2 gap 0.0 tls 0/0
+same  nginx: 10 minutes of events, then a request
+      own     200 2912B head 151.2 end 601680.8 gap 270000.7 tls 1/0
+      own     200 40B head 26.9 end 27.0 gap 0.0 tls 0/0
+      release 200 2912B head 169.6 end 601714.9 gap 270004.4 tls 1/0
+      release 200 40B head 37.6 end 37.6 gap 0.0 tls 0/0
+same  nginx-plain: 10 minutes of events, then a request
+      own     200 2912B head 149.8 end 601695.1 gap 270004.9 tls 0/0
+      own     200 40B head 37.0 end 37.0 gap 0.0 tls 0/0
+      release 200 2912B head 147.5 end 601691.4 gap 270020.7 tls 0/0
+      release 200 40B head 32.0 end 32.0 gap 0.0 tls 0/0
+same  nginx-unbuffered: 10 minutes of events, then a request
+      own     200 2912B head 157.8 end 601692.4 gap 270002.5 tls 1/0
+      own     200 40B head 27.6 end 27.6 gap 0.0 tls 0/0
+      release 200 2912B head 140.3 end 601670.3 gap 270002.0 tls 1/0
+      release 200 40B head 24.5 end 24.5 gap 0.0 tls 0/0
+same  caddy: 10 minutes of events, then a request
+      own     200 2912B head 156.2 end 601689.9 gap 270003.9 tls 1/0
+      own     200 40B head 39.2 end 39.2 gap 0.0 tls 0/0
+      release 200 2912B head 156.7 end 601696.7 gap 270001.0 tls 1/0
+      release 200 40B head 25.0 end 25.0 gap 0.0 tls 0/0
+same  haproxy: 10 minutes of events, then a request
+      own     200 2912B head 160.3 end 601711.6 gap 270001.0 tls 1/0
+      own     200 40B head 7.0 end 7.0 gap 0.0 tls 0/0
+      release 200 2912B head 159.3 end 601709.8 gap 270001.2 tls 1/0
+      release 200 40B head 12.0 end 12.0 gap 0.0 tls 0/0
+same  envoy: 10 minutes of events, then a request
+      own     200 2912B head 162.4 end 601723.7 gap 270003.9 tls 1/0
+      own     200 40B head 25.7 end 25.8 gap 0.0 tls 0/0
+      release 200 2912B head 159.1 end 601723.5 gap 270003.3 tls 1/0
+      release 200 40B head 18.5 end 18.6 gap 0.0 tls 0/0

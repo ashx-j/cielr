@@ -1,0 +1,1351 @@
+===== answers
+same  node GET /trailers
+      own     200 10B head 6.3 end 6.4 gap 0.0 tls 1/0
+      own     200 10B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 10B head 6.5 end 6.5 gap 0.0 tls 1/0
+      release 200 10B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  node GET /trailers?size=9000
+      own     200 10B head 5.0 end 5.0 gap 0.0 tls 1/0
+      own     200 10B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 10B head 4.9 end 4.9 gap 0.0 tls 1/0
+      release 200 10B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  node GET /interim
+      own     200 37B head 5.4 end 5.4 gap 0.0 tls 1/0
+      own     200 37B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 37B head 4.8 end 4.8 gap 0.0 tls 1/0
+      release 200 37B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  node GET /until-close
+      own     200 100000B head 4.8 end 5.0 gap 0.0 tls 1/0
+      own     200 100000B head 1.8 end 3.1 gap 0.0 tls 1/2
+      release 200 100000B head 3.8 end 4.0 gap 0.0 tls 1/0
+      release 200 100000B head 1.1 end 1.4 gap 0.0 tls 1/2
+same  node GET /headers?count=90&size=50
+      own     200 37B head 6.0 end 6.0 gap 0.0 tls 1/0
+      own     200 37B head 1.4 end 1.4 gap 0.0 tls 0/0
+      release 200 37B head 4.3 end 4.4 gap 0.0 tls 1/0
+      release 200 37B head 1.8 end 1.8 gap 0.0 tls 0/0
+same  node GET /headers?count=98
+      own     0 0B head None end 5.5 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18401/headers?count=98) | message head is too large
+      own     0 0B head None end 6.8 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18401/headers?count=98) | message head is too large
+      release 0 0B head None end 7.6 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18401/headers?count=98) | message head is too large
+      release 0 0B head None end 2.2 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18401/headers?count=98) | message head is too large
+same  node GET /headers?count=120&size=10
+      own     0 0B head None end 6.3 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18401/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 5.2 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18401/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 6.4 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18401/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 4.8 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18401/headers?count=120&size=10) | message head is too large
+same  node GET /headers?count=5&size=6000
+      own     200 37B head 3.9 end 4.0 gap 0.0 tls 1/0
+      own     200 37B head 3.7 end 3.8 gap 0.0 tls 0/0
+      release 200 37B head 9.0 end 9.1 gap 0.0 tls 1/0
+      release 200 37B head 6.0 end 6.0 gap 0.0 tls 0/0
+same  node GET /headers?count=50&size=1200
+      own     200 37B head 3.9 end 4.1 gap 0.1 tls 1/0
+      own     200 37B head 1.7 end 1.8 gap 0.1 tls 0/0
+      release 200 37B head 13.3 end 13.4 gap 0.1 tls 1/0
+      release 200 37B head 0.8 end 0.9 gap 0.0 tls 0/0
+same  node GET /status?code=204
+      own     204 0B head 7.5 end 7.5 gap 0.0 tls 1/0
+      own     204 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 204 0B head 8.1 end 8.1 gap 0.0 tls 1/0
+      release 204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  node GET /status?code=304
+      own     304 0B head 5.8 end 5.8 gap 0.0 tls 1/0
+      own     304 0B head 1.3 end 1.3 gap 0.0 tls 0/0
+      release 304 0B head 7.7 end 7.7 gap 0.0 tls 1/0
+      release 304 0B head 2.1 end 2.2 gap 0.0 tls 0/0
+same  node GET /status?code=205
+      own     205 0B head 10.4 end 10.5 gap 0.0 tls 1/0
+      own     205 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 205 0B head 7.6 end 7.6 gap 0.0 tls 1/0
+      release 205 0B head 0.4 end 0.5 gap 0.0 tls 0/0
+same  node GET /status?code=500
+      own     500 0B head 4.2 end 4.2 gap 0.0 tls 1/0
+      own     500 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 500 0B head 4.9 end 4.9 gap 0.0 tls 1/0
+      release 500 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  node GET /bytes?size=30000000
+      own     200 30000000B head 128.7 end 224.1 gap 6.4 tls 1/0
+      own     200 30000000B head 93.3 end 205.2 gap 8.6 tls 0/0
+      release 200 30000000B head 80.8 end 168.8 gap 5.6 tls 1/0
+      release 200 30000000B head 90.4 end 165.3 gap 4.3 tls 0/0
+same  node GET /break
+      own     200 50000B head 7.6 end 64.7 gap 0.0 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 50000B head 2.9 end 55.1 gap 0.0 tls 1/2 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 50000B head 7.7 end 60.2 gap 0.0 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 50000B head 5.5 end 56.3 gap 0.0 tls 1/2 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+same  node GET /break?chunked
+      own     200 50000B head 9.1 end 60.9 gap 0.0 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      own     200 50000B head 13.7 end 64.5 gap 0.0 tls 1/2 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 50000B head 7.6 end 61.1 gap 0.0 tls 1/0 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+      release 200 50000B head 4.4 end 56.5 gap 0.0 tls 1/2 ERROR error decoding response body | peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+same  node GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 41.1 end 2048.5 gap 1502.5 tls 1/0
+      own     200 25124B head 2.4 end 2013.8 gap 1501.4 tls 0/0
+      release 200 25124B head 7.3 end 2012.6 gap 1501.4 tls 1/0
+      release 200 25124B head 2.2 end 2007.8 gap 1504.3 tls 0/0
+same  node GET /bytes?size=0
+      own     200 0B head 8.6 end 8.7 gap 0.0 tls 1/0
+      own     200 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 0B head 10.7 end 10.7 gap 0.0 tls 1/0
+      release 200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  node GET /slow?ms=1200
+      own     200 37B head 1206.3 end 1206.3 gap 0.0 tls 1/0
+      own     200 37B head 1201.6 end 1201.6 gap 0.0 tls 0/0
+      release 200 37B head 1205.4 end 1205.4 gap 0.0 tls 1/0
+      release 200 37B head 1201.2 end 1201.2 gap 0.0 tls 0/0
+same  node HEAD /bytes?size=5000
+      own     200 0B head 7.1 end 7.1 gap 0.0 tls 1/0
+      own     200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 0B head 9.1 end 9.1 gap 0.0 tls 1/0
+      release 200 0B head 1.2 end 1.2 gap 0.0 tls 0/0
+same  node HEAD /trailers
+      own     0 0B head None end 30001.2 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30001.1 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30005.7 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30000.8 gap 0.0 tls 1/2 ERROR answer
+same  node HEAD /until-close
+      own     200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      own     200 0B head 1.7 end 1.7 gap 0.0 tls 1/2
+      release 200 0B head 3.6 end 3.6 gap 0.0 tls 1/0
+      release 200 0B head 1.7 end 1.7 gap 0.0 tls 1/2
+same  node reads the first 100 bytes only
+      own     200 8064B head 13.9 end 14.1 gap 0.0 tls 1/0
+      own     200 37B head 6.1 end 6.1 gap 0.0 tls 1/2
+      release 200 8064B head 10.4 end 10.5 gap 0.0 tls 1/0
+      release 200 37B head 4.9 end 5.0 gap 0.0 tls 1/2
+DIFF  node 5 at once, then 1
+      own     200 37B head 303.2 end 303.3 gap 0.0 tls 5/6
+      own     200 37B head 302.2 end 302.2 gap 0.0 tls 0/0
+      own     200 37B head 301.7 end 301.7 gap 0.0 tls 0/0
+      own     200 37B head 302.2 end 302.2 gap 0.0 tls 0/0
+      own     200 37B head 302.1 end 302.2 gap 0.0 tls 0/0
+      own     200 37B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 37B head 304.1 end 304.1 gap 0.0 tls 5/4
+      release 200 37B head 305.3 end 305.4 gap 0.0 tls 0/0
+      release 200 37B head 303.9 end 303.9 gap 0.0 tls 0/0
+      release 200 37B head 302.4 end 302.4 gap 0.0 tls 0/0
+      release 200 37B head 302.2 end 302.2 gap 0.0 tls 0/0
+      release 200 37B head 3.8 end 3.8 gap 0.0 tls 0/0
+    ! 0.resumed: own 6  release 4
+same  node again after 2.99 s
+same  node again after 3.0 s
+same  node again after 3.01 s
+same  node again after 4.99 s
+same  node again after 5.0 s
+same  node again after 5.01 s
+same  node-plain GET /trailers
+      own     200 10B head 10.6 end 10.7 gap 0.0 tls 0/0
+      own     200 10B head 10.8 end 10.9 gap 0.0 tls 0/0
+      release 200 10B head 8.9 end 8.9 gap 0.0 tls 0/0
+      release 200 10B head 7.3 end 7.4 gap 0.0 tls 0/0
+same  node-plain GET /trailers?size=9000
+      own     200 10B head 2.9 end 3.0 gap 0.0 tls 0/0
+      own     200 10B head 2.6 end 2.7 gap 0.0 tls 0/0
+      release 200 10B head 8.8 end 8.9 gap 0.0 tls 0/0
+      release 200 10B head 6.3 end 6.3 gap 0.0 tls 0/0
+same  node-plain GET /interim
+      own     200 37B head 7.1 end 7.1 gap 0.0 tls 0/0
+      own     200 37B head 4.7 end 4.7 gap 0.0 tls 0/0
+      release 200 37B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 37B head 2.7 end 2.7 gap 0.0 tls 0/0
+same  node-plain GET /until-close
+      own     200 100000B head 8.2 end 8.3 gap 0.0 tls 0/0
+      own     200 100000B head 1.9 end 2.6 gap 0.0 tls 0/0
+      release 200 100000B head 9.5 end 9.7 gap 0.0 tls 0/0
+      release 200 100000B head 4.1 end 4.3 gap 0.0 tls 0/0
+same  node-plain GET /headers?count=90&size=50
+      own     200 37B head 12.4 end 12.5 gap 0.0 tls 0/0
+      own     200 37B head 3.3 end 3.3 gap 0.0 tls 0/0
+      release 200 37B head 12.8 end 12.9 gap 0.0 tls 0/0
+      release 200 37B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  node-plain GET /headers?count=98
+      own     0 0B head None end 6.1 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=98) | message head is too large
+      own     0 0B head None end 10.3 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=98) | message head is too large
+      release 0 0B head None end 2.0 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=98) | message head is too large
+      release 0 0B head None end 1.1 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=98) | message head is too large
+same  node-plain GET /headers?count=120&size=10
+      own     0 0B head None end 10.2 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 11.4 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 3.7 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 5.7 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18400/headers?count=120&size=10) | message head is too large
+same  node-plain GET /headers?count=5&size=6000
+      own     200 37B head 0.9 end 1.0 gap 0.0 tls 0/0
+      own     200 37B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 200 37B head 2.7 end 2.7 gap 0.0 tls 0/0
+      release 200 37B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  node-plain GET /headers?count=50&size=1200
+      own     200 37B head 3.3 end 3.5 gap 0.1 tls 0/0
+      own     200 37B head 1.1 end 1.2 gap 0.1 tls 0/0
+      release 200 37B head 2.7 end 2.9 gap 0.1 tls 0/0
+      release 200 37B head 3.2 end 3.3 gap 0.0 tls 0/0
+same  node-plain GET /status?code=204
+      own     204 0B head 1.6 end 1.7 gap 0.0 tls 0/0
+      own     204 0B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 204 0B head 2.5 end 2.5 gap 0.0 tls 0/0
+      release 204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  node-plain GET /status?code=304
+      own     304 0B head 5.3 end 5.3 gap 0.0 tls 0/0
+      own     304 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 304 0B head 1.9 end 1.9 gap 0.0 tls 0/0
+      release 304 0B head 6.4 end 6.5 gap 0.0 tls 0/0
+same  node-plain GET /status?code=205
+      own     205 0B head 3.7 end 3.7 gap 0.0 tls 0/0
+      own     205 0B head 2.0 end 2.0 gap 0.0 tls 0/0
+      release 205 0B head 5.1 end 5.1 gap 0.0 tls 0/0
+      release 205 0B head 0.2 end 0.2 gap 0.0 tls 0/0
+same  node-plain GET /status?code=500
+      own     500 0B head 2.9 end 2.9 gap 0.0 tls 0/0
+      own     500 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 500 0B head 2.4 end 2.4 gap 0.0 tls 0/0
+      release 500 0B head 3.3 end 3.4 gap 0.0 tls 0/0
+same  node-plain GET /bytes?size=30000000
+      own     200 30000000B head 76.0 end 191.3 gap 6.2 tls 0/0
+      own     200 30000000B head 86.0 end 193.2 gap 7.2 tls 0/0
+      release 200 30000000B head 92.4 end 199.4 gap 18.2 tls 0/0
+      release 200 30000000B head 110.1 end 191.3 gap 10.3 tls 0/0
+same  node-plain GET /break
+      own     200 50000B head 11.0 end 59.1 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 6.8 end 58.5 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 2.5 end 54.3 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 4.2 end 54.8 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+same  node-plain GET /break?chunked
+      own     200 50000B head 4.7 end 59.3 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 14.1 end 66.5 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 5.0 end 61.1 gap 0.1 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 1.7 end 55.5 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+same  node-plain GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 4.0 end 2014.2 gap 1501.1 tls 0/0
+      own     200 25124B head 3.6 end 2010.8 gap 1499.4 tls 0/0
+      release 200 25124B head 19.1 end 2020.3 gap 1501.7 tls 0/0
+      release 200 25124B head 5.9 end 2014.5 gap 1502.2 tls 0/0
+same  node-plain GET /bytes?size=0
+      own     200 0B head 1.3 end 1.4 gap 0.0 tls 0/0
+      own     200 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 200 0B head 1.5 end 1.5 gap 0.0 tls 0/0
+      release 200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  node-plain GET /slow?ms=1200
+      own     200 37B head 1203.9 end 1204.0 gap 0.0 tls 0/0
+      own     200 37B head 1202.4 end 1202.4 gap 0.0 tls 0/0
+      release 200 37B head 1207.9 end 1207.9 gap 0.0 tls 0/0
+      release 200 37B head 1202.5 end 1202.5 gap 0.0 tls 0/0
+same  node-plain HEAD /bytes?size=5000
+      own     200 0B head 1.6 end 1.6 gap 0.0 tls 0/0
+      own     200 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 200 0B head 4.7 end 4.7 gap 0.0 tls 0/0
+      release 200 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  node-plain HEAD /trailers
+      own     0 0B head None end 30001.3 gap 0.0 tls 0/0 ERROR answer
+      own     0 0B head None end 30000.6 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 30002.1 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 30002.2 gap 0.0 tls 0/0 ERROR answer
+same  node-plain HEAD /until-close
+      own     200 0B head 8.4 end 8.4 gap 0.0 tls 0/0
+      own     200 0B head 3.7 end 3.7 gap 0.0 tls 0/0
+      release 200 0B head 16.7 end 16.8 gap 0.0 tls 0/0
+      release 200 0B head 3.5 end 3.6 gap 0.0 tls 0/0
+same  node-plain reads the first 100 bytes only
+      own     200 8064B head 86.3 end 86.4 gap 0.0 tls 0/0
+      own     200 37B head 12.8 end 12.9 gap 0.0 tls 0/0
+      release 200 8064B head 10.3 end 10.3 gap 0.0 tls 0/0
+      release 200 37B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  node-plain 5 at once, then 1
+      own     200 37B head 303.6 end 303.6 gap 0.0 tls 0/0
+      own     200 37B head 302.4 end 302.4 gap 0.0 tls 0/0
+      own     200 37B head 311.7 end 311.7 gap 0.0 tls 0/0
+      own     200 37B head 310.5 end 310.5 gap 0.0 tls 0/0
+      own     200 37B head 310.4 end 310.4 gap 0.0 tls 0/0
+      own     200 37B head 5.4 end 5.4 gap 0.0 tls 0/0
+      release 200 37B head 318.6 end 318.6 gap 0.0 tls 0/0
+      release 200 37B head 318.4 end 318.4 gap 0.0 tls 0/0
+      release 200 37B head 316.4 end 316.4 gap 0.0 tls 0/0
+      release 200 37B head 312.1 end 312.1 gap 0.0 tls 0/0
+      release 200 37B head 306.0 end 306.0 gap 0.0 tls 0/0
+      release 200 37B head 2.0 end 2.1 gap 0.0 tls 0/0
+same  node-plain again after 2.99 s
+same  node-plain again after 3.0 s
+same  node-plain again after 3.01 s
+same  node-plain again after 4.99 s
+same  node-plain again after 5.0 s
+same  node-plain again after 5.01 s
+same  nginx GET /trailers
+      own     200 10B head 92.9 end 93.6 gap 0.0 tls 1/0
+      own     200 10B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 10B head 17.7 end 17.8 gap 0.0 tls 1/0
+      release 200 10B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  nginx GET /trailers?size=9000
+      own     200 10B head 14.9 end 14.9 gap 0.0 tls 1/0
+      own     200 10B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 10B head 5.0 end 5.1 gap 0.0 tls 1/0
+      release 200 10B head 0.5 end 0.6 gap 0.0 tls 0/0
+same  nginx GET /interim
+      own     200 37B head 8.0 end 8.0 gap 0.0 tls 1/0
+      own     200 37B head 6006.0 end 6006.0 gap 0.0 tls 0/0
+      release 200 37B head 19.6 end 19.7 gap 0.0 tls 1/0
+      release 200 37B head 5999.1 end 5999.1 gap 0.0 tls 0/0
+same  nginx GET /until-close
+      own     200 100000B head 12.2 end 12.3 gap 0.0 tls 1/0
+      own     200 100000B head 1.0 end 1.3 gap 0.0 tls 0/0
+      release 200 100000B head 4.0 end 4.2 gap 0.0 tls 1/0
+      release 200 100000B head 10.7 end 11.0 gap 0.0 tls 0/0
+same  nginx GET /headers?count=90&size=50
+      own     502 158B head 21.2 end 21.2 gap 0.0 tls 1/0
+      own     502 158B head 5.6 end 5.6 gap 0.0 tls 0/0
+      release 502 158B head 2.2 end 2.2 gap 0.0 tls 1/0
+      release 502 158B head 1.6 end 1.6 gap 0.0 tls 0/0
+same  nginx GET /headers?count=98
+      own     502 158B head 5.2 end 5.2 gap 0.0 tls 1/0
+      own     502 158B head 1.9 end 1.9 gap 0.0 tls 0/0
+      release 502 158B head 5.6 end 5.6 gap 0.0 tls 1/0
+      release 502 158B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx GET /headers?count=120&size=10
+      own     0 0B head None end 3.6 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18411/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 4.4 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18411/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 2.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18411/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 5.9 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18411/headers?count=120&size=10) | message head is too large
+same  nginx GET /headers?count=5&size=6000
+      own     502 158B head 7.7 end 7.7 gap 0.0 tls 1/0
+      own     502 158B head 3.2 end 3.2 gap 0.0 tls 0/0
+      release 502 158B head 7.9 end 8.0 gap 0.0 tls 1/0
+      release 502 158B head 5.1 end 5.1 gap 0.0 tls 0/0
+same  nginx GET /headers?count=50&size=1200
+      own     502 158B head 6.6 end 6.6 gap 0.0 tls 1/0
+      own     502 158B head 4.2 end 4.2 gap 0.0 tls 0/0
+      release 502 158B head 2.4 end 2.4 gap 0.0 tls 1/0
+      release 502 158B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  nginx GET /status?code=204
+      own     204 0B head 6.8 end 6.9 gap 0.0 tls 1/0
+      own     204 0B head 0.2 end 0.2 gap 0.0 tls 0/0
+      release 204 0B head 1.5 end 1.5 gap 0.0 tls 1/0
+      release 204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx GET /status?code=304
+      own     304 0B head 5.7 end 5.8 gap 0.0 tls 1/0
+      own     304 0B head 0.2 end 0.2 gap 0.0 tls 0/0
+      release 304 0B head 2.8 end 2.8 gap 0.0 tls 1/0
+      release 304 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx GET /status?code=205
+      own     205 0B head 2.1 end 2.1 gap 0.0 tls 1/0
+      own     205 0B head 0.2 end 0.2 gap 0.0 tls 0/0
+      release 205 0B head 4.3 end 4.3 gap 0.0 tls 1/0
+      release 205 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx GET /status?code=500
+      own     500 0B head 2.3 end 2.3 gap 0.0 tls 1/0
+      own     500 0B head 4.0 end 4.0 gap 0.0 tls 0/0
+      release 500 0B head 25.1 end 25.1 gap 0.0 tls 1/0
+      release 500 0B head 12.7 end 12.7 gap 0.0 tls 0/0
+same  nginx GET /bytes?size=30000000
+      own     200 30000000B head 168.1 end 428.0 gap 23.4 tls 1/0
+      own     200 30000000B head 156.1 end 355.1 gap 16.1 tls 0/0
+      release 200 30000000B head 100.3 end 237.8 gap 9.2 tls 1/0
+      release 200 30000000B head 68.9 end 159.3 gap 6.2 tls 0/0
+same  nginx GET /break
+      own     200 50000B head 7.7 end 138.7 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 59.6 end 113.7 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 12.2 end 67.1 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 1.8 end 53.8 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+same  nginx GET /break?chunked
+      own     200 50000B head 10.1 end 72.4 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 1.8 end 52.5 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 6.8 end 60.2 gap 0.5 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 8.9 end 67.0 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  nginx GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 14.1 end 2014.0 gap 1501.1 tls 1/0
+      own     200 25124B head 8.8 end 2011.4 gap 1500.5 tls 0/0
+      release 200 25124B head 48.1 end 2059.9 gap 1500.8 tls 1/0
+      release 200 25124B head 1.8 end 2011.2 gap 1503.7 tls 0/0
+same  nginx GET /bytes?size=0
+      own     200 0B head 20.2 end 20.2 gap 0.0 tls 1/0
+      own     200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 0B head 3.4 end 3.4 gap 0.0 tls 1/0
+      release 200 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx GET /slow?ms=1200
+      own     200 37B head 1207.6 end 1207.6 gap 0.0 tls 1/0
+      own     200 37B head 1210.3 end 1210.3 gap 0.0 tls 0/0
+      release 200 37B head 1252.9 end 1253.0 gap 0.0 tls 1/0
+      release 200 37B head 1201.1 end 1201.1 gap 0.0 tls 0/0
+same  nginx HEAD /bytes?size=5000
+      own     200 0B head 40.2 end 40.2 gap 0.0 tls 1/0
+      own     200 0B head 3.0 end 3.0 gap 0.0 tls 0/0
+      release 200 0B head 26.3 end 26.3 gap 0.0 tls 1/0
+      release 200 0B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  nginx HEAD /trailers
+      own     0 0B head None end 30014.0 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30014.5 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30001.4 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.1 gap 0.0 tls 1/2 ERROR answer
+same  nginx HEAD /until-close
+      own     200 0B head 124.2 end 124.3 gap 0.0 tls 1/0
+      own     200 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 0B head 17.3 end 17.4 gap 0.0 tls 1/0
+      release 200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+DIFF  nginx reads the first 100 bytes only
+      own     200 3968B head 382.1 end 382.2 gap 0.0 tls 1/0
+      own     200 37B head 9.1 end 9.3 gap 0.0 tls 1/2
+      release 200 8064B head 14.7 end 14.8 gap 0.0 tls 1/0
+      release 200 37B head 8.0 end 8.0 gap 0.0 tls 1/2
+    ! 0.length: own 3968  release 8064
+    ! 0.sha: own 8c8e8e5362a3789c  release 936a878ebb95ffa0
+DIFF  nginx 5 at once, then 1
+      own     200 37B head 310.6 end 310.7 gap 0.0 tls 5/6
+      own     200 37B head 310.7 end 310.7 gap 0.0 tls 0/0
+      own     200 37B head 310.6 end 310.6 gap 0.0 tls 0/0
+      own     200 37B head 314.8 end 314.8 gap 0.0 tls 0/0
+      own     200 37B head 314.2 end 314.2 gap 0.0 tls 0/0
+      own     200 37B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 37B head 386.5 end 386.5 gap 0.0 tls 5/0
+      release 200 37B head 407.8 end 407.8 gap 0.0 tls 0/0
+      release 200 37B head 407.6 end 407.6 gap 0.0 tls 0/0
+      release 200 37B head 417.5 end 417.5 gap 0.0 tls 0/0
+      release 200 37B head 383.0 end 383.0 gap 0.0 tls 0/0
+      release 200 37B head 0.7 end 0.7 gap 0.0 tls 0/0
+    ! 0.resumed: own 6  release 0
+same  nginx again after 2.99 s
+same  nginx again after 3.0 s
+same  nginx again after 3.01 s
+same  nginx-plain GET /trailers
+      own     200 10B head 7.9 end 7.9 gap 0.0 tls 0/0
+      own     200 10B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 10B head 7.2 end 7.2 gap 0.0 tls 0/0
+      release 200 10B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  nginx-plain GET /trailers?size=9000
+      own     200 10B head 6.4 end 6.4 gap 0.0 tls 0/0
+      own     200 10B head 2.0 end 2.0 gap 0.0 tls 0/0
+      release 200 10B head 6.8 end 6.8 gap 0.0 tls 0/0
+      release 200 10B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  nginx-plain GET /interim
+      own     200 37B head 10.4 end 10.4 gap 0.0 tls 0/0
+      own     200 37B head 6005.5 end 6005.5 gap 0.0 tls 0/0
+      release 200 37B head 1.4 end 1.5 gap 0.0 tls 0/0
+      release 200 37B head 6001.3 end 6001.3 gap 0.0 tls 0/0
+same  nginx-plain GET /until-close
+      own     200 100000B head 7.0 end 8.5 gap 0.9 tls 0/0
+      own     200 100000B head 0.8 end 1.0 gap 0.0 tls 0/0
+      release 200 100000B head 2.6 end 3.1 gap 0.2 tls 0/0
+      release 200 100000B head 2.7 end 2.8 gap 0.0 tls 0/0
+same  nginx-plain GET /headers?count=90&size=50
+      own     502 158B head 7.7 end 7.7 gap 0.0 tls 0/0
+      own     502 158B head 5.8 end 5.8 gap 0.0 tls 0/0
+      release 502 158B head 4.2 end 4.2 gap 0.0 tls 0/0
+      release 502 158B head 2.6 end 2.6 gap 0.0 tls 0/0
+same  nginx-plain GET /headers?count=98
+      own     502 158B head 3.5 end 3.5 gap 0.0 tls 0/0
+      own     502 158B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 502 158B head 4.9 end 4.9 gap 0.0 tls 0/0
+      release 502 158B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-plain GET /headers?count=120&size=10
+      own     0 0B head None end 8.5 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18410/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 1.0 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18410/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 7.1 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18410/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 3.9 gap 0.0 tls 0/0 ERROR error sending request for url (http://localhost:18410/headers?count=120&size=10) | message head is too large
+same  nginx-plain GET /headers?count=5&size=6000
+      own     502 158B head 6.9 end 6.9 gap 0.0 tls 0/0
+      own     502 158B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 502 158B head 10.9 end 13.2 gap 0.0 tls 0/0
+      release 502 158B head 8.2 end 8.2 gap 0.0 tls 0/0
+same  nginx-plain GET /headers?count=50&size=1200
+      own     502 158B head 6.2 end 6.4 gap 0.0 tls 0/0
+      own     502 158B head 3.0 end 3.0 gap 0.0 tls 0/0
+      release 502 158B head 6.1 end 6.1 gap 0.0 tls 0/0
+      release 502 158B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  nginx-plain GET /status?code=204
+      own     204 0B head 0.9 end 1.0 gap 0.0 tls 0/0
+      own     204 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 204 0B head 3.3 end 3.4 gap 0.0 tls 0/0
+      release 204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx-plain GET /status?code=304
+      own     304 0B head 1.6 end 1.6 gap 0.0 tls 0/0
+      own     304 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 304 0B head 2.7 end 2.8 gap 0.0 tls 0/0
+      release 304 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx-plain GET /status?code=205
+      own     205 0B head 3.5 end 3.5 gap 0.0 tls 0/0
+      own     205 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 205 0B head 3.7 end 3.8 gap 0.0 tls 0/0
+      release 205 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx-plain GET /status?code=500
+      own     500 0B head 1.1 end 1.2 gap 0.0 tls 0/0
+      own     500 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 500 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 500 0B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  nginx-plain GET /bytes?size=30000000
+      own     200 30000000B head 105.1 end 194.6 gap 5.7 tls 0/0
+      own     200 30000000B head 78.4 end 170.0 gap 6.0 tls 0/0
+      release 200 30000000B head 122.4 end 207.0 gap 7.1 tls 0/0
+      release 200 30000000B head 61.4 end 168.1 gap 14.1 tls 0/0
+same  nginx-plain GET /break
+      own     200 50000B head 10.6 end 55.0 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 6.5 end 57.2 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 2.3 end 56.6 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 1.6 end 56.7 gap 0.0 tls 0/0 ERROR error decoding response body | end of file before message length reached
+same  nginx-plain GET /break?chunked
+      own     200 50000B head 1.7 end 52.8 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 1.9 end 53.9 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 2.3 end 54.1 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 1.2 end 52.6 gap 0.0 tls 0/0 ERROR error decoding response body | unexpected EOF during chunk size line
+same  nginx-plain GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 9.6 end 2013.9 gap 1500.9 tls 0/0
+      own     200 25124B head 1.7 end 2012.9 gap 1501.1 tls 0/0
+      release 200 25124B head 21.6 end 2021.6 gap 1502.1 tls 0/0
+      release 200 25124B head 2.1 end 2012.3 gap 1503.3 tls 0/0
+same  nginx-plain GET /bytes?size=0
+      own     200 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+      own     200 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 200 0B head 3.7 end 3.7 gap 0.0 tls 0/0
+      release 200 0B head 3.1 end 3.2 gap 0.0 tls 0/0
+same  nginx-plain GET /slow?ms=1200
+      own     200 37B head 1204.2 end 1204.3 gap 0.0 tls 0/0
+      own     200 37B head 1211.2 end 1211.2 gap 0.0 tls 0/0
+      release 200 37B head 1210.7 end 1210.7 gap 0.0 tls 0/0
+      release 200 37B head 1205.1 end 1205.1 gap 0.0 tls 0/0
+same  nginx-plain HEAD /bytes?size=5000
+      own     200 0B head 4.1 end 4.4 gap 0.0 tls 0/0
+      own     200 0B head 5.3 end 5.4 gap 0.0 tls 0/0
+      release 200 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+      release 200 0B head 1.0 end 1.1 gap 0.0 tls 0/0
+same  nginx-plain HEAD /trailers
+      own     0 0B head None end 30002.5 gap 0.0 tls 0/0 ERROR answer
+      own     0 0B head None end 30001.9 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 30001.9 gap 0.0 tls 0/0 ERROR answer
+      release 0 0B head None end 30009.0 gap 0.0 tls 0/0 ERROR answer
+same  nginx-plain HEAD /until-close
+      own     200 0B head 70.6 end 72.5 gap 0.0 tls 0/0
+      own     200 0B head 11.4 end 11.4 gap 0.0 tls 0/0
+      release 200 0B head 12.1 end 12.2 gap 0.0 tls 0/0
+      release 200 0B head 74.3 end 74.3 gap 0.0 tls 0/0
+same  nginx-plain reads the first 100 bytes only
+      own     200 8064B head 67.8 end 67.9 gap 0.0 tls 0/0
+      own     200 37B head 114.1 end 114.2 gap 0.0 tls 0/0
+      release 200 8064B head 6.6 end 6.6 gap 0.0 tls 0/0
+      release 200 37B head 27.7 end 27.7 gap 0.0 tls 0/0
+same  nginx-plain 5 at once, then 1
+      own     200 37B head 323.2 end 323.3 gap 0.0 tls 0/0
+      own     200 37B head 331.0 end 331.0 gap 0.0 tls 0/0
+      own     200 37B head 323.9 end 323.9 gap 0.0 tls 0/0
+      own     200 37B head 324.1 end 324.1 gap 0.0 tls 0/0
+      own     200 37B head 322.4 end 322.4 gap 0.0 tls 0/0
+      own     200 37B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 37B head 312.8 end 312.8 gap 0.0 tls 0/0
+      release 200 37B head 312.3 end 312.4 gap 0.0 tls 0/0
+      release 200 37B head 307.7 end 307.7 gap 0.0 tls 0/0
+      release 200 37B head 306.5 end 306.5 gap 0.0 tls 0/0
+      release 200 37B head 306.3 end 306.3 gap 0.0 tls 0/0
+      release 200 37B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  nginx-plain again after 2.99 s
+same  nginx-plain again after 3.0 s
+same  nginx-plain again after 3.01 s
+same  nginx-unbuffered GET /trailers
+      own     200 10B head 104.1 end 104.1 gap 0.0 tls 1/0
+      own     200 10B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 10B head 35.9 end 36.0 gap 0.0 tls 1/0
+      release 200 10B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /trailers?size=9000
+      own     200 10B head 11.9 end 11.9 gap 0.0 tls 1/0
+      own     200 10B head 6.3 end 6.3 gap 0.0 tls 0/0
+      release 200 10B head 4.8 end 4.8 gap 0.0 tls 1/0
+      release 200 10B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /interim
+      own     200 37B head 10.4 end 10.4 gap 0.0 tls 1/0
+      own     200 37B head 6017.9 end 6017.9 gap 0.0 tls 0/0
+      release 200 37B head 13.3 end 13.3 gap 0.0 tls 1/0
+      release 200 37B head 6010.6 end 6010.6 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /until-close
+      own     200 100000B head 19.4 end 20.2 gap 0.0 tls 1/0
+      own     200 100000B head 5.1 end 5.6 gap 0.0 tls 0/0
+      release 200 100000B head 6.4 end 7.4 gap 0.1 tls 1/0
+      release 200 100000B head 9.6 end 11.0 gap 0.4 tls 0/0
+same  nginx-unbuffered GET /headers?count=90&size=50
+      own     502 158B head 26.1 end 26.1 gap 0.0 tls 1/0
+      own     502 158B head 4.3 end 4.3 gap 0.0 tls 0/0
+      release 502 158B head 4.2 end 4.2 gap 0.0 tls 1/0
+      release 502 158B head 4.7 end 4.7 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /headers?count=98
+      own     502 158B head 10.8 end 10.8 gap 0.0 tls 1/0
+      own     502 158B head 5.1 end 5.2 gap 0.0 tls 0/0
+      release 502 158B head 34.7 end 34.7 gap 0.0 tls 1/0
+      release 502 158B head 21.0 end 21.0 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /headers?count=120&size=10
+      own     0 0B head None end 11.3 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18412/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 7.4 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18412/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 4.9 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18412/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 5.5 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18412/headers?count=120&size=10) | message head is too large
+same  nginx-unbuffered GET /headers?count=5&size=6000
+      own     502 158B head 9.4 end 9.4 gap 0.0 tls 1/0
+      own     502 158B head 0.9 end 1.0 gap 0.0 tls 0/0
+      release 502 158B head 4.2 end 4.2 gap 0.0 tls 1/0
+      release 502 158B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /headers?count=50&size=1200
+      own     502 158B head 3.4 end 3.4 gap 0.0 tls 1/0
+      own     502 158B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 502 158B head 3.9 end 3.9 gap 0.0 tls 1/0
+      release 502 158B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /status?code=204
+      own     204 0B head 3.7 end 3.7 gap 0.0 tls 1/0
+      own     204 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 204 0B head 5.4 end 5.4 gap 0.0 tls 1/0
+      release 204 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /status?code=304
+      own     304 0B head 5.2 end 5.2 gap 0.0 tls 1/0
+      own     304 0B head 0.4 end 0.5 gap 0.0 tls 0/0
+      release 304 0B head 5.3 end 5.3 gap 0.0 tls 1/0
+      release 304 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /status?code=205
+      own     205 0B head 3.9 end 3.9 gap 0.0 tls 1/0
+      own     205 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 205 0B head 2.3 end 2.3 gap 0.0 tls 1/0
+      release 205 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /status?code=500
+      own     500 0B head 3.0 end 3.0 gap 0.0 tls 1/0
+      own     500 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 500 0B head 6.0 end 6.0 gap 0.0 tls 1/0
+      release 500 0B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /bytes?size=30000000
+      own     200 30000000B head 80.1 end 277.5 gap 11.2 tls 1/0
+      own     200 30000000B head 48.2 end 193.0 gap 8.2 tls 0/0
+      release 200 30000000B head 72.0 end 169.3 gap 7.0 tls 1/0
+      release 200 30000000B head 51.4 end 139.1 gap 8.2 tls 0/0
+same  nginx-unbuffered GET /break
+      own     200 50000B head 3.6 end 57.2 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 2.6 end 54.0 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 8.0 end 59.3 gap 0.3 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 5.1 end 58.5 gap 0.1 tls 1/2 ERROR error decoding response body | end of file before message length reached
+same  nginx-unbuffered GET /break?chunked
+      own     200 50000B head 3.5 end 55.1 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 10.6 end 60.7 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 4.2 end 55.8 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 6.1 end 57.2 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  nginx-unbuffered GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 21.8 end 2023.1 gap 1500.4 tls 1/0
+      own     200 25124B head 1.1 end 2007.9 gap 1501.2 tls 0/0
+      release 200 25124B head 15.9 end 2030.7 gap 1513.3 tls 1/0
+      release 200 25124B head 2.0 end 2005.2 gap 1501.2 tls 0/0
+same  nginx-unbuffered GET /bytes?size=0
+      own     200 0B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 0B head 2.9 end 2.9 gap 0.0 tls 1/0
+      release 200 0B head 0.5 end 0.6 gap 0.0 tls 0/0
+same  nginx-unbuffered GET /slow?ms=1200
+      own     200 37B head 1203.3 end 1203.3 gap 0.0 tls 1/0
+      own     200 37B head 1201.1 end 1201.1 gap 0.0 tls 0/0
+      release 200 37B head 1202.4 end 1202.4 gap 0.0 tls 1/0
+      release 200 37B head 1202.0 end 1202.0 gap 0.0 tls 0/0
+same  nginx-unbuffered HEAD /bytes?size=5000
+      own     200 0B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     200 0B head 4.9 end 4.9 gap 0.0 tls 0/0
+      release 200 0B head 4.6 end 4.7 gap 0.0 tls 1/0
+      release 200 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx-unbuffered HEAD /trailers
+      own     0 0B head None end 30001.7 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30002.1 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30001.1 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30000.6 gap 0.0 tls 1/2 ERROR answer
+same  nginx-unbuffered HEAD /until-close
+      own     200 0B head 75.1 end 75.1 gap 0.0 tls 1/0
+      own     200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 0B head 8.3 end 8.3 gap 0.0 tls 1/0
+      release 200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+DIFF  nginx-unbuffered reads the first 100 bytes only
+      own     200 3968B head 12.6 end 12.7 gap 0.0 tls 1/0
+      own     200 37B head 7.6 end 7.7 gap 0.0 tls 1/2
+      release 200 8064B head 13.3 end 13.3 gap 0.0 tls 1/0
+      release 200 37B head 5.9 end 5.9 gap 0.0 tls 1/2
+    ! 0.length: own 3968  release 8064
+    ! 0.sha: own 8c8e8e5362a3789c  release 936a878ebb95ffa0
+DIFF  nginx-unbuffered 5 at once, then 1
+      own     200 37B head 322.0 end 322.0 gap 0.0 tls 5/8
+      own     200 37B head 321.1 end 321.1 gap 0.0 tls 0/0
+      own     200 37B head 320.3 end 320.3 gap 0.0 tls 0/0
+      own     200 37B head 319.2 end 319.2 gap 0.0 tls 0/0
+      own     200 37B head 317.6 end 317.6 gap 0.0 tls 0/0
+      own     200 37B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 37B head 309.5 end 309.5 gap 0.0 tls 5/4
+      release 200 37B head 318.4 end 318.5 gap 0.0 tls 0/0
+      release 200 37B head 317.3 end 317.3 gap 0.0 tls 0/0
+      release 200 37B head 316.8 end 316.8 gap 0.0 tls 0/0
+      release 200 37B head 314.1 end 314.1 gap 0.0 tls 0/0
+      release 200 37B head 0.5 end 0.5 gap 0.0 tls 0/0
+    ! 0.resumed: own 8  release 4
+same  nginx-unbuffered again after 2.99 s
+same  nginx-unbuffered again after 3.0 s
+same  nginx-unbuffered again after 3.01 s
+same  nginx-short GET /trailers
+      own     200 10B head 7.3 end 7.3 gap 0.0 tls 1/0
+      own     200 10B head 1.3 end 1.4 gap 0.0 tls 0/0
+      release 200 10B head 5.8 end 5.8 gap 0.0 tls 1/0
+      release 200 10B head 0.6 end 0.7 gap 0.0 tls 0/0
+same  nginx-short GET /trailers?size=9000
+      own     200 10B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     200 10B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 200 10B head 1.5 end 1.6 gap 0.0 tls 1/0
+      release 200 10B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  nginx-short GET /interim
+      own     200 37B head 6012.5 end 6012.6 gap 0.0 tls 1/0
+      own     200 37B head 6006.8 end 6006.8 gap 0.0 tls 0/0
+      release 200 37B head 6007.1 end 6007.1 gap 0.0 tls 1/0
+      release 200 37B head 6010.7 end 6010.7 gap 0.0 tls 0/0
+same  nginx-short GET /until-close
+      own     200 100000B head 63.1 end 87.8 gap 24.6 tls 1/0
+      own     200 100000B head 5.2 end 7.4 gap 2.1 tls 0/0
+      release 200 100000B head 15.7 end 15.8 gap 0.0 tls 1/0
+      release 200 100000B head 2.5 end 5.8 gap 3.2 tls 0/0
+same  nginx-short GET /headers?count=90&size=50
+      own     502 158B head 17.8 end 17.8 gap 0.0 tls 1/0
+      own     502 158B head 1.7 end 1.7 gap 0.0 tls 0/0
+      release 502 158B head 9.8 end 9.8 gap 0.0 tls 1/0
+      release 502 158B head 4.8 end 4.9 gap 0.0 tls 0/0
+same  nginx-short GET /headers?count=98
+      own     502 158B head 3.1 end 3.1 gap 0.0 tls 1/0
+      own     502 158B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 502 158B head 6.4 end 6.4 gap 0.0 tls 1/0
+      release 502 158B head 2.8 end 2.8 gap 0.0 tls 0/0
+same  nginx-short GET /headers?count=120&size=10
+      own     0 0B head None end 8.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18413/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 7.2 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18413/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 8.2 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18413/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 3.3 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18413/headers?count=120&size=10) | message head is too large
+same  nginx-short GET /headers?count=5&size=6000
+      own     502 158B head 3.0 end 3.0 gap 0.0 tls 1/0
+      own     502 158B head 1.6 end 1.6 gap 0.0 tls 0/0
+      release 502 158B head 3.9 end 3.9 gap 0.0 tls 1/0
+      release 502 158B head 5.1 end 5.1 gap 0.0 tls 0/0
+same  nginx-short GET /headers?count=50&size=1200
+      own     502 158B head 10.7 end 10.7 gap 0.0 tls 1/0
+      own     502 158B head 1.9 end 1.9 gap 0.0 tls 0/0
+      release 502 158B head 8.5 end 8.5 gap 0.0 tls 1/0
+      release 502 158B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  nginx-short GET /status?code=204
+      own     204 0B head 7.3 end 7.4 gap 0.0 tls 1/0
+      own     204 0B head 1.5 end 1.5 gap 0.0 tls 0/0
+      release 204 0B head 2.4 end 2.4 gap 0.0 tls 1/0
+      release 204 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  nginx-short GET /status?code=304
+      own     304 0B head 3.1 end 3.1 gap 0.0 tls 1/0
+      own     304 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 304 0B head 7.5 end 7.5 gap 0.0 tls 1/0
+      release 304 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  nginx-short GET /status?code=205
+      own     205 0B head 5.2 end 5.2 gap 0.0 tls 1/0
+      own     205 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 205 0B head 4.1 end 4.2 gap 0.0 tls 1/0
+      release 205 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-short GET /status?code=500
+      own     500 0B head 3.0 end 3.0 gap 0.0 tls 1/0
+      own     500 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 500 0B head 6.4 end 6.4 gap 0.0 tls 1/0
+      release 500 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-short GET /bytes?size=30000000
+      own     200 30000000B head 224.4 end 368.0 gap 11.1 tls 1/0
+      own     200 30000000B head 131.5 end 265.8 gap 17.4 tls 0/0
+      release 200 30000000B head 74.0 end 211.8 gap 9.6 tls 1/0
+      release 200 30000000B head 60.2 end 159.6 gap 13.3 tls 0/0
+same  nginx-short GET /break
+      own     200 50000B head 2.8 end 54.9 gap 52.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 2.5 end 56.2 gap 53.5 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 7.7 end 60.4 gap 52.6 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 13.4 end 63.7 gap 50.1 tls 1/2 ERROR error decoding response body | end of file before message length reached
+same  nginx-short GET /break?chunked
+      own     200 50000B head 7.0 end 60.2 gap 53.1 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 6.6 end 59.9 gap 53.2 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 8.9 end 59.6 gap 50.6 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 2.1 end 53.8 gap 51.4 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  nginx-short GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 2019.1 end 2019.2 gap 0.0 tls 1/0
+      own     200 25124B head 2006.9 end 2007.0 gap 0.0 tls 0/0
+      release 200 25124B head 2014.9 end 2014.9 gap 0.0 tls 1/0
+      release 200 25124B head 2013.5 end 2013.6 gap 0.0 tls 0/0
+same  nginx-short GET /bytes?size=0
+      own     200 0B head 3.0 end 3.0 gap 0.0 tls 1/0
+      own     200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 0B head 8.7 end 8.7 gap 0.0 tls 1/0
+      release 200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  nginx-short GET /slow?ms=1200
+      own     200 37B head 1205.5 end 1205.5 gap 0.0 tls 1/0
+      own     200 37B head 1208.0 end 1208.0 gap 0.0 tls 0/0
+      release 200 37B head 1215.0 end 1215.0 gap 0.0 tls 1/0
+      release 200 37B head 1205.0 end 1205.0 gap 0.0 tls 0/0
+same  nginx-short HEAD /bytes?size=5000
+      own     200 0B head 6.3 end 6.3 gap 0.0 tls 1/0
+      own     200 0B head 0.2 end 0.2 gap 0.0 tls 0/0
+      release 200 0B head 2.1 end 2.1 gap 0.0 tls 1/0
+      release 200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  nginx-short HEAD /trailers
+      own     0 0B head None end 30000.5 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30009.1 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30001.3 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.7 gap 0.0 tls 1/2 ERROR answer
+same  nginx-short HEAD /until-close
+      own     200 0B head 12.7 end 12.7 gap 0.0 tls 1/0
+      own     200 0B head 1.3 end 1.3 gap 0.0 tls 0/0
+      release 200 0B head 9.3 end 9.3 gap 0.0 tls 1/0
+      release 200 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-short reads the first 100 bytes only
+      own     200 8064B head 12.2 end 12.4 gap 0.0 tls 1/0
+      own     200 37B head 3.4 end 3.4 gap 0.0 tls 1/2
+      release 200 8064B head 11.1 end 11.1 gap 0.0 tls 1/0
+      release 200 37B head 3.1 end 3.1 gap 0.0 tls 1/2
+same  nginx-short 5 at once, then 1
+      own     200 37B head 309.5 end 309.5 gap 0.0 tls 5/8
+      own     200 37B head 311.2 end 311.2 gap 0.0 tls 0/0
+      own     200 37B head 308.8 end 308.9 gap 0.0 tls 0/0
+      own     200 37B head 306.4 end 306.4 gap 0.0 tls 0/0
+      own     200 37B head 305.2 end 305.2 gap 0.0 tls 0/0
+      own     200 37B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 37B head 321.1 end 321.1 gap 0.0 tls 5/8
+      release 200 37B head 319.7 end 319.7 gap 0.0 tls 0/0
+      release 200 37B head 317.7 end 317.7 gap 0.0 tls 0/0
+      release 200 37B head 315.4 end 315.4 gap 0.0 tls 0/0
+      release 200 37B head 314.8 end 314.8 gap 0.0 tls 0/0
+      release 200 37B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  nginx-short again after 0.95 s
+same  nginx-short again after 0.99 s
+same  nginx-short again after 1.0 s
+same  nginx-short again after 1.01 s
+same  nginx-tls12 GET /trailers
+      own     200 10B head 5.2 end 5.3 gap 0.0 tls 1/0
+      own     200 10B head 6.5 end 6.6 gap 0.0 tls 0/0
+      release 200 10B head 4.3 end 4.3 gap 0.0 tls 1/0
+      release 200 10B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  nginx-tls12 GET /trailers?size=9000
+      own     200 10B head 3.6 end 3.6 gap 0.0 tls 1/0
+      own     200 10B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 10B head 3.4 end 3.5 gap 0.0 tls 1/0
+      release 200 10B head 0.5 end 0.6 gap 0.0 tls 0/0
+same  nginx-tls12 GET /interim
+      own     200 37B head 3.5 end 3.5 gap 0.0 tls 1/0
+      own     200 37B head 6003.4 end 6003.4 gap 0.0 tls 0/0
+      release 200 37B head 11.7 end 11.7 gap 0.0 tls 1/0
+      release 200 37B head 5996.0 end 5996.1 gap 0.0 tls 0/0
+same  nginx-tls12 GET /until-close
+      own     200 100000B head 9.3 end 9.5 gap 0.0 tls 1/0
+      own     200 100000B head 0.7 end 1.0 gap 0.0 tls 0/0
+      release 200 100000B head 8.0 end 9.2 gap 0.1 tls 1/0
+      release 200 100000B head 5.4 end 5.6 gap 0.0 tls 0/0
+same  nginx-tls12 GET /headers?count=90&size=50
+      own     502 158B head 7.8 end 7.8 gap 0.0 tls 1/0
+      own     502 158B head 13.5 end 13.5 gap 0.0 tls 0/0
+      release 502 158B head 19.4 end 19.4 gap 0.0 tls 1/0
+      release 502 158B head 10.3 end 10.3 gap 0.0 tls 0/0
+same  nginx-tls12 GET /headers?count=98
+      own     502 158B head 15.0 end 15.1 gap 0.0 tls 1/0
+      own     502 158B head 3.7 end 3.7 gap 0.0 tls 0/0
+      release 502 158B head 2.6 end 2.6 gap 0.0 tls 1/0
+      release 502 158B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-tls12 GET /headers?count=120&size=10
+      own     0 0B head None end 7.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18414/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 0.7 gap 0.0 tls 1/1 ERROR error sending request for url (https://localhost:18414/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 2.0 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18414/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 1.5 gap 0.0 tls 1/1 ERROR error sending request for url (https://localhost:18414/headers?count=120&size=10) | message head is too large
+same  nginx-tls12 GET /headers?count=5&size=6000
+      own     502 158B head 2.8 end 2.8 gap 0.0 tls 1/0
+      own     502 158B head 3.7 end 3.7 gap 0.0 tls 0/0
+      release 502 158B head 8.1 end 8.1 gap 0.0 tls 1/0
+      release 502 158B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  nginx-tls12 GET /headers?count=50&size=1200
+      own     502 158B head 4.0 end 4.0 gap 0.0 tls 1/0
+      own     502 158B head 4.4 end 4.4 gap 0.0 tls 0/0
+      release 502 158B head 7.6 end 7.6 gap 0.0 tls 1/0
+      release 502 158B head 3.1 end 3.1 gap 0.0 tls 0/0
+same  nginx-tls12 GET /status?code=204
+      own     204 0B head 10.4 end 10.4 gap 0.0 tls 1/0
+      own     204 0B head 1.6 end 1.7 gap 0.0 tls 0/0
+      release 204 0B head 7.6 end 7.7 gap 0.0 tls 1/0
+      release 204 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-tls12 GET /status?code=304
+      own     304 0B head 3.9 end 3.9 gap 0.0 tls 1/0
+      own     304 0B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 304 0B head 5.2 end 5.2 gap 0.0 tls 1/0
+      release 304 0B head 4.0 end 4.1 gap 0.0 tls 0/0
+same  nginx-tls12 GET /status?code=205
+      own     205 0B head 6.3 end 6.3 gap 0.0 tls 1/0
+      own     205 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 205 0B head 8.3 end 8.3 gap 0.0 tls 1/0
+      release 205 0B head 1.3 end 1.3 gap 0.0 tls 0/0
+same  nginx-tls12 GET /status?code=500
+      own     500 0B head 10.0 end 10.1 gap 0.0 tls 1/0
+      own     500 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 500 0B head 4.8 end 4.8 gap 0.0 tls 1/0
+      release 500 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  nginx-tls12 GET /bytes?size=30000000
+      own     200 30000000B head 66.7 end 244.0 gap 12.6 tls 1/0
+      own     200 30000000B head 58.2 end 145.7 gap 6.1 tls 0/0
+      release 200 30000000B head 69.0 end 212.8 gap 12.3 tls 1/0
+      release 200 30000000B head 45.1 end 236.4 gap 22.2 tls 0/0
+same  nginx-tls12 GET /break
+      own     200 50000B head 5.1 end 61.5 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 2.9 end 54.3 gap 1.0 tls 1/1 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 10.2 end 60.6 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 7.0 end 57.0 gap 0.0 tls 1/1 ERROR error decoding response body | end of file before message length reached
+same  nginx-tls12 GET /break?chunked
+      own     200 50000B head 8.4 end 62.8 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 3.9 end 54.8 gap 0.0 tls 1/1 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 3.5 end 57.5 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 2.5 end 53.5 gap 0.0 tls 1/1 ERROR error decoding response body | unexpected EOF during chunk size line
+same  nginx-tls12 GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 9.8 end 2011.9 gap 1502.2 tls 1/0
+      own     200 25124B head 4.0 end 2016.7 gap 1501.3 tls 0/0
+      release 200 25124B head 13.4 end 2023.3 gap 1511.8 tls 1/0
+      release 200 25124B head 5.1 end 2013.0 gap 1501.7 tls 0/0
+same  nginx-tls12 GET /bytes?size=0
+      own     200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      own     200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 0B head 3.1 end 3.1 gap 0.0 tls 1/0
+      release 200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  nginx-tls12 GET /slow?ms=1200
+      own     200 37B head 1207.3 end 1207.3 gap 0.0 tls 1/0
+      own     200 37B head 1202.1 end 1202.2 gap 0.0 tls 0/0
+      release 200 37B head 1206.4 end 1206.4 gap 0.0 tls 1/0
+      release 200 37B head 1203.2 end 1203.2 gap 0.0 tls 0/0
+same  nginx-tls12 HEAD /bytes?size=5000
+      own     200 0B head 11.2 end 11.2 gap 0.0 tls 1/0
+      own     200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 0B head 15.0 end 15.0 gap 0.0 tls 1/0
+      release 200 0B head 7.0 end 7.0 gap 0.0 tls 0/0
+same  nginx-tls12 HEAD /trailers
+      own     0 0B head None end 30001.9 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30003.4 gap 0.0 tls 1/1 ERROR answer
+      release 0 0B head None end 30001.0 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30002.3 gap 0.0 tls 1/1 ERROR answer
+same  nginx-tls12 HEAD /until-close
+      own     200 0B head 16.2 end 16.2 gap 0.0 tls 1/0
+      own     200 0B head 5.7 end 5.7 gap 0.0 tls 0/0
+      release 200 0B head 9.9 end 9.9 gap 0.0 tls 1/0
+      release 200 0B head 4.0 end 4.0 gap 0.0 tls 0/0
+DIFF  nginx-tls12 reads the first 100 bytes only
+      own     200 2672B head 60.5 end 60.7 gap 0.0 tls 1/0
+      own     200 37B head 5.8 end 5.9 gap 0.0 tls 1/1
+      release 200 8064B head 25.0 end 25.0 gap 0.0 tls 1/0
+      release 200 37B head 2.2 end 2.2 gap 0.0 tls 1/1
+    ! 0.length: own 2672  release 8064
+    ! 0.sha: own 2451113dc94697db  release 936a878ebb95ffa0
+DIFF  nginx-tls12 5 at once, then 1
+      own     200 37B head 310.4 end 310.5 gap 0.0 tls 5/2
+      own     200 37B head 309.0 end 309.0 gap 0.0 tls 0/0
+      own     200 37B head 308.1 end 308.1 gap 0.0 tls 0/0
+      own     200 37B head 306.6 end 306.6 gap 0.0 tls 0/0
+      own     200 37B head 305.6 end 305.6 gap 0.0 tls 0/0
+      own     200 37B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 200 37B head 304.9 end 304.9 gap 0.0 tls 5/4
+      release 200 37B head 314.7 end 314.7 gap 0.0 tls 0/0
+      release 200 37B head 313.4 end 313.4 gap 0.0 tls 0/0
+      release 200 37B head 311.9 end 311.9 gap 0.0 tls 0/0
+      release 200 37B head 304.5 end 304.5 gap 0.0 tls 0/0
+      release 200 37B head 0.5 end 0.5 gap 0.0 tls 0/0
+    ! 0.resumed: own 2  release 4
+same  nginx-tls12 again after 2.99 s
+same  nginx-tls12 again after 3.0 s
+same  nginx-tls12 again after 3.01 s
+DIFF  caddy GET /trailers
+      own     200 10B head 341.2 end 341.2 gap 0.0 tls 1/0
+      own     200 10B head 24.2 end 24.2 gap 0.0 tls 0/0
+      release 200 10B head 26.9 end 26.9 gap 0.0 tls 1/0
+      release 200 10B head 5.1 end 5.2 gap 0.0 tls 0/0
+    ! 0.headers: own ['date', 'trailer: X-More, X-Check', 'via: 1.1 Caddy', 'transfer-encoding: chunked']  release ['date', 'trailer: X-Check, X-More', 'via: 1.1 Caddy', 'transfer-encoding: chunked']
+    ! 1.headers: own ['date', 'trailer: X-Check, X-More', 'via: 1.1 Caddy', 'transfer-encoding: chunked']  release ['date', 'trailer: X-More, X-Check', 'via: 1.1 Caddy', 'transfer-encoding: chunked']
+same  caddy GET /trailers?size=9000
+      own     200 10B head 26.6 end 35.0 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 10B head 31.4 end 31.5 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 10B head 4.4 end 4.5 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 10B head 9.2 end 9.4 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  caddy GET /interim
+      own     200 37B head 13.7 end 13.7 gap 0.0 tls 1/0
+      own     200 37B head 1.8 end 1.8 gap 0.0 tls 0/0
+      release 200 37B head 9.3 end 9.3 gap 0.0 tls 1/0
+      release 200 37B head 0.8 end 0.9 gap 0.0 tls 0/0
+same  caddy GET /until-close
+      own     200 100000B head 5.2 end 8.6 gap 1.5 tls 1/0
+      own     200 100000B head 3.0 end 4.2 gap 1.0 tls 0/0
+      release 200 100000B head 5.4 end 9.4 gap 0.1 tls 1/0
+      release 200 100000B head 6.2 end 6.3 gap 0.0 tls 0/0
+same  caddy GET /headers?count=90&size=50
+      own     200 37B head 21.7 end 21.7 gap 0.0 tls 1/0
+      own     200 37B head 7.1 end 7.3 gap 0.1 tls 0/0
+      release 200 37B head 18.9 end 19.0 gap 0.0 tls 1/0
+      release 200 37B head 11.4 end 11.5 gap 0.0 tls 0/0
+same  caddy GET /headers?count=98
+      own     0 0B head None end 11.7 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/headers?count=98) | message head is too large
+      own     0 0B head None end 9.4 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18421/headers?count=98) | message head is too large
+      release 0 0B head None end 11.1 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/headers?count=98) | message head is too large
+      release 0 0B head None end 12.8 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18421/headers?count=98) | message head is too large
+same  caddy GET /headers?count=120&size=10
+      own     0 0B head None end 4.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/headers?count=120&size=10) | message head is too large
+      own     0 0B head None end 13.8 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18421/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 11.8 gap 0.0 tls 1/0 ERROR error sending request for url (https://localhost:18421/headers?count=120&size=10) | message head is too large
+      release 0 0B head None end 11.1 gap 0.0 tls 1/2 ERROR error sending request for url (https://localhost:18421/headers?count=120&size=10) | message head is too large
+same  caddy GET /headers?count=5&size=6000
+      own     200 37B head 12.6 end 12.7 gap 0.0 tls 1/0
+      own     200 37B head 8.1 end 8.1 gap 0.0 tls 0/0
+      release 200 37B head 9.2 end 9.2 gap 0.0 tls 1/0
+      release 200 37B head 5.5 end 5.6 gap 0.0 tls 0/0
+same  caddy GET /headers?count=50&size=1200
+      own     200 37B head 6.2 end 6.4 gap 0.1 tls 1/0
+      own     200 37B head 5.7 end 5.9 gap 0.1 tls 0/0
+      release 200 37B head 13.3 end 13.4 gap 0.1 tls 1/0
+      release 200 37B head 1.5 end 1.6 gap 0.0 tls 0/0
+same  caddy GET /status?code=204
+      own     204 0B head 10.8 end 10.9 gap 0.0 tls 1/0
+      own     204 0B head 1.7 end 1.7 gap 0.0 tls 0/0
+      release 204 0B head 7.1 end 7.1 gap 0.0 tls 1/0
+      release 204 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  caddy GET /status?code=304
+      own     304 0B head 11.4 end 11.5 gap 0.0 tls 1/0
+      own     304 0B head 3.4 end 3.4 gap 0.0 tls 0/0
+      release 304 0B head 6.9 end 6.9 gap 0.0 tls 1/0
+      release 304 0B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  caddy GET /status?code=205
+      own     205 0B head 4.4 end 4.5 gap 0.0 tls 1/0
+      own     205 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+      release 205 0B head 9.9 end 9.9 gap 0.0 tls 1/0
+      release 205 0B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  caddy GET /status?code=500
+      own     500 0B head 6.3 end 6.3 gap 0.0 tls 1/0
+      own     500 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 500 0B head 9.0 end 9.0 gap 0.0 tls 1/0
+      release 500 0B head 3.1 end 3.1 gap 0.0 tls 0/0
+DIFF  caddy GET /bytes?size=30000000
+      own     200 30000000B head 56.6 end 200.4 gap 13.0 tls 1/0
+      own     200 30000000B head 33.9 end 176.0 gap 22.3 tls 0/0
+      release 200 30000000B head 52.3 end 146.6 gap 12.6 tls 1/0
+      release 200 30000000B head 67.6 end 194.3 gap 11.7 tls 0/0
+    ! 0.headers: own ['content-length: 30000000', 'date', 'via: 1.1 Caddy']  release ['content-length: 30000000', 'date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8']
+    ! 1.headers: own ['content-length: 30000000', 'date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8']  release ['content-length: 30000000', 'date', 'via: 1.1 Caddy']
+DIFF  caddy GET /break
+      own     200 50000B head 7.7 end 62.1 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 4.0 end 71.0 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 4.8 end 60.0 gap 0.1 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 6.9 end 62.3 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+    ! 0.headers: own ['content-length: 100000', 'date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8']  release ['content-length: 100000', 'date', 'via: 1.1 Caddy']
+    ! 1.headers: own ['content-length: 100000', 'date', 'via: 1.1 Caddy']  release ['content-length: 100000', 'date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8']
+DIFF  caddy GET /break?chunked
+      own     200 50000B head 5.9 end 57.9 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 10.5 end 62.8 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 4.0 end 56.4 gap 0.1 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 5.5 end 58.1 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+    ! 1.headers: own ['date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8', 'transfer-encoding: chunked']  release ['date', 'via: 1.1 Caddy', 'transfer-encoding: chunked']
+same  caddy GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 3.0 end 2009.0 gap 1500.3 tls 1/0
+      own     200 25124B head 3.9 end 2009.9 gap 1505.5 tls 0/0
+      release 200 25124B head 7.4 end 2017.0 gap 1504.5 tls 1/0
+      release 200 25124B head 2.7 end 2020.2 gap 1511.0 tls 0/0
+same  caddy GET /bytes?size=0
+      own     200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      own     200 0B head 2.0 end 2.0 gap 0.0 tls 0/0
+      release 200 0B head 7.0 end 7.0 gap 0.0 tls 1/0
+      release 200 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  caddy GET /slow?ms=1200
+      own     200 37B head 1207.6 end 1207.6 gap 0.0 tls 1/0
+      own     200 37B head 1203.4 end 1203.4 gap 0.0 tls 0/0
+      release 200 37B head 1209.2 end 1209.2 gap 0.0 tls 1/0
+      release 200 37B head 1205.2 end 1205.2 gap 0.0 tls 0/0
+same  caddy HEAD /bytes?size=5000
+      own     200 0B head 4.3 end 4.4 gap 0.0 tls 1/0
+      own     200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 0B head 4.9 end 4.9 gap 0.0 tls 1/0
+      release 200 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  caddy HEAD /trailers
+      own     0 0B head None end 30002.5 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30000.8 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30001.8 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.5 gap 0.0 tls 1/2 ERROR answer
+same  caddy HEAD /until-close
+      own     200 0B head 16.8 end 16.9 gap 0.0 tls 1/0
+      own     200 0B head 6.8 end 6.8 gap 0.0 tls 0/0
+      release 200 0B head 11.8 end 11.8 gap 0.0 tls 1/0
+      release 200 0B head 5.7 end 5.7 gap 0.0 tls 0/0
+DIFF  caddy reads the first 100 bytes only
+      own     200 2372B head 13.5 end 13.8 gap 0.0 tls 1/0
+      own     200 37B head 15.5 end 17.4 gap 1.9 tls 1/2
+      release 200 8054B head 16.3 end 16.3 gap 0.0 tls 1/0
+      release 200 37B head 13.0 end 13.2 gap 0.1 tls 1/2
+    ! 0.headers: own ['content-length: 3000000', 'date', 'via: 1.1 Caddy']  release ['content-length: 3000000', 'date', 'via: 1.1 Caddy', 'content-type: text/plain; charset=utf-8']
+    ! 0.length: own 2372  release 8054
+    ! 0.sha: own 73b682fa39a89371  release 6afe86cceb06cc09
+DIFF  caddy 5 at once, then 1
+      own     200 37B head 312.9 end 312.9 gap 0.0 tls 0/0
+      own     200 37B head 312.7 end 314.0 gap 1.3 tls 0/0
+      own     200 37B head 311.4 end 311.5 gap 0.1 tls 5/6
+      own     200 37B head 314.8 end 314.8 gap 0.0 tls 0/0
+      own     200 37B head 314.2 end 314.4 gap 0.2 tls 0/0
+      own     200 37B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 37B head 307.9 end 308.0 gap 0.0 tls 5/2
+      release 200 37B head 315.1 end 315.1 gap 0.0 tls 0/0
+      release 200 37B head 311.7 end 311.8 gap 0.0 tls 0/0
+      release 200 37B head 310.9 end 311.1 gap 0.2 tls 0/0
+      release 200 37B head 310.2 end 310.2 gap 0.0 tls 0/0
+      release 200 37B head 4.2 end 4.2 gap 0.0 tls 0/0
+    ! 0.handshakes: own []  release ['TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256']
+    ! 0.alpn: own []  release ['ALPN protocol is Some(b"http/1.1")']
+    ! 0.resumed: own 0  release 2
+    ! 2.handshakes: own ['TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256', 'TLS13_AES_128_GCM_SHA256']  release []
+    ! 2.alpn: own ['ALPN protocol is Some(b"http/1.1")']  release []
+    ! 2.resumed: own 6  release 0
+same  caddy again after 2.99 s
+same  caddy again after 3.0 s
+same  caddy again after 3.01 s
+same  haproxy GET /trailers
+      own     200 10B head 67.0 end 67.0 gap 0.0 tls 1/0
+      own     200 10B head 2.3 end 2.3 gap 0.0 tls 0/0
+      release 200 10B head 8.2 end 9.5 gap 1.1 tls 1/0
+      release 200 10B head 2.4 end 2.5 gap 0.0 tls 0/0
+same  haproxy GET /trailers?size=9000
+      own     200 10B head 13.5 end 13.6 gap 0.0 tls 1/0
+      own     200 10B head 1.7 end 1.8 gap 0.0 tls 0/0
+      release 200 10B head 5.4 end 5.5 gap 0.0 tls 1/0
+      release 200 10B head 1.3 end 1.3 gap 0.0 tls 0/0
+same  haproxy GET /interim
+      own     200 37B head 5.4 end 5.4 gap 0.0 tls 1/0
+      own     200 37B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 200 37B head 5.7 end 5.7 gap 0.0 tls 1/0
+      release 200 37B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  haproxy GET /until-close
+      own     200 100000B head 7.4 end 7.6 gap 0.0 tls 1/0
+      own     200 100000B head 4.1 end 4.2 gap 0.0 tls 1/2
+      release 200 100000B head 7.0 end 7.3 gap 0.1 tls 1/0
+      release 200 100000B head 7.6 end 8.0 gap 0.1 tls 1/2
+same  haproxy GET /headers?count=90&size=50
+      own     200 37B head 4.2 end 4.3 gap 0.0 tls 1/0
+      own     200 37B head 1.8 end 1.9 gap 0.0 tls 0/0
+      release 200 37B head 7.5 end 7.6 gap 0.1 tls 1/0
+      release 200 37B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  haproxy GET /headers?count=98
+      own     502 107B head 6.7 end 6.7 gap 0.0 tls 1/0
+      own     502 107B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 502 107B head 4.4 end 4.4 gap 0.0 tls 1/0
+      release 502 107B head 3.5 end 3.5 gap 0.0 tls 0/0
+same  haproxy GET /headers?count=120&size=10
+      own     502 107B head 5.6 end 5.6 gap 0.0 tls 1/0
+      own     502 107B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 502 107B head 3.7 end 3.7 gap 0.0 tls 1/0
+      release 502 107B head 5.7 end 5.7 gap 0.0 tls 0/0
+same  haproxy GET /headers?count=5&size=6000
+      own     502 107B head 5.8 end 5.8 gap 0.0 tls 1/0
+      own     502 107B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 502 107B head 4.1 end 4.1 gap 0.0 tls 1/0
+      release 502 107B head 1.7 end 1.7 gap 0.0 tls 0/0
+same  haproxy GET /headers?count=50&size=1200
+      own     502 107B head 8.0 end 8.0 gap 0.0 tls 1/0
+      own     502 107B head 3.8 end 3.9 gap 0.0 tls 0/0
+      release 502 107B head 5.0 end 5.0 gap 0.0 tls 1/0
+      release 502 107B head 3.2 end 3.3 gap 0.0 tls 0/0
+same  haproxy GET /status?code=204
+      own     204 0B head 3.8 end 3.8 gap 0.0 tls 1/0
+      own     204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+      release 204 0B head 2.8 end 2.8 gap 0.0 tls 1/0
+      release 204 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  haproxy GET /status?code=304
+      own     304 0B head 3.3 end 3.3 gap 0.0 tls 1/0
+      own     304 0B head 0.2 end 0.3 gap 0.0 tls 0/0
+      release 304 0B head 3.6 end 3.6 gap 0.0 tls 1/0
+      release 304 0B head 0.3 end 0.3 gap 0.0 tls 0/0
+same  haproxy GET /status?code=205
+      own     205 0B head 5.6 end 5.7 gap 0.0 tls 1/0
+      own     205 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 205 0B head 4.7 end 4.7 gap 0.0 tls 1/0
+      release 205 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  haproxy GET /status?code=500
+      own     500 0B head 7.4 end 7.4 gap 0.0 tls 1/0
+      own     500 0B head 0.4 end 0.5 gap 0.0 tls 0/0
+      release 500 0B head 7.1 end 7.1 gap 0.0 tls 1/0
+      release 500 0B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  haproxy GET /bytes?size=30000000
+      own     200 30000000B head 36.3 end 92.6 gap 3.1 tls 1/0
+      own     200 30000000B head 44.3 end 121.5 gap 4.7 tls 0/0
+      release 200 30000000B head 50.9 end 117.4 gap 4.4 tls 1/0
+      release 200 30000000B head 42.4 end 108.6 gap 4.4 tls 0/0
+same  haproxy GET /break
+      own     200 50000B head 3.3 end 54.5 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 5.8 end 56.3 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 5.9 end 58.1 gap 0.1 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 5.1 end 55.6 gap 0.1 tls 1/2 ERROR error decoding response body | end of file before message length reached
+same  haproxy GET /break?chunked
+      own     200 50000B head 5.1 end 57.2 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 4.6 end 55.2 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 3.7 end 54.5 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 2.1 end 54.7 gap 0.1 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  haproxy GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 4.2 end 2009.1 gap 1500.9 tls 1/0
+      own     200 25124B head 1.9 end 2006.7 gap 1501.5 tls 0/0
+      release 200 25124B head 5.4 end 2018.1 gap 1502.2 tls 1/0
+      release 200 25124B head 3.2 end 2013.0 gap 1502.0 tls 0/0
+same  haproxy GET /bytes?size=0
+      own     200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      own     200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 0B head 2.4 end 2.4 gap 0.0 tls 1/0
+      release 200 0B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  haproxy GET /slow?ms=1200
+      own     200 37B head 1206.5 end 1206.6 gap 0.0 tls 1/0
+      own     200 37B head 1202.1 end 1202.1 gap 0.0 tls 0/0
+      release 200 37B head 1211.7 end 1211.7 gap 0.0 tls 1/0
+      release 200 37B head 1202.3 end 1202.3 gap 0.0 tls 0/0
+same  haproxy HEAD /bytes?size=5000
+      own     200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      own     200 0B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 0B head 3.9 end 3.9 gap 0.0 tls 1/0
+      release 200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  haproxy HEAD /trailers
+      own     0 0B head None end 30001.4 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30002.1 gap 0.0 tls 1/2 ERROR answer
+      release 0 0B head None end 30001.0 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.9 gap 0.0 tls 1/2 ERROR answer
+same  haproxy HEAD /until-close
+      own     200 0B head 5.8 end 5.8 gap 0.0 tls 1/0
+      own     200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 0B head 2.5 end 2.6 gap 0.0 tls 1/0
+      release 200 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  haproxy reads the first 100 bytes only
+      own     200 8088B head 10.2 end 11.1 gap 0.0 tls 1/0
+      own     200 37B head 1.4 end 1.4 gap 0.0 tls 1/2
+      release 200 8088B head 9.4 end 9.4 gap 0.0 tls 1/0
+      release 200 37B head 4.4 end 4.4 gap 0.0 tls 1/2
+same  haproxy 5 at once, then 1
+      own     200 37B head 305.0 end 305.0 gap 0.0 tls 5/6
+      own     200 37B head 309.2 end 309.2 gap 0.0 tls 0/0
+      own     200 37B head 309.1 end 309.1 gap 0.0 tls 0/0
+      own     200 37B head 305.5 end 305.5 gap 0.0 tls 0/0
+      own     200 37B head 306.8 end 306.9 gap 0.0 tls 0/0
+      own     200 37B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 200 37B head 306.5 end 306.5 gap 0.0 tls 5/6
+      release 200 37B head 306.7 end 306.9 gap 0.0 tls 0/0
+      release 200 37B head 305.1 end 305.1 gap 0.0 tls 0/0
+      release 200 37B head 304.5 end 304.5 gap 0.0 tls 0/0
+      release 200 37B head 303.3 end 303.4 gap 0.0 tls 0/0
+      release 200 37B head 1.8 end 1.8 gap 0.0 tls 0/0
+same  haproxy again after 2.99 s
+DIFF  haproxy again after 3.0 s
+      own       4x 200 39B f46f tls1 / 0 0B e3b0 tls0 error sending request for url (https://localhost:18431/echo) | connection closed before message completed
+      release   3x 200 39B f46f tls1 / 200 39B f46f tls1
+      release   1x 200 39B f46f tls1 / 0 0B e3b0 tls0 error sending request for url (https://localhost:18431/echo) | connection closed before message completed
+same  haproxy again after 3.01 s
+same  envoy GET /trailers
+      own     200 10B head 163.4 end 163.5 gap 0.0 tls 1/0
+      own     200 10B head 3.8 end 3.8 gap 0.0 tls 0/0
+      release 200 10B head 11.1 end 11.1 gap 0.0 tls 1/0
+      release 200 10B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  envoy GET /trailers?size=9000
+      own     200 10B head 7.0 end 7.0 gap 0.0 tls 1/0
+      own     200 10B head 3.2 end 3.2 gap 0.0 tls 0/0
+      release 200 10B head 24.6 end 24.6 gap 0.0 tls 1/0
+      release 200 10B head 2.8 end 2.9 gap 0.0 tls 0/0
+same  envoy GET /interim
+      own     200 37B head 19.0 end 19.1 gap 0.0 tls 1/0
+      own     200 37B head 2.1 end 2.2 gap 0.0 tls 0/0
+      release 200 37B head 9.2 end 9.2 gap 0.0 tls 1/0
+      release 200 37B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  envoy GET /until-close
+      own     200 100000B head 7.7 end 7.8 gap 0.0 tls 1/0
+      own     200 100000B head 3.0 end 3.1 gap 0.0 tls 0/0
+      release 200 100000B head 34.0 end 34.2 gap 0.1 tls 1/0
+      release 200 100000B head 16.3 end 16.4 gap 0.0 tls 0/0
+same  envoy GET /headers?count=90&size=50
+      own     200 37B head 19.9 end 20.0 gap 0.0 tls 1/0
+      own     200 37B head 2.3 end 2.3 gap 0.0 tls 0/0
+      release 200 37B head 5.4 end 5.5 gap 0.0 tls 1/0
+      release 200 37B head 3.7 end 3.7 gap 0.0 tls 0/0
+same  envoy GET /headers?count=98
+      own     502 87B head 48.5 end 48.5 gap 0.0 tls 1/0
+      own     502 87B head 5.2 end 5.2 gap 0.0 tls 0/0
+      release 502 87B head 4.0 end 4.0 gap 0.0 tls 1/0
+      release 502 87B head 15.0 end 15.0 gap 0.0 tls 0/0
+same  envoy GET /headers?count=120&size=10
+      own     502 87B head 4.5 end 4.6 gap 0.0 tls 1/0
+      own     502 87B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 502 87B head 4.7 end 4.7 gap 0.0 tls 1/0
+      release 502 87B head 3.8 end 3.8 gap 0.0 tls 0/0
+same  envoy GET /headers?count=5&size=6000
+      own     200 37B head 7.7 end 7.8 gap 0.0 tls 1/0
+      own     200 37B head 1.5 end 1.6 gap 0.0 tls 0/0
+      release 200 37B head 8.9 end 9.0 gap 0.0 tls 1/0
+      release 200 37B head 1.7 end 1.7 gap 0.0 tls 0/0
+same  envoy GET /headers?count=50&size=1200
+      own     200 37B head 9.3 end 9.5 gap 0.1 tls 1/0
+      own     200 37B head 1.6 end 1.7 gap 0.1 tls 0/0
+      release 200 37B head 11.2 end 11.3 gap 0.1 tls 1/0
+      release 200 37B head 4.8 end 4.8 gap 0.1 tls 0/0
+same  envoy GET /status?code=204
+      own     204 0B head 8.3 end 8.4 gap 0.0 tls 1/0
+      own     204 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 204 0B head 6.1 end 6.1 gap 0.0 tls 1/0
+      release 204 0B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  envoy GET /status?code=304
+      own     304 0B head 8.6 end 8.6 gap 0.0 tls 1/0
+      own     304 0B head 3.0 end 3.1 gap 0.0 tls 0/0
+      release 304 0B head 10.5 end 10.5 gap 0.0 tls 1/0
+      release 304 0B head 3.9 end 3.9 gap 0.0 tls 0/0
+same  envoy GET /status?code=205
+      own     205 0B head 4.0 end 4.0 gap 0.0 tls 1/0
+      own     205 0B head 0.9 end 1.0 gap 0.0 tls 0/0
+      release 205 0B head 5.3 end 5.3 gap 0.0 tls 1/0
+      release 205 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  envoy GET /status?code=500
+      own     500 0B head 3.8 end 3.8 gap 0.0 tls 1/0
+      own     500 0B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 500 0B head 3.0 end 3.0 gap 0.0 tls 1/0
+      release 500 0B head 2.5 end 2.5 gap 0.0 tls 0/0
+same  envoy GET /bytes?size=30000000
+      own     200 30000000B head 62.2 end 157.9 gap 18.8 tls 1/0
+      own     200 30000000B head 32.6 end 95.7 gap 4.7 tls 0/0
+      release 200 30000000B head 52.4 end 112.9 gap 3.7 tls 1/0
+      release 200 30000000B head 35.6 end 138.6 gap 19.9 tls 0/0
+same  envoy GET /break
+      own     200 50000B head 3.0 end 1054.8 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      own     200 50000B head 2.6 end 1056.1 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 4.5 end 1058.3 gap 0.0 tls 1/0 ERROR error decoding response body | end of file before message length reached
+      release 200 50000B head 3.1 end 1059.2 gap 0.0 tls 1/2 ERROR error decoding response body | end of file before message length reached
+same  envoy GET /break?chunked
+      own     200 50000B head 4.3 end 1056.7 gap 0.0 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      own     200 50000B head 5.5 end 1060.3 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 5.4 end 1058.2 gap 0.2 tls 1/0 ERROR error decoding response body | unexpected EOF during chunk size line
+      release 200 50000B head 6.3 end 1055.6 gap 0.0 tls 1/2 ERROR error decoding response body | unexpected EOF during chunk size line
+same  envoy GET /sse?pauses=0,0.5,0,1.5,0&size=5000
+      own     200 25124B head 5.2 end 2008.5 gap 1499.8 tls 1/0
+      own     200 25124B head 1.8 end 2007.2 gap 1502.5 tls 0/0
+      release 200 25124B head 96.8 end 2012.6 gap 1502.8 tls 1/0
+      release 200 25124B head 2.2 end 2009.1 gap 1501.7 tls 0/0
+same  envoy GET /bytes?size=0
+      own     200 0B head 2.7 end 2.7 gap 0.0 tls 1/0
+      own     200 0B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 0B head 2.0 end 2.1 gap 0.0 tls 1/0
+      release 200 0B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  envoy GET /slow?ms=1200
+      own     200 37B head 1204.0 end 1204.0 gap 0.0 tls 1/0
+      own     200 37B head 1202.5 end 1202.6 gap 0.0 tls 0/0
+      release 200 37B head 1203.9 end 1203.9 gap 0.0 tls 1/0
+      release 200 37B head 1203.2 end 1203.3 gap 0.0 tls 0/0
+same  envoy HEAD /bytes?size=5000
+      own     200 0B head 3.6 end 3.6 gap 0.0 tls 1/0
+      own     200 0B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 0B head 1.8 end 1.8 gap 0.0 tls 1/0
+      release 200 0B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  envoy HEAD /trailers
+      own     0 0B head None end 30001.5 gap 0.0 tls 1/0 ERROR answer
+      own     0 0B head None end 30001.6 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.2 gap 0.0 tls 1/0 ERROR answer
+      release 0 0B head None end 30001.5 gap 0.0 tls 1/0 ERROR answer
+same  envoy HEAD /until-close
+      own     200 0B head 8.9 end 8.9 gap 0.0 tls 1/0
+      own     200 0B head 4.4 end 4.5 gap 0.0 tls 0/0
+      release 200 0B head 4.5 end 4.5 gap 0.0 tls 1/0
+      release 200 0B head 5.3 end 5.4 gap 0.0 tls 0/0
+same  envoy reads the first 100 bytes only
+      own     200 8061B head 41.6 end 41.7 gap 0.0 tls 1/0
+      own     200 37B head 13.0 end 13.0 gap 0.0 tls 1/2
+      release 200 8061B head 15.3 end 15.3 gap 0.0 tls 1/0
+      release 200 37B head 2.1 end 2.1 gap 0.0 tls 1/2
+DIFF  envoy 5 at once, then 1
+      own     200 37B head 308.6 end 308.6 gap 0.0 tls 0/0
+      own     200 37B head 304.0 end 304.0 gap 0.0 tls 5/0
+      own     200 37B head 306.7 end 306.7 gap 0.0 tls 0/0
+      own     200 37B head 305.8 end 305.8 gap 0.0 tls 0/0
+      own     200 37B head 304.8 end 304.8 gap 0.0 tls 0/0
+      own     200 37B head 1.6 end 1.6 gap 0.0 tls 0/0
+      release 200 37B head 309.4 end 309.4 gap 0.0 tls 0/0
+      release 200 37B head 309.1 end 309.1 gap 0.0 tls 0/0
+      release 200 37B head 304.9 end 305.0 gap 0.0 tls 5/0
+      release 200 37B head 304.4 end 304.4 gap 0.0 tls 0/0
+      release 200 37B head 303.6 end 303.6 gap 0.0 tls 0/0
+      release 200 37B head 0.9 end 0.9 gap 0.0 tls 0/0
+    ! 1.handshakes: own ['TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384']  release []
+    ! 1.alpn: own ['ALPN protocol is Some(b"http/1.1")']  release []
+    ! 2.handshakes: own []  release ['TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384', 'TLS13_AES_256_GCM_SHA384']
+    ! 2.alpn: own []  release ['ALPN protocol is Some(b"http/1.1")']
+same  envoy again after 2.99 s
+same  envoy again after 3.0 s
+same  envoy again after 3.01 s

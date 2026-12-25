@@ -1,0 +1,62 @@
+same  Cloudflare: again after 65 s and after 7 minutes
+      own     200 1442B head 58.5 end 58.6 gap 0.0 tls 1/0
+      own     200 1442B head 22.9 end 23.0 gap 0.0 tls 0/0
+      own     200 1442B head 46.6 end 46.8 gap 0.1 tls 1/1
+      release 200 1442B head 57.5 end 57.5 gap 0.0 tls 1/0
+      release 200 1442B head 23.4 end 23.5 gap 0.0 tls 0/0
+      release 200 1442B head 44.7 end 44.8 gap 0.0 tls 1/1
+same  Cloudflare 2: again after 65 s and after 7 minutes
+      own     403 5321B head 37.1 end 37.2 gap 0.0 tls 1/0
+      own     403 5313B head 50.7 end 50.8 gap 0.0 tls 1/1
+      own     403 5318B head 28.2 end 28.2 gap 0.0 tls 1/1
+      release 403 5322B head 28.9 end 29.0 gap 0.0 tls 1/0
+      release 403 5320B head 49.7 end 49.7 gap 0.1 tls 1/1
+      release 403 5318B head 36.4 end 36.5 gap 0.1 tls 1/1
+DIFF  Fastly: again after 65 s and after 7 minutes
+      own     404 9548B head 95.1 end 95.1 gap 0.0 tls 1/0
+      own     404 9548B head 4.5 end 4.6 gap 0.0 tls 0/0
+      own     404 9548B head 5.1 end 5.4 gap 0.2 tls 0/0
+      release 404 9548B head 83.7 end 83.8 gap 0.0 tls 1/0
+      release 404 9548B head 3.8 end 3.9 gap 0.0 tls 0/0
+      release 404 9548B head 3.9 end 4.7 gap 0.4 tls 0/0
+    ! 0.headers: own ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'age', 'date', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']  release ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'date', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']
+    ! 1.headers: own ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'age', 'date', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']  release ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'date', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']
+    ! 2.headers: own ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'age', 'date', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']  release ['connection', 'content-length', 'server', 'content-type', 'etag', 'x-clacks-overhead', 'strict-transport-security', 'via', 'accept-ranges', 'date', 'age', 'x-served-by', 'x-cache', 'x-cache-hits', 'x-timer', 'vary']
+same  Google: again after 65 s and after 7 minutes
+      own     204 0B head 27.6 end 27.7 gap 0.0 tls 1/0
+      own     204 0B head 17.8 end 17.9 gap 0.0 tls 0/0
+      own     204 0B head 22.2 end 22.5 gap 0.0 tls 1/1
+      release 204 0B head 28.0 end 28.1 gap 0.0 tls 1/0
+      release 204 0B head 7.2 end 7.4 gap 0.0 tls 0/0
+      release 204 0B head 27.9 end 27.9 gap 0.0 tls 1/1
+same  CloudFront: again after 65 s and after 7 minutes
+      own     200 3588B head 35.2 end 35.2 gap 0.0 tls 1/0
+      own     200 3588B head 7.8 end 8.3 gap 0.0 tls 0/0
+      own     200 3588B head 190.6 end 190.7 gap 0.0 tls 1/1
+      release 200 3588B head 23.7 end 23.7 gap 0.0 tls 1/0
+      release 200 3588B head 7.1 end 7.1 gap 0.0 tls 0/0
+      release 200 3588B head 192.6 end 192.9 gap 0.0 tls 1/1
+same  Akamai: again after 65 s and after 7 minutes
+      own     200 6351B head 30.7 end 30.7 gap 0.0 tls 1/0
+      own     200 6351B head 14.5 end 14.5 gap 0.0 tls 0/0
+      own     200 6351B head 16.2 end 16.2 gap 0.0 tls 0/0
+      release 200 6351B head 41.6 end 41.6 gap 0.0 tls 1/0
+      release 200 6351B head 15.2 end 15.3 gap 0.0 tls 0/0
+      release 200 6351B head 16.4 end 16.5 gap 0.0 tls 0/0
+same  nginx: again after 65 s and after 7 minutes
+      own     301 0B head 135.2 end 135.2 gap 0.0 tls 1/0
+      own     301 0B head 19.8 end 19.9 gap 0.0 tls 0/0
+      own     301 0B head 30.0 end 30.1 gap 0.0 tls 1/1
+      release 301 0B head 83.5 end 83.5 gap 0.0 tls 1/0
+      release 301 0B head 14.1 end 14.1 gap 0.0 tls 0/0
+      release 301 0B head 43.4 end 43.4 gap 0.0 tls 1/1
+DIFF  GitHub: again after 65 s and after 7 minutes
+      own     200 13B head 24.8 end 24.8 gap 0.0 tls 1/0
+      own     200 13B head 4.7 end 4.7 gap 0.0 tls 0/0
+      own     200 13B head 5.0 end 5.1 gap 0.0 tls 0/0
+      release 200 13B head 22.4 end 22.4 gap 0.0 tls 1/0
+      release 200 13B head 4.5 end 4.5 gap 0.0 tls 0/0
+      release 200 13B head 5.3 end 5.6 gap 0.0 tls 0/0
+    ! 0.headers: own ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte  release ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte
+    ! 1.headers: own ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte  release ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte
+    ! 2.headers: own ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte  release ['connection', 'content-length', 'access-control-allow-origin', 'content-security-policy', 'cross-origin-opener-policy', 'cross-origin-resource-policy', 'origin-agent-cluster', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control', 'x-download-options', 'x-frame-options', 'x-permitte

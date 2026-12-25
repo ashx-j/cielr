@@ -1,0 +1,442 @@
+same  HTTP/1.1 200 Connection established, by 100000
+      own     200 42B head 24.3 end 24.3 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 42B head 22.8 end 22.8 gap 0.0 tls 1/0
+      release 200 42B head 42.4 end 42.4 gap 0.0 tls 0/0
+same  HTTP/1.1 200 Connection established, by 3
+      own     200 42B head 36.7 end 36.7 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 37.2 end 37.2 gap 0.0 tls 1/0
+      release 200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  HTTP/1.0 200 with headers, by 100000
+      own     200 42B head 22.7 end 22.7 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 22.8 end 22.8 gap 0.0 tls 1/0
+      release 200 42B head 41.6 end 41.6 gap 0.0 tls 0/0
+same  HTTP/1.0 200 with headers, by 3
+      own     200 42B head 50.5 end 50.5 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 42B head 51.2 end 51.3 gap 0.0 tls 1/0
+      release 200 42B head 41.1 end 41.1 gap 0.0 tls 0/0
+same  200 without a reason, by 100000
+      own     200 42B head 23.1 end 23.1 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 22.6 end 22.6 gap 0.0 tls 1/0
+      release 200 42B head 42.0 end 42.0 gap 0.0 tls 0/0
+same  200 without a reason, by 3
+      own     200 42B head 28.7 end 28.7 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 42B head 29.2 end 29.2 gap 0.0 tls 1/0
+      release 200 42B head 41.4 end 41.4 gap 0.0 tls 0/0
+same  200 with content-length: 0, by 100000
+      own     200 42B head 24.0 end 24.0 gap 0.0 tls 1/0
+      own     200 42B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 200 42B head 23.6 end 23.6 gap 0.0 tls 1/0
+      release 200 42B head 2.8 end 2.8 gap 0.0 tls 0/0
+same  200 with content-length: 0, by 3
+      own     200 42B head 37.7 end 37.8 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 38.3 end 38.4 gap 0.0 tls 1/0
+      release 200 42B head 41.6 end 41.7 gap 0.0 tls 0/0
+same  200 with transfer-encoding, by 100000
+      own     200 42B head 22.6 end 22.6 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 22.7 end 22.7 gap 0.0 tls 1/0
+      release 200 42B head 40.7 end 40.7 gap 0.0 tls 0/0
+same  200 with transfer-encoding, by 3
+      own     200 42B head 40.0 end 40.0 gap 0.0 tls 1/0
+      own     200 42B head 41.1 end 41.1 gap 0.0 tls 0/0
+      release 200 42B head 40.1 end 40.1 gap 0.0 tls 1/0
+      release 200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  200 with connection: close, by 100000
+      own     200 42B head 22.3 end 22.4 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.6 gap 0.0 tls 0/0
+      release 200 42B head 63.3 end 63.3 gap 0.0 tls 1/0
+      release 200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  200 with connection: close, by 3
+      own     200 42B head 45.2 end 45.2 gap 0.0 tls 1/0
+      own     200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 42B head 45.6 end 45.6 gap 0.0 tls 1/0
+      release 200 42B head 41.0 end 41.0 gap 0.0 tls 0/0
+same  200 with plain line ends, by 100000
+      own     200 42B head 22.6 end 22.6 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 42B head 22.6 end 22.6 gap 0.0 tls 1/0
+      release 200 42B head 41.3 end 41.3 gap 0.0 tls 0/0
+same  200 with plain line ends, by 3
+      own     200 42B head 29.4 end 29.4 gap 0.0 tls 1/0
+      own     200 42B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 42B head 29.4 end 29.4 gap 0.0 tls 1/0
+      release 200 42B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  100 and then 200, by 100000
+      own     0 0B head None end 20.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-81 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-82 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-83 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  100 and then 200, by 3
+      own     0 0B head None end 29.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 29.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 29.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 29.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-84 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  201, by 100000
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  201, by 3
+      own     0 0B head None end 28.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 28.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 28.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 28.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  204, by 100000
+      own     0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  204, by 3
+      own     0 0B head None end 29.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 29.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 29.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 29.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  HTTP/2 200, by 100000
+      own     0 0B head None end 21.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-115 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-116 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-117 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  HTTP/2 200, by 3
+      own     0 0B head None end 22.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 21.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-118 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  302 to a sign-in page, by 100000
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  302 to a sign-in page, by 3
+      own     0 0B head None end 44.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 46.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 44.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 44.2 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  403 with a page, by 100000
+      own     0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-135 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-136 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-137 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  403 with a page, by 3
+      own     0 0B head None end 35.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 35.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 35.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 35.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-138 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  407 for NTLM, by 100000
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      release 0 0B head None end 20.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+same  407 for NTLM, by 3
+      own     0 0B head None end 59.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      own     0 0B head None end 59.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      release 0 0B head None end 59.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+      release 0 0B head None end 59.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy authorization required
+same  502, by 100000
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  502, by 3
+      own     0 0B head None end 30.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 30.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 30.4 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 30.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+same  a header with a space in its name, by 100000
+      own     0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 21.0 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-169 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-170 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-171 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  a header with a space in its name, by 3
+      own     0 0B head None end 26.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 27.1 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 27.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 27.3 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-172 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  7 KB of headers, by 100000
+      own     200 42B head 23.4 end 23.4 gap 0.0 tls 1/0
+      own     200 42B head 1.8 end 1.8 gap 0.0 tls 0/0
+      release 200 42B head 24.8 end 24.8 gap 0.0 tls 1/0
+      release 200 42B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  9 KB of headers, by 100000
+      own     0 0B head None end 20.5 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy response headers too long
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy response headers too long
+      release 0 0B head None end 20.9 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy response headers too long
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: proxy response headers too long
+same  nothing, and a close, by 100000
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      own     0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+same  nothing, and a close, by 3
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unexpected end of file
+same  garbage, by 100000
+      own     0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.7 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-203 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-204 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+Exception in thread Thread-205 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  garbage, by 3
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      own     0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.8 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+      release 0 0B head None end 20.6 gap 0.0 tls 0/0 ERROR error sending request for url (https://localhost:18401/echo) | tunnel error: unsuccessful
+Exception in thread Thread-206 (serve):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/user/w/own-http-duel/climb/duel/tunnel.py", line 53, in serve
+    conn.sendall(answer[at:at + piece])
+BrokenPipeError: [Errno 32] Broken pipe
+same  what the server sees: GET 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 95B head 68.0 end 68.1 gap 0.0 tls 0/0
+      release 200 95B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  what the server sees: GET 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 2.6 end 2.6 gap 0.0 tls 0/0
+      release 404 18B head 1.2 end 1.2 gap 0.0 tls 0/0
+same  what the server sees: GET 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 147B head 2.1 end 2.2 gap 0.0 tls 0/0
+      release 200 147B head 2.2 end 2.2 gap 0.0 tls 0/0
+same  what the server sees: GET 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 404 18B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  what the server sees: POST, whole 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 117B head 1.6 end 1.7 gap 0.0 tls 0/0
+      release 200 117B head 1.1 end 1.2 gap 0.0 tls 0/0
+same  what the server sees: POST, whole 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 0.8 end 0.9 gap 0.0 tls 0/0
+      release 404 18B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  what the server sees: POST, whole 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 169B head 1.1 end 1.2 gap 0.0 tls 0/0
+      release 200 169B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  what the server sees: POST, whole 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 2.2 end 2.3 gap 0.0 tls 0/0
+      release 404 18B head 1.6 end 1.6 gap 0.0 tls 0/0
+same  what the server sees: POST, stream 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 126B head 1.3 end 1.4 gap 0.0 tls 0/0
+      release 200 126B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  what the server sees: POST, stream 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 404 18B head 1.2 end 1.2 gap 0.0 tls 0/0
+same  what the server sees: POST, stream 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 178B head 1.4 end 1.4 gap 0.0 tls 0/0
+      release 200 178B head 1.4 end 1.5 gap 0.0 tls 0/0
+same  what the server sees: POST, stream 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 404 18B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  what the server sees: MCP 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 95B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 200 95B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  what the server sees: MCP 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 404 18B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  what the server sees: MCP 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 147B head 1.2 end 1.3 gap 0.0 tls 0/0
+      release 200 147B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  what the server sees: MCP 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 404 18B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  what the server sees: HEAD 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 0B head 1.4 end 1.4 gap 0.0 tls 0/0
+same  what the server sees: HEAD 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 0B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 404 0B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  what the server sees: HEAD 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  what the server sees: HEAD 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 0B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 404 0B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  what the server sees: DELETE 0 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 98B head 1.0 end 1.0 gap 0.0 tls 0/0
+      release 200 98B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  what the server sees: DELETE 0 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 404 18B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  what the server sees: DELETE 5 http://localhost:18400/lines?a=b%20c d&ü="'<>#x
+      own     200 150B head 2.0 end 2.1 gap 0.0 tls 0/0
+      release 200 150B head 1.9 end 1.9 gap 0.0 tls 0/0
+same  what the server sees: DELETE 5 http://us%40er:p%3Aw@localhost:18400/lines/../lines/./
+      own     404 18B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 404 18B head 1.0 end 1.1 gap 0.0 tls 0/0

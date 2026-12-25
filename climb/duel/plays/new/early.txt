@@ -1,0 +1,172 @@
+===== early
+same  node /early?status=429 1M, then a small one
+      own       5x 429 149B 476a tls1 / 200 40B 58cb tls0
+      own       3x 429 149B 476a tls1 / 200 40B 58cb tls1
+      release   4x 429 149B 476a tls1 / 200 40B 58cb tls0
+      release   4x 429 149B 476a tls1 / 200 40B 58cb tls1
+same  node /early?status=429 20M, then a small one
+      both 429 149B 476a tls1 / 200 40B 58cb tls1
+DIFF  node /early?status=413&close 1M, then a small one
+      own       8x 413 149B 476a tls1 / 200 40B 58cb tls1
+      release   5x 0 0B e3b0 tls1 error sending request for url (https://localhost:18401/early?status=413&close) | Broken pipe (os error 32) / 200 40B 58cb tls1
+      release   3x 413 149B 476a tls1 / 200 40B 58cb tls1
+DIFF  node /early?status=413&close 20M, then a small one
+      own       8x 413 149B 476a tls1 / 200 40B 58cb tls1
+      release   4x 0 0B e3b0 tls1 error sending request for url (https://localhost:18401/early?status=413&close) | Broken pipe (os error 32) / 200 40B 58cb tls1
+      release   4x 413 149B 476a tls1 / 200 40B 58cb tls1
+DIFF  node /early?status=400&size=70000 1M, then a small one
+      own       5x 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+      own       3x 400 70049B 0e7e tls1 / 200 40B 58cb tls1
+      release   4x 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+      release   4x 400 24409B ed6a tls1 error decoding response body | connection error / 200 40B 58cb tls1
+DIFF  node /early?status=400&size=70000 20M, then a small one
+      own       8x 400 70049B 0e7e tls1 / 200 40B 58cb tls1
+      release   8x 400 24409B ed6a tls1 error decoding response body | connection error / 200 40B 58cb tls1
+DIFF  node /duplex 1M, then a small one
+      own       8x 200 66B c119 tls1 / 200 40B 58cb tls0
+      release   7x 200 15B 001b tls1 error decoding response body | connection error / 200 40B 58cb tls1
+      release   1x 200 66B c119 tls1 / 200 40B 58cb tls0
+DIFF  node /duplex 20M, then a small one
+      own       8x 200 67B 2544 tls1 / 200 40B 58cb tls0
+      release   8x 200 15B 001b tls1 error decoding response body | connection error / 200 40B 58cb tls1
+same  node /echo whole 20M
+      both 200 44B 0722 tls1
+same  node /denied whole 20M
+      both 404 18B 1170 tls1
+same  node /limited whole 20M
+      both 404 19B c44d tls1
+same  node-plain /early?status=429 1M, then a small one
+      both 429 149B 476a tls0 / 200 40B 58cb tls0
+same  node-plain /early?status=429 20M, then a small one
+      both 429 149B 476a tls0 / 200 40B 58cb tls0
+same  node-plain /early?status=413&close 1M, then a small one
+      both 413 149B 476a tls0 / 200 40B 58cb tls0
+DIFF  node-plain /early?status=413&close 20M, then a small one
+      own       8x 413 149B 476a tls0 / 200 40B 58cb tls0
+      release   7x 413 149B 476a tls0 / 200 40B 58cb tls0
+      release   1x 0 0B e3b0 tls0 error sending request for url (http://localhost:18400/early?status=413&close) | Broken pipe (os error 32) / 200 40B 58cb tls0
+DIFF  node-plain /early?status=400&size=70000 1M, then a small one
+      own       8x 400 70049B 0e7e tls0 / 200 40B 58cb tls0
+      release   4x 400 70049B 0e7e tls0 / 200 40B 58cb tls0
+      release   4x 400 24409B ed6a tls0 error decoding response body | connection error / 200 40B 58cb tls0
+DIFF  node-plain /early?status=400&size=70000 20M, then a small one
+      own       8x 400 70049B 0e7e tls0 / 200 40B 58cb tls0
+      release   7x 400 24409B ed6a tls0 error decoding response body | connection error / 200 40B 58cb tls0
+      release   1x 400 70049B 0e7e tls0 / 200 40B 58cb tls0
+DIFF  node-plain /duplex 1M, then a small one
+      own       8x 200 66B c119 tls0 / 200 40B 58cb tls0
+      release   7x 200 15B 001b tls0 error decoding response body | connection error / 200 40B 58cb tls0
+      release   1x 200 66B c119 tls0 / 200 40B 58cb tls0
+DIFF  node-plain /duplex 20M, then a small one
+      own       8x 200 67B 2544 tls0 / 200 40B 58cb tls0
+      release   8x 200 15B 001b tls0 error decoding response body | connection error / 200 40B 58cb tls0
+same  node-plain /echo whole 20M
+      both 200 44B 0722 tls0
+same  node-plain /denied whole 20M
+      both 404 18B 1170 tls0
+same  node-plain /limited whole 20M
+      both 404 19B c44d tls0
+same  nginx /early?status=429 1M, then a small one
+      both 429 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx /early?status=429 20M, then a small one
+      both 413 184B db02 tls1 / 200 40B 58cb tls1
+same  nginx /early?status=413&close 1M, then a small one
+      own       6x 413 149B 476a tls1 / 200 40B 58cb tls0
+      own       2x 502 158B f6f9 tls1 / 200 40B 58cb tls0
+      release   7x 413 149B 476a tls1 / 200 40B 58cb tls0
+      release   1x 502 158B f6f9 tls1 / 200 40B 58cb tls0
+same  nginx /early?status=413&close 20M, then a small one
+      both 413 184B db02 tls1 / 200 40B 58cb tls1
+same  nginx /early?status=400&size=70000 1M, then a small one
+      both 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+same  nginx /early?status=400&size=70000 20M, then a small one
+      both 413 184B db02 tls1 / 200 40B 58cb tls1
+same  nginx /duplex 1M, then a small one
+      both 200 66B c119 tls1 / 200 40B 58cb tls0
+same  nginx /duplex 20M, then a small one
+      both 413 184B db02 tls1 / 200 40B 58cb tls1
+same  nginx /echo whole 20M
+      both 413 184B db02 tls1
+same  nginx /denied whole 20M
+      both 413 184B db02 tls1
+same  nginx /limited whole 20M
+      both 413 184B db02 tls1
+same  nginx-plain /early?status=429 1M, then a small one
+      both 429 149B 476a tls0 / 200 40B 58cb tls0
+same  nginx-plain /early?status=429 20M, then a small one
+      both 413 184B db02 tls0 / 200 40B 58cb tls0
+same  nginx-plain /early?status=413&close 1M, then a small one
+      both 413 149B 476a tls0 / 200 40B 58cb tls0
+same  nginx-plain /early?status=413&close 20M, then a small one
+      both 413 184B db02 tls0 / 200 40B 58cb tls0
+same  nginx-plain /early?status=400&size=70000 1M, then a small one
+      both 400 70049B 0e7e tls0 / 200 40B 58cb tls0
+same  nginx-plain /early?status=400&size=70000 20M, then a small one
+      both 413 184B db02 tls0 / 200 40B 58cb tls0
+same  nginx-plain /duplex 1M, then a small one
+      both 200 66B c119 tls0 / 200 40B 58cb tls0
+same  nginx-plain /duplex 20M, then a small one
+      both 413 184B db02 tls0 / 200 40B 58cb tls0
+same  nginx-plain /echo whole 20M
+      both 413 184B db02 tls0
+same  nginx-plain /denied whole 20M
+      both 413 184B db02 tls0
+same  nginx-plain /limited whole 20M
+      both 413 184B db02 tls0
+same  nginx-unbuffered /early?status=429 1M, then a small one
+      own       7x 429 149B 476a tls1 / 200 40B 58cb tls1
+      own       1x 429 149B 476a tls1 / 200 40B 58cb tls0
+      release   7x 429 149B 476a tls1 / 200 40B 58cb tls1
+      release   1x 429 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx-unbuffered /early?status=429 20M, then a small one
+      both 429 149B 476a tls1 / 200 40B 58cb tls1
+DIFF  nginx-unbuffered /early?status=413&close 1M, then a small one
+      own       6x 413 149B 476a tls1 / 200 40B 58cb tls1
+      own       2x 413 149B 476a tls1 / 200 40B 58cb tls0
+      release   5x 413 149B 476a tls1 / 200 40B 58cb tls1
+      release   2x 413 149B 476a tls1 / 200 40B 58cb tls0
+      release   1x 502 158B f6f9 tls1 / 200 40B 58cb tls1
+same  nginx-unbuffered /early?status=413&close 20M, then a small one
+      own       6x 413 149B 476a tls1 / 200 40B 58cb tls1
+      own       2x 502 158B f6f9 tls1 / 200 40B 58cb tls1
+      release   6x 413 149B 476a tls1 / 200 40B 58cb tls1
+      release   2x 502 158B f6f9 tls1 / 200 40B 58cb tls1
+DIFF  nginx-unbuffered /early?status=400&size=70000 1M, then a small one
+      own       6x 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+      own       2x 400 70049B 0e7e tls1 / 200 40B 58cb tls1
+      release   6x 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+      release   2x 400 24409B ed6a tls1 error decoding response body | connection error / 200 40B 58cb tls1
+DIFF  nginx-unbuffered /early?status=400&size=70000 20M, then a small one
+      own       7x 400 70049B 0e7e tls1 / 200 40B 58cb tls1
+      own       1x 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+      release   8x 400 24409B ed6a tls1 error decoding response body | connection error / 200 40B 58cb tls1
+DIFF  nginx-unbuffered /duplex 1M, then a small one
+      own       8x 200 66B c119 tls1 / 200 40B 58cb tls0
+      release   6x 200 66B c119 tls1 / 200 40B 58cb tls0
+      release   2x 200 15B 001b tls1 error decoding response body | connection error / 200 40B 58cb tls1
+DIFF  nginx-unbuffered /duplex 20M, then a small one
+      own       8x 0 0B e3b0 tls1 answer / 200 40B 58cb tls1
+      release   8x 200 15B 001b tls1 error decoding response body | connection error / 200 40B 58cb tls1
+same  nginx-unbuffered /echo whole 20M
+      both 200 44B 0722 tls1
+same  nginx-unbuffered /denied whole 20M
+      both 404 18B 1170 tls1
+same  nginx-unbuffered /limited whole 20M
+      both 404 19B c44d tls1
+same  nginx-short /early?status=429 1M, then a small one
+      both 429 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx-short /early?status=429 20M, then a small one
+      both 429 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx-short /early?status=413&close 1M, then a small one
+      both 413 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx-short /early?status=413&close 20M, then a small one
+      own       5x 413 149B 476a tls1 / 200 40B 58cb tls0
+      own       3x 502 158B f6f9 tls1 / 200 40B 58cb tls0
+      release   6x 502 158B f6f9 tls1 / 200 40B 58cb tls0
+      release   2x 413 149B 476a tls1 / 200 40B 58cb tls0
+same  nginx-short /early?status=400&size=70000 1M, then a small one
+      both 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+same  nginx-short /early?status=400&size=70000 20M, then a small one
+      both 400 70049B 0e7e tls1 / 200 40B 58cb tls0
+same  nginx-short /duplex 1M, then a small one
+      both 200 66B c119 tls1 / 200 40B 58cb tls0

@@ -1,0 +1,506 @@
+===== uploads
+same  node whole 1K
+      own     200 40B head 94.0 end 94.0 gap 0.0 tls 1/0
+      own     200 40B head 6.5 end 6.5 gap 0.0 tls 0/0
+      release 200 40B head 11.9 end 12.0 gap 0.0 tls 1/0
+      release 200 40B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  node stream 1K
+      own     200 40B head 18.9 end 19.1 gap 0.2 tls 1/0
+      own     200 40B head 1.6 end 1.6 gap 0.0 tls 0/0
+      release 200 40B head 5.6 end 5.6 gap 0.0 tls 1/0
+      release 200 40B head 0.6 end 0.7 gap 0.0 tls 0/0
+same  node whole 64K
+      own     200 41B head 6.6 end 6.7 gap 0.0 tls 1/0
+      own     200 41B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 41B head 7.4 end 7.4 gap 0.0 tls 1/0
+      release 200 41B head 2.3 end 2.3 gap 0.0 tls 0/0
+same  node stream 64K
+      own     200 41B head 6.8 end 6.8 gap 0.0 tls 1/0
+      own     200 41B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 41B head 7.7 end 7.7 gap 0.0 tls 1/0
+      release 200 41B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  node whole 1M
+      own     200 43B head 18.7 end 18.8 gap 0.0 tls 1/0
+      own     200 43B head 8.6 end 8.6 gap 0.0 tls 0/0
+      release 200 43B head 11.4 end 11.4 gap 0.0 tls 1/0
+      release 200 43B head 5.4 end 5.4 gap 0.0 tls 0/0
+same  node stream 1M
+      own     200 43B head 14.4 end 14.4 gap 0.0 tls 1/0
+      own     200 43B head 8.8 end 8.8 gap 0.0 tls 0/0
+      release 200 43B head 8.4 end 8.4 gap 0.0 tls 1/0
+      release 200 43B head 7.9 end 7.9 gap 0.0 tls 0/0
+same  node whole 20M
+      own     200 44B head 199.6 end 199.6 gap 0.0 tls 1/0
+      own     200 44B head 76.3 end 76.3 gap 0.0 tls 0/0
+      release 200 44B head 68.4 end 68.4 gap 0.0 tls 1/0
+      release 200 44B head 63.4 end 63.4 gap 0.0 tls 0/0
+same  node stream 20M
+      own     200 44B head 92.1 end 92.1 gap 0.0 tls 1/0
+      own     200 44B head 102.2 end 102.2 gap 0.0 tls 0/0
+      release 200 44B head 70.5 end 70.5 gap 0.0 tls 1/0
+      release 200 44B head 94.2 end 94.2 gap 0.0 tls 0/0
+same  node slow upload
+      own     200 42B head 2815.3 end 2815.4 gap 0.0 tls 1/0
+      own     200 42B head 2809.4 end 2809.4 gap 0.0 tls 0/0
+      release 200 42B head 2816.0 end 2816.0 gap 0.0 tls 1/0
+      release 200 42B head 2815.7 end 2815.7 gap 0.0 tls 0/0
+same  node expect
+      own     200 40B head 7.7 end 7.7 gap 0.0 tls 1/0
+      own     200 40B head 9.9 end 9.9 gap 0.0 tls 1/2
+      release 200 40B head 4.1 end 4.1 gap 0.0 tls 1/0
+      release 200 40B head 5.1 end 5.1 gap 0.0 tls 1/2
+same  node-plain whole 1K
+      own     200 40B head 8.8 end 8.8 gap 0.0 tls 0/0
+      own     200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 40B head 8.9 end 9.0 gap 0.0 tls 0/0
+      release 200 40B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  node-plain stream 1K
+      own     200 40B head 18.1 end 18.1 gap 0.0 tls 0/0
+      own     200 40B head 1.4 end 1.4 gap 0.0 tls 0/0
+      release 200 40B head 2.9 end 3.0 gap 0.0 tls 0/0
+      release 200 40B head 3.6 end 3.6 gap 0.0 tls 0/0
+same  node-plain whole 64K
+      own     200 41B head 5.1 end 5.1 gap 0.0 tls 0/0
+      own     200 41B head 6.6 end 6.7 gap 0.0 tls 0/0
+      release 200 41B head 7.8 end 7.8 gap 0.0 tls 0/0
+      release 200 41B head 2.8 end 2.8 gap 0.0 tls 0/0
+same  node-plain stream 64K
+      own     200 41B head 4.2 end 4.2 gap 0.0 tls 0/0
+      own     200 41B head 2.0 end 2.0 gap 0.0 tls 0/0
+      release 200 41B head 5.1 end 5.1 gap 0.0 tls 0/0
+      release 200 41B head 3.3 end 3.3 gap 0.0 tls 0/0
+same  node-plain whole 1M
+      own     200 43B head 7.3 end 7.3 gap 0.0 tls 0/0
+      own     200 43B head 4.9 end 5.0 gap 0.0 tls 0/0
+      release 200 43B head 11.6 end 11.6 gap 0.0 tls 0/0
+      release 200 43B head 9.2 end 9.2 gap 0.0 tls 0/0
+same  node-plain stream 1M
+      own     200 43B head 8.5 end 8.6 gap 0.0 tls 0/0
+      own     200 43B head 7.6 end 7.6 gap 0.0 tls 0/0
+      release 200 43B head 18.7 end 18.8 gap 0.0 tls 0/0
+      release 200 43B head 17.3 end 17.3 gap 0.0 tls 0/0
+same  node-plain whole 20M
+      own     200 44B head 111.8 end 111.9 gap 0.0 tls 0/0
+      own     200 44B head 177.7 end 177.7 gap 0.0 tls 0/0
+      release 200 44B head 136.8 end 136.9 gap 0.0 tls 0/0
+      release 200 44B head 90.3 end 90.3 gap 0.0 tls 0/0
+same  node-plain stream 20M
+      own     200 44B head 130.9 end 131.0 gap 0.0 tls 0/0
+      own     200 44B head 69.3 end 69.3 gap 0.0 tls 0/0
+      release 200 44B head 107.1 end 107.1 gap 0.0 tls 0/0
+      release 200 44B head 130.6 end 130.6 gap 0.0 tls 0/0
+same  node-plain slow upload
+      own     200 42B head 2815.6 end 2815.6 gap 0.0 tls 0/0
+      own     200 42B head 2808.1 end 2808.1 gap 0.0 tls 0/0
+      release 200 42B head 2811.2 end 2811.2 gap 0.0 tls 0/0
+      release 200 42B head 2811.6 end 2811.6 gap 0.0 tls 0/0
+same  node-plain expect
+      own     200 40B head 2.2 end 2.2 gap 0.0 tls 0/0
+      own     200 40B head 1.7 end 1.7 gap 0.0 tls 0/0
+      release 200 40B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 200 40B head 4.2 end 4.2 gap 0.0 tls 0/0
+same  nginx whole 1K
+      own     200 40B head 4.7 end 4.7 gap 0.0 tls 1/0
+      own     200 40B head 3.1 end 3.1 gap 0.0 tls 0/0
+      release 200 40B head 7.6 end 7.6 gap 0.0 tls 1/0
+      release 200 40B head 1.3 end 1.3 gap 0.0 tls 0/0
+same  nginx stream 1K
+      own     200 40B head 3.3 end 3.3 gap 0.0 tls 1/0
+      own     200 40B head 2.9 end 2.9 gap 0.0 tls 0/0
+      release 200 40B head 3.9 end 3.9 gap 0.0 tls 1/0
+      release 200 40B head 1.2 end 1.2 gap 0.0 tls 0/0
+same  nginx whole 64K
+      own     200 41B head 49.6 end 49.6 gap 0.0 tls 1/0
+      own     200 41B head 3.0 end 3.0 gap 0.0 tls 0/0
+      release 200 41B head 47.6 end 47.6 gap 0.0 tls 1/0
+      release 200 41B head 42.8 end 42.9 gap 0.0 tls 0/0
+same  nginx stream 64K
+      own     200 41B head 50.6 end 50.7 gap 0.0 tls 1/0
+      own     200 41B head 42.6 end 42.6 gap 0.0 tls 0/0
+      release 200 41B head 50.1 end 50.1 gap 0.0 tls 1/0
+      release 200 41B head 45.8 end 45.8 gap 0.0 tls 0/0
+same  nginx whole 1M
+      own     200 43B head 10.9 end 10.9 gap 0.0 tls 1/0
+      own     200 43B head 5.9 end 5.9 gap 0.0 tls 0/0
+      release 200 43B head 11.0 end 11.0 gap 0.0 tls 1/0
+      release 200 43B head 21.9 end 21.9 gap 0.0 tls 0/0
+same  nginx stream 1M
+      own     200 43B head 12.2 end 12.2 gap 0.0 tls 1/0
+      own     200 43B head 8.8 end 8.8 gap 0.0 tls 0/0
+      release 200 43B head 11.6 end 11.7 gap 0.0 tls 1/0
+      release 200 43B head 7.5 end 7.5 gap 0.0 tls 0/0
+same  nginx whole 20M
+      own     413 184B head 43.3 end 43.5 gap 0.0 tls 1/0
+      own     413 184B head 25.5 end 25.7 gap 0.0 tls 1/2
+      release 413 184B head 21.5 end 21.5 gap 0.0 tls 1/0
+      release 413 184B head 22.9 end 22.9 gap 0.0 tls 1/2
+same  nginx stream 20M
+      own     413 184B head 18.8 end 19.6 gap 0.0 tls 1/0
+      own     413 184B head 13.3 end 14.2 gap 0.0 tls 1/2
+      release 413 184B head 34.9 end 34.9 gap 0.0 tls 1/0
+      release 413 184B head 32.8 end 32.8 gap 0.0 tls 1/2
+same  nginx slow upload
+      own     200 42B head 2818.9 end 2819.0 gap 0.0 tls 1/0
+      own     200 42B head 2814.9 end 2814.9 gap 0.0 tls 0/0
+      release 200 42B head 2819.4 end 2819.4 gap 0.0 tls 1/0
+      release 200 42B head 2815.0 end 2815.1 gap 0.0 tls 0/0
+same  nginx expect
+      own     200 40B head 4.9 end 4.9 gap 0.0 tls 1/0
+      own     200 40B head 4.6 end 4.6 gap 0.0 tls 0/0
+      release 200 40B head 3.3 end 3.3 gap 0.0 tls 1/0
+      release 200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  nginx-plain whole 1K
+      own     200 40B head 2.9 end 2.9 gap 0.0 tls 0/0
+      own     200 40B head 2.6 end 2.7 gap 0.0 tls 0/0
+      release 200 40B head 4.3 end 4.3 gap 0.0 tls 0/0
+      release 200 40B head 2.2 end 2.2 gap 0.0 tls 0/0
+same  nginx-plain stream 1K
+      own     200 40B head 14.1 end 14.1 gap 0.0 tls 0/0
+      own     200 40B head 1.4 end 1.5 gap 0.0 tls 0/0
+      release 200 40B head 5.9 end 6.0 gap 0.0 tls 0/0
+      release 200 40B head 1.0 end 1.0 gap 0.0 tls 0/0
+same  nginx-plain whole 64K
+      own     200 41B head 51.9 end 51.9 gap 0.0 tls 0/0
+      own     200 41B head 42.7 end 42.7 gap 0.0 tls 0/0
+      release 200 41B head 48.3 end 48.3 gap 0.0 tls 0/0
+      release 200 41B head 45.8 end 45.9 gap 0.0 tls 0/0
+same  nginx-plain stream 64K
+      own     200 41B head 47.9 end 47.9 gap 0.0 tls 0/0
+      own     200 41B head 43.2 end 43.2 gap 0.0 tls 0/0
+      release 200 41B head 43.1 end 43.2 gap 0.0 tls 0/0
+      release 200 41B head 44.9 end 44.9 gap 0.0 tls 0/0
+same  nginx-plain whole 1M
+      own     200 43B head 25.0 end 25.1 gap 0.0 tls 0/0
+      own     200 43B head 6.4 end 6.4 gap 0.0 tls 0/0
+      release 200 43B head 21.3 end 21.3 gap 0.0 tls 0/0
+      release 200 43B head 12.3 end 12.3 gap 0.0 tls 0/0
+same  nginx-plain stream 1M
+      own     200 43B head 7.3 end 7.3 gap 0.0 tls 0/0
+      own     200 43B head 11.2 end 11.2 gap 0.0 tls 0/0
+      release 200 43B head 9.6 end 9.6 gap 0.0 tls 0/0
+      release 200 43B head 8.9 end 8.9 gap 0.0 tls 0/0
+same  nginx-plain whole 20M
+      own     413 184B head 30.1 end 36.5 gap 0.0 tls 0/0
+      own     413 184B head 23.8 end 24.9 gap 0.0 tls 0/0
+      release 413 184B head 3.0 end 3.1 gap 0.0 tls 0/0
+      release 413 184B head 2.3 end 2.3 gap 0.0 tls 0/0
+same  nginx-plain stream 20M
+      own     413 184B head 13.0 end 13.9 gap 0.0 tls 0/0
+      own     413 184B head 12.2 end 12.8 gap 0.0 tls 0/0
+      release 413 184B head 15.2 end 15.2 gap 0.0 tls 0/0
+      release 413 184B head 20.4 end 20.4 gap 0.0 tls 0/0
+same  nginx-plain slow upload
+      own     200 42B head 2816.2 end 2816.3 gap 0.0 tls 0/0
+      own     200 42B head 2814.8 end 2814.9 gap 0.0 tls 0/0
+      release 200 42B head 2812.4 end 2812.5 gap 0.0 tls 0/0
+      release 200 42B head 2812.2 end 2812.2 gap 0.0 tls 0/0
+same  nginx-plain expect
+      own     200 40B head 6.3 end 6.4 gap 0.0 tls 0/0
+      own     200 40B head 0.7 end 0.7 gap 0.0 tls 0/0
+      release 200 40B head 3.6 end 3.6 gap 0.0 tls 0/0
+      release 200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  nginx-unbuffered whole 1K
+      own     200 40B head 6.3 end 6.3 gap 0.0 tls 1/0
+      own     200 40B head 0.4 end 0.5 gap 0.0 tls 0/0
+      release 200 40B head 5.2 end 5.2 gap 0.0 tls 1/0
+      release 200 40B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-unbuffered stream 1K
+      own     200 40B head 28.9 end 28.9 gap 0.0 tls 1/0
+      own     200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 40B head 8.8 end 8.8 gap 0.0 tls 1/0
+      release 200 40B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  nginx-unbuffered whole 64K
+      own     200 41B head 4.9 end 4.9 gap 0.0 tls 1/0
+      own     200 41B head 1.7 end 1.7 gap 0.0 tls 0/0
+      release 200 41B head 6.5 end 6.5 gap 0.0 tls 1/0
+      release 200 41B head 1.5 end 1.5 gap 0.0 tls 0/0
+same  nginx-unbuffered stream 64K
+      own     200 41B head 6.4 end 6.5 gap 0.0 tls 1/0
+      own     200 41B head 2.2 end 2.2 gap 0.0 tls 0/0
+      release 200 41B head 13.1 end 13.1 gap 0.0 tls 1/0
+      release 200 41B head 0.9 end 0.9 gap 0.0 tls 0/0
+same  nginx-unbuffered whole 1M
+      own     200 43B head 9.0 end 9.0 gap 0.0 tls 1/0
+      own     200 43B head 3.1 end 3.2 gap 0.0 tls 0/0
+      release 200 43B head 14.1 end 14.1 gap 0.0 tls 1/0
+      release 200 43B head 9.8 end 9.8 gap 0.0 tls 0/0
+same  nginx-unbuffered stream 1M
+      own     200 43B head 9.1 end 9.1 gap 0.0 tls 1/0
+      own     200 43B head 4.6 end 4.6 gap 0.0 tls 0/0
+      release 200 43B head 20.8 end 20.8 gap 0.0 tls 1/0
+      release 200 43B head 10.7 end 10.7 gap 0.0 tls 0/0
+same  nginx-unbuffered whole 20M
+      own     200 44B head 121.0 end 121.0 gap 0.0 tls 1/0
+      own     200 44B head 109.0 end 109.0 gap 0.0 tls 0/0
+      release 200 44B head 111.0 end 111.0 gap 0.0 tls 1/0
+      release 200 44B head 73.9 end 73.9 gap 0.0 tls 0/0
+same  nginx-unbuffered stream 20M
+      own     200 44B head 114.5 end 114.5 gap 0.0 tls 1/0
+      own     200 44B head 55.0 end 55.0 gap 0.0 tls 0/0
+      release 200 44B head 96.8 end 96.8 gap 0.0 tls 1/0
+      release 200 44B head 104.4 end 104.4 gap 0.0 tls 0/0
+same  nginx-unbuffered slow upload
+      own     200 42B head 2818.1 end 2818.1 gap 0.0 tls 1/0
+      own     200 42B head 2813.2 end 2813.3 gap 0.0 tls 0/0
+      release 200 42B head 2813.1 end 2813.2 gap 0.0 tls 1/0
+      release 200 42B head 2810.1 end 2810.1 gap 0.0 tls 0/0
+same  nginx-unbuffered expect
+      own     200 40B head 8.0 end 8.0 gap 0.0 tls 1/0
+      own     200 40B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 40B head 8.0 end 8.0 gap 0.0 tls 1/0
+      release 200 40B head 1.9 end 2.0 gap 0.0 tls 0/0
+same  nginx-short whole 1K
+      own     200 40B head 4.8 end 4.9 gap 0.0 tls 1/0
+      own     200 40B head 4.2 end 4.2 gap 0.0 tls 0/0
+      release 200 40B head 10.3 end 10.3 gap 0.0 tls 1/0
+      release 200 40B head 5.3 end 5.3 gap 0.0 tls 0/0
+same  nginx-short stream 1K
+      own     200 40B head 4.6 end 4.6 gap 0.0 tls 1/0
+      own     200 40B head 1.5 end 1.5 gap 0.0 tls 0/0
+      release 200 40B head 4.7 end 4.7 gap 0.0 tls 1/0
+      release 200 40B head 1.8 end 1.8 gap 0.0 tls 0/0
+same  nginx-short whole 64K
+      own     200 41B head 5.1 end 5.1 gap 0.0 tls 1/0
+      own     200 41B head 1.2 end 1.2 gap 0.0 tls 0/0
+      release 200 41B head 7.0 end 7.0 gap 0.0 tls 1/0
+      release 200 41B head 5.2 end 5.2 gap 0.0 tls 0/0
+same  nginx-short stream 64K
+      own     200 41B head 7.2 end 7.2 gap 0.0 tls 1/0
+      own     200 41B head 0.8 end 0.8 gap 0.0 tls 0/0
+      release 200 41B head 6.3 end 6.3 gap 0.0 tls 1/0
+      release 200 41B head 2.7 end 2.8 gap 0.0 tls 0/0
+same  nginx-short whole 1M
+      own     200 43B head 8.8 end 8.9 gap 0.0 tls 1/0
+      own     200 43B head 7.4 end 7.5 gap 0.0 tls 0/0
+      release 200 43B head 10.6 end 10.6 gap 0.0 tls 1/0
+      release 200 43B head 6.4 end 6.4 gap 0.0 tls 0/0
+same  nginx-short stream 1M
+      own     200 43B head 8.1 end 8.2 gap 0.0 tls 1/0
+      own     200 43B head 6.7 end 6.8 gap 0.0 tls 0/0
+      release 200 43B head 13.7 end 13.7 gap 0.0 tls 1/0
+      release 200 43B head 7.1 end 7.1 gap 0.0 tls 0/0
+same  nginx-short whole 20M
+      own     200 44B head 149.0 end 149.0 gap 0.0 tls 1/0
+      own     200 44B head 102.4 end 102.4 gap 0.0 tls 0/0
+      release 200 44B head 165.5 end 165.6 gap 0.0 tls 1/0
+      release 200 44B head 115.6 end 115.6 gap 0.0 tls 0/0
+same  nginx-short stream 20M
+      own     200 44B head 119.0 end 119.0 gap 0.0 tls 1/0
+      own     200 44B head 79.6 end 79.7 gap 0.0 tls 0/0
+      release 200 44B head 116.6 end 116.6 gap 0.0 tls 1/0
+      release 200 44B head 102.3 end 102.3 gap 0.0 tls 0/0
+same  nginx-short slow upload
+      own     200 42B head 2818.3 end 2818.3 gap 0.0 tls 1/0
+      own     200 42B head 2818.8 end 2818.8 gap 0.0 tls 0/0
+      release 200 42B head 2814.6 end 2814.6 gap 0.0 tls 1/0
+      release 200 42B head 2810.9 end 2811.0 gap 0.0 tls 0/0
+same  nginx-short expect
+      own     200 40B head 5.7 end 5.7 gap 0.0 tls 1/0
+      own     200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 40B head 4.5 end 4.6 gap 0.0 tls 1/0
+      release 200 40B head 0.6 end 0.6 gap 0.0 tls 0/0
+same  nginx-tls12 whole 1K
+      own     200 40B head 4.6 end 4.6 gap 0.0 tls 1/0
+      own     200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+      release 200 40B head 8.1 end 8.1 gap 0.0 tls 1/0
+      release 200 40B head 5.7 end 5.8 gap 0.0 tls 0/0
+same  nginx-tls12 stream 1K
+      own     200 40B head 4.2 end 4.2 gap 0.0 tls 1/0
+      own     200 40B head 0.9 end 1.0 gap 0.0 tls 0/0
+      release 200 40B head 2.9 end 3.9 gap 0.0 tls 1/0
+      release 200 40B head 1.8 end 1.8 gap 0.0 tls 0/0
+same  nginx-tls12 whole 64K
+      own     200 41B head 7.7 end 7.7 gap 0.0 tls 1/0
+      own     200 41B head 4.0 end 4.0 gap 0.0 tls 0/0
+      release 200 41B head 9.2 end 9.3 gap 0.0 tls 1/0
+      release 200 41B head 3.8 end 3.8 gap 0.0 tls 0/0
+same  nginx-tls12 stream 64K
+      own     200 41B head 8.5 end 8.5 gap 0.0 tls 1/0
+      own     200 41B head 3.1 end 3.1 gap 0.0 tls 0/0
+      release 200 41B head 4.6 end 4.6 gap 0.0 tls 1/0
+      release 200 41B head 1.1 end 1.1 gap 0.0 tls 0/0
+same  nginx-tls12 whole 1M
+      own     200 43B head 10.6 end 10.6 gap 0.0 tls 1/0
+      own     200 43B head 11.1 end 11.1 gap 0.0 tls 0/0
+      release 200 43B head 10.6 end 10.6 gap 0.0 tls 1/0
+      release 200 43B head 11.5 end 11.5 gap 0.0 tls 0/0
+same  nginx-tls12 stream 1M
+      own     200 43B head 12.0 end 12.1 gap 0.0 tls 1/0
+      own     200 43B head 9.8 end 9.8 gap 0.0 tls 0/0
+      release 200 43B head 12.2 end 12.2 gap 0.0 tls 1/0
+      release 200 43B head 13.9 end 13.9 gap 0.0 tls 0/0
+same  nginx-tls12 whole 20M
+      own     413 184B head 63.4 end 63.5 gap 0.0 tls 1/0
+      own     413 184B head 28.4 end 28.5 gap 0.0 tls 1/1
+      release 413 184B head 33.2 end 33.3 gap 0.0 tls 1/0
+      release 413 184B head 22.2 end 22.3 gap 0.0 tls 1/1
+DIFF  nginx-tls12 stream 20M
+      own     413 184B head 13.9 end 13.9 gap 0.0 tls 1/0
+      own     413 184B head 14.8 end 14.8 gap 0.0 tls 1/1
+      release 413 184B head 20.0 end 20.0 gap 0.0 tls 1/0
+      release 0 0B head None end 22.6 gap 0.0 tls 1/1 ERROR error sending request for url (https://localhost:18414/echo) | Connection reset by peer (os error 104)
+    ! 1.status: own 413  release 0
+    ! 1.error: own None  release error sending request for url (https://localhost:18414/echo) | Connection reset by peer (os error 104)
+    ! 1.headers: own ['server: nginx/1.31.11', 'date', 'content-type: text/html', 'content-length: 184', 'connection: close']  release []
+    ! 1.length: own 184  release 0
+    ! 1.sha: own db02eef728571a8f  release e3b0c44298fc1c14
+same  nginx-tls12 slow upload
+      own     200 42B head 2817.5 end 2817.5 gap 0.0 tls 1/0
+      own     200 42B head 2812.5 end 2812.5 gap 0.0 tls 0/0
+      release 200 42B head 2812.2 end 2812.2 gap 0.0 tls 1/0
+      release 200 42B head 2812.9 end 2812.9 gap 0.0 tls 0/0
+same  nginx-tls12 expect
+      own     200 40B head 12.2 end 12.2 gap 0.0 tls 1/0
+      own     200 40B head 1.7 end 1.7 gap 0.0 tls 0/0
+      release 200 40B head 2.6 end 2.6 gap 0.0 tls 1/0
+      release 200 40B head 4.1 end 4.1 gap 0.0 tls 0/0
+same  caddy whole 1K
+      own     200 40B head 5.3 end 5.3 gap 0.0 tls 1/0
+      own     200 40B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 40B head 9.7 end 9.7 gap 0.0 tls 1/0
+      release 200 40B head 4.3 end 4.3 gap 0.0 tls 0/0
+same  caddy stream 1K
+      own     200 40B head 6.0 end 6.0 gap 0.0 tls 1/0
+      own     200 40B head 2.8 end 2.8 gap 0.0 tls 0/0
+      release 200 40B head 10.4 end 10.4 gap 0.0 tls 1/0
+      release 200 40B head 2.0 end 2.0 gap 0.0 tls 0/0
+same  caddy whole 64K
+      own     200 41B head 6.5 end 6.5 gap 0.0 tls 1/0
+      own     200 41B head 1.1 end 1.2 gap 0.0 tls 0/0
+      release 200 41B head 4.1 end 4.1 gap 0.0 tls 1/0
+      release 200 41B head 2.4 end 2.4 gap 0.0 tls 0/0
+same  caddy stream 64K
+      own     200 41B head 10.1 end 10.2 gap 0.0 tls 1/0
+      own     200 41B head 1.8 end 1.8 gap 0.0 tls 0/0
+      release 200 41B head 4.3 end 4.3 gap 0.0 tls 1/0
+      release 200 41B head 1.3 end 1.3 gap 0.0 tls 0/0
+same  caddy whole 1M
+      own     200 43B head 11.6 end 11.7 gap 0.0 tls 1/0
+      own     200 43B head 4.2 end 4.2 gap 0.0 tls 0/0
+      release 200 43B head 18.5 end 18.5 gap 0.0 tls 1/0
+      release 200 43B head 4.1 end 4.1 gap 0.0 tls 0/0
+same  caddy stream 1M
+      own     200 43B head 10.3 end 10.3 gap 0.0 tls 1/0
+      own     200 43B head 5.0 end 5.0 gap 0.0 tls 0/0
+      release 200 43B head 9.6 end 9.6 gap 0.0 tls 1/0
+      release 200 43B head 7.3 end 7.3 gap 0.0 tls 0/0
+same  caddy whole 20M
+      own     413 0B head 59.8 end 60.0 gap 0.0 tls 1/0
+      own     413 0B head 27.9 end 28.2 gap 0.0 tls 1/2
+      release 413 0B head 13.4 end 13.5 gap 0.0 tls 1/0
+      release 413 0B head 4.1 end 4.1 gap 0.0 tls 1/2
+same  caddy stream 20M
+      own     413 0B head 18.8 end 18.9 gap 0.0 tls 1/0
+      own     413 0B head 55.2 end 55.3 gap 0.0 tls 1/2
+      release 413 0B head 41.1 end 41.2 gap 0.0 tls 1/0
+      release 413 0B head 32.2 end 32.2 gap 0.0 tls 1/2
+same  caddy slow upload
+      own     200 42B head 2817.7 end 2817.8 gap 0.0 tls 1/0
+      own     200 42B head 2818.3 end 2818.4 gap 0.0 tls 0/0
+      release 200 42B head 2810.3 end 2810.3 gap 0.0 tls 1/0
+      release 200 42B head 2809.3 end 2809.3 gap 0.0 tls 0/0
+same  caddy expect
+      own     200 40B head 4.6 end 4.6 gap 0.0 tls 1/0
+      own     200 40B head 2.0 end 2.0 gap 0.0 tls 0/0
+      release 200 40B head 4.7 end 4.7 gap 0.0 tls 1/0
+      release 200 40B head 2.6 end 2.6 gap 0.0 tls 0/0
+same  haproxy whole 1K
+      own     200 40B head 9.0 end 9.1 gap 0.0 tls 1/0
+      own     200 40B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 40B head 6.6 end 6.7 gap 0.0 tls 1/0
+      release 200 40B head 2.1 end 2.1 gap 0.0 tls 0/0
+same  haproxy stream 1K
+      own     200 40B head 11.3 end 11.4 gap 0.0 tls 1/0
+      own     200 40B head 3.6 end 3.6 gap 0.0 tls 0/0
+      release 200 40B head 6.5 end 6.5 gap 0.0 tls 1/0
+      release 200 40B head 0.4 end 0.4 gap 0.0 tls 0/0
+same  haproxy whole 64K
+      own     200 41B head 11.0 end 11.0 gap 0.0 tls 1/0
+      own     200 41B head 0.6 end 0.6 gap 0.0 tls 0/0
+      release 200 41B head 10.3 end 10.3 gap 0.0 tls 1/0
+      release 200 41B head 0.8 end 0.8 gap 0.0 tls 0/0
+same  haproxy stream 64K
+      own     200 41B head 9.2 end 9.3 gap 0.0 tls 1/0
+      own     200 41B head 2.1 end 2.1 gap 0.0 tls 0/0
+      release 200 41B head 8.0 end 8.0 gap 0.0 tls 1/0
+      release 200 41B head 0.7 end 0.7 gap 0.0 tls 0/0
+same  haproxy whole 1M
+      own     200 43B head 8.9 end 8.9 gap 0.0 tls 1/0
+      own     200 43B head 4.2 end 4.2 gap 0.0 tls 0/0
+      release 200 43B head 13.3 end 13.3 gap 0.0 tls 1/0
+      release 200 43B head 4.2 end 4.3 gap 0.0 tls 0/0
+same  haproxy stream 1M
+      own     200 43B head 9.1 end 9.1 gap 0.0 tls 1/0
+      own     200 43B head 7.0 end 7.0 gap 0.0 tls 0/0
+      release 200 43B head 9.7 end 9.8 gap 0.0 tls 1/0
+      release 200 43B head 6.1 end 6.1 gap 0.0 tls 0/0
+same  haproxy whole 20M
+      own     200 44B head 125.2 end 125.2 gap 0.0 tls 1/0
+      own     200 44B head 88.0 end 88.1 gap 0.0 tls 0/0
+      release 200 44B head 78.3 end 78.3 gap 0.0 tls 1/0
+      release 200 44B head 85.2 end 85.2 gap 0.0 tls 0/0
+same  haproxy stream 20M
+      own     200 44B head 92.7 end 92.7 gap 0.0 tls 1/0
+      own     200 44B head 56.4 end 56.5 gap 0.0 tls 0/0
+      release 200 44B head 92.3 end 92.3 gap 0.0 tls 1/0
+      release 200 44B head 91.6 end 91.6 gap 0.0 tls 0/0
+same  haproxy slow upload
+      own     200 42B head 2842.4 end 2842.5 gap 0.0 tls 1/0
+      own     200 42B head 2813.6 end 2813.7 gap 0.0 tls 0/0
+      release 200 42B head 2808.6 end 2808.6 gap 0.0 tls 1/0
+      release 200 42B head 2815.6 end 2815.6 gap 0.0 tls 0/0
+same  haproxy expect
+      own     200 40B head 6.7 end 6.7 gap 0.0 tls 1/0
+      own     200 40B head 0.5 end 0.5 gap 0.0 tls 0/0
+      release 200 40B head 4.5 end 4.5 gap 0.0 tls 1/0
+      release 200 40B head 2.2 end 2.2 gap 0.0 tls 0/0
+same  envoy whole 1K
+      own     200 40B head 12.6 end 12.6 gap 0.0 tls 1/0
+      own     200 40B head 0.6 end 0.7 gap 0.0 tls 0/0
+      release 200 40B head 3.7 end 3.7 gap 0.0 tls 1/0
+      release 200 40B head 0.5 end 0.5 gap 0.0 tls 0/0
+same  envoy stream 1K
+      own     200 40B head 3.5 end 3.5 gap 0.0 tls 1/0
+      own     200 40B head 0.9 end 0.9 gap 0.0 tls 0/0
+      release 200 40B head 4.4 end 4.5 gap 0.0 tls 1/0
+      release 200 40B head 2.6 end 2.6 gap 0.0 tls 0/0
+same  envoy whole 64K
+      own     200 41B head 10.9 end 10.9 gap 0.0 tls 1/0
+      own     200 41B head 1.9 end 1.9 gap 0.0 tls 0/0
+      release 200 41B head 4.1 end 4.1 gap 0.0 tls 1/0
+      release 200 41B head 0.7 end 4.7 gap 0.0 tls 0/0
+same  envoy stream 64K
+      own     200 41B head 3.4 end 3.4 gap 0.0 tls 1/0
+      own     200 41B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 41B head 10.7 end 10.7 gap 0.0 tls 1/0
+      release 200 41B head 5.7 end 5.8 gap 0.0 tls 0/0
+same  envoy whole 1M
+      own     200 43B head 14.9 end 14.9 gap 0.0 tls 1/0
+      own     200 43B head 10.2 end 10.2 gap 0.0 tls 0/0
+      release 200 43B head 7.7 end 7.7 gap 0.0 tls 1/0
+      release 200 43B head 6.7 end 6.7 gap 0.0 tls 0/0
+same  envoy stream 1M
+      own     200 43B head 13.0 end 13.0 gap 0.0 tls 1/0
+      own     200 43B head 3.0 end 3.0 gap 0.0 tls 0/0
+      release 200 43B head 12.6 end 12.7 gap 0.0 tls 1/0
+      release 200 43B head 9.6 end 9.6 gap 0.0 tls 0/0
+same  envoy whole 20M
+      own     200 44B head 89.7 end 89.7 gap 0.0 tls 1/0
+      own     200 44B head 65.9 end 65.9 gap 0.0 tls 0/0
+      release 200 44B head 76.0 end 76.0 gap 0.0 tls 1/0
+      release 200 44B head 117.1 end 117.1 gap 0.0 tls 0/0
+same  envoy stream 20M
+      own     200 44B head 65.5 end 65.5 gap 0.0 tls 1/0
+      own     200 44B head 97.4 end 97.4 gap 0.0 tls 0/0
+      release 200 44B head 61.9 end 61.9 gap 0.0 tls 1/0
+      release 200 44B head 60.4 end 60.4 gap 0.0 tls 0/0
+same  envoy slow upload
+      own     200 42B head 2820.1 end 2820.2 gap 0.0 tls 1/0
+      own     200 42B head 2812.5 end 2812.6 gap 0.0 tls 0/0
+      release 200 42B head 2810.1 end 2810.1 gap 0.0 tls 1/0
+      release 200 42B head 2810.6 end 2810.6 gap 0.0 tls 0/0
+same  envoy expect
+      own     200 40B head 7.1 end 7.1 gap 0.0 tls 1/0
+      own     200 40B head 1.1 end 1.1 gap 0.0 tls 0/0
+      release 200 40B head 4.8 end 4.9 gap 0.0 tls 1/0
+      release 200 40B head 2.7 end 2.7 gap 0.0 tls 0/0
