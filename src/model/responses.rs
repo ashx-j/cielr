@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -36,13 +35,12 @@ use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
 use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
-use crate::image::BASE64;
+use crate::image::{self, ImageFile};
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
     MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
-use crate::session::stored::StoredFile;
 use crate::session::sum::Sum;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
@@ -610,36 +608,39 @@ impl BodyWriter<'_, '_> {
     /// What the page cache lacks comes from the blocking pool, but no piece waits there for the
     /// connection to take it, so a slow upload holds no thread of the pool.
     pub(super) async fn write_image(&mut self, path: &Path) -> Result<(), Stop> {
-        let from = path.to_owned();
-        let open = move || {
-            let file = StoredFile::open(&from)?;
-            let size = file.metadata()?.len();
-            Ok((Arc::new(file), size))
-        };
-        let (file, size) = self.reading.pooled(path, open).await?;
-        let (mut at, mut raw) = (0, Vec::new());
-        while at < size {
-            // A whole number of base64's groups, which are 4 characters for 3 bytes.
+        let mut open: Option<ImageFile> = None;
+        let mut ended = false;
+        while !ended {
+            // Room for a whole number of base64's groups, which are 4 characters for 3 bytes.
             if self.piece - self.buffer.filled < 4 {
                 self.flush().await?;
             }
-            let most = (self.piece - self.buffer.filled) / 4 * 3;
-            let len = (size - at).min(most as u64) as usize;
-            raw.resize(len, 0);
-            let cached = file.read_cached(&mut raw, at);
-            if cached < len {
-                let (from, rest) = (file.clone(), at + cached as u64);
-                let read = self.reading.pooled(path, move || {
-                    from.read_exact_at(&mut raw[cached..], rest)?;
-                    Ok(raw)
-                });
-                raw = read.await?;
-                self.piece = POOLED_PIECE;
+            let room = (self.piece - self.buffer.filled) / 4 * 4;
+            let mut len = 0;
+            if let Some(image) = &mut open {
+                len = image.read_cached(image::raw(self.buffer.free(room)));
+                // Without a cached read the size may have to come from a server, as with NFS.
+                let at_end = if len > 0 { image.at_end() } else { Ok(false) };
+                ended = at_end.map_err(|error| Stop::Io(path.to_owned(), error))?;
+                if !ended && len < room / 4 * 3 {
+                    self.piece = POOLED_PIECE;
+                }
             }
-            at += len as u64;
-            let encoded = self.buffer.free(len.div_ceil(3) * 4);
-            let encoded = BASE64.encode_slice(&raw, encoded).expect("the text fits");
-            self.buffer.filled += encoded;
+            if !ended && len < room / 4 * 3 {
+                let (from, image) = (path.to_owned(), open.take());
+                let mut taken = std::mem::take(&mut self.buffer);
+                let read = self.reading.pooled(path, move || {
+                    let mut image = image.map_or_else(|| ImageFile::open(&from), Ok)?;
+                    let bytes = &mut image::raw(taken.free(room))[len..];
+                    let read = image.fill(bytes)?;
+                    let ended = read < bytes.len() || image.at_end()?;
+                    Ok((image, taken, len + read, ended))
+                });
+                let image;
+                (image, self.buffer, len, ended) = read.await?;
+                open = Some(image);
+            }
+            self.buffer.filled += image::encode(self.buffer.free(room), len);
             self.flush_full().await?;
         }
         Ok(())
@@ -1833,6 +1834,7 @@ impl<C: Credentials> Client<C> {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
