@@ -114,6 +114,7 @@ pub fn read(_: &File, _: &mut [u8], _: u64) -> usize {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs::{self, File, FileTimes};
+    use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::time::{Duration, SystemTime};
 
@@ -127,7 +128,11 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.path("file");
         let bytes: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
-        fs::write(&path, &bytes).unwrap();
+        // Linux drops a folio only whole, and a large write makes large ones.
+        let mut writer = File::create(&path).unwrap();
+        for part in bytes.chunks(16 * 1024) {
+            writer.write_all(part).unwrap();
+        }
         let file = File::open(&path).unwrap();
         file.sync_all().unwrap();
         let mut buffer = [0; 5000];
