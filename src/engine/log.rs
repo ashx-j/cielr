@@ -43,10 +43,10 @@ impl<B: Body> Log<B> {
         Ok(())
     }
 
-    /// Makes the next `lock` read the log again, unless this process has used it and no read found
-    /// it changed. For a thread that is resumed while it is open.
+    /// Makes the next `lock` read the log again if a read found that something else changed it. For a
+    /// thread that is resumed while it is open.
     pub(super) fn read_again(&mut self) {
-        if self.writer.is_none() || self.history.found_changed() {
+        if self.history.found_changed() {
             self.writer = None;
             self.history.read_again();
         }
