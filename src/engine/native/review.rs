@@ -280,9 +280,9 @@ impl ReviewContext {
             .filter(|(index, _)| *index != pending)
             .skip(from)
             .take(REVIEW_OTHER_ACTIONS)
-            .map(|(index, call)| {
-                let acted = call.read(|item| log.history.read(item))?;
-                Ok(Action {
+            .filter_map(|(index, call)| {
+                let acted = call.read(|item| log.history.read(item)).transpose()?;
+                Some(acted.map(|acted| Action {
                     name: acted.name,
                     arguments: acted.arguments,
                     state: match acted.rejected {
@@ -290,7 +290,7 @@ impl ReviewContext {
                         false if index > pending => ActionState::Waiting,
                         false => ActionState::Ran,
                     },
-                })
+                }))
             })
             .collect::<io::Result<_>>()?;
         Ok(ReviewContext {
@@ -317,8 +317,12 @@ enum CallSource<'e> {
 }
 
 impl TurnCall<'_> {
-    /// `read` reads its item from the log.
-    fn read(&self, read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>) -> io::Result<Acted> {
+    /// `read` reads its item from the log. `None` for an item that is no call, which cielR never
+    /// logs as one.
+    fn read(
+        &self,
+        read: impl FnOnce(&LogItem) -> io::Result<Box<RawValue>>,
+    ) -> io::Result<Option<Acted>> {
         let acted = match self.source {
             CallSource::Cut(acted) => acted.clone(),
             CallSource::Item(item) => {
@@ -330,7 +334,7 @@ impl TurnCall<'_> {
                     arguments,
                 }) = responses::view(&item)
                 else {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Ok(None);
                 };
                 let call = Call {
                     input: Input::parse(named(namespace.as_deref(), &name), &arguments),
@@ -341,10 +345,10 @@ impl TurnCall<'_> {
                 self::acted(&call, false)
             }
         };
-        Ok(Acted {
+        Ok(Some(Acted {
             rejected: self.rejected,
             ..acted
-        })
+        }))
     }
 }
 
@@ -384,7 +388,8 @@ pub(super) fn acted_before(history: &History, cut: usize) -> io::Result<Vec<Reco
     let mut log = history.ahead(&history.entries()[..cut]);
     (calls.into_iter().skip(from))
         .filter(|call| call.index < cut)
-        .map(|call| call.read(|item| log.item(item)).map(Record::Acted))
+        .filter_map(|call| call.read(|item| log.item(item)).transpose())
+        .map(|acted| acted.map(Record::Acted))
         .collect()
 }
 
@@ -396,5 +401,48 @@ pub(super) fn acted(call: &Call, rejected: bool) -> Acted {
         name,
         arguments: approvals::action_arguments(&call.input),
         rejected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use serde_json::value::to_raw_value;
+
+    use super::*;
+    use crate::session::record::ToolCall;
+    use crate::session::tests::history_of;
+
+    /// Only a log that something damaged has such a call.
+    #[test]
+    fn a_logged_call_that_does_not_parse_is_left_out_of_reviews() {
+        let call = |id: &str, item| {
+            Record::ToolCall(ToolCall {
+                call_id: id.to_owned(),
+                name: "read".to_owned(),
+                item: to_raw_value(&item).unwrap(),
+            })
+        };
+        let whole =
+            json!({"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"});
+        let (_home, history) = history_of(vec![
+            call(
+                "a",
+                json!({"type": "function_call", "call_id": "a", "name": 1}),
+            ),
+            call("b", whole),
+            call("c", json!({"type": "unheard_of", "call_id": "c"})),
+        ]);
+
+        let kept = acted_before(&history, history.entries().len()).unwrap();
+        assert!(matches!(&*kept, [Record::Acted(acted)] if acted.call_id == "b"));
+        let log = Log {
+            history,
+            writer: None,
+            order_base: 0,
+            moved: false,
+        };
+        let seen = ReviewContext::read(&log, &[], "d").unwrap();
+        assert_eq!(seen.actions.len(), 1);
     }
 }
