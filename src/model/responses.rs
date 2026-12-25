@@ -103,6 +103,11 @@ const BODY_PIECE: usize = PIECES_AT_ONCE * PIECE;
 /// read costs a trip to another thread. The connection still gets a `BODY_PIECE` at a time.
 const POOLED_PIECE: usize = 4 * BODY_PIECE;
 
+/// What a body's buffer has room for. That is more than `heap::LARGEST_RUN`, so it is a mapping of
+/// its own: only what was used of it takes memory, and all of that goes back to Linux with it.
+const BODY_BUFFER: usize = 65 * 4096;
+const _: () = assert!(BODY_BUFFER >= POOLED_PIECE);
+
 /// A log read into less free space than this waits for the next piece.
 const LOG_READ_MIN: usize = 4 * 1024;
 
@@ -794,18 +799,21 @@ struct RequestBody<'a> {
     /// Set once every byte was handed over, so the provider may have the whole request.
     whole: Arc<AtomicBool>,
     reading: &'a Reading,
+    /// `Client::spare`.
+    spare: &'a Cell<Buffer>,
 }
 
 impl http::Body for RequestBody<'_> {
     type Error = Stop;
 
     async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Stop> {
+        let mut buffer = self.spare.take();
+        if buffer.bytes.capacity() == 0 {
+            buffer.bytes = Vec::with_capacity(BODY_BUFFER);
+        }
         let mut writer = BodyWriter {
             upload,
-            buffer: Buffer {
-                bytes: Vec::with_capacity(BODY_PIECE),
-                filled: 0,
-            },
+            buffer,
             piece: BODY_PIECE,
             reading: self.reading,
         };
@@ -821,6 +829,11 @@ impl http::Body for RequestBody<'_> {
         let Buffer { bytes, filled } = &writer.buffer;
         writer.upload.write_last(&bytes[..*filled]).await?;
         self.whole.store(true, Ordering::Relaxed);
+        // A long text of the user makes it grow.
+        if writer.buffer.bytes.capacity() <= BODY_BUFFER {
+            writer.buffer.filled = 0;
+            self.spare.set(writer.buffer);
+        }
         Ok(())
     }
 }
@@ -1500,6 +1513,15 @@ pub struct Client<C> {
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
     session: Option<String>,
     api: Api,
+    /// The buffer of the last body, for the next request of the turn. `end_turn` drops it.
+    spare: Cell<Buffer>,
+}
+
+impl<C> Client<C> {
+    /// Gives back the memory that is only kept from one request of a turn to the next.
+    pub fn end_turn(&self) {
+        self.spare.take();
+    }
 }
 
 /// What an attempt of a request goes out on.
@@ -1541,6 +1563,7 @@ impl<C: Credentials> Client<C> {
             timing,
             session: None,
             api: Api::ChatGpt,
+            spare: Cell::default(),
         }
     }
 
@@ -1850,6 +1873,7 @@ impl<C: Credentials> Client<C> {
             request,
             whole: stream.whole.clone(),
             reading,
+            spare: &self.spare,
         };
         // The connect and answer deadlines live only until the answer arrives, so no timer of
         // theirs fires while the stream runs. Neither does the memory of sending, on the heap.
@@ -3623,6 +3647,34 @@ mod tests {
                 let same = collect_body(&read).await == collect_body(&held).await;
                 assert!(same, "{left} bytes left in the first piece");
             }
+        });
+    }
+
+    #[test]
+    fn requests_of_a_turn_share_a_buffer_that_a_long_text_does_not_stay_in() {
+        run(LIMIT, async {
+            let prefix = prefix();
+            let texts =
+                [3 * BODY_PIECE, 10, 2 * BODY_BUFFER, 10].map(|len| [user(&"a".repeat(len))]);
+            let requests = texts.each_ref().map(|items| Request {
+                prefix: &prefix,
+                items,
+            });
+            let server = FakeServer::start(requests.iter().map(|_| hello()).collect()).await;
+            let client = client(server.url(), fast());
+            let mut kept = Vec::new();
+            for request in &requests {
+                client.send(request, |_| {}).await.unwrap();
+                let buffer = client.spare.take();
+                kept.push(buffer.bytes.capacity());
+                client.spare.set(buffer);
+            }
+            assert_eq!(kept, [BODY_BUFFER, BODY_BUFFER, 0, BODY_BUFFER]);
+            for (seen, request) in server.seen().iter().zip(&requests) {
+                assert!(seen.body == collect_body(request).await);
+            }
+            client.end_turn();
+            assert_eq!(client.spare.take().bytes.capacity(), 0);
         });
     }
 

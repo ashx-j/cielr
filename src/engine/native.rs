@@ -1105,6 +1105,7 @@ struct TurnSlot<'s, C>(&'s NativeThread<C>);
 impl<C> Drop for TurnSlot<'_, C> {
     fn drop(&mut self) {
         self.0.state.borrow_mut().turn = None;
+        self.0.client.end_turn();
         self.0.turn_ended.notify_waiters();
     }
 }
