@@ -1,4 +1,4 @@
-//! The certificates cielR trusts, which are the system's. `client_config` reads every file that
+//! The certificates cielR trusts, which are the system's. `system_roots` reads every file that
 //! `rustls-native-certs` would read, at the same moment, and decodes them faster.
 
 use std::collections::HashSet;
@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::PAD;
 use base64::engine::simd::Simd;
+use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
 
 use crate::limits::ROOTS_READ_BYTES;
 
@@ -23,19 +23,10 @@ const END: &[u8] = b"-----END CERTIFICATE-----\n";
 /// The characters in each line of a certificate but the last.
 const LINE: usize = 64;
 
-/// TLS 1.2 and 1.3 for HTTP/1.1. `None` when the platform verifier has to read the roots: the
-/// system has none, or 2 of the same name, whose order can matter.
-pub fn client_config() -> Option<ClientConfig> {
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(system_roots()?)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Some(config)
-}
-
 /// The certificates of the file and the folders that `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or
-/// of those where Linux distributions keep them.
-fn system_roots() -> Option<RootCertStore> {
+/// of those where Linux distributions keep them. `None` when the platform verifier has to read them:
+/// there are none, or 2 have the same name, whose order can matter.
+pub fn system_roots() -> Option<RootCertStore> {
     let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
     let dirs = env::var_os("SSL_CERT_DIR").unwrap_or_default();
     let dirs: Vec<PathBuf> = env::split_paths(&dirs)
@@ -98,7 +89,7 @@ impl Default for Roots {
 }
 
 impl Roots {
-    /// `None` as for `client_config`.
+    /// `None` as for `system_roots`.
     fn into_store(self) -> Option<RootCertStore> {
         (!self.share_a_name && !self.store.is_empty()).then_some(self.store)
     }
