@@ -80,7 +80,20 @@ impl Answer {
 
     /// The next bytes of the body, `None` after the last ones.
     pub async fn chunk(&mut self) -> Result<Option<&[u8]>, Error> {
-        let next = poll_fn(|cx| self.poll_next(cx)).await;
+        let next = match self.quiet {
+            0 => poll_fn(|cx| self.poll_next(cx)).await,
+            _ => {
+                let most = Duration::from_millis(quiet_ms());
+                let next = tokio::time::timeout(most, poll_fn(|cx| self.poll_next(cx)));
+                match next.await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        self.quiet = 0;
+                        poll_fn(|cx| self.poll_next(cx)).await
+                    }
+                }
+            }
+        };
         let Some(range) = next.map_err(Error::Body)? else {
             return Ok(None);
         };
@@ -162,4 +175,10 @@ impl Drop for Answer {
             self.read_what_arrived();
         }
     }
+}
+
+/// Prototype only.
+fn quiet_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("QUIET_MS").map_or(50, |ms| ms.parse().unwrap()))
 }
