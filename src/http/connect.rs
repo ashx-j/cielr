@@ -195,12 +195,14 @@ async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
 
-    use super::beside;
+    use super::{beside, tcp};
     use crate::model::testkit::run;
 
     #[test]
@@ -210,6 +212,22 @@ mod tests {
             let other = async { worked.await.map_err(io::Error::other) };
             let (answer, sent) = beside(other, || sender.send("hello")).await.unwrap();
             assert_eq!((answer, sent), ("hello", Ok(())));
+        });
+    }
+
+    #[test]
+    fn a_host_is_reached_at_its_second_address() {
+        let listen = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (server, gone) = (listen(), listen());
+        let (open, closed) = (server.local_addr().unwrap(), gone.local_addr().unwrap());
+        drop(gone);
+        let other_kind = SocketAddr::from((Ipv6Addr::LOCALHOST, closed.port()));
+        run(Duration::from_secs(10), async {
+            for first in [closed, other_kind] {
+                let stream = tcp(ready(Ok(vec![first, open]))).await.unwrap();
+                assert_eq!(stream.peer_addr().unwrap(), open);
+            }
+            assert!(tcp(ready(Ok(vec![closed, other_kind]))).await.is_err());
         });
     }
 }
