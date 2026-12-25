@@ -16,7 +16,7 @@ use super::connection::Connection;
 use super::link::Link;
 use super::{Client, Origin, Shared, Stop, Url};
 
-use crate::limits::HTTP_AHEAD_ALONE;
+use crate::limits::{HTTP_AHEAD_ALONE, THREAD_STACK};
 
 /// A connection that a task opens for the next request to `origin`.
 pub(super) struct Opening {
@@ -85,6 +85,7 @@ impl Client {
             drop(looking);
         };
         (thread::Builder::new().name("lookup".to_owned()))
+            .stack_size(THREAD_STACK)
             .spawn(look)
             .ok()?;
         let origin = Origin::of(&url);
