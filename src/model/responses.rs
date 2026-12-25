@@ -1388,7 +1388,7 @@ impl<C: Credentials> Client<C> {
     /// Before the first output event, a refused, reset or silent connection, a 429 without a
     /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
     /// retried, up to `Timing::max_retries` times, `Api::resends` of them after the provider had
-    /// the whole request. A 401 refreshes the token once and retries, where a token renews.
+    /// all of it or the connection broke in the body. A 401 refreshes the token once, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
         &self,

@@ -278,9 +278,9 @@ pub const MODEL_BETWEEN_EVENTS: Duration = Duration::from_secs(300);
 /// Retries of one model request, all before its first output event. Past them it fails.
 pub const MODEL_RETRIES: u32 = 3;
 
-/// Retries of one model request on a key route after the provider had all of it and may have
-/// worked on it, such as after a silent stream. They count towards `MODEL_RETRIES`. Also how often
-/// in a row an answer is asked for again whose call does not fit its strict tool.
+/// Retries of one model request on a key route after the provider may have worked on it, such as after
+/// a silent stream or a connection that broke in the body. They count towards `MODEL_RETRIES`. Also how
+/// often in a row an answer is asked for again whose call does not fit its strict tool.
 pub const MODEL_PAID_RESENDS: u32 = 1;
 
 /// The output of one answer on route `anthropic`, thinking included, which each request has to
