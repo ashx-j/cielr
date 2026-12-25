@@ -16,6 +16,7 @@ mod limits;
 mod mcp;
 mod model;
 mod proc;
+mod prof;
 mod prompt;
 // base64's decoder for wide registers exists on these.
 #[cfg(all(
@@ -56,7 +57,9 @@ fn main() -> ExitCode {
         }
         ["acp", rest @ ..] => {
             lab::start();
+            prof::start();
             let code = acp::main(rest);
+            prof::stop();
             lab::stop();
             code
         }
