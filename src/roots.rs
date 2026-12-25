@@ -16,13 +16,12 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
 
+use crate::limits::ROOTS_READ_BYTES;
+
 const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----\n";
 const END: &[u8] = b"-----END CERTIFICATE-----\n";
 /// The characters in each line of a certificate but the last.
 const LINE: usize = 64;
-
-/// How much of a file is read at once, a few certificates.
-const TEXT: usize = 32 * 1024;
 
 /// The TLS settings reqwest makes when it is given none. `None` when they are left to reqwest: the
 /// system has no certificates, or 2 roots of the same name, whose order can matter.
@@ -93,7 +92,7 @@ impl Default for Roots {
             hasher: RandomState::new(),
             share_a_name: false,
             decoder: Simd::standard(PAD),
-            text: vec![0; TEXT],
+            text: vec![0; ROOTS_READ_BYTES],
         }
     }
 }
@@ -201,7 +200,7 @@ mod tests {
     use rustls::pki_types::CertificateDer;
     use rustls_native_certs::{load_certs_from_paths, load_native_certs};
 
-    use super::{Roots, TEXT, read, system_roots};
+    use super::{ROOTS_READ_BYTES, Roots, read, system_roots};
     use crate::tools::test_support::Scratch;
 
     /// Root certificates that OpenSSL made, each after a line with its name. One has name
@@ -262,12 +261,15 @@ mod tests {
                 1,
             ),
             // More than the buffer, in lines, in 1 line and in a certificate.
-            (format!("{}{a}", "a comment\n".repeat(TEXT / 5)), 1),
-            (format!("{}\n{a}", "x".repeat(2 * TEXT)), 1),
+            (
+                format!("{}{a}", "a comment\n".repeat(ROOTS_READ_BYTES / 5)),
+                1,
+            ),
+            (format!("{}\n{a}", "x".repeat(2 * ROOTS_READ_BYTES)), 1),
             (
                 format!(
                     "-----BEGIN CERTIFICATE-----\n{}{a}{v1}",
-                    "AAAA\n".repeat(TEXT)
+                    "AAAA\n".repeat(ROOTS_READ_BYTES)
                 ),
                 1,
             ),
