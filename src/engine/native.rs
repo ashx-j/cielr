@@ -16,8 +16,8 @@
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
 //!   interrupted after output began. A prompt the model never answered leaves no trace, so it
-//!   is not kept. When a steering message waits, the prompt before it has to be answered, so
-//!   its lines are written while the response still streams (`Turn::owes_answer`).
+//!   is not kept. Once a later prompt came, the ones before it have to be answered, so the
+//!   new input is written while the response still streams (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
 //! them, are appended before any tool runs, and synced when a call is not read-only. Results
@@ -1621,14 +1621,16 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Whether a steering message waits for the prompts in `pending` to be kept. On route
-    /// `anthropic` they are kept only once the answer ended, since a refusal drops them.
+    /// Whether a prompt in `pending` has to be answered once it is kept, because a later one came,
+    /// in the queue or in `pending` too. On route `anthropic` they are kept only once the answer
+    /// ended, since a refusal drops them.
     fn owes_answer(&self) -> bool {
         let state = self.thread.state.borrow();
         let turn = state.turn.as_ref().expect("a running turn has its slot");
-        !turn.queue.is_empty()
-            && self.thread.shared.config.api != Api::Anthropic
-            && (self.pending.borrow().iter()).any(|pending| pending.prompt.is_some())
+        let pending = self.pending.borrow();
+        let prompts = pending.iter().filter(|pending| pending.prompt.is_some());
+        self.thread.shared.config.api != Api::Anthropic
+            && prompts.count() > usize::from(turn.queue.is_empty())
     }
 
     /// Completes once output began and the turn owes an answer.

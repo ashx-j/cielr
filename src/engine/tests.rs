@@ -330,12 +330,13 @@ fn answer(items: &[String]) -> Reply {
 }
 
 /// A text answer, streamed in 2 deltas.
+fn delta(text: &str) -> String {
+    json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+        "delta": text})
+    .to_string()
+}
+
 fn text_answer(first: &str, second: &str) -> Reply {
-    let delta = |text: &str| {
-        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
-            "delta": text})
-        .to_string()
-    };
     let item = done(&message(&format!("{first}{second}")));
     Reply::sse(&[CREATED, &delta(first), &delta(second), &item, COMPLETED])
 }
@@ -937,17 +938,58 @@ fn results_on_disk(scratch: &Scratch, thread: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn two_steers_in_one_request_are_both_kept_while_its_response_streams() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let slow = Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[&delta("one")])),
+            Chunk::Delay(Duration::from_millis(500)),
+            Chunk::Bytes(sse_body(&[
+                &delta("two"),
+                &done(&message("onetwo")),
+                COMPLETED,
+            ])),
+        ]);
+        let list = answer(&[call("call_1", "ls", json!({}))]);
+        let server = FakeServer::start(vec![list, slow]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let seen = RefCell::new(Vec::new());
+        let ended = thread
+            .turn(
+                prompt(1, "list"),
+                &Listen::new(|event| {
+                    if let Event::ToolRunning { .. } = event {
+                        thread.steer(prompt(2, "second")).unwrap();
+                        thread.steer(prompt(3, "third")).unwrap();
+                    }
+                    record(&seen, &event);
+                }),
+            )
+            .await;
+        assert_eq!(ended.result, Ok(Stop::EndTurn));
+        assert_eq!(server.seen().len(), 2);
+        let seen = seen.into_inner();
+        assert_eq!(
+            seen[seen.len() - 5..],
+            [
+                Seen::Text("one".into()),
+                Seen::Kept(2),
+                Seen::Kept(3),
+                Seen::Text("two".into()),
+                Seen::Usage { turn_end: true },
+            ]
+        );
+    });
+}
+
 /// The write is held until after the response's end, or after the interrupt.
 #[test]
 fn text_streams_on_while_a_steered_prompt_is_written_and_the_turn_waits_for_the_write() {
     for interrupted in [false, true] {
         let scratch = Scratch::new();
         run_on_one_blocking_thread(async {
-            let delta = |text: &str| {
-                json!({"type": "response.output_text.delta", "output_index": 0,
-                    "content_index": 0, "delta": text})
-                .to_string()
-            };
             let mut answer = vec![
                 Chunk::Bytes(sse_body(&[&delta("one")])),
                 Chunk::Delay(Duration::from_millis(50)),
