@@ -1968,11 +1968,23 @@ impl<C: Credentials> Client<C> {
         } = with;
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
         // timer of theirs fires while the stream runs.
-        let mut upload: Option<Upload<'r>>;
+        let mut upload: Option<Upload<'r>> = None;
         let polled = Arc::new(AtomicBool::new(false));
-        let answer = {
+        let answer = async {
             // Room for the end next to the last piece, so that both go out in 1 write.
             let (tx, rx) = mpsc::channel(2);
+            let mut writing = write_body(tx, self.api, request, reading);
+            // The head would go out on its own while the first piece still waits for the disk.
+            let begun = poll_fn(|cx| match writing.as_mut().poll(cx) {
+                Poll::Pending if rx.is_empty() => Poll::Pending,
+                Poll::Pending => Poll::Ready(Ok(())),
+                stopped => stopped,
+            });
+            match timeout_at(first_event, begun).await {
+                Ok(Err(Stop::Io(path, error))) => return Err(NoAnswer::Body(path, error)),
+                Ok(_) => upload = Some(writing),
+                Err(_) => return Err(NoAnswer::Deadline("answer")),
+            }
             let body = ChannelBody {
                 rx,
                 polled: polled.clone(),
@@ -1988,7 +2000,6 @@ impl<C: Credentials> Client<C> {
                 post = post.header("session-id", session);
             }
             let mut send = pin!(post.body(reqwest::Body::wrap(body)).send());
-            upload = Some(write_body(tx, self.api, request, reading));
             let mut connect = pin!(sleep(self.timing.connect));
             let mut first = pin!(sleep_until(first_event));
             // The answer comes first: a further piece could fail and take the answer with it.
@@ -2018,7 +2029,8 @@ impl<C: Credentials> Client<C> {
                 Poll::Pending
             })
             .await
-        };
+        }
+        .await;
 
         // Without the whole request the provider did no work, so sending it again costs nothing.
         let whole = stream.whole.load(Ordering::Relaxed);
@@ -3704,6 +3716,41 @@ mod tests {
             };
             let send = send_from_a_hanging_disk(first_event, "answers");
             assert!(join2(send, answer).await.0.is_ok());
+        });
+    }
+
+    #[test]
+    fn the_head_waits_for_a_first_piece_that_comes_from_the_disk() {
+        with_a_hanging_disk(|release| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let path = std::env::temp_dir().join(format!("cielr-head-{}.png", std::process::id()));
+            std::fs::write(&path, b"image").unwrap();
+            let items = [InputItem::Message {
+                role: Role::User,
+                content: vec![Content::Image {
+                    path: path.clone(),
+                    mime: "image/png",
+                }],
+            }];
+            let request = Request {
+                prefix: b"{\"input\":[1",
+                items: &items,
+            };
+            let client = client(format!("http://{}", listener.local_addr().unwrap()), fast());
+            let arrived = async {
+                sleep(Duration::from_millis(50)).await;
+                drop(release);
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut first = vec![0; 1 << 16];
+                let len = socket.read(&mut first).await.unwrap();
+                String::from_utf8_lossy(&first[..len]).into_owned()
+            };
+            let first = tokio::select! {
+                sent = client.send(&request, |_| {}) => panic!("{sent:?} without an answer"),
+                first = arrived => first,
+            };
+            std::fs::remove_file(&path).unwrap();
+            assert!(first.contains("{\"input\":[1"), "only {first:?}");
         });
     }
 
