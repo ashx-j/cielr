@@ -552,7 +552,9 @@ class World:
         self.sessions.append(sid)
         if mode != "ask": self.option(a, sid, "mode", mode)
         return sid
-    def option(self, a, sid, option, value): return a.call("session/set_config_option", {"sessionId": sid, "configId": option, "value": value})
+    def option(self, a, sid, option, value):
+        """Changes an option. cielR logs it after its answer, and would log 2 quick changes as 1 or as 2."""
+        answer = a.call("session/set_config_option", {"sessionId": sid, "configId": option, "value": value}); a.quiet(); return answer
     def resume(self, a, sid, cwd=WORK, servers=()): return a.call("session/resume", {"sessionId": sid, "cwd": str(cwd), "mcpServers": list(servers)})
     def fork(self, a, sid, cwd=WORK, turn=None, servers=()):
         meta = {"_meta": {"cielr": {"turnId": turn}}} if turn else {}
