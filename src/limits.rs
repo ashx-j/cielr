@@ -335,6 +335,10 @@ pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
 /// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
 pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
 
+/// How old a connection that was opened before its request may get without an answer until the
+/// request opens another one beside it.
+pub const HTTP_AHEAD_ALONE: Duration = Duration::from_millis(200);
+
 /// The system asks a silent peer whether it is still there after this long, and again after the
 /// same time while it hears nothing. `HTTP_KEEPALIVE_PROBES` unanswered questions end the
 /// connection.
