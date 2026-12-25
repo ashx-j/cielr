@@ -452,6 +452,10 @@ impl Credentials for FakeCredentials {
         Ok(self.token.borrow().clone())
     }
 
+    async fn is_ready(&self) -> bool {
+        self.signed_out != SignedOut::Always
+    }
+
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if self.signed_out == SignedOut::AtRefresh {
