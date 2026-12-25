@@ -71,12 +71,6 @@ pub(super) fn peek(log: &[u8]) -> Option<(Peek, usize)> {
     Some((Peek { seq, kind }, scan.end()?))
 }
 
-/// Which bytes of `block` are newlines, a bit for each and the first byte's lowest.
-pub(super) fn newlines(block: &[u8; BLOCK]) -> u64 {
-    // SAFETY: every x86_64 processor has SSE2.
-    unsafe { places(equal(sixteens(block), b'\n')) }
-}
-
 struct Scan<'l> {
     bytes: &'l [u8],
     at: usize,

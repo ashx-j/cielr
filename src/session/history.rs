@@ -3,13 +3,14 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
-use std::{iter, mem};
 
+use memchr::{memchr_iter, memrchr};
 use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
@@ -17,8 +18,6 @@ use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
     ToolResult, start_kind,
 };
-#[cfg(target_arch = "x86_64")]
-use super::scan;
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
@@ -978,7 +977,7 @@ impl LogReader {
                 true => self.buffer.len(),
                 false => LOG_READ - KIND_MAX,
             };
-            for newline in newlines(&self.buffer[..len]) {
+            for newline in memchr_iter(b'\n', &self.buffer[..len]) {
                 let line = at + newline as u64 + 1;
                 if line < end && start_kind(&self.buffer[newline + 1..]) == Some(b"compaction") {
                     found = Some(line);
@@ -1092,7 +1091,8 @@ impl LogReader {
                 read => break read?,
             }
         };
-        self.whole = self.filled + ends_of_lines(&self.buffer[self.filled..][..read]);
+        let last = memrchr(b'\n', &self.buffer[self.filled..][..read]);
+        self.whole = self.filled + last.map_or(0, |newline| newline + 1);
         self.filled += read;
         Ok(read)
     }
@@ -1101,44 +1101,6 @@ impl LogReader {
         let number = self.next.lines;
         bad(&self.path, &format!("line {number} is not a valid record"))
     }
-}
-
-/// How many of `bytes` the last newline and those before it are.
-fn ends_of_lines(bytes: &[u8]) -> usize {
-    let mut len = bytes.len();
-    for block in bytes.rchunks(BLOCK) {
-        len -= block.len();
-        let found = newlines_of(block);
-        if found != 0 {
-            return len + (u64::BITS - found.leading_zeros()) as usize;
-        }
-    }
-    0
-}
-
-/// The places of the newlines in `bytes`.
-fn newlines(bytes: &[u8]) -> impl Iterator<Item = usize> {
-    bytes.chunks(BLOCK).enumerate().flat_map(|(block, bytes)| {
-        let mut left = newlines_of(bytes);
-        iter::from_fn(move || {
-            let at = (left != 0).then(|| block * BLOCK + left.trailing_zeros() as usize);
-            left &= left.wrapping_sub(1);
-            at
-        })
-    })
-}
-
-/// How many bytes `newlines_of` looks at.
-const BLOCK: usize = 64;
-
-/// Which bytes of a block are newlines, a bit for each and the first byte's lowest.
-fn newlines_of(block: &[u8]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Ok(block) = block.try_into() {
-        return scan::newlines(block);
-    }
-    let found = |bits, (at, byte): (usize, &u8)| bits | u64::from(*byte == b'\n') << at;
-    block.iter().enumerate().fold(0, found)
 }
 
 /// Writes a log with `header` through a temp file renamed into place, then syncs the folder so
