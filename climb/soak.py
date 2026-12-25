@@ -530,7 +530,7 @@ def main():
     if sys.argv[1] == "table": return table(sys.argv[2:])
     if sys.argv[1] == "certs": certs(); return print(lab.CERTS / "ca.pem")
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
-    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
+    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
     {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "many": many, "pages": pages, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()
