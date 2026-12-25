@@ -20,6 +20,7 @@ use serde_json::Value;
 pub use super::anthropic::MODELS_URL as ANTHROPIC_MODELS_URL;
 use super::responses::{classify, request_id};
 use super::{Api, Credentials, ErrorClass, ModelError};
+use crate::http::{self, Request, Url};
 use crate::limits;
 
 /// OpenAI's model list. A plan's token and a key get answers of different shapes.
@@ -152,7 +153,7 @@ const fn known(slug: &'static str, efforts: &'static [&'static str]) -> Known {
 /// route is signed out or refused (the code says which), anything else for a list that could not
 /// be read.
 pub async fn fetch(
-    http: &reqwest::Client,
+    http: &http::Client,
     url: &str,
     credentials: &impl Credentials,
     api: Api,
@@ -179,7 +180,7 @@ pub async fn fetch(
 /// One `GET` of the list, within `MODELS_REQUEST_TIMEOUT`: its JSON, or the classified failure
 /// with the HTTP status when the server answered.
 async fn get(
-    http: &reqwest::Client,
+    http: &http::Client,
     url: &str,
     token: &str,
     remedy: &str,
@@ -187,16 +188,17 @@ async fn get(
 ) -> Result<Value, (Option<u16>, ModelError)> {
     let provider = api.provider();
     let request = async {
-        let mut response = (api.sign(http.get(url), token))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|error| {
-                let lead = format!("The connection to {provider} failed");
-                (None, internal(&lead, Some(error)))
-            })?;
+        let ask = async {
+            let get = api.sign(Request::new("GET", Url::parse(url)?), token);
+            http.send(get.header("accept", "application/json"), b"")
+                .await
+        };
+        let mut response = ask.await.map_err(|error| {
+            let lead = format!("The connection to {provider} failed");
+            (None, internal(&lead, Some(error)))
+        })?;
         let request_id = request_id(response.headers());
-        let (status, success) = (response.status().as_u16(), response.status().is_success());
+        let (status, success) = (response.status(), response.is_success());
         let limit = if success {
             limits::MODELS_ANSWER_MAX_BYTES
         } else {
@@ -215,7 +217,7 @@ async fn get(
                 }
                 break;
             }
-            body.extend_from_slice(&chunk);
+            body.extend_from_slice(chunk);
         }
         // A body that is not JSON, such as a proxy's HTML page, gives no words.
         let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -394,7 +396,7 @@ fn parse_anthropic(json: &Value) -> Result<Vec<ModelInfo>, String> {
 }
 
 /// Class `internal`: the list could not be read. `cielr status --refresh` keeps the cache it had.
-fn internal(lead: &str, cause: Option<reqwest::Error>) -> ModelError {
+fn internal(lead: &str, cause: Option<http::Error>) -> ModelError {
     let message = match cause {
         Some(cause) => format!("{lead} ({cause})."),
         None => format!("{lead}."),
