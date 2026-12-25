@@ -122,7 +122,7 @@ impl Private {
     }
 
     /// The same as `denies` for a path from `real`.
-    pub fn holds(&self, real: &Path) -> bool {
+    fn holds(&self, real: &Path) -> bool {
         let of_process = |file: &Path| PROCESS_FILES.iter().any(|name| file == Path::new(name));
         in_process(real).is_some_and(of_process)
             || !self.allowed.iter().any(|allowed| inside(real, allowed))
