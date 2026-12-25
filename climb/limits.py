@@ -23,7 +23,8 @@ back   The first prompt after that idle time, until its first request arrived. `
        after it against the end of the idle time, `grown` the memory after it against the start, and `after` all of it. Memory that was only dropped while idle shows in `regained` and
        `faults`. When `after` is smaller than main's, a thread only comes to hold later what main's held from its start.
 exit   From the closed stdin (eof) or SIGTERM (term) until the process is gone. `left` counts processes that outlive it.
-net, disk, left   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
+left   What the thread holds open after the turns before the idle time, and after it. `connections` counts all it opened.
+net, disk   One session under strace, with text at a real pace: every tool, a dropped connection, and a second turn.
        `told early` counts what the client got while a file that cielR syncs held bytes that were not synced yet: answers to its
        requests, such as the end of a turn, and updates of tool calls. The release does the latter for calls that only read.
        `KB told before a byte is safe` is what the client had when a byte of such a file was synced, on average over the bytes.
@@ -67,8 +68,9 @@ STEPS = {
     "*": (0, 0),
 }
 # More resumed handshakes are no loss, and fewer or more syncs both are.
-# What must not even happen once in a while, so 1 pair beyond all of main's values makes it "rarely worse".
-NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.* files", "left.* processes", "net.connections")
+# What must not even happen once in a while. 1 pair beyond all of main's values makes it "rarely worse", and so does what
+# happens to both but more often than chance allows.
+NEVER = ("disk.answers told early", "disk.syncs", "disk.kept files", "exit.left processes", "left.* files", "left.* processes", "*connections")
 SMALLER_IS_WORSE, BOTH_ARE_WORSE = {"net.tls resumed"}, {"disk.syncs"}
 
 
@@ -320,12 +322,12 @@ def held(pid): return {"files": len(os.listdir(f"/proc/{pid}/fd")), "threads": l
 class Idler:
     """1 thread that did something, idles, and goes on."""
     def __init__(self, l, long, case, idle):
-        self.l, self.case = l, case
+        self.l, self.case, opened = l, case, l.model.opened
         self.x = x = l.open() if case != "long" else l.start()
         if case == "turn": x.turn(coding(l)); x.turn(every_tool(l))
         if case == "long": x.resume(long); x.turn(small(l))
         time.sleep(1)
-        self.left = held(x.pid)
+        self.left = held(x.pid) | {"connections": l.model.opened - opened}
         self.memory, self.cpu, self.threads = rollup(x.pid), x.cpu(), threads(x.pid)
         # While this one idles, others are still being started or go on, so a timer looks when its time is over.
         self.timer = threading.Timer(idle, self.look); self.timer.start()
@@ -527,6 +529,13 @@ def verdict(key, base, differences):
     return "worse" if more else "better" if less else ""
 
 
+def oftener(a, b):
+    """Whether b is above the usual value of a more often than chance allows, by Fisher's exact test."""
+    usual = statistics.median_low(a); x, y = (sum(v > usual for v in vs) for vs in (a, b))
+    chance = sum(math.comb(len(b), k) * math.comb(len(a), x + y - k) for k in range(y, min(len(b), x + y) + 1)) / math.comb(len(a) + len(b), x + y)
+    return chance < 0.01
+
+
 def table(sources, every):
     values, names, failed = collections.defaultdict(dict), [], []
     for source in sources:
@@ -546,7 +555,7 @@ def table(sources, every):
             if not both: continue
             d = [b[p] - a[p] for p in both]; m = statistics.median(a[p] for p in both)
             says = verdict(key, m, d)
-            if not says and any(fnmatch.fnmatchcase(key, n) for n in NEVER) and max(b.values()) > max(a.values()): says = "rarely worse"
+            if not says and any(fnmatch.fnmatchcase(key, n) for n in NEVER) and (max(b.values()) > max(a.values()) or oftener(a.values(), b.values())): says = "rarely worse"
             change = statistics.median(d); s = sorted(d); cut = len(s) // 10
             row = f"{key:38}{m:12.3f}{statistics.median(b[p] for p in both):12.3f}{change:+12.3f}" + (f"{100 * change / abs(m):+9.1f}%" if m else " " * 10) + f"{f'{s[cut]:+.3f} to {s[-1 - cut]:+.3f}':>26}  {says}"
             rows.append((says, row))
