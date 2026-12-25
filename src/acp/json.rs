@@ -1,6 +1,7 @@
 //! The JSON of the lines cielR writes. It is what `serde_json::to_vec` gives, and takes a third of
 //! the time for the text of a whole file.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
     _mm_cmpeq_epi8, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8,
 };
@@ -90,13 +91,22 @@ fn write_escaped<W: ?Sized + Write>(writer: &mut W, text: &[u8]) -> io::Result<(
 }
 
 /// 1 bit for each of the first 32 bytes, set where JSON escapes it. The lowest one is the first.
+#[cfg(target_arch = "x86_64")]
 fn escapes_in(window: &[u8; 2 * CHUNK]) -> u32 {
     let (halves, _) = window.as_chunks::<16>();
     // SAFETY: every x86-64 processor has SSE2.
     unsafe { escapes_in_16(&halves[0]) | escapes_in_16(&halves[1]) << 16 }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn escapes_in(window: &[u8; 2 * CHUNK]) -> u32 {
+    let escaped = |byte: &u8| matches!(byte, 0..0x20 | b'"' | b'\\');
+    let bits = window[..CHUNK].iter().enumerate();
+    bits.fold(0, |bits, (at, byte)| bits | u32::from(escaped(byte)) << at)
+}
+
 /// The compiler turns no plain loop into this, which is 3 times faster.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 fn escapes_in_16(bytes: &[u8; 16]) -> u32 {
     let (words, _) = bytes.as_chunks();
