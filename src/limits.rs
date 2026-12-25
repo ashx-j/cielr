@@ -299,6 +299,13 @@ pub const HTTP_TUNNEL_HEAD_MAX_BYTES: usize = 8 * KIB;
 /// How long the addresses of a host's preferred kind, IPv6 or IPv4, are tried alone.
 pub const HTTP_OTHER_FAMILY_AFTER: Duration = Duration::from_millis(300);
 
+/// Up to this much text of a prompt is prepared on the runtime's thread (`acp::prompt::is_quick`).
+pub const PROMPT_QUICK_MAX_BYTES: usize = 32 * KIB;
+
+/// How long a turn waits at most for its new connection to greet the server, before it goes on
+/// beside it (`http::Ahead::greeted`).
+pub const HTTP_GREETING_WAIT: Duration = Duration::from_millis(10);
+
 /// The system asks a silent peer whether it is still there after this long, and again after the
 /// same time while it hears nothing. `HTTP_KEEPALIVE_PROBES` unanswered questions end the
 /// connection.

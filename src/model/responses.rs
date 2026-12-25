@@ -33,7 +33,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
-use super::{Api, Credentials, ErrorClass, ModelError, Usage};
+use super::{Api, Credentials, ErrorClass, ModelError, ReadyCheck, Usage};
 use crate::http::{self, Answer, Halted, Headers, Unanswered, Upload, Url};
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT,
@@ -1199,9 +1199,9 @@ impl<C: Credentials> Client<C> {
         self
     }
 
-    /// Whether a request could go out now, with no refresh of the sign-in before it.
-    pub async fn is_ready(&self) -> bool {
-        self.credentials.is_ready().await
+    /// Tells whether a request could go out now, with no refresh of the sign-in before it.
+    pub fn ready_check(&self) -> ReadyCheck {
+        self.credentials.ready_check()
     }
 
     /// Sends one model request and streams its answer. `on_event` hears each output event as

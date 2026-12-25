@@ -25,7 +25,7 @@ use crate::acp::ErrorClass;
 use crate::http::{self, Request, Url};
 use crate::identity;
 use crate::limits;
-use crate::model::{Credentials, ModelError};
+use crate::model::{Credentials, ModelError, ReadyCheck};
 
 /// The API the tokens are for, sent as `resource` on every authorize and token request.
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -853,10 +853,10 @@ impl Credentials for HeaderCredentials {
         }
     }
 
-    async fn is_ready(&self) -> bool {
+    fn ready_check(&self) -> ReadyCheck {
         match self {
-            HeaderCredentials::Registered(credentials) => credentials.is_ready().await,
-            HeaderCredentials::Unreadable(_) => false,
+            HeaderCredentials::Registered(credentials) => credentials.ready_check(),
+            HeaderCredentials::Unreadable(_) => Box::new(|| false),
         }
     }
 
@@ -883,34 +883,32 @@ pub struct ThreadCredentials {
     remedy: String,
 }
 
-impl ThreadCredentials {
-    /// The stored token, and whether it is fresh enough to send.
-    async fn stored(&self) -> Result<(String, bool), ModelError> {
-        let file = self.chatgpt.read().await?;
-        let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
-        let registration = route
-            .registration(self.registration)
-            .ok_or_else(not_signed_in)?;
-        let tokens = signed_in(registration, route.current)?;
-        if !has_plan_use(registration) {
-            return Err(plan_use_off(registration));
-        }
-        let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
-        let fresh = tokens.expires_at > now() + margin;
-        Ok((tokens.access_token.expose().to_owned(), fresh))
+/// The token of `registration` in `file`, and whether it is fresh enough to send.
+fn stored(file: &AuthFile, registration: u32) -> Result<(String, bool), ModelError> {
+    let route = file.chatgpt.as_ref().ok_or_else(not_signed_in)?;
+    let registration = route.registration(registration).ok_or_else(not_signed_in)?;
+    let tokens = signed_in(registration, route.current)?;
+    if !has_plan_use(registration) {
+        return Err(plan_use_off(registration));
     }
+    let margin = limits::TOKEN_REFRESH_MARGIN.as_secs();
+    let fresh = tokens.expires_at > now() + margin;
+    Ok((tokens.access_token.expose().to_owned(), fresh))
 }
 
 impl Credentials for ThreadCredentials {
     async fn token(&self) -> Result<String, ModelError> {
-        match self.stored().await? {
+        match stored(&self.chatgpt.read().await?, self.registration)? {
             (token, true) => Ok(token),
             (seen, false) => self.chatgpt.refresh(self.registration, &seen, false).await,
         }
     }
 
-    async fn is_ready(&self) -> bool {
-        matches!(self.stored().await, Ok((_, true)))
+    fn ready_check(&self) -> ReadyCheck {
+        let (store, id) = (self.chatgpt.store().clone(), self.registration);
+        Box::new(move || {
+            (store.read()).is_ok_and(|file| matches!(stored(&file, id), Ok((_, true))))
+        })
     }
 
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {

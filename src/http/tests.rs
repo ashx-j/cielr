@@ -348,7 +348,8 @@ fn a_request_fails_with_the_connection_opened_ahead() {
     server.join().unwrap();
     run(LIMIT, async {
         let client = plain();
-        let _ahead = client.open_ahead(get(port).url);
+        let mut ahead = client.open_ahead(get(port).url);
+        assert!((&mut ahead.greeted).await.is_err());
         let failed = client.send(get(port), b"").await;
         assert!(matches!(failed, Err(Error::Connect(..))));
         assert!(client.0.opening().is_empty());
@@ -362,7 +363,9 @@ fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
         read_head(&mut accept(&listener));
     });
     run(LIMIT, async {
-        let mut open = connect::open(&get(port).url, None, None).await.unwrap();
+        let mut open = connect::open(&get(port).url, None, None, None)
+            .await
+            .unwrap();
         open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
             .unwrap();
         poll_fn(|cx| open.poll_flush(cx)).await.unwrap();
@@ -946,6 +949,37 @@ fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
 }
 
 #[test]
+fn a_connection_opened_ahead_greets_a_server_that_says_nothing() {
+    for tunnel in [false, true] {
+        let (port, server) = serve(move |listener| {
+            let mut stream = accept(&listener);
+            if tunnel {
+                read_head(&mut stream);
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            }
+            let mut message = [0; 6];
+            stream.read_exact(&mut message).unwrap();
+            // A handshake record that holds a ClientHello.
+            assert_eq!((message[0], message[5]), (22, 1));
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+        let (client, server_url) = match tunnel {
+            true => (through(Scheme::Http, port), url("https://model.test/")),
+            false => {
+                let client = Client::with(Some(trusting()), Proxies::default());
+                (client, url(format!("https://127.0.0.1:{port}/")))
+            }
+        };
+        run(LIMIT, async {
+            let mut ahead = client.open_ahead(server_url);
+            assert!((&mut ahead.greeted).await.is_err());
+            assert!(!client.0.opening()[0].is_open());
+        });
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn a_proxy_that_opens_no_tunnel_fails_the_request() {
     let long = format!("HTTP/1.1 200 OK\r\na: {}", "x".repeat(9000));
     for (answer, why) in [
@@ -958,18 +992,24 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         (&*long, "tunnel error: proxy response headers too long"),
     ] {
         let answer = answer.to_owned();
-        let (port, _server) = serve(move |listener| {
+        let (port, server) = serve(move |listener| {
             let mut stream = accept(&listener);
             read_head(&mut stream);
+            let limit = stream.read_timeout().unwrap();
+            (stream.set_read_timeout(Some(Duration::from_millis(50)))).unwrap();
+            assert!(stream.read(&mut [0]).is_err(), "TLS started too early");
+            stream.set_read_timeout(limit).unwrap();
             stream.write_all(answer.as_bytes()).unwrap();
             let _ = stream.shutdown(Shutdown::Write);
-            let _ = stream.read(&mut [0]);
+            let more = stream.read(&mut [0]);
+            assert!(!matches!(more, Ok(1)), "TLS started without a tunnel");
         });
         let request = Request::new("GET", url("https://model.test/"));
         let client = through(Scheme::Http, port);
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
         assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
         assert_eq!(failed.cause(), why);
+        server.join().unwrap();
     }
 }
 
