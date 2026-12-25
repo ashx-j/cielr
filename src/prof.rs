@@ -8,8 +8,12 @@ unsafe extern "C" fn hit(_: i32, _: *mut libc::siginfo_t, ctx: *mut libc::c_void
         let g = &(*(ctx as *mut libc::ucontext_t)).uc_mcontext.gregs;
         let (rip, mut bp, sp) = (g[16] as usize, g[10] as usize, g[15] as usize);
         let mut stack = [0usize; 64];
-        stack[0] = rip;
-        let mut n = 1;
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        // The first word of a sample is its time, in ns.
+        stack[0] = (now.tv_sec as usize) * 1_000_000_000 + now.tv_nsec as usize;
+        stack[1] = rip;
+        let mut n = 2;
         let mut low = sp;
         while n < 63 && bp >= low && bp < sp + (1 << 20) && bp % 8 == 0 {
             let ret = *((bp + 8) as *const usize);
