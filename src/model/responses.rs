@@ -350,10 +350,11 @@ pub(super) enum Stop {
     Io(PathBuf, io::Error),
 }
 
-/// The file that a request reads on the blocking pool right now, and the end of that read. An
-/// attempt that gave up leaves its read here, because nothing can stop it.
+/// Held by the file read of a request that runs on the blocking pool, until the read ends. Nothing
+/// can stop a read that an attempt left, so the next attempt waits for it instead of hanging 1 more
+/// thread on the same disk.
 #[derive(Default)]
-struct Reading(Cell<Option<(PathBuf, oneshot::Receiver<()>)>>);
+struct Reading(Arc<Mutex<()>>);
 
 impl Reading {
     /// Runs `work` on the file at `path` on the blocking pool.
@@ -362,28 +363,21 @@ impl Reading {
         path: &Path,
         work: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> Result<T, Stop> {
-        let (running, ended) = oneshot::channel::<()>();
-        self.0.set(Some((path.to_owned(), ended)));
+        let done = self.run(work).await;
+        done.map_err(|error| Stop::Io(path.to_owned(), error))
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let running = self.0.clone().lock_owned().await;
         let done = tokio::task::spawn_blocking(move || {
             let _running = running;
             work()
         });
-        let done = done.await;
-        self.0.set(None);
-        done.unwrap_or_else(|join| Err(io::Error::other(join)))
-            .map_err(|error| Stop::Io(path.to_owned(), error))
-    }
-
-    /// Waits until `deadline` for the read that an attempt left. Fails with its file when the read
-    /// still runs then: every further attempt would wait for the same disk on 1 more thread.
-    async fn ended(&self, deadline: Instant) -> Result<(), PathBuf> {
-        let Some((path, ended)) = self.0.take() else {
-            return Ok(());
-        };
-        match timeout_at(deadline, ended).await {
-            Ok(_) => Ok(()),
-            Err(_) => Err(path),
-        }
+        done.await
+            .unwrap_or_else(|join| Err(io::Error::other(join)))
     }
 }
 
@@ -870,16 +864,8 @@ impl<'r> BodyWriter<'r> {
     }
 }
 
-/// Runs file work on the blocking pool.
-async fn pooled<T: Send + 'static>(
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
-    done.unwrap_or_else(|join| Err(io::Error::other(join)))
-}
-
 /// The first image of a request that cannot be read.
-async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
+async fn unreadable_image(items: &[InputItem], reading: &Reading) -> Option<(PathBuf, io::Error)> {
     let contents = items.iter().flat_map(|item| match item {
         InputItem::Raw(_) | InputItem::Logged { .. } => &[],
         InputItem::Message { content, .. } => content.as_slice(),
@@ -899,7 +885,7 @@ async fn unreadable_image(items: &[InputItem]) -> Option<(PathBuf, io::Error)> {
             Some((path, read.err()?))
         }))
     };
-    pooled(look).await.ok()?
+    reading.run(look).await.ok()?
 }
 
 /// Writes the body of `request` into `tx`: the prefix, `,` and each item (or on route `anthropic`
@@ -1341,11 +1327,6 @@ pub(super) struct Failure {
     next: Next,
 }
 
-/// The failure of a request whose file at `path` could not be read.
-fn unread(path: &Path, why: String) -> Failure {
-    Stream::default().fatal(&format!("Could not read {}", path.display()), Some(why))
-}
-
 fn internal(message: String) -> ModelError {
     ModelError::new(ErrorClass::Internal, false, message)
 }
@@ -1662,6 +1643,15 @@ struct Way<'a> {
     limited: Option<&'a Cell<bool>>,
 }
 
+/// What 1 attempt of a request has besides its way.
+#[derive(Clone, Copy)]
+struct With<'a> {
+    token: &'a str,
+    /// The deadline of its first event.
+    first_event: Instant,
+    reading: &'a Reading,
+}
+
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
     /// The session log or an image file could not be read.
@@ -1811,17 +1801,17 @@ impl<C: Credentials> Client<C> {
         let reading = Reading::default();
         loop {
             let first_event = Instant::now() + self.timing.first_event;
-            let attempt = self.attempt(way, request, &token, first_event, &reading, &mut on_event);
+            let with = With {
+                token: &token,
+                first_event,
+                reading: &reading,
+            };
+            let attempt = self.attempt(way, request, with, &mut on_event);
             let mut failure = match attempt.await {
                 Ok(finished) => return Ok(finished),
                 Err(failure) => failure,
             };
             reached |= !failure.error.before_stream;
-            if !matches!(failure.next, Next::Stop)
-                && let Err(path) = reading.ended(first_event).await
-            {
-                failure = unread(&path, "the disk did not answer in time".to_owned());
-            }
             failure.error.before_stream = !reached;
             match failure.next {
                 Next::Refresh if renewable => {
@@ -1869,24 +1859,14 @@ impl<C: Credentials> Client<C> {
         &self,
         way: Way<'_>,
         request: &Request<'_>,
-        token: &str,
-        first_event: Instant,
-        reading: &Reading,
+        with: With<'_>,
         on_event: &mut impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, Failure> {
         let mut stream = Stream {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        let answer = self.exchange(
-            way,
-            request,
-            token,
-            first_event,
-            reading,
-            on_event,
-            &mut stream,
-        );
+        let answer = self.exchange(way, request, with, on_event, &mut stream);
         let mut failure = match answer.await {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
@@ -1898,7 +1878,10 @@ impl<C: Credentials> Client<C> {
         };
         if again
             && !stream.whole.load(Ordering::Relaxed)
-            && let look = timeout_at(first_event, unreadable_image(request.items))
+            && let look = timeout_at(
+                with.first_event,
+                unreadable_image(request.items, with.reading),
+            )
             && let Ok(Some((path, error))) = look.await
         {
             let before_stream = failure.error.before_stream;
@@ -1912,25 +1895,23 @@ impl<C: Credentials> Client<C> {
         &self,
         way: Way<'_>,
         request: &Request<'_>,
-        token: &str,
-        first_event: Instant,
-        reading: &Reading,
+        with: With<'_>,
         on_event: &mut impl FnMut(StreamEvent<'_>),
         stream: &mut Stream,
     ) -> Result<Finished, Failure> {
-        let (mut response, mut upload) = self
-            .open(way, request, token, first_event, reading, stream)
-            .await
-            .map_err(|mut failure| {
-                failure.error.before_stream = true;
-                failure
-            })?;
+        let (mut response, mut upload) =
+            self.open(way, request, with, stream)
+                .await
+                .map_err(|mut failure| {
+                    failure.error.before_stream = true;
+                    failure
+                })?;
 
         let mut decoder = SseDecoder::default();
         loop {
             let deadline = stream
                 .last_event
-                .map_or(first_event, |at| at + self.timing.between_events);
+                .map_or(with.first_event, |at| at + self.timing.between_events);
             let chunk = next_chunk(&mut response, &mut upload);
             let chunk = match timeout_at(deadline, chunk).await {
                 Ok(Ok(Some(chunk))) => chunk,
@@ -1977,11 +1958,14 @@ impl<C: Credentials> Client<C> {
         &self,
         way: Way<'_>,
         request: &'r Request<'_>,
-        token: &str,
-        first_event: Instant,
-        reading: &'r Reading,
+        with: With<'r>,
         stream: &mut Stream,
     ) -> Result<(reqwest::Response, Option<Upload<'r>>), Failure> {
+        let With {
+            token,
+            first_event,
+            reading,
+        } = with;
         // This attempt's connect and answer deadlines live only until the answer arrives, so no
         // timer of theirs fires while the stream runs.
         let mut upload: Option<Upload<'r>>;
@@ -3667,59 +3651,78 @@ mod tests {
             .unwrap();
     }
 
+    /// Sends an image over a disk that hangs, with `first_event` as the answer's deadline.
+    async fn send_from_a_hanging_disk(
+        first_event: Duration,
+        name: &str,
+    ) -> Result<Finished, ModelError> {
+        let server = FakeServer::start(vec![hello()]).await;
+        let timing = Timing {
+            first_event,
+            ..fast()
+        };
+        let path = std::env::temp_dir().join(format!("cielr-{name}-{}.png", std::process::id()));
+        std::fs::write(&path, b"image").unwrap();
+        let content = vec![Content::Image {
+            path: path.clone(),
+            mime: "image/png",
+        }];
+        let items = [InputItem::Message {
+            role: Role::User,
+            content,
+        }];
+        let request = Request {
+            prefix: b"{\"input\":[1",
+            items: &items,
+        };
+        let sent = client(server.url(), timing).send(&request, |_| {}).await;
+        std::fs::remove_file(&path).unwrap();
+        sent
+    }
+
     #[test]
-    fn a_file_read_that_hangs_fails_the_request_and_is_not_tried_again() {
+    fn a_file_read_that_hangs_runs_into_the_answers_deadline_in_every_try() {
         with_a_hanging_disk(|release| async move {
-            let server = FakeServer::start(vec![hello()]).await;
-            let timing = Timing {
-                first_event: Duration::from_millis(300),
-                ..fast()
-            };
-            let content = vec![Content::Image {
-                path: "folder/1.png".into(),
-                mime: "image/png",
-            }];
-            let items = [InputItem::Message {
-                role: Role::User,
-                content,
-            }];
-            let request = Request {
-                prefix: b"{\"input\":[1",
-                items: &items,
-            };
+            let first_event = Duration::from_millis(100);
             let started = Instant::now();
-            let sent = client(server.url(), timing).send(&request, |_| {}).await;
+            let sent = send_from_a_hanging_disk(first_event, "hangs").await;
             let error = sent.unwrap_err();
-            assert_eq!(
-                error.message,
-                "Could not read folder/1.png (the disk did not answer in time)."
-            );
-            assert_eq!(
-                (error.class, error.retryable),
-                (ErrorClass::Internal, false)
-            );
-            assert!(started.elapsed() < 2 * timing.first_event);
-            assert!(server.seen().is_empty());
+            assert_eq!(error.message, "The provider did not answer in time.");
+            assert!(started.elapsed() >= 4 * first_event);
             drop(release);
         });
     }
 
     #[test]
-    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
+    fn a_later_try_succeeds_once_the_disk_answers() {
         with_a_hanging_disk(|release| async move {
-            let reading = Reading::default();
-            let path = Path::new("log");
-            let soon = || Instant::now() + Duration::from_millis(20);
-            let leave = || timeout_at(soon(), reading.pooled(path, || Ok(())));
-            assert!(leave().await.is_err());
-            assert_eq!(reading.ended(soon()).await, Err(path.to_owned()));
+            let first_event = Duration::from_millis(500);
+            let answer = async {
+                sleep(first_event * 3 / 2).await;
+                drop(release);
+            };
+            let send = send_from_a_hanging_disk(first_event, "answers");
+            assert!(join2(send, answer).await.0.is_ok());
+        });
+    }
 
-            assert!(leave().await.is_err());
+    #[test]
+    fn a_new_attempt_waits_for_the_read_that_the_last_one_left() {
+        run(LIMIT, async {
+            let reading = Reading::default();
+            let (release, hangs) = std::sync::mpsc::channel::<()>();
+            let soon = || Instant::now() + Duration::from_millis(20);
+            let left = reading.run(move || {
+                let _ = hangs.recv();
+                Ok(())
+            });
+            assert!(timeout_at(soon(), left).await.is_err());
+            let (ran, runs) = std::sync::mpsc::channel();
+            let next = reading.run(move || Ok(ran.send(())));
+            assert!(timeout_at(soon(), next).await.is_err());
+            assert!(runs.recv().is_err(), "a second read ran next to the first");
             drop(release);
-            assert_eq!(reading.ended(Instant::now() + LIMIT).await, Ok(()));
-            // Nothing is left of a read that ended.
-            assert!(reading.pooled(path, || Ok(())).await.is_ok());
-            assert_eq!(reading.ended(Instant::now()).await, Ok(()));
+            assert!(reading.run(|| Ok(())).await.is_ok());
         });
     }
 
