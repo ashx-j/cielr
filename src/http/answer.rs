@@ -10,6 +10,7 @@ use super::body::{Framing, Step};
 use super::connection::Connection;
 use super::head::{Head, Headers};
 use super::{Error, Home};
+use crate::limits::HTTP_READS_AT_DROP_MAX;
 
 pub struct Answer {
     head: Head,
@@ -124,16 +125,13 @@ impl Answer {
 
     fn read_what_arrived(&mut self) {
         let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..MOST_READS_AT_DROP {
+        for _ in 0..HTTP_READS_AT_DROP_MAX {
             if !matches!(self.poll_next(&mut cx), Poll::Ready(Ok(Some(_)))) {
                 return;
             }
         }
     }
 }
-
-/// A server that sends without a pause must not hold up whoever drops its answer.
-const MOST_READS_AT_DROP: usize = 4;
 
 /// Keeps the connection if the rest of the body is already here, and closes it otherwise.
 impl Drop for Answer {
