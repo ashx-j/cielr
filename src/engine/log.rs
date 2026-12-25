@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use super::Failure;
 use crate::prompt::repeats::Latest;
 use crate::session;
-use crate::session::history::{History, LogSlice, LogWriter};
+use crate::session::history::{History, LogWriter};
 use crate::session::record::{Body, Entry, Record};
 
 /// The history and, from the first prompt on, the writer that holds the session lock.
@@ -28,14 +28,20 @@ impl<B: Body> Log<B> {
     pub(super) fn lock(&mut self) -> Result<(), session::Error> {
         match self.writer {
             Some(_) => Ok(()),
-            None => self.lock_with(History::lock),
+            None => {
+                self.lock_with(History::lock)?;
+                // Later a command of this process may run from its file.
+                #[cfg(windows)]
+                crate::tools::remove_command_files(&self.history.paths().out());
+                Ok(())
+            }
         }
     }
 
-    /// Reads the log again when a read found it changed, and keeps the session lock meanwhile. For a
-    /// thread that is resumed while it is open. `lock` sees by itself when it has to read again.
+    /// Reads the log again and keeps the session lock meanwhile, for a thread that is resumed while it
+    /// is open. Without the lock there is nothing to do, `lock` sees by itself when it has to read.
     pub(super) fn read_again(&mut self) -> Result<(), session::Error> {
-        match self.writer.take_if(|_| self.history.found_changed()) {
+        match self.writer.take() {
             Some(writer) => self.lock_with(|history| history.read_again(writer)),
             None => Ok(()),
         }
@@ -49,8 +55,6 @@ impl<B: Body> Log<B> {
         let before = last(&self.history);
         self.writer = Some(lock(&mut self.history)?);
         self.moved = last(&self.history) != before;
-        #[cfg(windows)]
-        crate::tools::remove_command_files(&self.history.paths().out());
         let orders = (self.history.entries().iter()).filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some(asked.order),
             _ => None,
@@ -84,7 +88,7 @@ impl<B: Body> Log<B> {
 /// dropped while it waits loses nothing. `work` keeps its place in `order` until it ends, also
 /// when its caller was dropped, so a later turn never reads the history while a dropped turn
 /// still writes it.
-pub(super) async fn ordered<B: Send + 'static, R: Send + 'static>(
+pub(super) async fn ordered<B: Send + Sync + 'static, R: Send + 'static>(
     log: &Arc<Mutex<Log<B>>>,
     order: &Arc<tokio::sync::Mutex<()>>,
     work: impl FnOnce(&mut Log<B>) -> R + Send + 'static,
@@ -138,11 +142,12 @@ pub(super) fn read_failure(error: io::Error) -> Failure {
     Failure::internal(format!("cannot read the session log: {error}"))
 }
 
-/// The JSON of items of a log.
-pub(super) async fn read_slices(slices: Vec<LogSlice>) -> io::Result<Vec<Box<RawValue>>> {
-    let read = move || slices.iter().map(LogSlice::read).collect();
+/// Reads from a session log on the blocking pool.
+pub(super) async fn reading<T: Send + 'static>(
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, Failure> {
     match tokio::task::spawn_blocking(read).await {
-        Ok(result) => result,
+        Ok(result) => result.map_err(read_failure),
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
 }

@@ -14,13 +14,13 @@ use serde_json::value::{RawValue, to_raw_value};
 use super::fork::{self, ForkCopy, source_compacted};
 #[cfg(any(target_os = "linux", windows))]
 use super::history::LogFile;
-use super::history::{History, InterruptedResult, LogReader, LogWriter, MANY_ENTRIES};
+use super::history::{History, InterruptedResult, LogReader, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
 use super::{Error, Paths};
 #[cfg(target_os = "linux")]
 use crate::cached;
-use crate::limits;
+use crate::limits::{self, LOG_ENTRIES_IN_VAIN};
 
 /// Runs `test` on its own thread and fails when it takes longer than `limit`.
 fn within(limit: Duration, test: impl FnOnce() + Send + 'static) {
@@ -709,9 +709,9 @@ fn a_long_history_ends_at_a_later_compaction_that_counts() {
         drop(session(&home, "s1", Vec::new()));
         let log = Paths::new(&home, "s1").unwrap().log();
         let line = |seq: usize, mut record: Record| Line::encode(seq as u64, &mut record).0;
-        let old = (1..=MANY_ENTRIES + 10).flat_map(|seq| line(seq, user("old")));
+        let old = (1..=LOG_ENTRIES_IN_VAIN + 10).flat_map(|seq| line(seq, user("old")));
         let many = [fs::read(&log).unwrap(), old.collect()].concat();
-        let next = MANY_ENTRIES + 11;
+        let next = LOG_ENTRIES_IN_VAIN + 11;
         let compacts = |seq: usize, text: &str| line(seq, compaction(vec![user(text)]));
         let last = compacts(next, "last");
         let cases = [
@@ -735,11 +735,11 @@ fn a_long_history_ends_at_a_later_compaction_that_counts() {
             (vec![compacts(next, "new"), last.clone()], vec!["new"]),
             (
                 vec![compacts(3, "no new number")],
-                vec!["old"; MANY_ENTRIES + 10],
+                vec!["old"; LOG_ENTRIES_IN_VAIN + 10],
             ),
             (
                 vec![last[..last.len() - 1].to_vec()],
-                vec!["old"; MANY_ENTRIES + 10],
+                vec!["old"; LOG_ENTRIES_IN_VAIN + 10],
             ),
         ];
         for (lines, left) in cases {

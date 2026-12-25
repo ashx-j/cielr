@@ -1745,6 +1745,17 @@ impl<C: Credentials> Client<C> {
         self.send_on(self.way(), stored, request, on_event).await
     }
 
+    /// What `read` gives, which a request needs before it goes out. It gets as long as all tries of a
+    /// request have for their answers, and then fails like the last of them.
+    pub async fn in_time<T>(&self, read: impl Future<Output = T>) -> Result<T, ModelError> {
+        let tries = self.timing.max_retries + 1;
+        let read = timeout(self.timing.first_event * tries, read).await;
+        read.map_err(|_| {
+            let late = Stream::default().broken("The provider did not answer in time", None);
+            before_stream(late.error, false)
+        })
+    }
+
     /// `Credentials::stored`.
     pub fn stored_sign_in(&self) -> Option<ReadStored> {
         self.credentials.stored()
@@ -3711,6 +3722,24 @@ mod tests {
             assert_eq!(error.message, "The provider did not answer in time.");
             assert!(started.elapsed() >= 4 * first_event);
             drop(release);
+        });
+    }
+
+    #[test]
+    fn a_read_before_the_request_that_hangs_fails_like_every_try_of_it() {
+        run(LIMIT, async {
+            let first_event = Duration::from_millis(20);
+            let timing = Timing {
+                first_event,
+                ..fast()
+            };
+            let client = client("http://127.0.0.1:9".to_owned(), timing);
+            let started = Instant::now();
+            let read = client.in_time(std::future::pending::<()>()).await;
+            let error = read.unwrap_err();
+            assert_eq!(error.message, "The provider did not answer in time.");
+            assert!(error.retryable && error.before_stream);
+            assert!(started.elapsed() >= 4 * first_event);
         });
     }
 

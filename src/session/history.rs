@@ -7,7 +7,6 @@ use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
@@ -24,7 +23,7 @@ use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
 use crate::cached;
-use crate::limits;
+use crate::limits::{self, LOG_READ_BYTES};
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
 /// `INTERRUPTED`. The engine passes it to `load`, which has to make that item in the
@@ -41,8 +40,6 @@ pub struct LogFile {
     file: File,
     /// Whether `cached::read` may read it.
     never_waits: bool,
-    /// A read found that something else changed or cut the file.
-    changed: AtomicBool,
 }
 
 impl LogFile {
@@ -56,7 +53,6 @@ impl LogFile {
             path,
             never_waits: cached::never_waits(&file),
             file,
-            changed: AtomicBool::new(false),
         }
     }
 
@@ -95,7 +91,6 @@ impl LogFile {
     }
 
     fn has_changed(&self) -> io::Error {
-        self.changed.store(true, Ordering::Relaxed);
         let what = "something else changed it, resume the thread to read it again";
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
@@ -241,15 +236,17 @@ fn stamp(file: &File) -> io::Result<Stamp> {
 }
 
 /// A thread's items since its last compaction. The engine makes requests from `entries`, and adds
-/// an item with `LogWriter::append` once it is finished. `B` is what it keeps of each item.
+/// an item with `LogWriter::append` once it is finished. `B` is what it keeps of each item. A clone
+/// shares the entries, for a read that must not hold up whoever adds to them.
+#[derive(Clone)]
 pub struct History<B = Box<RawValue>> {
     paths: Paths,
     header: Header,
-    /// `None` until the first `lock`, since Windows lets nobody replace a file that is open.
+    /// `None` until `lock` worked, since Windows lets nobody replace a file that is open.
     log: Option<Arc<LogFile>>,
     /// The log when it was read. `None` makes the next `lock` read it again.
     seen: Option<Stamp>,
-    entries: Vec<Entry<B>>,
+    entries: Arc<Vec<Entry<B>>>,
     next_seq: u64,
     /// Lines loading made that are not on disk yet: results for interrupted calls. `lock`
     /// writes them.
@@ -276,7 +273,7 @@ impl<B: Body> History<B> {
             seen: File::open(paths.log()).and_then(|log| stamp(&log)).ok(),
             paths,
             header,
-            entries: Vec::new(),
+            entries: Arc::default(),
             next_seq: 1,
             unwritten: Vec::new(),
             whole_len: line.0.len() as u64,
@@ -297,8 +294,9 @@ impl<B: Body> History<B> {
     /// Anthropic key route moves it right after its call when it writes the request.
     pub fn load(home: &Path, id: &str, interrupted: InterruptedResult) -> Result<Self, Error> {
         let paths = Paths::new(home, id)?;
-        let reader = LogReader::open(&paths)?;
-        let mut history = Self::read_all(paths, reader, interrupted)?;
+        let read = || Self::read_all(paths.clone(), LogReader::open(&paths)?, interrupted);
+        // Another process may have cut a partial last line off between 2 reads of the first try.
+        let mut history = read().or_else(|_| read())?;
         history.log = None;
         Ok(history)
     }
@@ -317,7 +315,7 @@ impl<B: Body> History<B> {
         // A line before the last compaction may hold a record this version cannot read.
         let mut unreadable_record = None;
         loop {
-            if !looked && (look || entries.len() >= MANY_ENTRIES) {
+            if !looked && (look || entries.len() >= limits::LOG_ENTRIES_IN_VAIN) {
                 looked = true;
                 if reader.skip_compacted()? {
                     (entries, unreadable_record) = (Vec::new(), None);
@@ -376,7 +374,7 @@ impl<B: Body> History<B> {
         let mut history = History {
             parent_outputs: parent_outputs(&paths, &header),
             header,
-            entries,
+            entries: Arc::new(entries),
             next_seq: reader.next.last_seq + 1,
             unwritten: Vec::new(),
             whole_len: reader.next.offset,
@@ -403,19 +401,14 @@ impl<B: Body> History<B> {
     /// Adds `records`, which `encode` made `lines` from. The lines start at `at` in the log.
     fn push(&mut self, records: Vec<Record>, lines: &[u8], at: u64) {
         let mut lines = NewLines::new(lines, at);
+        let entries = Arc::make_mut(&mut self.entries);
         for record in records {
             let seq = self.next_seq;
             self.next_seq += 1;
-            add(&mut self.entries, seq, record, |record| {
+            add(entries, seq, record, |record| {
                 B::appended(record, &mut lines)
             });
         }
-    }
-
-    /// Whether a read found that something else changed or cut the log.
-    pub fn found_changed(&self) -> bool {
-        let log = self.log.as_ref();
-        log.is_some_and(|log| log.changed.load(Ordering::Relaxed))
     }
 
     pub fn has_open_calls(&self) -> bool {
@@ -425,7 +418,7 @@ impl<B: Body> History<B> {
     /// The tool calls without a result.
     fn open_calls(&self) -> Vec<&ToolCall<B>> {
         let mut open: Vec<&ToolCall<B>> = Vec::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             match &entry.record {
                 Record::ToolCall(call) => open.push(call),
                 Record::ToolResult(result) => open.retain(|call| call.call_id != result.call_id),
@@ -492,7 +485,7 @@ impl<B: Body> History<B> {
 
     /// Drops from memory the reasoning items whose answer was cut off after them, as loading does.
     pub fn drop_cut_reasoning(&mut self) {
-        drop_cut_reasoning(&mut self.entries);
+        drop_cut_reasoning(Arc::make_mut(&mut self.entries));
     }
 
     /// The latest `prefix`: the exact system prompt and tool list to send.
@@ -515,13 +508,21 @@ impl<B: Body> History<B> {
     /// calls. From here on the history reads the file it writes.
     pub fn lock(&mut self) -> Result<LogWriter, Error> {
         let lock = SessionLock::acquire(&self.paths.lock(), limits::SESSION_LOCK_WAIT)?;
-        self.open_locked(lock)
+        self.open(lock)
     }
 
     /// Reads the log again under the lock that `writer` holds.
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
         self.seen = None;
-        self.open_locked(writer.lock)
+        self.open(writer.lock)
+    }
+
+    fn open(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
+        let writer = self.open_locked(lock);
+        if writer.is_err() {
+            self.log = None;
+        }
+        writer
     }
 
     fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
@@ -873,9 +874,6 @@ fn last_blob_number(dir: &Path) -> io::Result<u64> {
     Ok(last)
 }
 
-/// The history of a native thread that may take memory in vain, for a compaction that follows.
-pub(super) const MANY_ENTRIES: usize = 2048;
-
 /// More than the start of a line that `start_kind` needs to tell a compaction.
 const KIND_MAX: usize = 64;
 
@@ -887,9 +885,6 @@ struct Position {
     /// The highest sequence number before it.
     last_seq: u64,
 }
-
-/// Bytes `LogReader` reads at a time, while no line is longer.
-const LOG_READ: usize = 64 * 1024;
 
 /// Reads a log one line at a time, for `load` and `fork`, which read it without the lock while
 /// another process may append. Holds 1 piece of it, with the current line. Every failure is
@@ -1004,7 +999,7 @@ impl LogReader {
         let mut end = self.file.metadata()?.len();
         // The system reads ahead only for a reader that goes forward.
         load_ahead(&self.file, first, end.saturating_sub(first) as usize);
-        let mut size = LOG_READ as u64;
+        let mut size = LOG_READ_BYTES as u64;
         while end > first {
             let start = end.saturating_sub(size).max(first);
             let found = self.last_compaction_in(start, end)?;
@@ -1027,13 +1022,13 @@ impl LogReader {
         self.buffer.clear();
         loop {
             let held = self.buffer.len();
-            let more = (stop - at - held as u64).min((LOG_READ - held) as u64);
+            let more = (stop - at - held as u64).min((LOG_READ_BYTES - held) as u64);
             let read = (&self.file).take(more).read_to_end(&mut self.buffer)? as u64;
             let last = read < more || at + self.buffer.len() as u64 == stop;
             // The kind of a line that this piece cuts off is whole in the next one.
             let len = match last {
                 true => self.buffer.len(),
-                false => LOG_READ - KIND_MAX,
+                false => LOG_READ_BYTES - KIND_MAX,
             };
             for newline in memchr_iter(b'\n', &self.buffer[..len]) {
                 let line = at + newline as u64 + 1;
@@ -1074,7 +1069,7 @@ impl LogReader {
             .seek(SeekFrom::Start(to.offset))
             .map_err(|error| unreadable(&self.path, &error))?;
         self.buffer.clear();
-        self.buffer.shrink_to(LOG_READ);
+        self.buffer.shrink_to(LOG_READ_BYTES);
         (self.start, self.next, self.limit) = (to, to, u64::MAX);
         (self.filled, self.whole, self.line) = (0, 0, 0..0);
         Ok(())
@@ -1139,10 +1134,10 @@ impl LogReader {
         }
         if self.filled == self.buffer.len() {
             // The capacity doubles, but only what a read fills takes memory.
-            self.buffer.resize(self.filled + LOG_READ, 0);
+            self.buffer.resize(self.filled + LOG_READ_BYTES, 0);
         }
         // The start of the next line moves to the front, so no more than a piece.
-        let end = self.buffer.len().min(self.filled + LOG_READ);
+        let end = self.buffer.len().min(self.filled + LOG_READ_BYTES);
         let read = loop {
             match self.file.read(&mut self.buffer[self.filled..end]) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

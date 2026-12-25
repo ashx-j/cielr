@@ -124,7 +124,20 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
 
 #[test]
 fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn() {
-    for used in [true, false] {
+    let edited = |log: String| log.replace("Hi.", "Ho.");
+    let appended = |log: String| {
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let line = json!({"seq": last["seq"].as_u64().unwrap() + 1, "user": message("Ho.")});
+        format!("{log}{line}\n")
+    };
+    // The turns that fail before the resume, or `None` for a thread that is not open.
+    for (change, failing) in [
+        (&edited as &dyn Fn(String) -> String, Some(2)),
+        (&edited, Some(0)),
+        (&edited, None),
+        (&appended, Some(0)),
+        (&appended, None),
+    ] {
         let scratch = Scratch::new();
         run(LIMIT, async {
             let replies = ["Hi.", "Yes."].map(|text| answer(&[message(text)]));
@@ -133,25 +146,27 @@ fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn
             let made = new_thread_with(&engine, &scratch, None, settings(None)).await;
             assert_eq!(turn(&made, "hello").await.0, Ok(Stop::EndTurn));
             let log = log_path(&scratch, made.id());
-            let thread = match used {
-                true => made,
-                false => {
+            let thread = match failing {
+                Some(_) => made,
+                None => {
                     made.close().await.unwrap();
                     engine.resume(made.id(), settings(None)).await.unwrap()
                 }
             };
-            let changed = std::fs::read_to_string(&log).unwrap().replace("Hi.", "Ho.");
-            std::fs::write(&log, changed).unwrap();
+            let changed = change(std::fs::read_to_string(&log).unwrap());
+            std::fs::write(&log, &changed).unwrap();
 
-            if used {
-                for _ in 0..2 {
+            if let Some(turns) = failing {
+                for _ in 0..turns {
                     assert!(turn(&thread, "go on").await.0.is_err());
                 }
                 thread.resumed();
             }
             assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
             let sent = String::from_utf8(body(&server, 1)).unwrap();
-            assert!(sent.contains("Ho.") && !sent.contains("Hi."), "{sent}");
+            assert!(sent.contains("Ho."), "{sent}");
+            assert_eq!(sent.contains("Hi."), changed.contains("Hi."), "{sent}");
+            assert!(std::fs::read_to_string(&log).unwrap().starts_with(&changed));
         });
     }
 }

@@ -369,8 +369,8 @@ fn a_failed_compaction_leaves_the_history() {
 
 #[test]
 fn a_compaction_that_finds_the_log_changed_says_that_it_cannot_read_it() {
-    // Found before the summary request, and after it in the tail that is kept.
-    for (text, requests) in [("One.", 2), ("Two.", 3)] {
+    // In what the summary request holds, and in the tail that is kept. No summary is paid for.
+    for text in ["One.", "Two."] {
         let scratch = Scratch::new();
         run(LIMIT, async {
             let server = FakeServer::start(vec![
@@ -395,7 +395,7 @@ fn a_compaction_that_finds_the_log_changed_says_that_it_cannot_read_it() {
                 "cannot read the session log: something else changed it, resume the thread to \
                  read it again"
             );
-            assert_eq!(server.seen().len(), requests, "{text}");
+            assert_eq!(server.seen().len(), 2, "{text}");
             assert!(!fs::read_to_string(&log).unwrap().contains("SUMMARY"));
         });
     }

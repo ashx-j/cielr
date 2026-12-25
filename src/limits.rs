@@ -568,8 +568,14 @@ pub const COMPACTION_SUMMARY_RESULT_MAX_CHARS: usize = 2_000;
 /// overflow past that fails the compaction.
 pub const COMPACTION_SUMMARY_ITEM_MIN_CHARS: usize = 2_000;
 
-/// The most bytes of the session log that a compaction reads at once. Between two reads it sees that
-/// the user stopped it.
+/// How much of a session log is read at once, while no line is longer.
+pub const LOG_READ_BYTES: usize = 64 * KIB;
+
+/// The entries of a native thread's history that may take memory in vain, for a compaction that
+/// follows in the log.
+pub const LOG_ENTRIES_IN_VAIN: usize = 2048;
+
+/// How much of the session log a compaction reads at once, while no item is longer.
 pub const LOG_READ_AHEAD_BYTES: u64 = 256 * KIB as u64;
 
 /// Bytes of one tool result in the tail a compaction keeps. A longer one keeps the first and

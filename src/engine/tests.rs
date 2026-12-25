@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tokio::time::timeout;
 
 use super::native::{Config, Native, NativeThread};
 use super::{
@@ -125,6 +127,16 @@ fn engine_with(scratch: &Scratch, url: String, accounts: Accounts) -> Native<Acc
 }
 
 fn engine_as(scratch: &Scratch, url: String, accounts: Accounts, api: Api) -> Native<Account> {
+    engine_timed(scratch, url, accounts, api, fast())
+}
+
+fn engine_timed(
+    scratch: &Scratch,
+    url: String,
+    accounts: Accounts,
+    api: Api,
+    timing: Timing,
+) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
@@ -133,7 +145,7 @@ fn engine_as(scratch: &Scratch, url: String, accounts: Accounts, api: Api) -> Na
         },
         api,
         url,
-        timing: fast(),
+        timing,
     };
     Native::new(config, http_client().unwrap(), move |registration| {
         Account {
@@ -549,6 +561,52 @@ fn a_write_then_a_read_of_the_same_file_run_in_order() {
         );
         let read = output_of(&input(&server, 1), "call_2");
         assert_eq!(read["output"], "new");
+    });
+}
+
+#[test]
+fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
+        let server = FakeServer::start(answers).await;
+        let timing = Timing {
+            first_event: Duration::from_millis(150),
+            ..fast()
+        };
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+
+        for stops in [false, true] {
+            let mut hanging = pin!(turn(&thread, "second"));
+            // The disk hangs once the turn has the session lock, which this first poll asks for.
+            tokio::select! {
+                biased;
+                _ = &mut hanging => panic!("the turn waits for the lock"),
+                () = async {} => {}
+            }
+            // Past the turn's end, since what it does then needs the pool too.
+            let held = hold_files(Duration::from_secs(1));
+            if stops {
+                assert!(
+                    timeout(Duration::from_millis(50), &mut hanging)
+                        .await
+                        .is_err()
+                );
+                thread.interrupt();
+                assert_eq!(hanging.await.0, Ok(Stop::Cancelled));
+            } else {
+                let failure = hanging.await.0.unwrap_err();
+                assert_eq!(failure.message, "The provider did not answer in time.");
+                assert!(failure.retryable);
+            }
+            drop(held);
+        }
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
     });
 }
 

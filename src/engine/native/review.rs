@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use super::bodies::PrefixBody;
 use super::{
-    CHANGED_MEANWHILE, Call, Entry, History, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
-    blocking, named,
+    CHANGED_MEANWHILE, Call, Entry, History, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
+    blocking, lock, named,
 };
 use crate::approvals::files::{ChangedFiles, Content, FileHash, Pending};
 use crate::approvals::{
@@ -64,8 +64,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// The Auto reviewer's verdict on `call` of `owner`'s tool, which lands in `target`. A call
     /// that needs no review is allowed, but a `write` or `edit` always gets one while a background
     /// command runs that may load the file later. A steering message that arrives while a review runs may
-    /// change what the user wants, so the call is reviewed again with it. Each decision is
-    /// logged with the time its review took.
+    /// change what the user wants, so the call is reviewed again with it. Each decision of
+    /// the reviewer is logged with the time it took. A call is blocked without one when the log cannot
+    /// be read.
     pub(super) async fn review(
         &self,
         call: &Call,
@@ -108,8 +109,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (queued.collect::<Vec<_>>(), turn.queue.len(), rejections)
             };
             let id = call.call_id.clone();
-            let read = move |log: &mut Log| ReviewContext::read(log, &queued, &id);
-            let Ok(mut seen) = thread.with_log(read).await else {
+            let order_base = lock(&thread.log).order_base;
+            let read =
+                move |history: &History| ReviewContext::read(history, order_base, &queued, &id);
+            let Ok(mut seen) = thread.read_log(read).await else {
                 return Reviewed::blocked(UNREADABLE_LOG);
             };
             if let (Input::BashStop(args), Some(command)) = (&call.input, self.stopped_by(call)) {
@@ -249,17 +252,23 @@ struct ReviewContext {
 
 impl ReviewContext {
     /// Reads the log for a review of call `call_id`, with `queue`, the user's words in the waiting
-    /// steering messages. Of the request items it reads only the calls it shows.
-    fn read(log: &Log, queue: &[Asked], call_id: &str) -> io::Result<ReviewContext> {
-        let instructions = (log.history.prefix())
+    /// steering messages, which come after `order_base`. Of the request items it reads only the calls
+    /// it shows.
+    fn read(
+        history: &History,
+        order_base: u64,
+        queue: &[Asked],
+        call_id: &str,
+    ) -> io::Result<ReviewContext> {
+        let instructions = (history.prefix())
             .and_then(|prefix| serde_json::from_str::<PrefixBody>(prefix.get()).ok())
             .and_then(|body| prompt::instructions(&body.system_prompt).map(str::to_owned));
-        let entries = log.history.entries();
+        let entries = history.entries();
         let logged = entries.iter().filter_map(|entry| match &entry.record {
             Record::Asked(asked) => Some((asked.order, asked)),
             _ => None,
         });
-        let queued = (queue.iter()).map(|asked| (log.order_base + asked.order, asked));
+        let queued = (queue.iter()).map(|asked| (order_base + asked.order, asked));
         let mut asked: Vec<(u64, &Asked)> = logged.chain(queued).collect();
         asked.sort_by_key(|(order, _)| *order);
         let mut last = LastAsked::default();
@@ -273,7 +282,7 @@ impl ReviewContext {
         let calls = turn_calls(entries);
         let pending = (calls.iter()).position(|call| call.call_id == call_id);
         let pending = pending.unwrap_or(calls.len());
-        let read = |call: &TurnCall<'_>| call.read(&log.history).transpose();
+        let read = |call: &TurnCall<'_>| call.read(history).transpose();
         let mut before = (calls[..pending].iter().rev())
             .filter_map(read)
             .take(REVIEW_OTHER_ACTIONS)
@@ -434,13 +443,7 @@ mod tests {
 
         let kept = acted_before(&history, history.entries().len()).unwrap();
         assert!(matches!(&*kept, [Record::Acted(acted)] if acted.call_id == "b"));
-        let log = Log {
-            history,
-            writer: None,
-            order_base: 0,
-            moved: false,
-        };
-        let seen = ReviewContext::read(&log, &[], "d").unwrap();
+        let seen = ReviewContext::read(&history, 0, &[], "d").unwrap();
         assert_eq!(seen.actions.len(), 1);
     }
 }

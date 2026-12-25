@@ -12,9 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use super::images::{LEFT_OUT, left_out};
-use super::{
-    Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, raw, read_failure, read_slices,
-};
+use super::{Call, History, NAMESPACE, NAMESPACE_DESCRIPTION, Pending, raw, reading};
 use crate::approvals::Mode;
 use crate::engine::{Failure, Settings, ToolSet};
 use crate::image::BASE64;
@@ -91,7 +89,13 @@ impl Items {
         }
         let with_images = mem::take(&mut self.with_images);
         let (places, slices): (Vec<_>, Vec<_>) = with_images.into_iter().unzip();
-        let bodies = read_slices(slices).await.map_err(read_failure)?;
+        let read = move || {
+            slices
+                .iter()
+                .map(LogSlice::read)
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let bodies = reading(read).await?;
         for (place, body) in places.into_iter().zip(bodies) {
             self.list[place] = blob_item(&body, blobs, &self.left_out)?;
         }

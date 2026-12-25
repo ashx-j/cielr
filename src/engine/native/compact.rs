@@ -14,14 +14,12 @@ use super::bodies::{
 };
 use super::images::{images_of, left_out};
 use super::review::acted_before;
-use super::{
-    Entry, History, Log, Logged, State, Turn, held_blocks, last_seq, lock, log_failure, raw,
-    read_failure,
-};
+use super::{Entry, History, Logged, State, Turn, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
 use crate::engine::compaction::{self, Attempts, Plan, Size};
+use crate::engine::log::read_failure;
 use crate::engine::{CompactionState, Event, Failure, Settings, Sink, Stop, new_id};
 use crate::limits::{
     COMPACTION_SUMMARY_ITEM_MIN_CHARS, COMPACTION_SUMMARY_RESULT_MAX_CHARS,
@@ -84,8 +82,37 @@ struct Replaced {
 /// Why `replace_history` left the old history.
 enum Unreplaced {
     NoSummary(Failure),
-    /// The kept tail could not be read, or the `compaction` record not written.
+    /// The `compaction` record could not be written.
     Log(Failure),
+}
+
+/// What a compaction keeps of the history from its cut on. It is read before the summary request,
+/// so a log that cannot be read costs no request.
+struct Rest {
+    tail: Vec<Record>,
+    /// `acted_before`.
+    acted: Vec<Record>,
+    /// How many entries the history had then.
+    read: usize,
+}
+
+impl Rest {
+    fn read(history: &History, cut: usize, all_images: bool) -> io::Result<Rest> {
+        let entries = history.entries();
+        let last_round = match all_images {
+            true => entries.len(),
+            false => last_round(entries),
+        };
+        let mut items = history.ahead(&entries[cut..]);
+        let tail = (entries.iter().enumerate().skip(cut))
+            .filter_map(|(index, entry)| kept(&mut items, entry, index >= last_round).transpose())
+            .collect::<io::Result<Vec<Record>>>()?;
+        Ok(Rest {
+            tail,
+            acted: acted_before(history, cut)?,
+            read: entries.len(),
+        })
+    }
 }
 
 /// The engine's own JSON about a compaction, in its record's `info`.
@@ -101,10 +128,13 @@ struct CompactionInfo<'a> {
 impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// A failed request's error for the user. When the thread sends images of tool results and
     /// the provider refused the request for good, one of them may be why, and it would be in every
-    /// later request too.
-    pub(super) fn name_way_out(&self, failure: Failure) -> Failure {
-        let refused = failure.class == ErrorClass::Internal && !failure.retryable;
-        if !refused || !has_result_images(lock(&self.thread.log).history.entries()) {
+    /// later request too. A log that cannot be read stops `/compact` as well.
+    pub(super) fn name_way_out(&self, error: ModelError) -> Failure {
+        let refused = error.class == ErrorClass::Internal && !error.retryable;
+        let log = self.thread.paths.log();
+        let in_log = error.message.contains(&*log.to_string_lossy());
+        let failure = Failure::from(error);
+        if !refused || in_log || !has_result_images(lock(&self.thread.log).history.entries()) {
             return failure;
         }
         let message = format!(
@@ -122,7 +152,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Err(nothing_to_compact());
         }
         self.show_exits().await?;
-        self.repair_history().await?;
+        if !self.catch_up().await? {
+            return Ok(Stop::Cancelled);
+        }
         self.front(Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
@@ -227,20 +259,21 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let keep = compaction::budget(self.window()).keep;
         let asked = reason == "request";
         let cancel = self.cancel.clone();
-        let plan = move |log: &mut Log| {
-            let history = &log.history;
-            match compaction::plan(history, keep, &cancel)? {
+        let plan = move |history: &History| {
+            let plan = match compaction::plan(history, keep, &cancel)? {
                 None if asked && has_result_images(history.entries()) => {
                     compaction::keep_all(history).map(Some)
                 }
                 plan => Ok(plan),
-            }
+            }?;
+            plan.map(|plan| Ok((Rest::read(history, plan.cut, asked)?, plan)))
+                .transpose()
         };
-        let plan = self.thread.with_log(plan).await;
+        let plan = self.uninterrupted(self.thread.read_log(plan)).await;
         if self.cancel.is_cancelled() {
             return Ok(Compacted::Cancelled);
         }
-        let Some(plan) = plan.map_err(read_failure)? else {
+        let Some((rest, plan)) = plan.transpose()?.flatten() else {
             return Ok(Compacted::Failed(nothing_to_compact()));
         };
         let id = new_id();
@@ -250,7 +283,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             reason,
             instructions,
         };
-        let result = self.replace_history(plan, info, &requests).await;
+        let result = self.replace_history(plan, rest, info, &requests).await;
         if let Some(usage) = requests.usage.get() {
             let used = self.thread.state.borrow().used;
             self.emit(Event::Usage {
@@ -298,6 +331,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn replace_history(
         &self,
         plan: Plan,
+        rest: Rest,
         info: CompactionInfo<'_>,
         requests: &Requests,
     ) -> Result<Option<Replaced>, Unreplaced> {
@@ -333,7 +367,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         };
         let summary_text = compaction::summary_message(&summary);
         let environment_item = message_body("developer", &[PartBody::text(&environment)]);
-        let all_images = info.reason == "request";
         let info = raw(&info);
         let cut = plan.cut;
         let window = {
@@ -347,15 +380,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
-                let last_round = match all_images {
-                    true => entries.len(),
-                    false => last_round(entries),
-                };
-                let mut tail = Vec::new();
-                let mut items = log.history.ahead(&entries[cut..]);
-                for (index, entry) in entries.iter().enumerate().skip(cut) {
-                    let record = kept(&mut items, entry, index >= last_round);
-                    tail.extend(record.map_err(read_failure)?);
+                let Rest {
+                    mut tail,
+                    acted,
+                    read,
+                } = rest;
+                // What the thread logged since has no request items, so this reads no file.
+                let mut items = log.history.ahead(&entries[read..]);
+                for entry in &entries[read..] {
+                    tail.extend(kept(&mut items, entry, true).map_err(read_failure)?);
                 }
                 // The turn does not know of a change `log_settings` wrote since it started.
                 let logged = Logged::read(&log.history);
@@ -390,7 +423,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     names.sort();
                     start.push(Record::ImagesLeftOut(names));
                 }
-                start.extend(acted_before(&log.history, cut).map_err(read_failure)?);
+                start.extend(acted);
                 let changed = files::latest(&entries[..cut]).into_iter().cloned();
                 start.extend(changed.map(Record::Changed));
                 start.extend(tail);

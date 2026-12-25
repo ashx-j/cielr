@@ -80,9 +80,7 @@ use self::bodies::{
 };
 use self::compact::{Fit, Room};
 use super::changed::{Changes, Granted, Writes};
-use super::log::{
-    self, blocking, held_blocks, hold, lock, log_failure, ordered, read_failure, read_slices,
-};
+use super::log::{self, blocking, held_blocks, hold, lock, log_failure, ordered, reading};
 use super::{
     AFTER_PLAN, Ended, Engine, Event, Failure, MOVED, NewThread, Part, Permission, Prompt,
     Settings, Sink, Steer, Stop, Thread, ToolCall, ToolSet, background, lands_in, new_id, of_route,
@@ -370,7 +368,7 @@ pub struct NativeThread<C> {
     client: Client<C>,
     paths: Paths,
     pub(super) context: ToolContext,
-    /// Holds the tools the log says the thread was offered from the first turn on (`lock_log`).
+    /// Holds the tools the log says the thread was offered from the first turn on (`Turn::catch_up`).
     mcp: Toolbox,
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
@@ -630,7 +628,7 @@ fn fork_records(
 
 /// The cwd the last environment item of `history` names, which is the one its prefix was made in.
 /// The source's own cwd may be another one: a fork's history starts with its parent's turns.
-fn environment_cwd(history: &History) -> io::Result<Option<String>> {
+fn environment_cwd(history: &History) -> Result<Option<String>, session::Error> {
     let item = (history.entries().iter().rev()).find_map(|entry| match &entry.record {
         Record::User(item) if item.environment => Some(item),
         _ => None,
@@ -639,8 +637,7 @@ fn environment_cwd(history: &History) -> io::Result<Option<String>> {
         return Ok(None);
     };
     let body = history.read(item).map_err(|error| {
-        let message = format!("cannot read the session log: {error}");
-        io::Error::new(error.kind(), message)
+        session::Error::Missing(format!("cannot read the source's session log: {error}"))
     })?;
     let message = serde_json::from_str::<StoredMessage>(body.get());
     Ok(message.ok().and_then(|message| {
@@ -664,14 +661,30 @@ impl<C: Credentials> NativeThread<C> {
         ordered(&self.log, &self.log_order, work).await
     }
 
+    /// What `read` reads from the log. It works on a copy of the history, so a disk that hangs holds
+    /// up nothing else that needs the log, and after `Client::in_time` the caller fails.
+    async fn read_log<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&History) -> io::Result<R> + Send + 'static,
+    ) -> Result<R, Failure> {
+        let read = async {
+            let history = {
+                let _order = self.log_order.lock().await;
+                lock(&self.log).history.clone()
+            };
+            reading(move || read(&history)).await
+        };
+        self.client.in_time(read).await?
+    }
+
     /// Takes the session lock at the thread's first prompt. Reads the logged settings, held
-    /// blocks, rejections and offered tools again, because the lock reloads a log another process
-    /// appended to since it was read. The same goes for `used`, when the log holds a newer one.
+    /// blocks and rejections again, because the lock reloads a log another process appended to
+    /// since it was read. The same goes for `used`, when the log holds a newer one.
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
         let api = self.shared.config.api;
         let resumed = self.resumed.take();
-        let (logged, latest, offers, rejections, last) = self
+        let (logged, latest, rejections, last) = self
             .with_log(move |log| {
                 if resumed {
                     log.read_again()?;
@@ -681,13 +694,11 @@ impl<C: Credentials> NativeThread<C> {
                 Ok::<_, Failure>((
                     Logged::read(history),
                     held_blocks(history),
-                    logged_offers(history).map_err(read_failure)?,
                     Rejections::read(history.entries()),
                     LastUsed::read(history, &want, api),
                 ))
             })
             .await?;
-        self.mcp.restore(offers);
         let mut state = self.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
@@ -1239,7 +1250,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 false => Stop::EndTurn,
             });
         }
-        self.repair_history().await?;
+        if !self.catch_up().await? {
+            return Ok(Stop::Cancelled);
+        }
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
@@ -1295,7 +1308,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     refusal = Some(failure);
                     continue;
                 }
-                result => result.map_err(|failure| self.name_way_out(failure))?,
+                result => result?,
             };
             let Some(finished) = finished else {
                 return Ok(Stop::Cancelled);
@@ -1671,20 +1684,35 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         !turn.open
     }
 
+    /// Reads what the turn needs from the items of the log before its first request: the tools the
+    /// thread was offered, and the calls to repair. Returns false when the user interrupted.
+    async fn catch_up(&self) -> Result<bool, Failure> {
+        let offers = self.thread.read_log(logged_offers);
+        let Some(offers) = self.uninterrupted(offers).await else {
+            return Ok(false);
+        };
+        self.thread.mcp.restore(offers?);
+        self.repair_history().await
+    }
+
     /// Repairs the answer a dropped or failed turn left half written: gives each call without a
     /// result the result "interrupted", in memory and in the log, and drops the reasoning items
-    /// nothing follows, so the provider takes the next request.
-    async fn repair_history(&self) -> Result<(), Failure> {
+    /// nothing follows, so the provider takes the next request. Returns false when the user
+    /// interrupted.
+    async fn repair_history(&self) -> Result<bool, Failure> {
         {
             let mut log = lock(&self.thread.log);
             log.history.drop_cut_reasoning();
             if !log.history.has_open_calls() {
-                return Ok(());
+                return Ok(true);
             }
         }
-        let results = |log: &mut Log| log.history.interrupted_results();
-        let results = self.thread.with_log(results).await.map_err(read_failure)?;
-        self.append(results, false).await
+        let results = self.thread.read_log(History::interrupted_results);
+        let Some(results) = self.uninterrupted(results).await else {
+            return Ok(false);
+        };
+        self.append(results?, false).await?;
+        Ok(true)
     }
 
     /// Waits for the connection `prewarm` opens, so the next request reuses it. Returns false
@@ -1718,10 +1746,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let blobs = self.thread.paths.blobs();
             let api = self.thread.shared.config.api;
             let mut items = Items::of(&lock(&self.thread.log).history, api, takes);
-            let Some(read) = self.uninterrupted(items.read_images(&blobs)).await else {
+            let read = self.thread.client.in_time(items.read_images(&blobs));
+            let Some(read) = self.uninterrupted(read).await else {
                 return Ok(None);
             };
-            read?;
+            read??;
             items.add_new(&self.pending.borrow(), &blobs)?;
             let request = Request {
                 prefix: front,
@@ -1750,7 +1779,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
         match result {
             None => Ok(None),
-            Some(result) => result.map(Some).map_err(Failure::from),
+            Some(result) => result.map(Some).map_err(|error| self.name_way_out(error)),
         }
     }
 

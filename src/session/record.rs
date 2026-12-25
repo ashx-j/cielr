@@ -505,7 +505,7 @@ pub enum Recovery {
 }
 
 /// A record with its sequence number, as `History` keeps it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Entry<B = Box<RawValue>> {
     pub seq: u64,
     pub record: Record<B>,
@@ -513,7 +513,7 @@ pub struct Entry<B = Box<RawValue>> {
 
 /// What a `History` keeps of each request item: the item's JSON, which the Claude route uses, or a
 /// `LogItem`.
-pub trait Body: Sized {
+pub trait Body: Clone {
     /// Whether the item itself stays in the log.
     const IN_LOG: bool;
     /// `record`, whose items are slices of `line`, a line that starts at `at` in the log.

@@ -112,8 +112,8 @@ pub trait Thread {
     /// The folder the thread works in, as its header holds it.
     fn cwd(&self) -> &Path;
 
-    /// The client resumed the thread again while it is open here. A native thread whose log
-    /// something else changed reads it again before its next turn.
+    /// The client resumed the thread again while it is open here. A native thread reads its log
+    /// again before its next turn, because something else may have changed it.
     fn resumed(&self) {}
 
     /// Runs one turn for `prompt` until the model answers with no tool call and no steering
