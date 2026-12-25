@@ -11,7 +11,7 @@ use super::store::{AuthFile, KeyEntry, Secret, Store};
 use crate::acp::ErrorClass;
 use crate::identity::NAME;
 use crate::limits::API_KEY_MAX_BYTES;
-use crate::model::{Api, Credentials, ModelError, ReadyCheck};
+use crate::model::{Api, Credentials, ModelError, ReadStored, Stored};
 
 /// A route that signs in with an API key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,14 +173,14 @@ impl Credentials for ApiKey {
         self.usable(file)
     }
 
-    fn ready_check(&self) -> ReadyCheck {
+    fn stored(&self) -> ReadStored {
         let key = self.clone();
         Box::new(move || {
             let file = match key.given {
                 Some(_) => None,
                 None => key.store.read().ok(),
             };
-            key.usable(file).is_ok()
+            key.usable(file).ok().map(Stored::new)
         })
     }
 
