@@ -612,7 +612,7 @@ def client_cases():
         x = begin(w); m = w.model; base = len(m.log); x.mem(False); m.script = [[{"text": w.text(400_000)}], [{"text": "Yes."}]]; x.hold.clear(); x.prompt("Go."); time.sleep(8); reached = []
         for i in range(3): t, n = time.monotonic(), len(m.log); x.prompt("And?"); reached.append(until(lambda: len(m.log) > n, 10) * 1e3); time.sleep(1)
         more = threading.Thread(target=lambda: [x.ask("session/set_config_option", {"sessionId": x.sid, "configId": "mode", "value": "full"}) for i in range(2000)], daemon=True); more.start(); more.join(20)
-        note("goes on", takes_requests=not more.is_alive(), requests=len(m.log) - base, prompt_ms=statistics.median(reached), **x.mem(False), **x.left()); note("waits", **rate(x, 10)); ends(x, note)
+        note("goes on", takes_requests=not more.is_alive(), requests=len(m.log) - base, prompt_ms=statistics.median(reached), **x.mem(False), **x.left()); time.sleep(3); note("waits", **rate(x, 10)); note("waits on", **rate(x, 10)); ends(x, note)
     def deaf(w, note):  # closes stdout, keeps stdin
         x = begin(w); m = w.model; base = len(m.log); m.reached.clear(); m.go.clear(); m.script = [{"items": [{"text": w.text(100_000)}, w.bash("sleep 1")], "wait": 9}, *small(w)]; x.prompt("Go."); m.reached.wait(20); x.deaf = True; time.sleep(.3); m.go.set(); time.sleep(6)
         code = x.p.poll(); note("6 s later", requests=len(m.log) - base, runs=code is None, **(rate(x, 5) if code is None else {"code": code})); ends(x, note)
