@@ -396,11 +396,13 @@ impl BodyWriter {
         self.send(piece).await
     }
 
-    /// Hands the connection a piece. The runtime looks at the socket right before, and the next
-    /// piece is made only once the connection wrote this one. hyper drops an answer it has read when
-    /// it then fails to write a piece it still holds, as it does when a provider refuses the request
-    /// and closes the connection.
+    /// Hands the connection a piece, once it wrote the one before and read what is there. hyper drops
+    /// an answer it has read when it then fails to write a piece it still holds, as it does when a
+    /// provider refuses the request and closes the connection.
     async fn send(&mut self, bytes: Vec<u8>) -> Result<(), Stop> {
+        // tokio looks at the sockets in the first one. It then polls this before the connection's
+        // task, which reads the answer in the second one.
+        tokio::task::yield_now().await;
         tokio::task::yield_now().await;
         let (written, done) = oneshot::channel();
         let piece = Bytes::from_owner(Written {
