@@ -74,7 +74,6 @@ use crate::tools::{
     self, Background, CancelSignal, Content, Input, Lane, Tool, ToolContext, ToolId, ToolOutput,
     failure, user,
 };
-use crate::unread;
 
 /// The result of a call whose permission request the user cancelled.
 const CANCELLED: &str = "Cancelled by the user.";
@@ -1448,7 +1447,6 @@ impl<S: Sink> Turn<'_, S> {
     ) -> ToolOutput {
         let named = self.named(&name);
         let input = read(named.callee.own(), &arguments);
-        unread::CLIENT.before_call(&input, &cancel).await;
         let output = match named.callee {
             Callee::Unknown => failure(format!("Tool {name} does not exist.")),
             _ if self.proposed.get() => failure(AFTER_PLAN.to_owned()),
