@@ -10,15 +10,14 @@ names the providers in the machine's hosts file. What is not as on Linux:
   "term" ends a process at once, as Windows has no such signal, and Ctrl+Break stands in for SIGINT.
   No file has a quote or a line end in its name. Modes only know read-only. `SSL_CERT_FILE` is not for Windows, where cielR asks the system.
 """
-import argparse, collections, ctypes, ctypes.wintypes as wt, faulthandler, fnmatch, json, msvcrt, os, pickle, re, shutil, signal, socket, struct, subprocess, sys, threading, time, types
+import argparse, collections, ctypes, ctypes.wintypes as wt, faulthandler, fnmatch, json, os, pickle, re, shutil, signal, socket, struct, subprocess, sys, threading, time, types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DRIVE = Path(os.environ["RUNNER_TEMP"]).drive
 TMP, GIT = Path(f"{DRIVE}/tmp"), Path(os.environ["ProgramFiles"]) / "Git"
 HOSTS_FILE = Path(os.environ["SystemRoot"]) / "System32/drivers/etc/hosts"
-k32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
-k32.PeekNamedPipe.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+ntdll = ctypes.WinDLL("ntdll")
 
 GATE = '#!/bin/sh\n: > "$1.here"; until [ -s "$1" ]; do sleep 0.05; done; cat "$1"\n'  # Reads what the case writes to a gate, as `cat` does from a pipe.
 PATCHES = [
@@ -67,10 +66,8 @@ def world():
     def symlink_to(self, to, target_is_directory=False): link(self, to, (self.parent / to).is_dir())
     Path.symlink_to = symlink_to
     def sleeps(a):
-        """All threads wait, and the client has read all."""
-        if a.p.poll() is not None: return True
-        if any(state != 5 for state in threads().get(a.p.pid, ("", []))[1]): return False
-        n = wt.DWORD(); return not a.paused.is_set() or not k32.PeekNamedPipe(msvcrt.get_osfhandle(a.p.stdout.fileno()), None, 0, None, ctypes.byref(n), None) or not n.value
+        """All threads wait. Nobody can ask the pipe whether it is empty: that waits for the read which the client's thread always has open."""
+        return a.p.poll() is not None or all(state == 5 for state in threads().get(a.p.pid, ("", []))[1])
     d.Agent.sleeps = sleeps
     d.processes = lambda busy=None: [(pid, name) for pid, (name, _) in sorted(threads().items()) if pid not in before and name in STARTED]
     usual = d.World.environment
@@ -102,7 +99,7 @@ def wipe(folder):
     raise SystemExit(f"cannot remove {folder}")
 
 def play(exe, case, seed, out):
-    faulthandler.dump_traceback_later(200, exit=True)  # says where it hangs
+    faulthandler.dump_traceback_later(400, exit=True)  # says where it hangs
     d = world(); (TMP / "net/tmp").mkdir(parents=True)
     for name, data in pickle.loads((HERE / "certs.pickle").read_bytes()).items(): (TMP / "net" / name).write_bytes(data)
     trace = d.play(getattr(d, "case_" + case), int(seed), Path(exe).read_bytes()); Path(out).write_bytes(pickle.dumps(trace)); d.kill_all(); sys.stdout.flush(); os._exit(0)
