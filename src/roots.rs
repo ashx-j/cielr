@@ -1,4 +1,4 @@
-//! The certificates cielR trusts, which are the system's. `client_config` reads every file that
+//! The certificates cielR trusts, which are the system's. `verifier` reads every file that
 //! `rustls-native-certs` would read, at the same moment, and decodes them faster.
 
 use std::collections::HashSet;
@@ -16,13 +16,10 @@ use base64::engine::general_purpose::PAD;
 use base64::engine::simd::Simd;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
-    SignatureScheme,
-};
+use rustls::{CertificateError, DigitallySignedStruct, OtherError, RootCertStore, SignatureScheme};
 
 use crate::limits::ROOTS_READ_BYTES;
 
@@ -31,20 +28,10 @@ const END: &[u8] = b"-----END CERTIFICATE-----\n";
 /// The characters in each line of a certificate but the last.
 const LINE: usize = 64;
 
-/// TLS 1.2 and 1.3 for HTTP/1.1. `None` when the platform verifier has to read the roots: the
-/// system has none, or 2 of the same name, whose order can matter.
-pub fn client_config() -> Option<ClientConfig> {
-    let provider = Arc::new(ring::default_provider());
-    let verifier = Verifier::new(system_roots()?, provider.clone())?;
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .ok()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config.resumption = crate::tls::no_sessions_yet();
-    Some(config)
+/// Checks a server's certificate against the system's roots. `None` when the platform verifier has
+/// to read them: the system has none, or 2 of the same name, whose order can matter.
+pub fn verifier(provider: Arc<CryptoProvider>) -> Option<Arc<dyn ServerCertVerifier>> {
+    Some(Arc::new(Verifier::new(system_roots()?, provider)?))
 }
 
 /// Checks as rustls does and answers as `rustls_platform_verifier::Verifier` does, which names a
@@ -180,7 +167,7 @@ impl Default for Roots {
 }
 
 impl Roots {
-    /// `None` as for `client_config`.
+    /// `None` as for `verifier`.
     fn into_store(self) -> Option<RootCertStore> {
         (!self.share_a_name && !self.store.is_empty()).then_some(self.store)
     }
