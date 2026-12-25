@@ -238,8 +238,9 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
     });
     drop(first);
     assert_ne!(part, 0);
-    unsafe { heap.look() };
     block.free(&heap);
+    // The block was taken since the last look, so its pages stay.
+    unsafe { heap.look() };
     assert_eq!(heap.lock(part).kept, 5);
     assert_eq!(chunks(&heap.lock(part)), 1);
     unsafe { heap.look() };
