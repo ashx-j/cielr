@@ -2,6 +2,7 @@
 
 Usage: lab.py <binary> <scenario> [--real] [--far [MS]] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
 Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
+A binary whose name starts with `ws` runs with CIELR_WEBSOCKET, and the model then speaks OpenAI's WebSocket mode.
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
 a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
@@ -11,7 +12,7 @@ costs nothing next to one on the same machine. In ab.py it is `start+real+far` o
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
 shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
-import argparse, base64, ctypes, http.server, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, ctypes, hashlib, http.server, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
@@ -91,11 +92,14 @@ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\\n' "$i" "$r"; done"""
 CIEL = {"type": "http", "name": "ciel", "url": "http://127.0.0.1:8931/mcp", "headers": [{"name": "Authorization", "value": "Bearer lab"}, {"name": "t3-tool-exposure", "value": "deferred"}]}
 CLIENT = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, "session": {"notices": {}, "compaction": {}}, "elicitation": {"form": {}}}
 
-def away(port, near, trip):
-    """Listens on `port` for the server on the port `near`, which is a round trip of `trip` seconds away. Returns the port."""
+def away(port, near, trip, line=None):
+    """Listens on `port` for the server on the port `near`, which is a round trip of `trip` seconds away. Returns the port.
+    `line`, if there is one, holds the `trip` in its place, and in `up` how many bits a second go to the server, 0 for no limit.
+    A real line is slower at the start of each burst, because TCP feels its way up."""
+    line = line or {"trip": trip, "up": 0}
     front = socket.create_server(("127.0.0.1", port))
-    def carry(a, b, due):
-        late = queue.SimpleQueue()
+    def carry(a, b, due, sends=False):
+        late = queue.SimpleQueue(); free = 0
         def arrive():
             while True:
                 at, d = late.get(); time.sleep(max(0, at - time.monotonic()))
@@ -106,21 +110,24 @@ def away(port, near, trip):
         while d:
             try: d = a.recv(1 << 16)
             except OSError: d = b""
-            due = max(due, time.monotonic() + trip / 2); late.put((due, d))
+            half = line["trip"] / 2
+            if sends and line["up"]: free = max(free, time.monotonic()) + len(d) * 8 / line["up"]
+            due = max(due, free + half, time.monotonic() + half); late.put((due, d))
     def listen():
         while True:
             c, _ = front.accept(); at = time.monotonic(); s = socket.create_connection(("127.0.0.1", near))
             for x in (c, s): x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            for way in (c, s, at + trip * 1.5), (s, c, 0): threading.Thread(target=carry, args=way, daemon=True).start()
+            for way in (c, s, at + line["trip"] * 1.5, True), (s, c, 0): threading.Thread(target=carry, args=way, daemon=True).start()
     threading.Thread(target=listen, daemon=True).start(); return front.getsockname()[1]
 
 class Model:
-    def __init__(self, think=0.0, piece=0.0, real=False, far=0):
-        self.real = real
+    def __init__(self, think=0.0, piece=0.0, real=False, far=0, up=0, check=False):
+        self.real, self.check, self.up, self.shakes, self.whole, self.pieces, self.checked = real, check, 0, 0, 0, 0, 0
         self.think, self.piece, self.script, self.reqs, self.ends, self.opened, self.conns = think, piece, [], [], [], 0, []
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); self.ctx.load_cert_chain(*((REAL / "chain.pem", REAL / "leaf.key") if real else (CERTS / "s.pem", CERTS / "s.key"))); self.ctx.set_alpn_protocols(["http/1.1"])
         self.sock = socket.create_server(("127.0.0.1", 443 if real and not far else 0)); self.port = self.sock.getsockname()[1]
-        if far: self.port = away(443 if real else 0, self.port, far)
+        self.line = {"trip": far, "up": up}
+        if far: self.port = away(443 if real else 0, self.port, far, self.line)
         threading.Thread(target=self.accept, daemon=True).start()
     def accept(self):
         while True:
@@ -142,24 +149,73 @@ class Model:
             if not line: return
             h = {}
             while (l := f.readline().strip()): k, _, v = l.decode().partition(":"); h[k.lower()] = v.strip()
+            if h.get("upgrade", "").lower() == "websocket": return self.socket(c, f, h["sec-websocket-key"])
             if line.startswith(b"HEAD"): c.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"); continue
             if "content-length" in h: body = f.read(int(h["content-length"]))
             else:
                 parts = []
                 while (n := int(f.readline().split(b";")[0], 16)): parts.append(f.read(n)); f.readline()
                 f.readline(); body = b"".join(parts)
-            at = time.monotonic(); self.reqs.append((at, len(body), body[-2000:]))
+            at = time.monotonic(); self.reqs.append((at, len(body), body[-2000:])); self.up += len(body); self.whole += 1
             items = self.script.pop(0)
             c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
             if self.think: time.sleep(self.think)
             self.answer(c, items)
     def joined(self, c): self.conns.append(c)
-    def answer(self, c, items):
+    def socket(self, c, f, key):
+        """OpenAI's WebSocket mode, https://developers.openai.com/api/docs/guides/websocket-mode: the socket holds the last response,
+        and a request that names it adds to it. With `check` such a request first hears that the response is gone, as after a reconnect,
+        and the whole request that cielR then sends has to hold the same settings and, byte for byte, the history put together here."""
+        self.shakes += 1; accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + accept + b"\r\n\r\n")
+        held = expected = None  # (the response's id, the items that led to it and its own, as they were sent)
+        self.live = c
+        while (body := message(c, f)) is not None:
+            at = time.monotonic(); body, size = unmasked(body); settings, name, items = create(body); self.up += size
+            assert b'"stream"' not in settings, settings[-200:]
+            if name:
+                assert held and held[0] == name, f"{name} is not the last response, {held and held[0]}"
+                if self.check: expected = settings, held[1] + b"," + items; held = None; say(c, {"type": "error", "status": 400, "error": {"type": "invalid_request_error", "code": "previous_response_not_found", "message": f"Previous response with id '{name}' not found.", "param": "previous_response_id"}}); continue
+                self.pieces += 1; items = held[1] + b"," + items
+            else: self.whole += 1
+            if expected:
+                assert expected == (settings, items), "the history from the pieces is not the whole request's"; expected = None; self.checked += 1
+            self.reqs.append((at, size, items[-2000:])); script = self.script.pop(0)
+            if isinstance(script, str):  # What socket.py lets go wrong.
+                if script == "close": c.close(); return
+                if script == "cut": say(c, {"type": "response.created", "response": {"id": "r", "status": "in_progress"}}); say(c, {"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "m", "role": "assistant", "content": []}}); say(c, {"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Hel"}); c.close(); return
+                say(c, {"type": "error", **json.loads(script)}); held = None; continue
+            if self.think: time.sleep(self.think)
+            done = self.answer(c, script, say); held = done[0], items + b"".join(b"," + json.dumps(i).encode() for i in done[1])
+    def answer(self, c, items, say=lambda c, ev: c.sendall(frame(ev))):
         for ev in events(items, len(self.reqs)):
             if ev["type"].endswith(".delta") and self.piece: time.sleep(self.piece)
             if ev["type"] == "response.completed": self.ends.append(time.monotonic())
-            c.sendall(frame(ev))
+            say(c, ev)
+        return ev["response"]["id"], ev["response"]["output"]
 
+PONGS = []
+def message(c, f):
+    """The frames of the next message, masked as they came, None at its end."""
+    parts = []
+    while True:
+        head = f.read(2)
+        if len(head) < 2 or head[0] & 15 == 8: return None
+        n = head[1] & 127; n = int.from_bytes(f.read(2 if n == 126 else 8), "big") if n > 125 else n
+        assert head[1] & 128, "a client masks its frames"
+        parts.append((f.read(4), f.read(n)))
+        if head[0] & 15 == 10: PONGS.append(time.monotonic()); parts.pop(); continue
+        if head[0] & 128: return parts
+def unmasked(parts):
+    out = [(int.from_bytes(d, "big") ^ int.from_bytes((m * (len(d) // 4 + 1))[:len(d)], "big")).to_bytes(len(d), "big") for m, d in parts]
+    return b"".join(out), sum(len(d) for d in out) + 8 * len(out)
+def create(body):
+    """The settings of a `response.create`, the response it goes on with, and its items."""
+    assert body.startswith(b'{"type":"response.create",') and body.endswith(b"]}"), body[:80]
+    if m := re.search(rb',"previous_response_id":"([^"]*)","input":\[', body): return body[:m.start()], m[1].decode(), body[m.end():-2]
+    settings, _, items = body.partition(b',"input":[{"role":"developer"'); return settings, None, b'{"role":"developer"' + items[:-2]
+def say(c, ev):
+    d = json.dumps(ev).encode(); n = len(d); c.sendall((b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big"))) + d)
 def frame(ev):
     d = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
     return b"%x\r\n%s\r\n" % (len(d), d) + (b"0\r\n\r\n" if ev["type"] == "response.completed" else b"")
@@ -202,7 +258,7 @@ class Lab:
         self.dir = Path(tempfile.mkdtemp(prefix="climb-", dir="/dev/shm")); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
         self.bin = self.dir / "cielr"; shutil.copy(a.binary, self.bin)
         if not a.nopin: os.sched_setaffinity(0, others(CPU))  # Before the model's threads start, which inherit it.
-        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real, far)
+        self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real, far, getattr(a, "up", 0) * 1e6, getattr(a, "check", False))
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
         home = self.dir / "home"; self.disk = getattr(a, "disk", False) and disk()
         if self.disk: home.symlink_to(self.disk); home = self.disk
@@ -237,6 +293,7 @@ class Lab:
     def start(self):
         env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str((self.dir / "home").resolve()), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
         if self.real: del env["HTTPS_PROXY"], env["SSL_CERT_FILE"]
+        if Path(self.a.binary).name.startswith("ws"): env["CIELR_WEBSOCKET"] = "1"
         if self.a.prof: env["CIELR_PROF"] = self.a.prof
         cmd = [str(self.bin), "acp", "--route", "chatgpt"]
         if self.a.strace: cmd = ["strace", "-f", "-ttt", *self.strace_options, "-o", self.a.strace, *cmd]
@@ -308,7 +365,7 @@ def build_long(l, a, n):
     for i in range(n): a.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if i in (3, 11) else 0)
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--far", type=float, nargs="?", const=20, default=0, metavar="MS", help="the servers a round trip away"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
+    p = argparse.ArgumentParser(); p.add_argument("binary"); p.add_argument("scenario"); p.add_argument("--real", action="store_true"); p.add_argument("--far", type=float, nargs="?", const=20, default=0, metavar="MS", help="the servers a round trip away"); p.add_argument("--up", type=float, default=0, metavar="MBIT", help="the line to the model, with --far"); p.add_argument("--check", action="store_true", help="compare the history that a WebSocket puts together with whole requests"); p.add_argument("--disk", action="store_true", help="cielR's home on a disk instead of /dev/shm"); p.add_argument("--pace", action="store_true"); p.add_argument("--prof"); p.add_argument("--strace"); p.add_argument("--keep", action="store_true"); p.add_argument("--seed", default="1"); p.add_argument("--nopin", action="store_true"); p.add_argument("--socket", action="store_true", help="a socket pair for stdin and one for stdout, as Node gives its children, in place of pipes"); p.add_argument("--smaps"); p.add_argument("--turns", type=int, default=30)
     sys.setswitchinterval(0.0002)  # Else the client's thread holds up the model's for 5 ms, and that counts as cielR's time.
     a = p.parse_args(); l = Lab(a); out = {}
     try:
@@ -326,6 +383,9 @@ def main():
             x = l.start(); s, at = x.resume(b.sid); out["resume_ms"] = (at - s) * 1e3; _, r, _ = x.turn(small(l)); out["resume_first_req"] = (r - s) * 1e3; x.turn(small(l)); time.sleep(.3); out["loaded"] = x.mem()
             if a.smaps: shutil.copy(f"/proc/{x.pid}/smaps", a.smaps)
             out["cpu"] = x.end()
+        elif a.scenario == "late":  # A coding turn of a thread that is long already, with --far and --up only during that turn.
+            line = l.model.line; far = dict(line); line.update(trip=0, up=0); x = l.start(); x.new(); build_long(l, x, a.turns); time.sleep(.5); line.update(far); m = l.model; up, c0 = m.up, x.cpu(); script = coding(l)
+            s, r, e = x.turn(script); out = {"turn_ms": (e - s) * 1e3, "overhead_ms": overhead(l, script, s, e) * 1e3, "first_req_ms": (r - s) * 1e3, "turn_cpu": x.cpu() - c0, "turn_mb": (m.up - up) / 1e6}; time.sleep(.3); out["after"] = x.mem(); x.end()
         elif a.scenario == "stream":
             x = l.start(); x.new(); l.model.piece = 0.005; c0 = x.cpu(); x.turn([[{"text": l.text(6000)}]]); n = len(x.ups); out = {"cpu": x.cpu() - c0, "updates": n, "us_per_piece": (x.cpu() - c0) * 1e3 / n}
             c0 = x.cpu(); w = l.write(); x.turn([[w], [{"text": "ok"}]]); k = len(cut(json.dumps(w["args"]))); out["args_us_per_piece"] = (x.cpu() - c0) * 1e3 / k; x.end()
@@ -336,5 +396,7 @@ def main():
     finally:
         if a.keep: print(l.dir, file=sys.stderr)
         else: [shutil.rmtree(d, ignore_errors=True) for d in (l.dir, l.disk) if d]
+    m = l.model; out["net"] = {"up_mb": m.up / 1e6, "connections": m.opened, "sockets": m.shakes, "whole": m.whole, "pieces": m.pieces}
+    if a.check: out["checked"] = m.checked
     print(json.dumps(out))
 if __name__ == "__main__": main()
