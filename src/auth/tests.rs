@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::Url;
 use serde_json::json;
 
 use super::chatgpt::{CallbackError, ChatGpt, SignIn};
 use super::store::{AuthFile, ChatGptRoute, Registration, Secret, Store, Tokens};
 use super::testkit::{FakeOAuth, TempHome};
 use crate::acp::ErrorClass;
+use crate::http::Url;
 use crate::limits::BLOCKING_THREADS;
 use crate::model::Credentials;
 use crate::model::responses::http_client;
@@ -211,7 +211,6 @@ fn more_refreshes_at_once_than_blocking_threads_make_one_refresh() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     seed(&home, vec![registration(1, "a1", now() + 3000)], 1);
     fake.set_token_delay(Duration::from_millis(200));
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(BLOCKING_THREADS)
@@ -574,6 +573,9 @@ fn a_pasted_redirect_is_checked_for_origin_path_and_state() {
                 "{wrong}"
             );
         }
+        let without_scheme = sign_in.callback(&format!("localhost:1455/auth/callback?{tail}"));
+        let why = "That is not the address of this sign-in's callback";
+        assert_eq!(without_scheme.unwrap_err(), CallbackError::NotOurs(why));
         let declined =
             format!("http://127.0.0.1:1455/auth/callback?error=access_denied&state={state}");
         assert!(matches!(

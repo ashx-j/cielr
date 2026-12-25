@@ -85,6 +85,16 @@ async fn cancelled(server: &FakeMcp, id: &serde_json::Value) -> Seen {
 }
 
 #[test]
+fn a_session_id_goes_back_as_it_came() {
+    run(LIMIT, async {
+        let server = FakeMcp::start(|seen| standard(seen, "sé 1", TOOLS)).await;
+        let client = client(&server, &[], TIMING);
+        client.list_tools().await.expect("the list works");
+        assert_eq!(server.seen()[2].header("mcp-session-id"), Some("sé 1"));
+    });
+}
+
+#[test]
 fn the_first_call_initializes_and_later_requests_carry_the_session() {
     run(LIMIT, async {
         let server = FakeMcp::start(|seen| standard(seen, "s1", TOOLS)).await;
@@ -517,9 +527,14 @@ fn a_call_whose_connection_drops_is_outcome_unknown_and_not_sent_again() {
 
 #[test]
 fn a_call_past_its_time_limit_is_outcome_unknown() {
+    call_past_its_time_limit(|| Reply::Hang);
+    call_past_its_time_limit(|| Reply::Endless);
+}
+
+fn call_past_its_time_limit(reply: fn() -> Reply) {
     run(LIMIT, async {
-        let server = FakeMcp::start(|seen| match seen.method() {
-            "tools/call" => Reply::Hang,
+        let server = FakeMcp::start(move |seen| match seen.method() {
+            "tools/call" => reply(),
             _ => standard(seen, "s1", TOOLS),
         })
         .await;
@@ -537,7 +552,9 @@ fn a_call_past_its_time_limit_is_outcome_unknown() {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
-        assert!(start.elapsed() >= timing.call, "the call has its own limit");
+        let elapsed = start.elapsed();
+        assert!(elapsed >= timing.call, "the call has its own limit");
+        assert!(elapsed < 3 * timing.call, "{elapsed:?}");
         let call = server.seen().pop().unwrap();
         assert_eq!(call.method(), "tools/call");
         cancelled(&server, &call.message["id"]).await;

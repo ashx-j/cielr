@@ -44,8 +44,6 @@ fn run_child() {
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0)
     };
-    // What `main` does before it reads its arguments.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     print!("{STDOUT_MARK}");
     let code = super::exit_code(&args);
     std::process::exit(code.into());

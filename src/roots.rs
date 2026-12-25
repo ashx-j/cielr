@@ -1,5 +1,5 @@
 //! The certificates cielR trusts, which are the system's. `client_config` reads every file that
-//! `rustls-native-certs` would read for reqwest, at the same moment, and decodes them faster.
+//! `rustls-native-certs` would read, at the same moment, and decodes them faster.
 
 use std::collections::HashSet;
 use std::env;
@@ -23,8 +23,8 @@ const END: &[u8] = b"-----END CERTIFICATE-----\n";
 /// The characters in each line of a certificate but the last.
 const LINE: usize = 64;
 
-/// The TLS settings reqwest makes when it is given none. `None` when they are left to reqwest: the
-/// system has no certificates, or 2 roots of the same name, whose order can matter.
+/// TLS 1.2 and 1.3 for HTTP/1.1. `None` when the platform verifier has to read the roots: the
+/// system has none, or 2 of the same name, whose order can matter.
 pub fn client_config() -> Option<ClientConfig> {
     let mut config = ClientConfig::builder()
         .with_root_certificates(system_roots()?)
@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn roots_that_share_a_name_are_left_to_reqwest() {
+    fn roots_that_share_a_name_are_left_to_the_platform_verifier() {
         let scratch = Scratch::new();
         let path = scratch.0.join("bundle.pem");
         for (names, ours) in [
