@@ -11,8 +11,8 @@
 
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
-use std::io::BufReader;
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::Arc;
@@ -42,7 +42,7 @@ pub enum Line {
 /// Stdin, as batches of the lines one read completed.
 pub enum Input {
     #[cfg(target_os = "linux")]
-    Polled(AsyncFd<Lines<BufReader<NonBlocking>>>),
+    Polled(AsyncFd<Lines<NonBlocking>>),
     Thread(UnboundedReceiver<Vec<Line>>),
 }
 
@@ -50,7 +50,7 @@ impl Input {
     /// Reads stdin in lines of at most `max` bytes. Call it in the runtime.
     pub fn start(max: usize) -> Input {
         #[cfg(target_os = "linux")]
-        if let Some(input) = Input::polled(io::stdin().as_fd(), max) {
+        if let Some(input) = Input::polled(standard(libc::STDIN_FILENO), max) {
             return input;
         }
         Input::Thread(read_lines(max))
@@ -59,7 +59,7 @@ impl Input {
     /// `None` when the runtime cannot wait for `fd`.
     #[cfg(target_os = "linux")]
     fn polled(fd: BorrowedFd<'_>, max: usize) -> Option<Input> {
-        let lines = Lines::new(BufReader::new(NonBlocking::read_end(fd)?), max);
+        let lines = Lines::new(NonBlocking::read_end(fd)?, max);
         // SAFETY: `lines` owns its descriptor and keeps the same one until it is dropped.
         let polled = unsafe { AsyncFd::register_with_interest(lines, Interest::READABLE) };
         polled.ok().map(Input::Polled)
@@ -82,6 +82,14 @@ impl Input {
     }
 }
 
+/// Stdin or stdout without std's handle, which makes a buffer that stays.
+#[cfg(target_os = "linux")]
+fn standard(fd: RawFd) -> BorrowedFd<'static> {
+    // SAFETY: std opens the 3 standard streams at the start if they are closed, and cielR never
+    // closes them.
+    unsafe { BorrowedFd::borrow_raw(fd) }
+}
+
 /// Starts the thread that reads stdin. Each message holds the lines one read completed. The
 /// receiver ends when stdin closes or fails.
 fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
@@ -101,6 +109,9 @@ fn read_lines(max: usize) -> UnboundedReceiver<Vec<Line>> {
     receiver
 }
 
+/// The most bytes one read of stdin takes.
+const READ_MAX: usize = 8 * 1024;
+
 /// Splits a byte stream into lines of at most `max` bytes.
 pub struct Lines<R> {
     reader: R,
@@ -111,7 +122,7 @@ pub struct Lines<R> {
     skipping: bool,
 }
 
-impl<R: BufRead> Lines<R> {
+impl<R: Read> Lines<R> {
     fn new(reader: R, max: usize) -> Lines<R> {
         Lines {
             reader,
@@ -124,13 +135,18 @@ impl<R: BufRead> Lines<R> {
     /// Reads once. Returns the lines that read completed, which may be none, or `None` at the
     /// end of the stream. A line cut off by the end is dropped: a client that closes stdin sends
     /// nothing more.
+    ///
+    /// Its buffer is on the stack, so waiting for the client holds none. Inlined, it would lie under
+    /// everything the caller's future calls.
+    #[inline(never)]
     fn read(&mut self) -> io::Result<Option<Vec<Line>>> {
-        let buffer = self.reader.fill_buf()?;
-        if buffer.is_empty() {
+        let mut buffer = [0; READ_MAX];
+        let read = self.reader.read(&mut buffer)?;
+        if read == 0 {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let mut rest = buffer;
+        let mut rest = &buffer[..read];
         while let Some(end) = memchr(b'\n', rest) {
             let (line, after) = (&rest[..end], &rest[end + 1..]);
             if !self.skipping && self.partial.len() + line.len() <= self.max {
@@ -155,16 +171,14 @@ impl<R: BufRead> Lines<R> {
         } else if !self.skipping {
             self.partial.extend_from_slice(rest);
         }
-        let read = buffer.len();
-        self.reader.consume(read);
         Ok(Some(lines))
     }
 }
 
 #[cfg(target_os = "linux")]
-impl AsRawFd for Lines<BufReader<NonBlocking>> {
+impl AsRawFd for Lines<NonBlocking> {
     fn as_raw_fd(&self) -> RawFd {
-        self.reader.get_ref().as_raw_fd()
+        self.reader.as_raw_fd()
     }
 }
 
@@ -185,11 +199,12 @@ pub struct Out {
 impl Out {
     pub fn start() -> Out {
         #[cfg(target_os = "linux")]
-        let direct = NonBlocking::write_end(io::stdout().as_fd())
-            .map(|stdout| Box::new(stdout) as Box<dyn Write>);
-        #[cfg(not(target_os = "linux"))]
-        let direct = None;
-        Out::new(direct, Box::new(io::stdout()))
+        if let Ok(stdout) = standard(libc::STDOUT_FILENO).try_clone_to_owned() {
+            let direct = NonBlocking::write_end(stdout.as_fd())
+                .map(|stdout| Box::new(stdout) as Box<dyn Write>);
+            return Out::new(direct, Box::new(File::from(stdout)));
+        }
+        Out::new(None, Box::new(io::stdout()))
     }
 
     /// Starts the writer thread now, since a process limit may allow no new thread later, in the
@@ -279,12 +294,22 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
+    use std::io::{self, Read};
 
     use super::{Line, Lines};
 
+    /// Gives at most so many bytes with each read.
+    struct Pieces<'a>(&'a [u8], usize);
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let most = buffer.len().min(self.1);
+            self.0.read(&mut buffer[..most])
+        }
+    }
+
     fn read_all(input: &[u8], max: usize, buffer: usize) -> Vec<Vec<Line>> {
-        let mut lines = Lines::new(BufReader::with_capacity(buffer, input), max);
+        let mut lines = Lines::new(Pieces(input, buffer), max);
         let mut batches = Vec::new();
         while let Some(batch) = lines.read().unwrap() {
             batches.push(batch);
