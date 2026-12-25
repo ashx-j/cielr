@@ -15,10 +15,9 @@ use std::io::BufReader;
 use std::io::{self, BufRead, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use memchr::memchr;
@@ -182,10 +181,9 @@ pub struct Out {
     /// Stdout, where a write returns at once when there is no room. `None` when only the thread
     /// writes.
     direct: RefCell<Option<Box<dyn Write>>>,
-    /// To the writer thread. `None` once `finish` ran.
-    sender: RefCell<Option<mpsc::Sender<UnreadLine>>>,
-    /// Lines the writer thread was given and has not written.
-    queued: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
+    /// The writer thread, which parks while `queue` is empty.
+    writer: Thread,
     /// Disconnected once the writer thread ended.
     done: mpsc::Receiver<()>,
 }
@@ -203,47 +201,50 @@ impl Out {
     /// Starts the writer thread now, since a process limit may allow no new thread later, in the
     /// middle of a turn.
     fn new(direct: Option<Box<dyn Write>>, waiting: Box<dyn Write + Send>) -> Out {
-        let (sender, lines) = mpsc::channel();
         let (running, done) = mpsc::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Queue::default());
         let writer = Writer {
             stdout: waiting,
-            lines,
-            queued: queued.clone(),
+            queue: queue.clone(),
             _running: running,
         };
-        thread::Builder::new()
+        let started = thread::Builder::new()
             .name("stdout".into())
             .stack_size(THREAD_STACK)
             .spawn(move || writer.run())
             .expect("a thread starts");
         Out {
             direct: RefCell::new(direct),
-            sender: RefCell::new(Some(sender)),
-            queued,
+            queue,
+            writer: started.thread().clone(),
             done,
         }
     }
 
     /// Sends the lines to a test.
     #[cfg(test)]
-    pub fn to(sender: mpsc::Sender<UnreadLine>) -> Out {
-        Out {
-            direct: RefCell::new(None),
-            sender: RefCell::new(Some(sender)),
-            queued: Arc::default(),
-            done: mpsc::channel().1,
+    pub fn to(sender: mpsc::Sender<Vec<u8>>) -> Out {
+        struct Test(mpsc::Sender<Vec<u8>>);
+        impl Write for Test {
+            fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+                let _ = self.0.send(line.to_vec());
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
+        Out::new(Some(Box::new(Test(sender))), Box::new(io::sink()))
     }
 
     /// Writes one line, or queues what stdout has no room for. `line` ends with its line break.
     pub fn send(&self, mut line: Vec<u8>) {
-        let sender = self.sender.borrow();
-        let Some(sender) = &*sender else {
+        let mut waiting = self.queue.waiting();
+        if waiting.closed {
             return;
-        };
+        }
         if let Some(stdout) = &mut *self.direct.borrow_mut()
-            && self.queued.load(Ordering::Acquire) == 0
+            && self.queue.unwritten.load(Ordering::Acquire) == 0
         {
             // The thread writes the rest, or meets the error again and ends.
             let written = stdout.write(&line).unwrap_or(0);
@@ -252,37 +253,80 @@ impl Out {
             }
             line.drain(..written);
         }
-        self.queued.fetch_add(1, Ordering::Relaxed);
-        let _ = sender.send(UnreadLine::new(line));
+        self.queue.unwritten.fetch_add(1, Ordering::Relaxed);
+        waiting.lines.push(UnreadLine::new(line));
+        drop(waiting);
+        self.writer.unpark();
     }
 
     /// Writes what is queued, waiting at most `wait`. Lines sent later are dropped.
     pub fn finish(&self, wait: Duration) {
-        drop(self.sender.borrow_mut().take());
+        self.queue.waiting().closed = true;
+        self.writer.unpark();
         let _ = self.done.recv_timeout(wait);
+    }
+}
+
+/// The lines on their way to the writer thread. `std::sync::mpsc` wakes its receiver while it holds
+/// a lock that the receiver takes next, so on 1 CPU every line would put the thread to sleep twice.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    /// Lines the writer thread was given and has not written.
+    unwritten: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Waiting {
+    lines: Vec<UnreadLine>,
+    /// `finish` ran or the writer thread ended, so later lines are dropped.
+    closed: bool,
+}
+
+impl Queue {
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Writes queued lines on a thread of its own, and waits for the client where it must.
 struct Writer {
     stdout: Box<dyn Write + Send>,
-    lines: mpsc::Receiver<UnreadLine>,
-    queued: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
     /// Dropped with the writer, which `Out::done` notices.
     _running: mpsc::Sender<()>,
 }
 
 impl Writer {
     fn run(mut self) {
-        for line in &self.lines {
-            let written = self.stdout.write_all(&line);
-            // A closed stdout is a client that left. Its lines are dropped: `queued` stays above
-            // 0, so every later line comes here too.
-            if written.and_then(|()| self.stdout.flush()).is_err() {
-                return;
+        loop {
+            let (lines, closed) = {
+                let mut waiting = self.queue.waiting();
+                (std::mem::take(&mut waiting.lines), waiting.closed)
+            };
+            if lines.is_empty() {
+                if closed {
+                    return;
+                }
+                thread::park();
             }
-            self.queued.fetch_sub(1, Ordering::Release);
+            for line in lines {
+                let written = self.stdout.write_all(&line);
+                // A closed stdout is a client that left.
+                if written.and_then(|()| self.stdout.flush()).is_err() {
+                    return;
+                }
+                self.queue.unwritten.fetch_sub(1, Ordering::Release);
+            }
         }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let mut waiting = self.queue.waiting();
+        waiting.closed = true;
+        waiting.lines = Vec::new();
     }
 }
 
@@ -354,7 +398,7 @@ mod tests {
 
         fn wait_until_written(out: &Out) {
             let start = Instant::now();
-            while out.queued.load(Ordering::Acquire) > 0 {
+            while out.queue.unwritten.load(Ordering::Acquire) > 0 {
                 assert!(start.elapsed() < LIMIT, "the queued lines are written");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -388,7 +432,7 @@ mod tests {
             let mut read = [0; 8];
             let mut reader = Socket::of(reader.as_fd()).unwrap();
             assert_eq!(reader.read(&mut read).unwrap(), 3);
-            assert_eq!(out.queued.load(Ordering::Acquire), 0);
+            assert_eq!(out.queue.unwritten.load(Ordering::Acquire), 0);
             assert!(blocks(&stdout), "the client's flags are untouched");
         }
 
@@ -400,7 +444,7 @@ mod tests {
                 for line in lines() {
                     out.send(line);
                 }
-                assert!(out.queued.load(Ordering::Acquire) > 0);
+                assert!(out.queue.unwritten.load(Ordering::Acquire) > 0);
                 let mut reader = File::from(reader);
                 let expected = lines().concat();
                 let mut read = vec![0; expected.len()];
@@ -411,7 +455,7 @@ mod tests {
                 out.send(b"{}\n".to_vec());
                 if out.direct.borrow().is_some() {
                     // With room again, the runtime's thread writes itself.
-                    assert_eq!(out.queued.load(Ordering::Acquire), 0);
+                    assert_eq!(out.queue.unwritten.load(Ordering::Acquire), 0);
                 }
                 let mut last = [0; 3];
                 reader.read_exact(&mut last).unwrap();
