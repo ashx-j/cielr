@@ -3,13 +3,16 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
-use std::{iter, mem};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
+use memchr::{memchr_iter, memrchr};
 use serde_json::value::RawValue;
 
 use super::lock::SessionLock;
@@ -17,12 +20,10 @@ use super::record::{
     Body, Entry, Header, Kind, LOG_VERSION, Line, LogItem, NewLines, Peek, Record, ToolCall,
     ToolResult, start_kind,
 };
-#[cfg(target_arch = "x86_64")]
-use super::scan;
-use super::stored::StoredFile;
 use super::sum::Sum;
 use super::{Error, Paths, private_dir, private_file, sync_dir};
 use crate::auth::store::rename_retrying;
+use crate::cached;
 use crate::limits;
 
 /// Builds the provider's result item for a call the log holds no result for, with the text
@@ -30,13 +31,16 @@ use crate::limits;
 /// provider's shape.
 pub type InterruptedResult = fn(&ToolCall) -> Box<RawValue>;
 
-/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. cielR
-/// never changes the bytes a `LogItem` names: a log only grows, and only a line that no history holds
-/// is ever cut off it.
+/// A thread's log, open to read any part of it from any thread, also while `LogWriter` writes. The
+/// process with the session lock never changes the bytes its own `LogItem`s name: the log only grows,
+/// and it cuts off only lines that its history does not hold. The history of another process may hold
+/// them, so that one looks at the log again when it takes the lock.
 #[derive(Debug)]
 pub struct LogFile {
     path: PathBuf,
-    file: StoredFile,
+    file: File,
+    /// Whether `cached::read` may read it.
+    never_waits: bool,
     /// A read found that something else changed or cut the file.
     changed: AtomicBool,
 }
@@ -50,7 +54,8 @@ impl LogFile {
     fn new(path: PathBuf, file: File) -> LogFile {
         LogFile {
             path,
-            file: StoredFile::from(file),
+            never_waits: cached::never_waits(&file),
+            file,
             changed: AtomicBool::new(false),
         }
     }
@@ -59,25 +64,15 @@ impl LogFile {
         &self.path
     }
 
-    /// Reads from `at` on what is there without a wait, as `StoredFile` does.
-    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
-        self.file.read_cached(buffer, at)
-    }
-
-    /// `load_ahead` of this log.
-    pub fn load_ahead(&self, at: u64, len: usize) {
-        load_ahead(&self.file, at, len);
-    }
-
     /// Writes `bytes` from `at` on.
     fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
         #[cfg(unix)]
-        return std::os::unix::fs::FileExt::write_all_at(&*self.file, bytes, at);
+        return std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at);
         #[cfg(windows)]
         {
             let (mut bytes, mut at) = (bytes, at);
             while !bytes.is_empty() {
-                match std::os::windows::fs::FileExt::seek_write(&*self.file, bytes, at) {
+                match std::os::windows::fs::FileExt::seek_write(&self.file, bytes, at) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(written) => {
                         bytes = &bytes[written..];
@@ -105,13 +100,82 @@ impl LogFile {
         io::Error::new(io::ErrorKind::InvalidData, what)
     }
 
-    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before.
+    /// Reads from `at` on without ever waiting for a disk, and returns how many bytes. 0 leaves it to
+    /// the blocking pool.
+    pub fn read_cached(&self, buffer: &mut [u8], at: u64) -> usize {
+        match self.never_waits {
+            true => cached::read(&self.file, buffer, at),
+            false => 0,
+        }
+    }
+
+    /// `read_exact_at` for a request that goes on to read what follows. When the page cache lacks a
+    /// part of `buffer`, Linux gets to load `ahead` bytes from `at` on at once, and the answer is
+    /// `true`. Without cached reads nothing tells what is missing, and Linux loads them at the `first`
+    /// read only.
+    #[cfg(target_os = "linux")]
+    pub fn read_ahead(
+        &self,
+        buffer: &mut [u8],
+        at: u64,
+        ahead: usize,
+        first: bool,
+    ) -> io::Result<bool> {
+        let (read, missing) = match self.never_waits {
+            true => {
+                let read = cached::read_now(&self.file, buffer, at).unwrap_or(0);
+                (read, read < buffer.len())
+            }
+            false => (0, first),
+        };
+        let at = at + read as u64;
+        if missing {
+            load_ahead(&self.file, at, ahead - read);
+        }
+        self.read_exact_at(&mut buffer[read..], at)?;
+        Ok(missing)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_ahead(&self, buffer: &mut [u8], at: u64, _: usize, _: bool) -> io::Result<bool> {
+        self.read_exact_at(buffer, at).map(|()| false)
+    }
+
+    /// Fills `buffer` with the log's bytes from `at` on. Fails when the log ends before. On Windows it
+    /// waits while another program, such as a backup, has them locked.
     pub fn read_exact_at(&self, buffer: &mut [u8], at: u64) -> io::Result<()> {
-        let read = self.file.read_exact_at(buffer, at);
-        read.map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => self.has_changed(),
-            _ => error,
-        })
+        #[cfg(unix)]
+        return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, at).map_err(
+            |error| match error.kind() {
+                io::ErrorKind::UnexpectedEof => self.has_changed(),
+                _ => error,
+            },
+        );
+        #[cfg(windows)]
+        {
+            /// Windows' ERROR_LOCK_VIOLATION, which std gives no kind.
+            const LOCKED: i32 = 33;
+            let give_up = Instant::now() + limits::LOG_LOCKED_WAIT;
+            let (mut buffer, mut at) = (buffer, at);
+            while !buffer.is_empty() {
+                match std::os::windows::fs::FileExt::seek_read(&self.file, buffer, at) {
+                    Ok(0) => return Err(self.has_changed()),
+                    Ok(read) => {
+                        buffer = &mut buffer[read..];
+                        at += read as u64;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.raw_os_error() == Some(LOCKED) => {
+                        if Instant::now() >= give_up {
+                            return Err(io::Error::other("another program keeps it locked"));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -160,15 +224,6 @@ impl LogSlice {
         self.log.read_exact_at(&mut bytes, self.at)?;
         self.log.check(Sum::of(&bytes), self.sum)?;
         json(bytes)
-    }
-
-    /// The item when the page cache holds all of it.
-    pub fn cached(&self) -> Option<Box<RawValue>> {
-        let mut bytes = vec![0; self.len];
-        let whole = self.log.read_cached(&mut bytes, self.at) == self.len;
-        (whole && Sum::of(&bytes) == self.sum)
-            .then(|| json(bytes).ok())
-            .flatten()
     }
 }
 
@@ -363,11 +418,6 @@ impl<B: Body> History<B> {
         log.is_some_and(|log| log.changed.load(Ordering::Relaxed))
     }
 
-    /// Makes the next `lock` read the log again.
-    pub fn read_again(&mut self) {
-        self.seen = None;
-    }
-
     pub fn has_open_calls(&self) -> bool {
         !self.open_calls().is_empty()
     }
@@ -465,6 +515,16 @@ impl<B: Body> History<B> {
     /// calls. From here on the history reads the file it writes.
     pub fn lock(&mut self) -> Result<LogWriter, Error> {
         let lock = SessionLock::acquire(&self.paths.lock(), limits::SESSION_LOCK_WAIT)?;
+        self.open_locked(lock)
+    }
+
+    /// Reads the log again under the lock that `writer` holds.
+    pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
+        self.seen = None;
+        self.open_locked(writer.lock)
+    }
+
+    fn open_locked(&mut self, lock: SessionLock) -> Result<LogWriter, Error> {
         let mut file = match private_file().read(true).write(true).open(self.paths.log()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(missing_log(&self.paths));
@@ -504,7 +564,7 @@ impl<B: Body> History<B> {
             broken: false,
             #[cfg(test)]
             fail_sync: false,
-            _lock: lock,
+            lock,
         })
     }
 }
@@ -679,7 +739,7 @@ pub struct LogWriter {
     /// Makes the next `sync` fail, the way a failing disk does.
     #[cfg(test)]
     fail_sync: bool,
-    _lock: SessionLock,
+    lock: SessionLock,
 }
 
 impl LogWriter {
@@ -975,7 +1035,7 @@ impl LogReader {
                 true => self.buffer.len(),
                 false => LOG_READ - KIND_MAX,
             };
-            for newline in newlines(&self.buffer[..len]) {
+            for newline in memchr_iter(b'\n', &self.buffer[..len]) {
                 let line = at + newline as u64 + 1;
                 if line < end && start_kind(&self.buffer[newline + 1..]) == Some(b"compaction") {
                     found = Some(line);
@@ -1089,7 +1149,8 @@ impl LogReader {
                 read => break read?,
             }
         };
-        self.whole = self.filled + ends_of_lines(&self.buffer[self.filled..][..read]);
+        let last = memrchr(b'\n', &self.buffer[self.filled..][..read]);
+        self.whole = self.filled + last.map_or(0, |newline| newline + 1);
         self.filled += read;
         Ok(read)
     }
@@ -1098,44 +1159,6 @@ impl LogReader {
         let number = self.next.lines;
         bad(&self.path, &format!("line {number} is not a valid record"))
     }
-}
-
-/// How many of `bytes` the last newline and those before it are.
-fn ends_of_lines(bytes: &[u8]) -> usize {
-    let mut len = bytes.len();
-    for block in bytes.rchunks(BLOCK) {
-        len -= block.len();
-        let found = newlines_of(block);
-        if found != 0 {
-            return len + (u64::BITS - found.leading_zeros()) as usize;
-        }
-    }
-    0
-}
-
-/// The places of the newlines in `bytes`.
-fn newlines(bytes: &[u8]) -> impl Iterator<Item = usize> {
-    bytes.chunks(BLOCK).enumerate().flat_map(|(block, bytes)| {
-        let mut left = newlines_of(bytes);
-        iter::from_fn(move || {
-            let at = (left != 0).then(|| block * BLOCK + left.trailing_zeros() as usize);
-            left &= left.wrapping_sub(1);
-            at
-        })
-    })
-}
-
-/// How many bytes `newlines_of` looks at.
-const BLOCK: usize = 64;
-
-/// Which bytes of a block are newlines, a bit for each and the first byte's lowest.
-fn newlines_of(block: &[u8]) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Ok(block) = block.try_into() {
-        return scan::newlines(block);
-    }
-    let found = |bits, (at, byte): (usize, &u8)| bits | u64::from(*byte == b'\n') << at;
-    block.iter().enumerate().fold(0, found)
 }
 
 /// Writes a log with `header` through a temp file renamed into place, then syncs the folder so

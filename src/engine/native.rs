@@ -671,7 +671,7 @@ impl<C: Credentials> NativeThread<C> {
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
                 if resumed {
-                    log.read_again();
+                    log.read_again()?;
                 }
                 log.lock()?;
                 let history = &log.history;
