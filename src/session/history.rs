@@ -519,10 +519,15 @@ impl<B: Body> History<B> {
 
     /// Reads the log again under the lock that `writer` holds. When something else wrote what is no
     /// record, but left alone what the history has, both stay as they are and `writer` writes over it.
+    /// They also stay when an older copy took the log's place, such as an editor's, and `writer` goes
+    /// on in the file it has.
     pub fn read_again(&mut self, writer: LogWriter) -> Result<LogWriter, Error> {
         let read = LogReader::open(&self.paths)
             .and_then(|reader| Self::read_all(self.paths.clone(), reader, self.interrupted));
         match read {
+            Ok(history) if history.next_seq < self.next_seq && self.is_whole(&writer)? => {
+                return Ok(writer);
+            }
             Ok(history) => *self = history,
             Err(_) if self.is_unchanged() => return Ok(writer),
             Err(error) => {
@@ -531,6 +536,12 @@ impl<B: Body> History<B> {
             }
         }
         self.open(writer.lock)
+    }
+
+    /// Whether the file of `writer` still has all it wrote.
+    fn is_whole(&self, writer: &LogWriter) -> io::Result<bool> {
+        let len = writer.log.file.metadata()?.len();
+        Ok(len >= writer.committed && self.is_unchanged())
     }
 
     /// Whether the log still has every item of the history.

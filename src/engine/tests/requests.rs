@@ -175,6 +175,45 @@ fn a_log_that_something_else_changed_is_read_again_at_a_resume_or_the_first_turn
     }
 }
 
+/// An editor saves a file by replacing it. The turns after that are only in the old file, which the
+/// thread still has open.
+#[cfg(unix)]
+#[test]
+fn a_resume_keeps_the_turns_that_a_replaced_log_lacks() {
+    let edit = |log: &str| log.replace("Hi.", "Ho.");
+    for (replaced, turns) in [
+        (str::to_owned as fn(&str) -> String, 1),
+        (edit, 1),
+        (edit, 0),
+    ] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes.", "Bye."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, thread.id());
+            let copy = log.with_extension("copy");
+            std::fs::write(&copy, replaced(&std::fs::read_to_string(&log).unwrap())).unwrap();
+            std::fs::rename(&copy, &log).unwrap();
+            for _ in 0..turns {
+                assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+            }
+
+            thread.resumed();
+            assert_eq!(turn(&thread, "and on").await.0, Ok(Stop::EndTurn));
+            let sent = String::from_utf8(body(&server, 1 + turns)).unwrap();
+            let has = ["Hi.", "Ho.", "go on", "Yes."].map(|text| sent.contains(text));
+            assert_eq!(
+                has,
+                [turns == 1, turns == 0, turns == 1, turns == 1],
+                "{sent}"
+            );
+        });
+    }
+}
+
 /// As in the release, which never read the log of an open thread again.
 #[test]
 fn an_open_thread_goes_on_after_a_resume_when_something_added_a_broken_line_to_its_log() {
