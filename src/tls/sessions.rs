@@ -19,7 +19,7 @@ struct Server {
     name: ServerName<'static>,
     group: Option<NamedGroup>,
     tls12: Option<Tls12ClientSessionValue>,
-    /// Each resumes 1 session, the newest first.
+    /// Each resumes 1 session. The oldest is first, the newest goes out first.
     tickets: VecDeque<Tls13ClientSessionValue>,
 }
 
