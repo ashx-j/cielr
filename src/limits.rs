@@ -332,6 +332,12 @@ pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
 /// Up to this much text of a prompt is prepared on the runtime's thread (`acp::prompt::is_quick`).
 pub const PROMPT_QUICK_MAX_BYTES: usize = 32 * KIB;
 
+/// Servers a client can resume TLS sessions with. A further one takes the place of the oldest.
+pub const TLS_SERVERS_REMEMBERED: usize = 32;
+
+/// Sessions a client can resume with 1 server. A further one takes the place of the oldest.
+pub const TLS_TICKETS_PER_SERVER: usize = 8;
+
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 

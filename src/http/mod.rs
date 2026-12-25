@@ -36,7 +36,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
-use rustls::client::Resumption;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::{self, AbortHandle};
@@ -71,7 +70,8 @@ struct Shared {
 struct Idle {
     origin: Origin,
     connection: Connection,
-    watch: Watch,
+    /// The task that closes the connection when its server does.
+    watch: Stop,
 }
 
 /// A request whose new connection is not open yet. It takes one that gets free before.
@@ -80,10 +80,10 @@ struct Waiting {
     offer: oneshot::Sender<Connection>,
 }
 
-/// The task that closes an idle connection when its server does.
-struct Watch(AbortHandle);
+/// Stops a task when nobody needs it any more.
+struct Stop(AbortHandle);
 
-impl Drop for Watch {
+impl Drop for Stop {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -150,7 +150,7 @@ impl Client {
     pub fn apart(&self) -> Client {
         let config = self.0.tls.as_ref().map(|tls| {
             let mut config = ClientConfig::clone(&tls.to_servers);
-            config.resumption = Resumption::default();
+            config.resumption = tls::no_sessions_yet();
             config
         });
         Client::with(config, self.0.proxies.clone())
@@ -172,7 +172,7 @@ impl Client {
                 let mut opened = Box::pin(async {
                     match self.opened_ahead(&origin).await? {
                         Some(connection) => Ok(connection),
-                        None => self.link(url, None).await.map(Connection::new),
+                        None => self.link_apart(url).await.map(Connection::new),
                     }
                 });
                 tokio::select! {
@@ -196,6 +196,15 @@ impl Client {
 
     pub async fn send(&self, request: Request, body: &[u8]) -> Result<Answer, Error> {
         self.connect(request).await?.send(body).await
+    }
+
+    /// `link` in a task of its own, because a handshake needs much of the stack and so do those who
+    /// wait for it.
+    async fn link_apart(&self, url: &Url) -> io::Result<Link> {
+        let (client, to) = (self.clone(), url.clone());
+        let opened = task::spawn(async move { client.link(&to, None).await });
+        let _stop = Stop(opened.abort_handle());
+        opened.await.unwrap_or_else(|stopped| Err(stopped.into()))
     }
 
     async fn link(&self, url: &Url, greeting: Greeting) -> io::Result<Link> {
@@ -267,12 +276,12 @@ impl Home {
         idle.push(Idle {
             origin: self.origin,
             connection,
-            watch: Watch(watch.abort_handle()),
+            watch: Stop(watch.abort_handle()),
         });
     }
 }
 
-/// Waits next to the idle connection whose `Watch` runs this. It wakes only when the server says
+/// Waits next to the idle connection whose `watch` runs this. It wakes only when the server says
 /// something, which between 2 requests is that it closed.
 async fn close_with_server(client: Weak<Shared>) {
     let me = task::id();

@@ -4,11 +4,11 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
-use std::{env, fs, slice, thread};
+use std::{env, fs, io, slice, thread};
 
 use super::{
-    Bits, CHECK_EVERY, CHUNK, CLASSES, FIRST, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT,
-    MOST_KEPT, MOST_WAITS, PAGE, PAGES, PART, PARTS, State, WAITS, chunk_of, here, system,
+    Bits, CHECK_EVERY, CHUNK, CLASSES, HEAD, Heap, KEPT_LEFT, LARGEST_RUN, LEAST_KEPT, MOST_KEPT,
+    MOST_WAITS, PAGE, PAGES, PART, PARTS, Part, WAITS, c, chunk_of, system,
 };
 
 const STEPS: usize = if cfg!(miri) { 400 } else { 20_000 };
@@ -142,7 +142,7 @@ fn churn(heap: &Heap, seed: u64) {
 }
 
 /// The chunks of a heap, after a check of its counts.
-fn chunks(state: &State) -> usize {
+fn chunks(state: &Part) -> usize {
     let (mut chunks, mut kept) = (0, 0);
     let mut chunk = state.chunks;
     while !chunk.is_null() {
@@ -161,10 +161,8 @@ fn chunks(state: &State) -> usize {
 /// Checks that no block is left, and that a look at the parts gives all memory back.
 fn check_empty(heap: &Heap) {
     let mut state = heap.lock(0);
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept, true);
-    }
+    let kept = state.kept;
+    state.give_back(kept, 1);
     assert_eq!(chunks(&state), 1);
     assert_eq!(unsafe { (*state.chunks).free_pages }, PAGES - HEAD);
     drop(state);
@@ -172,10 +170,8 @@ fn check_empty(heap: &Heap) {
         chunks(&heap.lock(part));
         assert!(heap.lock(part).slabs.iter().all(|slab| slab.is_null()));
     }
-    unsafe {
-        heap.look();
-        heap.look();
-    }
+    heap.look();
+    heap.look();
     for part in 1..PARTS {
         assert_eq!(chunks(&heap.lock(part)), 0);
     }
@@ -218,7 +214,7 @@ fn threads_free_each_others_blocks() {
                     }
                     block.free(heap);
                     if step % 64 == 0 {
-                        unsafe { heap.look() };
+                        heap.look();
                     }
                 }
             });
@@ -229,8 +225,6 @@ fn threads_free_each_others_blocks() {
 
 #[test]
 fn a_thread_that_waits_often_moves_until_it_rests() {
-    // No thread of this process is the first then, not even this one.
-    FIRST.store(1, Relaxed);
     let heap = Heap::new();
     let layout = Layout::from_size_align(5 * PAGE, 8).unwrap();
     let (part, block) = thread::scope(|scope| {
@@ -247,10 +241,10 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
     assert_ne!(part, 0);
     block.free(&heap);
     // The block was taken since the last look, so its pages stay.
-    unsafe { heap.look() };
+    heap.look();
     assert_eq!(heap.lock(part).kept, 5);
     assert_eq!(chunks(&heap.lock(part)), 1);
-    unsafe { heap.look() };
+    heap.look();
     assert_eq!(chunks(&heap.lock(part)), 0);
     // Its thread is back with the others now, and can move there again.
     PART.set(part);
@@ -268,21 +262,26 @@ fn a_thread_that_waits_often_moves_until_it_rests() {
 
 #[cfg_attr(miri, ignore = "it starts a process")]
 #[test]
-fn the_first_thread_never_moves() {
-    if env::var(CASE).is_err() {
-        assert!(alone("the_first_thread_never_moves", "").success());
-        return;
-    }
+fn the_main_thread_never_moves() {
     let heap = Heap::new();
-    let layout = Layout::from_size_align(40, 8).unwrap();
-    Block::new(&heap, layout, false, 1).free(&heap);
-    // The tests may run in another thread than the one that started the process.
-    assert_ne!(FIRST.swap(here(), Relaxed), 0);
-    WAITS.set(0);
-    for _ in 0..MOST_WAITS {
-        drop(heap.wait_or_move(0));
+    let wait = || {
+        PART.set(0);
+        WAITS.set(0);
+        for _ in 0..2 * MOST_WAITS {
+            drop(heap.wait_or_move(0));
+        }
+        PART.get()
+    };
+    assert_ne!(wait(), 0);
+    // A test has a thread of its own. In a process it forks, that one is the main thread.
+    let mut status = -1;
+    unsafe {
+        match libc::fork() {
+            0 => libc::_exit(wait() as i32),
+            child => assert_eq!(libc::waitpid(child, &mut status, 0), child),
+        }
     }
-    assert_eq!((WAITS.get(), PART.get()), (MOST_WAITS, 0));
+    assert_eq!(status, 0);
 }
 
 fn errno() -> *mut i32 {
@@ -340,6 +339,7 @@ fn waiting_for_another_thread_leaves_errno_alone() {
                 call();
                 assert_eq!(*errno(), libc::EACCES);
             });
+            // A number for glibc, a pointer for musl.
             let waiting = receiver.recv().unwrap() as libc::pthread_t;
             for _ in 0..50 {
                 thread::sleep(Duration::from_millis(1));
@@ -404,7 +404,7 @@ fn a_run_grows_and_shrinks_in_place() {
 }
 
 /// Takes and drops the buffers a piece of a request needs, and says how many got fresh memory.
-fn piece(state: &mut State) -> usize {
+fn piece(state: &mut Part) -> usize {
     let mut fresh = 0;
     let runs = [16, 16, 5, 5, 5, 5].map(|count| unsafe {
         let (start, zero) = state.pages(count);
@@ -469,7 +469,7 @@ fn what_goes_back_is_what_was_asked_for() {
     blocks.into_iter().for_each(|block| block.free(&heap));
     let mut state = heap.lock(0);
     assert_eq!(state.kept, KEPT_LEFT);
-    unsafe { state.give_back(10, true) };
+    state.give_back(10, 1);
     assert_eq!(state.kept, KEPT_LEFT - 10);
     chunks(&state);
 }
@@ -481,10 +481,8 @@ fn pages_that_linux_does_not_take_back_are_cleared_before_use() {
     Block::new(&heap, layout, false, 255).free(&heap);
     system::LOCKED.set(true);
     let mut state = heap.lock(0);
-    unsafe {
-        let kept = state.kept;
-        state.give_back(kept, true);
-    }
+    let kept = state.kept;
+    state.give_back(kept, 1);
     drop(state);
     system::LOCKED.set(false);
     Block::new(&heap, layout, true, 1).free(&heap);
@@ -642,4 +640,37 @@ fn bits_find_runs_across_words() {
     bits.clear(4, 100);
     assert_eq!((bits.take(), bits.take()), (Some(3), Some(104)));
     assert_eq!(Bits::first(256).run(0), Some((0, 256)));
+}
+
+#[test]
+fn c_gets_blocks_that_keep_their_size() {
+    unsafe {
+        let mut memory = c::strdup(c"cielR".as_ptr()).cast::<u8>();
+        for size in [6, 700, 9 * PAGE, 3 * CHUNK, 9 * PAGE, 6] {
+            memory = c::realloc(memory.cast(), size).cast();
+            assert_eq!(c::malloc_usable_size(memory.cast()), size);
+            assert!(memory.addr().is_multiple_of(16));
+            memory.add(6).write_bytes(9, size - 6);
+            assert_eq!(slice::from_raw_parts(memory, 6), b"cielR\0");
+        }
+        c::free(memory.cast());
+
+        for size in [40, 5000] {
+            let zeros = c::calloc(3, size).cast::<u8>();
+            assert!(
+                slice::from_raw_parts(zeros, 3 * size)
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            c::free(zeros.cast());
+        }
+
+        assert!(c::calloc(usize::MAX, 2).is_null());
+        assert_eq!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        c::free(c::malloc(0));
+        c::free(c::malloc(usize::MAX));
+    }
 }
