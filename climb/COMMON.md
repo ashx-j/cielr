@@ -48,6 +48,10 @@ release's, also not by a little.
   waited in 1 queue. The repo is public, so its runners cost nothing and many run at once. On a laptop run only
   `nice -n 19 ionice -c 3 agent-build cargo check`, 1 at a time and only when it saves you a push. Everything else goes to the
   runners: tests, clippy, `--all-targets`, release and LTO builds, measuring, fuzzing, Miri, callgrind and stress runs.
+- **When GitHub's queue is long, the laptops may play finished binaries.** Not build, only play: `differ.py`, `limits.py`, `ab.py`,
+  a repeated test. 1 command at a time through `nice -n 5 agent-build`, at most 20 minutes each, and memory below 2 GB. On
+  thinkpad2 look first whether `~/.cache/cielr-climb/EXAM` exists: then an exam or the judge runs, and nothing else may.
+  Cancel your runs in GitHub's queue that a newer head made useless.
 - Never `pkill` or `killall` by a pattern: 2 agents ended other agents' work with it. Kill by process id, only what you started.
 - Scan no large folders (`du`, `find` or `grep` over `/`, `/home`, `/tmp` or other worktrees), and keep 1 `target` folder per
   agent. Delete the ones you no longer need in your own worktree and scratchpad.
