@@ -3,11 +3,14 @@
 use std::io;
 use std::sync::{MutexGuard, PoisonError};
 
+use tokio::sync::oneshot;
 use tokio::task::{self, JoinHandle};
+use tokio::time::timeout;
 
 use super::connection::Connection;
 use super::link::Link;
 use super::{Client, Origin, Shared, Url};
+use crate::limits::HTTP_GREETING_WAIT;
 
 /// A connection that a task opens for the next request to `origin`.
 pub(super) struct Opening {
@@ -32,6 +35,17 @@ impl Drop for Opening {
 pub struct Ahead {
     client: Client,
     task: task::Id,
+    /// Closed once the client greeted the server, or could not.
+    pub(super) greeted: oneshot::Receiver<()>,
+}
+
+impl Ahead {
+    /// Waits until the next word is the server's, or the connection failed, but not longer than
+    /// `HTTP_GREETING_WAIT`. Work begun then runs beside the server's, also where cielR has 1
+    /// processor and the work would hold up the connection.
+    pub async fn greeted(&mut self) {
+        let _ = timeout(HTTP_GREETING_WAIT, &mut self.greeted).await;
+    }
 }
 
 impl Drop for Ahead {
@@ -53,10 +67,12 @@ impl Client {
     pub fn open_ahead(&self, url: Url) -> Ahead {
         let origin = Origin::of(&url);
         let client = self.clone();
-        let task = task::spawn(async move { client.link(&url).await });
+        let (greeting, greeted) = oneshot::channel();
+        let task = task::spawn(async move { client.link(&url, Some(greeting)).await });
         let ahead = Ahead {
             client: self.clone(),
             task: task.id(),
+            greeted,
         };
         self.0.opening().push(Opening { origin, task });
         ahead
