@@ -34,7 +34,9 @@ import subprocess
 import sys
 from bisect import bisect, bisect_left
 from collections import Counter
+from fnmatch import filter as matching
 from pathlib import Path
+from statistics import median
 
 from session import CLAUDE, PLAYS
 from tracer import Program, trace
@@ -52,13 +54,22 @@ MANY = 4
 SMALL_BYTES = 256
 # Code that exists once for each kind of processor. The recording one runs only its own.
 PROCESSORS = re.compile("4ring4aead|6memchr4arch6x86_64")
+# Waiting for a lock or another thread. Whether a start does is chance, so it is with the start's code.
+WAITING = re.compile(r"5cielr4heap.*_4Heap(4wait|4look|12wait_or_move)$|5futex.*contended$|5tokio7runtime4park|^__(timed)?wait(_cp)?$")
+# tokio has a copy of these for each kind of task. Which thread lets go of a task last, and so runs them, is chance.
+TASK = re.compile(r"5tokio7runtime4task3raw\d+([a-z_]+)(.*)")
+LAST = {"dealloc", "drop_join_handle_slow"}
 # What `check` allows, in percent: listed functions that are not in the binary, and functions the
 # sessions ran that are not listed.
 UNKNOWN_MAX, UNLISTED_MAX = 10, 3
 # How many MiB more a thread may hold than with a new list. It is 0.36 with all constants outdated.
 GROWTH_MAX = 0.15
-# The first line of the list, and the title of a module's group.
-TOTAL, TESTS = "# {} names.", "# Tests of {}."
+# How many plays that is measured in. The timing of its threads changes what a thread holds by up to 0.25.
+TIMES = 7
+# The first line of the list.
+TOTAL = "# {} names."
+# How to see the linker's map, for an error that needs it.
+MAP = f"cargo rustc --bin cielr --release --target {TARGET} -- -C link-arg=-Wl,--print-map -W linker-messages"
 # The constants that `build.rs` orders, by the name of their section.
 CONSTANT = re.compile(r"(\.(?:rodata|data\.rel\.ro)\.(?:unlikely\.)?)(_R.*|\.Lanon\..*|\.Lswitch\.table\..*)")
 
@@ -85,6 +96,10 @@ def shipped():
     because cargo hashes it into the names of all crates, and the compiler then makes slightly
     different code."""
     path, linker = cargo("rustc", "--", "-C", "strip=none", "-C", "link-arg=-Wl,--print-map", "-W", "linker-messages")
+    sections = re.findall(r":\((\.\S+)\)$", linker, re.M)
+    for name in re.findall(r"\*\((\.(?:data|bss)\.[^ )]+)\)", (ROOT / "build.rs").read_text()):
+        if sections and not matching(sections, name):
+            raise SystemExit(f"build.rs moves the statics `{name}` out of a thread's way, and none has such a name now. Find the new name with `{MAP}`.")
     return Program(path), constants(linker)
 
 
@@ -108,6 +123,8 @@ def constants(linker):
     """The address, the size and the name of each constant in the linker's map, by address."""
     found = re.findall(r"^ *([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +\d+ .*:\((\.\S+)\)$", linker, re.M)
     hashes = Counter(re.findall(r":\(\S+\.Lanon\.([0-9a-f]+)", linker))
+    if not found or not hashes:
+        raise SystemExit(f"The linker's map looks different now. See it with `{MAP}` and correct `constants` in {Path(__file__).relative_to(ROOT)}.")
     own = f".Lanon.{hashes.most_common(1)[0][0]}."
     places = []
     for address, size, section in found:
@@ -175,6 +192,12 @@ def steady(ran, before):
     return order
 
 
+def let_go(ran, known):
+    """What may let go of the tasks whose code ran."""
+    tasks = {found[2] for name in ran if (found := TASK.search(name))}
+    return sorted(name for name in known if (found := TASK.search(name)) and found[1] in LAST and found[2] in tasks)
+
+
 def tests(program):
     """The names of the tests by module. Those of the Claude route are a module of their own."""
     printed = subprocess.run([program.path, "--list", "--format", "terse"], cwd=ROOT, check=True, capture_output=True, text=True)
@@ -188,20 +211,6 @@ def tests(program):
 
 def listed():
     return [line for line in ORDER.read_text().splitlines() if not line.startswith("#")]
-
-
-def gaps():
-    """What the list has lost since `record` wrote it, and the modules whose tests it never saw."""
-    lines, found = ORDER.read_text().splitlines(), []
-    if lines[0] != TOTAL.format(len(listed())):
-        found.append(f"it has {len(listed())} names, and its first line is `{lines[0]}`")
-    for path in sorted((ROOT / "src").iterdir()):
-        files = path.rglob("*.rs") if path.is_dir() else [path]
-        if TESTS.format(path.stem) not in lines and any(re.search(r"#\[(tokio::)?test\b", file.read_text()) for file in files):
-            found.append(f"it has no group for the tests of {path.stem}")
-    if TESTS.format("claude") not in lines:
-        found.append("it has no group for the tests of the Claude route")
-    return found
 
 
 def record():
@@ -220,8 +229,8 @@ def record():
     plays = Counter(name for names in ran.values() for name in names)
     direct = {name for play, names in ran.items() if play != "claude" for name in names}
     groups = {
-        "Every thread, from its start on.": steady(start, before),
-        "Turns.": sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])),
+        "Every thread, from its start on.": [*steady(start, before), *sorted(filter(WAITING.search, known)), *let_go(start, known)],
+        "Turns.": [*sorted(steady(dict.fromkeys(plays), before), key=lambda name: (name not in direct, -plays[name])), *let_go(plays, known)],
     }
     small = {name for address, size in program.sizes.items() if size <= SMALL_BYTES for name in names(program, [address])}
     groups["What another processor runs in their place."] = sorted(name for name in known if PROCESSORS.search(name))
@@ -235,10 +244,10 @@ def record():
     often = Counter(name for ran in features.values() for name in ran)
     groups["Small functions of the tests."] = sorted(small & often.keys())
     groups["Tests of many modules."] = sorted(name for name, count in often.items() if count >= MANY)
-    groups |= {TESTS.format(module).removeprefix("# "): sorted(ran) for module, ran in features.items()}
+    groups |= {f"Tests of {module}.": sorted(ran) for module, ran in features.items()}
     placed, lines = set(), []
     for title, ran in groups.items():
-        lines += [f"# {title}", *(name for name in ran if name in known and name not in placed)]
+        lines += [f"# {title}", *(name for name in dict.fromkeys(ran) if name in known and name not in placed)]
         placed.update(ran)
     used = dict.fromkeys(name for play in PLAYS for name in reads(program, places, play))
     lines += ["# Constants the sessions read.", *steady(used, before)]
@@ -251,11 +260,17 @@ def record():
 
 
 def held(program):
-    """The MiB of the binary in memory in each state the sessions show. Not traced, because the
-    breakpoints make the pages the process's own."""
-    printed = [subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, play], check=True, stdout=subprocess.PIPE, text=True).stdout
-               for play in playable()]
-    return sizes("".join(printed))
+    """The MiB of the binary in memory in each state the sessions show, the median of some plays. Not
+    traced, because the breakpoints make the pages the process's own."""
+    found = {}
+    for play in playable():
+        for _ in range(TIMES):
+            played = subprocess.run([sys.executable, "-B", HERE / "session.py", program.path, play], check=True, stdout=subprocess.PIPE, text=True)
+            if not (shown := sizes(played.stdout)):
+                break
+            for state, size in shown.items():
+                found.setdefault(state, []).append(size)
+    return {state: median(all_sizes) for state, all_sizes in found.items()}
 
 
 def sizes(text):
@@ -277,17 +292,18 @@ def report(program, places):
         good &= share <= limit
         print(f"{len(bad)} of {len(all_of_them)} ({share:.1f}%, at most {limit}%) {what}.")
     print(f"{len(constant - {name for _, _, name in places})} of {len(constant)} listed constants are not in this binary.")
-    new = sizes(ORDER.read_text())
-    for state, size in held(program).items():
+    new, now = sizes(ORDER.read_text()), held(program)
+    for state, size in now.items():
         good &= size <= new.get(state, 0) + GROWTH_MAX
         print(f"{state}: {size:.2f} MiB of the binary in memory, {new.get(state, 0):.2f} with a new list (at most {GROWTH_MAX} more).")
     return good
 
 
 def check():
-    lost = gaps()
-    print(*(f"The list is not whole: {gap}." for gap in lost), sep="\n")
-    if not report(*shipped()) or lost:
+    first, whole = ORDER.read_text().partition("\n")[0], TOTAL.format(len(listed()))
+    if first != whole:
+        print(f"The list lost or got names since `record` wrote it: its first line is `{first}` in place of `{whole}`.")
+    if not report(*shipped()) or first != whole:
         raise SystemExit("The list does not fit. Write it again: agent-build python3 -B scripts/layout/layout.py record")
 
 

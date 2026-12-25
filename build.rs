@@ -24,17 +24,18 @@ fn main() {
         } else if name.starts_with(".data.rel.ro.") {
             pointers += &format!("*({name})\n");
         } else if !name.starts_with('#') {
-            // Code that LLVM thinks rarely runs is in a section with a prefix.
-            functions += &format!("*(.text.{name} .text.unlikely.{name})\n");
+            // Code that LLVM thinks rarely runs is in a section with a prefix, and zig's own C library
+            // in one with another prefix once the binary is stripped.
+            functions += &format!("*(.text.{name} .text.unlikely.{name} .text..L{name})\n");
         }
     }
     // The assembly has 1 section for each file, `.text`, which has no name to list. Each connection
     // runs ring's, so all of it is in front of the listed functions.
     // Constants that the list leaves out are cold, apart from cielR's own unnamed ones. Those get
     // new names with every change, and come first among the `.Lanon`. A connection reads ring's.
-    // A thread writes to less than 1 page of `.data` and `.bss` together. So the large things it
-    // leaves alone, or rarely needs, are at their ends. The constants before them end with a page,
-    // because Linux would take a private one to clear the rest of it.
+    // After a turn a thread has written to 3 pages of `.data` and `.bss`, 2 of them the state of zig's
+    // malloc. The large things it leaves alone, or rarely needs, are at their ends. The constants
+    // before them end with a page, because Linux would take a private one to clear the rest of it.
     let script = format!(
         "SECTIONS {{ .text.hot : {{\n*(.text)\n{functions}}} }} INSERT BEFORE .text;
 SECTIONS {{

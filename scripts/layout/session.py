@@ -360,8 +360,13 @@ class Ciel:
         env = {"HOME": f"{scratch}/user", "CIELR_HOME": f"{scratch}/home", "PATH": f"{scratch}/user/.local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
                "CIEL_THREAD_ID": "thread-1", **({KEYS[route]: "sk-layout"} if route in KEYS else {}), **env}
         self.errors = open(scratch / "stderr", "w+")
+        # Sockets, because Ciel runs on Node, which gives a child those and not pipes.
+        ours, theirs = zip(socket.socketpair(), socket.socketpair())
         self.process = subprocess.Popen([scratch / "cielr", "acp", "--route", route], env=env, cwd=work.folder,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors)
+                                        stdin=theirs[0], stdout=theirs[1], stderr=self.errors)
+        self.process.stdin, self.process.stdout = ours[0].makefile("wb"), ours[1].makefile("rb")
+        for end in ours + theirs:
+            end.close()
         self.heard, self.news, self.number = [], threading.Condition(), 1 << 30
         threading.Thread(target=self.read, daemon=True).start()
         lines = (json.loads(line)["message"] for line in open(WIRE / "close-and-resume.ndjson") if '"from":"client"' in line)
