@@ -5,13 +5,21 @@ Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not t
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
 a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
+cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
+shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
 import argparse, base64, ctypes, http.server, json, os, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
 MODEL = "gpt-6-astra"
+CPU = int(os.environ.get("LAB_CPU", 0))
 W = "alpha beta gamma delta sigma store fetch parse token index queue panic width chunk".split()
+
+def others(cpu):
+    """The processors of every physical core but that of `cpu`, or all when there is no other core."""
+    core = {c: Path(f"/sys/devices/system/cpu/cpu{c}/topology/core_id").read_text() for c in os.sched_getaffinity(0) | {cpu}}
+    return {c for c in core if core[c] != core[cpu]} or set(core)
 
 def certs():
     if (CERTS / "bundle.pem").exists(): return
@@ -159,6 +167,7 @@ class Lab:
         if self.real: real_certs(); real_network()
         self.dir = Path(tempfile.mkdtemp(prefix="climb-", dir="/dev/shm")); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
         self.bin = self.dir / "cielr"; shutil.copy(a.binary, self.bin)
+        if not a.nopin: os.sched_setaffinity(0, others(CPU))  # Before the model's threads start, which inherit it.
         self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real)
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
         home = self.dir / "home"; (home / "status").mkdir(parents=True)
@@ -199,7 +208,7 @@ class Lab:
     strace_options = ()
     def before(self):
         """Runs in the child before it becomes cielR."""
-        if not self.a.nopin: os.sched_setaffinity(0, {int(os.environ.get('LAB_CPU', 0))})
+        if not self.a.nopin: os.sched_setaffinity(0, {CPU})
 
 class Acp:
     def __init__(self, lab, cmd, env):
