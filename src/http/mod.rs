@@ -7,10 +7,10 @@
 //! - `upload` sends a request body while it is written.
 //! - `ahead` opens a connection before its request is ready.
 //!
-//! The client has no timer, and a request runs only while its caller waits for it, who sets the
-//! deadlines. An idle connection stays open until its next use or until the server closes it,
-//! which is all that a task waits for. The client never follows a redirect, and it sends
-//! a request once: what goes out twice is the caller's decision.
+//! A request runs only while its caller waits for it, who sets the deadlines. An idle connection
+//! stays open until its next use or until the server closes it, which is all that a task waits
+//! for. The client never follows a redirect, and it sends a request once: what goes out twice is
+//! the caller's decision.
 
 mod ahead;
 mod answer;
@@ -32,15 +32,18 @@ mod url;
 use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
 use rustls::client::Resumption;
+use tokio::net::lookup_host;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
 
+pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
@@ -49,7 +52,7 @@ pub use url::{BadUrl, Url, file_url};
 use ahead::Opening;
 use connection::Connection;
 use head::Head;
-use link::{Greeting, Link};
+use link::Link;
 use proxy::{Proxies, Proxy};
 
 use crate::{identity, tls};
@@ -65,6 +68,8 @@ struct Shared {
     waiting: Mutex<Vec<Waiting>>,
     /// Taken by the next request to their origin.
     opening: Mutex<Vec<Opening>>,
+    /// 1 permit, for the thread that `open_ahead` starts.
+    looking: Arc<Semaphore>,
 }
 
 /// An open connection without a request.
@@ -142,6 +147,7 @@ impl Client {
             idle: Mutex::default(),
             waiting: Mutex::default(),
             opening: Mutex::default(),
+            looking: Arc::new(Semaphore::new(1)),
         }))
     }
 
@@ -169,12 +175,7 @@ impl Client {
             None => {
                 let mut freed = self.0.wait_for(&origin);
                 // On the heap, since it is large and most requests find a connection.
-                let mut opened = Box::pin(async {
-                    match self.opened_ahead(&origin).await? {
-                        Some(connection) => Ok(connection),
-                        None => self.link(url, None).await.map(Connection::new),
-                    }
-                });
+                let mut opened = Box::pin(self.open(&origin, url));
                 tokio::select! {
                     biased;
                     Ok(connection) = &mut freed => connection,
@@ -198,9 +199,23 @@ impl Client {
         self.connect(request).await?.send(body).await
     }
 
-    async fn link(&self, url: &Url, greeting: Greeting) -> io::Result<Link> {
-        let proxy = self.0.proxies.of(url.https, url.host());
-        connect::open(url, proxy, self.0.tls.as_ref(), greeting).await
+    async fn link(&self, url: &Url) -> io::Result<Link> {
+        let hop = connect::first_hop(url, self.proxy(url))?;
+        let addresses = async { Ok(lookup_host(hop).await?.collect()) };
+        self.link_to(url, addresses).await
+    }
+
+    /// `addresses` are those of `connect::first_hop`.
+    async fn link_to(
+        &self,
+        url: &Url,
+        addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+    ) -> io::Result<Link> {
+        connect::open(url, self.proxy(url), self.0.tls.as_ref(), addresses).await
+    }
+
+    fn proxy(&self, url: &Url) -> Option<&Proxy> {
+        self.0.proxies.of(url.https, url.host())
     }
 
     fn idle(&self, origin: &Origin) -> Option<Connection> {

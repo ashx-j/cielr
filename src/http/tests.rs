@@ -318,14 +318,14 @@ fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
     });
     run(LIMIT, async {
         let client = plain();
-        let ahead = client.open_ahead(get(port).url);
-        while !client.0.opening()[0].is_open() {
+        let ahead = client.open_ahead(get(port).url, || true);
+        while !client.0.opening()[0].is_finished() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         drop(ahead);
         assert!(client.0.opening().is_empty());
 
-        let ahead = client.open_ahead(get(port).url);
+        let ahead = client.open_ahead(get(port).url, || true);
         hello(&client, port, 1).await;
         drop(ahead);
         assert!(client.is_connected(&get(port).url));
@@ -335,18 +335,71 @@ fn a_connection_opened_ahead_serves_the_next_request_or_closes() {
 }
 
 #[test]
-fn a_request_fails_with_the_connection_opened_ahead() {
+fn a_request_connects_again_after_a_connection_opened_ahead_failed() {
     // Nobody listens on the port any more.
     let (port, server) = serve(drop);
     server.join().unwrap();
     run(LIMIT, async {
         let client = plain();
-        let mut ahead = client.open_ahead(get(port).url);
-        assert!((&mut ahead.greeted).await.is_err());
-        let failed = client.send(get(port), b"").await;
-        assert!(matches!(failed, Err(Error::Connect(..))));
-        assert!(client.0.opening().is_empty());
+        let _ahead = client.open_ahead(get(port).url, || true);
+        while !client.0.opening()[0].is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(&listener);
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        });
+        hello(&client, port, 1).await;
+        server.join().unwrap();
     });
+}
+
+#[test]
+fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
+    let (port, server) = serve(|listener| {
+        let mut silent = accept(&listener);
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+        // The client closes it without an answer to its hello.
+        assert!(silent.read_to_end(&mut Vec::new()).unwrap() > 0);
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let url = url(format!("https://localhost:{port}/"));
+        let _ahead = client.open_ahead(url.clone(), || true);
+        let mut answer = client.send(Request::new("GET", url), b"").await.unwrap();
+        assert_eq!(body_of(&mut answer).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn one_connection_is_opened_ahead_at_a_time() {
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        for _ in 0..2 {
+            read_head(&mut stream);
+            stream.write_all(OK).unwrap();
+        }
+    });
+    run(LIMIT, async {
+        let client = plain();
+        let (release, held) = std::sync::mpsc::channel();
+        let ahead = client.open_ahead(get(port).url, move || held.recv().unwrap());
+        drop(ahead.unwrap());
+        assert!(client.open_ahead(get(port).url, || true).is_none());
+        hello(&client, port, 1).await;
+        release.send(false).unwrap();
+        while client.open_ahead(get(port).url, || false).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        hello(&client, port, 1).await;
+    });
+    server.join().unwrap();
 }
 
 /// tokio shows a task nothing new once it did much work without a pause.
@@ -356,9 +409,7 @@ fn a_closed_connection_is_no_idle_one_to_a_busy_task() {
         read_head(&mut accept(&listener));
     });
     run(LIMIT, async {
-        let mut open = connect::open(&get(port).url, None, None, None)
-            .await
-            .unwrap();
+        let mut open = plain().link(&get(port).url).await.unwrap();
         open.queue(&[IoSlice::new(b"GET / HTTP/1.1\r\n\r\n")])
             .unwrap();
         poll_fn(|cx| open.poll_flush(cx)).await.unwrap();
@@ -1049,37 +1100,6 @@ fn https_requests_go_through_a_tunnel_of_either_kind_of_proxy() {
         });
         let client = through(scheme, port);
         run(LIMIT, ask_twice(&client, url("https://model.test/"), &body));
-        server.join().unwrap();
-    }
-}
-
-#[test]
-fn a_connection_opened_ahead_greets_a_server_that_says_nothing() {
-    for tunnel in [false, true] {
-        let (port, server) = serve(move |listener| {
-            let mut stream = accept(&listener);
-            if tunnel {
-                read_head(&mut stream);
-                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-            }
-            let mut message = [0; 6];
-            stream.read_exact(&mut message).unwrap();
-            // A handshake record that holds a ClientHello.
-            assert_eq!((message[0], message[5]), (22, 1));
-            let _ = stream.read_to_end(&mut Vec::new());
-        });
-        let (client, server_url) = match tunnel {
-            true => (through(Scheme::Http, port), url("https://model.test/")),
-            false => {
-                let client = Client::with(Some(trusting()), Proxies::default());
-                (client, url(format!("https://127.0.0.1:{port}/")))
-            }
-        };
-        run(LIMIT, async {
-            let mut ahead = client.open_ahead(server_url);
-            assert!((&mut ahead.greeted).await.is_err());
-            assert!(!client.0.opening()[0].is_open());
-        });
         server.join().unwrap();
     }
 }

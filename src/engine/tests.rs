@@ -81,6 +81,9 @@ impl Drop for Scratch {
 /// Sign-ins by registration: its token, or none once it is signed out.
 type Accounts = Rc<RefCell<HashMap<String, String>>>;
 
+/// A registration whose `ready_check` takes longer than any test.
+const SLOW_CHECK: &str = "slow";
+
 /// The credentials of one registration, read from `Accounts` at each request.
 struct Account {
     accounts: Accounts,
@@ -100,6 +103,12 @@ impl Credentials for Account {
     }
 
     fn ready_check(&self) -> ReadyCheck {
+        if self.registration == SLOW_CHECK {
+            return Box::new(|| {
+                std::thread::sleep(LIMIT);
+                true
+            });
+        }
         let ready = self.accounts.borrow().contains_key(&self.registration);
         Box::new(move || ready)
     }

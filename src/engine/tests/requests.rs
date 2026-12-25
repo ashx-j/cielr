@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    Accounts, LIMIT, Scratch, answer, body, call_in, engine_on, engine_with, message, new_thread,
-    new_thread_with, settings, turn,
+    Accounts, LIMIT, SLOW_CHECK, Scratch, answer, body, call_in, engine_on, engine_with, message,
+    new_thread, new_thread_with, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::engine::native::History;
@@ -496,5 +496,18 @@ fn a_turn_connects_only_with_its_log_locked_and_a_usable_sign_in() {
             ended = turn(&thread, "hi") => panic!("the turn ended: {ended:?}"),
             () = connected => {}
         }
+    });
+}
+
+#[test]
+fn a_turn_does_not_wait_for_a_look_at_the_sign_in_that_hangs() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let accounts = Accounts::default();
+        (accounts.borrow_mut()).insert(SLOW_CHECK.into(), "token".into());
+        let engine = engine_with(&scratch, server.url(), accounts);
+        let thread = new_thread(&engine, &scratch, Some(SLOW_CHECK)).await;
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
     });
 }

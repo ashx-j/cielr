@@ -1,26 +1,40 @@
 //! Opening a connection while its request is still being prepared.
 
+use std::future::ready;
 use std::io;
-use std::sync::{MutexGuard, PoisonError};
+use std::net::ToSocketAddrs;
+use std::pin::pin;
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::thread;
 
 use tokio::sync::oneshot;
 use tokio::task::{self, JoinHandle};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
+use super::connect::first_hop;
 use super::connection::Connection;
 use super::link::Link;
 use super::{Client, Origin, Shared, Url};
-use crate::limits::HTTP_GREETING_WAIT;
+
+use crate::limits::HTTP_AHEAD_ALONE;
 
 /// A connection that a task opens for the next request to `origin`.
 pub(super) struct Opening {
     origin: Origin,
+    since: Instant,
     task: JoinHandle<io::Result<Link>>,
 }
 
-#[cfg(test)]
 impl Opening {
-    pub(super) fn is_open(&self) -> bool {
+    /// `None` when it failed, or when the server closed it meanwhile.
+    async fn connection(&mut self) -> Option<Connection> {
+        let link = (&mut self.task).await.ok()?.ok()?;
+        let mut connection = Connection::new(link);
+        connection.is_idle().then_some(connection)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_finished(&self) -> bool {
         self.task.is_finished()
     }
 }
@@ -35,17 +49,6 @@ impl Drop for Opening {
 pub struct Ahead {
     client: Client,
     task: task::Id,
-    /// Closed once the client greeted the server, or could not.
-    pub(super) greeted: oneshot::Receiver<()>,
-}
-
-impl Ahead {
-    /// Waits until the next word is the server's, or the connection failed, but not longer than
-    /// `HTTP_GREETING_WAIT`. Work begun then runs beside the server's, also where cielR has 1
-    /// processor and the work would hold up the connection.
-    pub async fn greeted(&mut self) {
-        let _ = timeout(HTTP_GREETING_WAIT, &mut self.greeted).await;
-    }
 }
 
 impl Drop for Ahead {
@@ -62,41 +65,78 @@ impl Client {
         self.0.idle().iter().any(|idle| idle.origin == origin)
     }
 
-    /// Opens a connection for a request to `url` that is about to come. The request takes it over
-    /// with its outcome, so a server sees 1 try to connect as without this.
-    pub fn open_ahead(&self, url: Url) -> Ahead {
+    /// Opens a connection for a request to `url` that is about to come, if `wanted` says so.
+    /// `wanted` and the name lookup may block for long. They get a thread that nobody waits for,
+    /// and while it runs this opens no other connection.
+    pub fn open_ahead(
+        &self,
+        url: Url,
+        wanted: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<Ahead> {
+        let (host, port) = first_hop(&url, self.proxy(&url)).ok()?;
+        let host = host.to_owned();
+        let looking = Arc::clone(&self.0.looking).try_acquire_owned().ok()?;
+        let (sender, addresses) = oneshot::channel();
+        let look = move || {
+            if wanted() && !sender.is_closed() {
+                let addresses = (host.as_str(), port).to_socket_addrs();
+                let _ = sender.send(addresses.map(Iterator::collect));
+            }
+            drop(looking);
+        };
+        (thread::Builder::new().name("lookup".to_owned()))
+            .spawn(look)
+            .ok()?;
         let origin = Origin::of(&url);
         let client = self.clone();
-        let (greeting, greeted) = oneshot::channel();
-        let task = task::spawn(async move { client.link(&url, Some(greeting)).await });
+        let task = task::spawn(async move {
+            let addresses = addresses.await.map_err(io::Error::other)?;
+            client.link_to(&url, ready(addresses)).await
+        });
         let ahead = Ahead {
             client: self.clone(),
             task: task.id(),
-            greeted,
         };
-        self.0.opening().push(Opening { origin, task });
-        ahead
+        self.0.opening().push(Opening {
+            origin,
+            since: Instant::now(),
+            task,
+        });
+        Some(ahead)
     }
 
-    /// The connection `open_ahead` opens to `origin`, once it is there. `None` without one, and
-    /// when the server closed it meanwhile.
-    pub(super) async fn opened_ahead(&self, origin: &Origin) -> io::Result<Option<Connection>> {
-        let opening = {
-            let mut opening = self.0.opening();
-            let place = opening.iter().position(|other| other.origin == *origin);
-            place.map(|place| opening.remove(place))
+    /// The connection of `open_ahead` to `origin`, or a new one to `url`. The network may have come
+    /// back since the first one asked for its server, so a new one starts beside an old one that
+    /// has no answer, and a failed one is as good as none.
+    pub(super) async fn open(&self, origin: &Origin, url: &Url) -> io::Result<Connection> {
+        let new = async { self.link(url).await.map(Connection::new) };
+        let Some(mut opening) = self.0.take_opening(origin) else {
+            return new.await;
         };
-        let Some(mut opening) = opening else {
-            return Ok(None);
-        };
-        let link = (&mut opening.task).await.map_err(io::Error::other)??;
-        let mut connection = Connection::new(link);
-        Ok(connection.is_idle().then_some(connection))
+        let alone_until = opening.since + HTTP_AHEAD_ALONE;
+        let mut early = pin!(opening.connection());
+        if let Ok(early) = timeout_at(alone_until, early.as_mut()).await {
+            return match early {
+                Some(connection) => Ok(connection),
+                None => new.await,
+            };
+        }
+        tokio::select! {
+            biased;
+            Some(connection) = early => Ok(connection),
+            connection = new => connection,
+        }
     }
 }
 
 impl Shared {
     pub(super) fn opening(&self) -> MutexGuard<'_, Vec<Opening>> {
         self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_opening(&self, origin: &Origin) -> Option<Opening> {
+        let mut opening = self.opening();
+        let place = opening.iter().position(|other| other.origin == *origin)?;
+        Some(opening.remove(place))
     }
 }
