@@ -79,7 +79,7 @@ Memory of the cielR process, read from `/proc/<pid>/smaps_rollup`, in MiB of pri
 | cielR on the Claude route, next to Claude Code | 4 |
 
 - The request body is written to the connection as it is built, with each image read from its file in pieces, so the peak does not grow with the images.
-- If freed memory stays resident after a peak, call `malloc_trim(0)` at the end of a turn.
+- On Linux, cielR's own heap (`heap.rs`) gives most of the memory a peak leaves free back while the thread works on. Nothing has to ask for it at the end of a turn.
 
 Claude Code processes, on the Claude route:
 
@@ -134,6 +134,7 @@ src/
   main.rs            subcommands: acp, run, login, status, skills, sessions
   identity.rs        the name, in one place
   limits.rs          every limit above
+  heap.rs            cielR's own heap on Linux
   acp/               ACP agent on stdio
   session/           one thread: state, log, turn control, steering queue, lock
   engine/

@@ -1,6 +1,7 @@
 //! Puts the functions cielR runs, and the constants it reads, next to each other in the Linux
-//! binary, which it ships for. Linux maps the binary in pieces of 64 KiB, so an empty thread then
-//! holds about a third of the pages, and one after a turn about half. See `scripts/layout/layout.py`.
+//! binary, which it ships for. Linux maps the binary in pieces of 64 KiB, so a thread also holds what
+//! lies around the code it runs. In this order an empty thread holds about 1.4 MiB of the binary, and
+//! one after a turn about 3.6. See `scripts/layout/layout.py`.
 
 use std::path::Path;
 use std::{env, fs};
