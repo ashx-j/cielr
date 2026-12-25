@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::io;
 use std::time::Instant;
 
-
 use super::bodies::PrefixBody;
 use super::{
     CHANGED_MEANWHILE, Call, Entry, History, Log, NAMESPACE, Turn, UNLOGGED_REVIEW, UNREADABLE_LOG,
