@@ -68,6 +68,11 @@ pub fn content(path: &Path, private: &Private) -> (Option<Lines>, Option<String>
     }
 }
 
+/// The hash that `content` gives.
+pub fn content_hash(path: &Path, private: &Private) -> Option<String> {
+    text(path, private).map_or_else(|unread| unread.hash, |text| Some(hash(&text)))
+}
+
 /// Why a file cannot be shown, with the hash of its content if that could be read.
 struct Unread {
     why: &'static str,
@@ -89,18 +94,21 @@ fn text(path: &Path, private: &Private) -> Result<String, Unread> {
         },
         hash: None,
     })?;
-    let moved =
-        tools::real(path).is_none_or(|real| tools::file_key(&real) != tools::file_key(path));
-    if !found.is_file() || moved || private.denies(path) {
+    let opens =
+        |real: PathBuf| tools::file_key(&real) == tools::file_key(path) && !private.holds(&real);
+    if !found.is_file() || !tools::real(path).is_some_and(opens) {
         return Err(unread());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(found.len().min(REVIEW_FILE_MAX_BYTES) as usize + 1);
     let mut file = fs::File::open(path).map_err(|_| unread())?;
     let mut start = file.by_ref().take(REVIEW_FILE_MAX_BYTES + 1);
     start.read_to_end(&mut bytes).map_err(|_| unread())?;
     let long = bytes.len() as u64 > REVIEW_FILE_MAX_BYTES;
-    if !long && let Ok(text) = str::from_utf8(&bytes) {
-        return Ok(text.to_owned());
+    if !long {
+        match String::from_utf8(bytes) {
+            Ok(text) => return Ok(text),
+            Err(error) => bytes = error.into_bytes(),
+        }
     }
     let mut digest = Context::new(&SHA256);
     while !bytes.is_empty() {

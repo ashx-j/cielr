@@ -181,10 +181,12 @@ pub(super) trait Changes {
     /// when an `allow_always` of the user covers it. Returns what `log_failed` needs when the call
     /// then fails.
     async fn log_unseen(&self, path: &Path, covered: bool) -> Result<Earlier, Failure> {
-        let (now, hash) = self.content(path).await?;
-        let (before, state) = match self.change_state(path) {
-            Some(ChangeState::Unseen { before }) => (before, None),
-            state => (now, Some(state.unwrap_or(ChangeState::Unchanged))),
+        let (hash, before, state) = match self.change_state(path) {
+            Some(ChangeState::Unseen { before }) => (self.hash(path).await, before, None),
+            state => {
+                let (now, hash) = self.content(path).await?;
+                (hash, now, Some(state.unwrap_or(ChangeState::Unchanged)))
+            }
         };
         if state.is_some() || !self.changed_last(path) {
             self.log_change(path, ChangeState::Unseen { before })
@@ -201,7 +203,7 @@ pub(super) trait Changes {
     /// Takes back what `log_unseen` noted for a call that failed, when the file at `path` still
     /// holds what it held.
     async fn log_failed(&self, path: &Path, earlier: Earlier) -> Result<(), Failure> {
-        let (_, hash) = self.content(path).await?;
+        let hash = self.hash(path).await;
         if hash.is_none() || hash != earlier.hash {
             return Ok(());
         }
@@ -219,7 +221,9 @@ pub(super) trait Changes {
 
     /// The hash of the file at `path`. `None` when it cannot be read.
     async fn hash(&self, path: &Path) -> Option<String> {
-        self.content(path).await.ok().and_then(|(_, hash)| hash)
+        let (path, context) = (path.to_owned(), self.context().clone());
+        let hash = blocking(move || Ok(files::content_hash(&path, &Private::of(&context)))).await;
+        hash.ok().flatten()
     }
 
     async fn log_change(&self, path: &Path, state: ChangeState) -> Result<(), Failure> {
