@@ -27,6 +27,14 @@ use identity::NAME;
 #[global_allocator]
 static HEAP: heap::Heap = heap::Heap::new();
 
+/// The number of the last signal, which musl's `SIGRTMAX` asks for. tokio makes a channel for each
+/// signal up to it, 26 KiB in each process, and cielR waits for none above `SIGCHLD`.
+#[cfg(all(target_env = "musl", not(test)))]
+#[unsafe(no_mangle)]
+extern "C" fn __libc_current_sigrtmax() -> std::ffi::c_int {
+    libc::SIGCHLD
+}
+
 /// Subcommands of the contract. Each one exits non-zero until its phase builds it.
 const SUBCOMMANDS: [&str; 7] = [
     "acp", "run", "login", "logout", "status", "skills", "sessions",
