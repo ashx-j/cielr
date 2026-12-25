@@ -32,6 +32,7 @@ use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use self::ws::Sockets;
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
@@ -45,6 +46,9 @@ use crate::limits::{
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
 use crate::unread;
+
+#[path = "responses_ws.rs"]
+mod ws;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -544,6 +548,8 @@ pub(super) struct BodyWriter<'a, 'b> {
     /// How much `buffer` takes before its chunks go out.
     piece: usize,
     reading: &'a Reading,
+    /// The next item is the first of its list, so no comma comes before it.
+    first: bool,
 }
 
 impl BodyWriter<'_, '_> {
@@ -660,7 +666,7 @@ impl BodyWriter<'_, '_> {
         let mut loaded = None;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
-                self.write(b",").await?;
+                self.write_comma().await?;
             }
             let at = slice.at + written as u64;
             let ahead = (end - at) as usize;
@@ -705,6 +711,13 @@ impl BodyWriter<'_, '_> {
         Ok(())
     }
 
+    async fn write_comma(&mut self) -> Result<(), Stop> {
+        match std::mem::take(&mut self.first) {
+            true => Ok(()),
+            false => self.write(b",").await,
+        }
+    }
+
     /// Writes `,` and an item for each of `items`.
     async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
         let mut logged = Vec::new();
@@ -715,7 +728,7 @@ impl BodyWriter<'_, '_> {
             }
             self.write_logged(&logged).await?;
             logged.clear();
-            self.write(b",").await?;
+            self.write_comma().await?;
             self.write_item(item).await?;
         }
         self.write_logged(&logged).await
@@ -808,6 +821,7 @@ impl http::Body for RequestBody<'_> {
             },
             piece: BODY_PIECE,
             reading: self.reading,
+            first: false,
         };
         let Request { prefix, items } = self.request;
         writer.write(prefix).await?;
@@ -977,6 +991,8 @@ struct WireEvent<'a> {
 #[derive(Deserialize)]
 struct WireResponse<'a> {
     #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
     status: Option<Cow<'a, str>>,
     #[serde(default)]
     usage: Option<WireUsage>,
@@ -1047,6 +1063,10 @@ struct Stream {
     request_id: Option<String>,
     /// The answer so far on route `anthropic`, whose events are of another kind.
     message: Option<anthropic::Message>,
+    /// The events come over a WebSocket, whose errors hold the status of an HTTP answer.
+    on_socket: bool,
+    /// The id of the finished response, on a WebSocket.
+    response_id: Option<String>,
 }
 
 impl Stream {
@@ -1111,6 +1131,7 @@ impl Stream {
                 if status == "failed" {
                     return Err(self.provider_failure(raw, remedy));
                 }
+                self.response_id = response.id.filter(|_| self.on_socket).map(Cow::into_owned);
                 return Ok(Some(Finished {
                     items: std::mem::take(&mut self.items),
                     usage: response.usage.map(Usage::from).unwrap_or_default(),
@@ -1144,8 +1165,10 @@ impl Stream {
 
     /// A failure the provider reported inside the stream. Retried only before any output.
     fn provider_failure(&self, json: &str, remedy: &str) -> Failure {
-        let body = serde_json::from_str(json).unwrap_or(Value::Null);
-        let mut failure = classify(None, &body, None, self.request_id.as_deref(), remedy);
+        let body: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        let status = body.get("status").filter(|_| self.on_socket);
+        let status = status.and_then(Value::as_u64).map(|status| status as u16);
+        let mut failure = classify(status, &body, None, self.request_id.as_deref(), remedy);
         if self.output {
             failure.next = Next::Stop;
         } else if matches!(failure.next, Next::Retry(_)) {
@@ -1500,6 +1523,8 @@ pub struct Client<C> {
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
     session: Option<String>,
     api: Api,
+    /// Set when `send_signed` goes over a WebSocket.
+    sockets: Option<Sockets>,
 }
 
 /// What an attempt of a request goes out on.
@@ -1512,6 +1537,7 @@ struct Way<'a> {
     kept: bool,
     /// Set when the provider's rate limit was hit or it asked for a wait before the next attempt.
     limited: Option<&'a Cell<bool>>,
+    sockets: Option<&'a Sockets>,
 }
 
 /// What 1 attempt of a request has besides its way.
@@ -1541,6 +1567,7 @@ impl<C: Credentials> Client<C> {
             timing,
             session: None,
             api: Api::ChatGpt,
+            sockets: None,
         }
     }
 
@@ -1593,7 +1620,11 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), stored, request, on_event).await
+        let way = Way {
+            sockets: self.sockets.as_ref(),
+            ..self.way()
+        };
+        self.send_on(way, stored, request, on_event).await
     }
 
     /// What `read` gives, which a request needs before it goes out. It gets as long as all tries of a
@@ -1633,6 +1664,7 @@ impl<C: Credentials> Client<C> {
             session: self.session.as_deref(),
             kept: true,
             limited: None,
+            sockets: None,
         }
     }
 
@@ -1650,6 +1682,7 @@ impl<C: Credentials> Client<C> {
             session: None,
             kept: false,
             limited: None,
+            sockets: None,
         };
         self.send_on(way, None, request, on_event).await
     }
@@ -1738,8 +1771,15 @@ impl<C: Credentials> Client<C> {
             message: (self.api == Api::Anthropic).then(anthropic::Message::default),
             ..Stream::default()
         };
-        let answer = self.exchange(way, request, with, on_event, &mut stream);
-        let mut failure = match answer.await {
+        let answer = match way.sockets {
+            Some(sockets) => {
+                let answer =
+                    self.exchange_on_socket(sockets, way, request, with, on_event, &mut stream);
+                Box::pin(answer).await
+            }
+            None => (self.exchange(way, request, with, on_event, &mut stream)).await,
+        };
+        let mut failure = match answer {
             Ok(finished) => return Ok(finished),
             Err(failure) => failure,
         };
@@ -1873,68 +1913,58 @@ impl<C: Credentials> Client<C> {
         let answer = (timeout_at(first_event, answer).await)
             .unwrap_or_else(|_| Err(NoAnswer::Deadline("answer")));
 
-        // Without the whole request the provider did no work, so sending it again costs nothing.
-        let whole = stream.whole.load(Ordering::Relaxed);
-        let unanswered = |lead: &str, detail| {
-            let mut failure = Stream::default().broken(lead, detail);
-            if !whole {
-                failure.next = Next::Retry(None);
-            }
-            failure
-        };
-        let mut response = match answer {
-            Ok(response) => response,
-            Err(NoAnswer::Body(path, error)) => return Err(stream.unreadable(&path, &error)),
-            // A bad URL or header: a retry would fail the same way.
-            Err(NoAnswer::Http(error @ http::Error::Unusable(..))) => {
-                let lead = "The request to the provider could not be built";
-                return Err(stream.fatal(lead, Some(error.to_string())));
-            }
-            Err(NoAnswer::Http(error)) => {
-                let lead = "The connection to the provider failed";
-                return Err(unanswered(lead, Some(error.to_string())));
-            }
-            Err(NoAnswer::Deadline(what)) => {
-                let lead = format!("The provider did not {what} in time");
-                return Err(unanswered(&lead, None));
-            }
-        };
+        let response = answer.map_err(|why| {
+            // Without the whole request the provider did no work, so sending it again costs nothing.
+            let whole = stream.whole.load(Ordering::Relaxed);
+            self.unanswered(why, !whole, stream)
+        })?;
         stream.request_id = request_id(response.headers());
 
-        if !response.is_success() {
-            let asked = retry_after(response.headers());
-            let final_answer =
-                (response.headers().get("x-should-retry")).is_some_and(|value| value == b"false");
-            let mut body = Vec::new();
-            // A body that stops coming is classified with what arrived.
-            while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
-                let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
-                    Instant::now()
-                } else if response.is_request_cut() {
-                    first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
-                } else {
-                    first_event
-                };
-                match timeout_at(deadline, response.chunk()).await {
-                    Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
-                    _ => break,
-                }
-            }
-            // A body that is not JSON, such as a proxy's HTML page, gives no words.
-            let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let mut failure = classify(
-                Some(response.status()),
-                &json,
-                asked,
-                stream.request_id.as_deref(),
-                self.credentials.remedy(),
-            );
-            if final_answer && matches!(failure.next, Next::Retry(_)) {
-                failure.next = Next::Stop;
-            }
-            return Err(failure);
+        if response.is_success() {
+            return Ok(response);
         }
-        Ok(response)
+        Err(self.refused(response, first_event, stream).await)
+    }
+
+    /// What an answer that is no success says.
+    async fn refused(
+        &self,
+        mut response: Answer,
+        first_event: Instant,
+        stream: &mut Stream,
+    ) -> Failure {
+        stream.request_id = request_id(response.headers());
+        let asked = retry_after(response.headers());
+        let final_answer =
+            (response.headers().get("x-should-retry")).is_some_and(|value| value == b"false");
+        let mut body = Vec::new();
+        // A body that stops coming is classified with what arrived.
+        while body.len() < ERROR_BODY_ARRIVED_MAX_BYTES {
+            let deadline = if body.len() >= ERROR_BODY_MAX_BYTES {
+                Instant::now()
+            } else if response.is_request_cut() {
+                first_event.min(Instant::now() + MODEL_REFUSAL_PAUSE)
+            } else {
+                first_event
+            };
+            match timeout_at(deadline, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => body.extend_from_slice(chunk),
+                _ => break,
+            }
+        }
+        // A body that is not JSON, such as a proxy's HTML page, gives no words.
+        let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut failure = classify(
+            Some(response.status()),
+            &json,
+            asked,
+            stream.request_id.as_deref(),
+            self.credentials.remedy(),
+        );
+        if final_answer && matches!(failure.next, Next::Retry(_)) {
+            failure.next = Next::Stop;
+        }
+        failure
     }
 }
 

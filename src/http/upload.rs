@@ -9,6 +9,7 @@ use tokio::time::{Instant, timeout_at};
 use super::body::Arriving;
 use super::connection::Connection;
 use super::head::Head;
+use super::socket::Frames;
 use crate::limits::MODEL_REFUSAL_PAUSE;
 
 /// The body bytes that fill 1 TLS record, with a chunk's size line and line ends around them.
@@ -52,6 +53,8 @@ pub struct Upload<'a> {
     refused_until: Instant,
     /// Whether the source was told to stop.
     halted: bool,
+    /// The body is a message on a WebSocket.
+    frames: Option<Frames>,
 }
 
 impl<'a> Upload<'a> {
@@ -71,6 +74,15 @@ impl<'a> Upload<'a> {
             heard: None,
             refused_until,
             halted: false,
+            frames: None,
+        }
+    }
+
+    /// Sends the body as 1 message on the WebSocket of `connection`.
+    pub(super) fn of_frames(connection: &'a mut Connection) -> Upload<'a> {
+        Upload {
+            frames: Some(Frames::default()),
+            ..Upload::new(connection, Vec::new(), Instant::now())
         }
     }
 
@@ -102,6 +114,20 @@ impl<'a> Upload<'a> {
     /// its answer may want the whole request before it goes on, so an early head does not end the
     /// body. `false` when it is no use to go on.
     async fn goes_on(&mut self, chunk: &[u8]) -> bool {
+        if let Some(frames) = &mut self.frames {
+            let sent = frames.queue(self.connection, chunk, self.ended);
+            if sent.is_ok() && (self.ended || !chunk.len().is_multiple_of(PIECE)) {
+                return true;
+            }
+            yield_now().await;
+            let connection = &mut *self.connection;
+            let sent = match sent {
+                Ok(()) => poll_fn(|cx| connection.poll_flushed(cx)).await,
+                broken => broken,
+            };
+            self.came = sent.err().map(Err);
+            return self.came.is_none();
+        }
         let mut front = std::mem::take(&mut self.head);
         front.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
         let end = if self.ended { END } else { b"" };
@@ -160,6 +186,20 @@ impl<'a> Upload<'a> {
     pub(super) fn halt(self) -> Option<io::Result<Head>> {
         let counts = self.halted || is_refusal(&self.came);
         self.came.filter(|_| counts)
+    }
+
+    /// Queues the end of the message if the body is `whole`. Gives why the connection broke.
+    pub(super) fn end_frames(mut self, whole: bool) -> Option<io::Error> {
+        if let Some(Err(cause)) = self.came {
+            return Some(cause);
+        }
+        if self.ended || !whole {
+            return None;
+        }
+        self.frames
+            .as_mut()?
+            .queue(self.connection, b"", true)
+            .err()
     }
 
     /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the
