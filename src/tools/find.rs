@@ -5,7 +5,6 @@
 //! the match ignores case when the pattern has no capital letter. Folders end with `/`.
 
 use std::ffi::OsStr;
-use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::overrides::Override;
@@ -15,8 +14,8 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, with_notices, with_slashes,
+    CancelSignal, Private, ToolContext, ToolOutput, count, relative, resolve, text_output,
+    with_notices, with_slashes,
 };
 use crate::limits::{FIND_DEFAULT_RESULTS, TOOL_RESULT_MAX_BYTES};
 
@@ -29,23 +28,9 @@ pub struct Args {
     pub limit: Option<Number>,
 }
 
-pub async fn run(
-    args: Args,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
-    let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let root = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    let cancel = cancel.clone();
-    blocking(move || find(&root, private, &args, &cancel)).await
-}
-
-fn find(
-    root: &Path,
-    private: Private,
-    args: &Args,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
     private.check(root, args.path.as_deref().unwrap_or("."))?;
     if !root.exists() {
         return Err(format!("Path not found: {}", root.display()));

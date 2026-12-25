@@ -31,8 +31,8 @@ use serde_json::Number;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
-    CancelSignal, Private, ToolContext, ToolOutput, blocking, count, relative, resolve,
-    text_output, with_notices, with_slashes,
+    CancelSignal, Private, ToolContext, ToolOutput, count, relative, resolve, text_output,
+    with_notices, with_slashes,
 };
 use crate::limits::{
     GREP_DEFAULT_MATCHES, GREP_LINE_MAX_BYTES, GREP_MAX_CONTEXT_LINES, GREP_MAX_LINE_CHARS,
@@ -64,23 +64,9 @@ pub struct Args {
     pub limit: Option<Number>,
 }
 
-pub async fn run(
-    args: Args,
-    ctx: &ToolContext,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
-    let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
+pub fn run(args: &Args, ctx: &ToolContext, cancel: &CancelSignal) -> Result<ToolOutput, String> {
+    let root = &resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
     let private = Private::of_reader(ctx);
-    let cancel = cancel.clone();
-    blocking(move || grep(&root, private, &args, &cancel)).await
-}
-
-fn grep(
-    root: &Path,
-    private: Private,
-    args: &Args,
-    cancel: &CancelSignal,
-) -> Result<ToolOutput, String> {
     private.check(root, args.path.as_deref().unwrap_or("."))?;
     let metadata =
         std::fs::metadata(root).map_err(|_| format!("Path not found: {}", root.display()))?;

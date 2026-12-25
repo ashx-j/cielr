@@ -150,21 +150,24 @@ pub async fn run(
     if cancel.is_cancelled() {
         return failure("Operation aborted".into());
     }
-    let read_only = matches!(
-        input,
-        Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_) | Input::BashOutput(_)
-    );
+    let read_only = input.only_reads() || matches!(input, Input::BashOutput(_));
     let work = async {
         match input {
-            Input::Read(args) => read::run(args, ctx, cancel).await,
-            Input::Grep(args) => grep::run(args, ctx, cancel).await,
-            Input::Find(args) => find::run(args, ctx, cancel).await,
-            Input::Ls(args) => ls::run(args, ctx, cancel).await,
+            input @ (Input::Read(_) | Input::Grep(_) | Input::Find(_) | Input::Ls(_)) => {
+                let (ctx, cancel) = (ctx.clone(), cancel.clone());
+                blocking(move || read_files(&input, &ctx, &cancel)).await
+            }
             Input::Bash(args) => bash::run(args, call_id, ctx, cancel).await,
             Input::BashOutput(args) => ctx.commands.output(args).await,
             Input::BashStop(args) => ctx.commands.stop(args).await,
-            Input::Write(args) => write::run(args, ctx).await,
-            Input::Edit(args) => edit::run(args, ctx).await,
+            Input::Write(args) => {
+                let ctx = ctx.clone();
+                blocking(move || write::run(args, &ctx)).await
+            }
+            Input::Edit(args) => {
+                let ctx = ctx.clone();
+                blocking(move || edit::run(args, &ctx)).await
+            }
             Input::Invalid { error, .. } => Err(error),
             Input::AskUser(_) | Input::TodoWrite(_) | Input::ProposePlan(_) | Input::Other(_) => {
                 Err("This tool does not run here".into())
@@ -176,6 +179,21 @@ pub async fn run(
         () = cancel.cancelled(), if read_only => Err("Operation aborted".into()),
     };
     result.unwrap_or_else(failure)
+}
+
+/// Runs a call that `Input::only_reads`. Blocks.
+fn read_files(
+    input: &Input,
+    ctx: &ToolContext,
+    cancel: &CancelSignal,
+) -> Result<ToolOutput, String> {
+    match input {
+        Input::Read(args) => read::run(args, ctx, cancel),
+        Input::Grep(args) => grep::run(args, ctx, cancel),
+        Input::Find(args) => find::run(args, ctx, cancel),
+        Input::Ls(args) => ls::run(args, ctx, cancel),
+        _ => Err("This tool does not run here".into()),
+    }
 }
 
 /// Whether the JSON `text` is an object. serde also reads a struct from an array of its fields.
