@@ -1,17 +1,20 @@
 """Development lab for the climb: drives a cielr binary over ACP against a TLS fake model.
 
 Usage: lab.py <binary> <scenario> [--real] [--far [MS]] [--disk] [--pace] [--socket] [--prof PATH] [--strace PATH] [--keep]
-Scenarios: start, turn, long, stream, fleet. Prints CPU, memory and times. Not the exam and not the judge.
+Scenarios: start, turn, long, stream, fleet, recorded. Prints CPU, memory and times. Not the exam and not the judge.
 --real plays a scenario as Ciel does: its MCP server over HTTP in each activation, one of the user's over stdio, its instructions
 before the first prompt, no proxy, a name that cielR has to resolve, and the keys of the real chain. Without it there is no MCP server,
 a proxy and P-256 only, which no user has. The servers are this process and a shell script, which no number of cielR's counts.
 --far puts the model and Ciel's MCP server a round trip of 20 ms away, or of MS: every byte takes half of that, and those of a new
 connection also wait for the round trip of TCP. Measure starts and resumes with and without it, because work that waits for a server
 costs nothing next to one on the same machine. In ab.py it is `start+real+far` or `start+real+far=60`. A name lookup stays near.
+`recorded` replays how the real provider sent 3 answers on 2026-12-25 (climb/reads): each network read comes at its time, with its bytes
+and its number of events. It takes 50 s: a turn with the 3 as tool calls, then 3 turns with them as text. Every idea about streamed
+answers shows its gain here, because the provider sends bursts of 1 to 10 reads about every 320 ms, and not 1 piece every 5 ms.
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
 shares cielR's. Times from before 2026-12-25 are not comparable: the fake model could run on cielR's processor and held it up there.
 """
-import argparse, base64, ctypes, http.server, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, ctypes, http.server, io, itertools, json, os, queue, random, re, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CERTS = Path.home() / ".cache/cielr-climb/certs"
@@ -187,6 +190,91 @@ def events(items, no):
         yield {"type": "response.output_item.done", **at, "item": w}; done.append(w)
     yield {"type": "response.completed", "response": {"id": f"r{no}", "status": "completed", "output": done, "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 10}, "total_tokens": 1050}}}
 
+class Cut:
+    """A TLS connection whose encrypted bytes can go out in parts."""
+    def __init__(self, sock, ctx):
+        self.sock, self.come, self.go = sock, ssl.MemoryBIO(), ssl.MemoryBIO(); self.tls = ctx.wrap_bio(self.come, self.go, server_side=True); self.step(self.tls.do_handshake)
+    def step(self, act, *a):
+        while True:
+            try: got = act(*a); break
+            except ssl.SSLWantReadError: self.flush(); d = self.sock.recv(1 << 16); self.come.write(d) if d else self.come.write_eof()
+        self.flush(); return got
+    def flush(self): self.go.pending and self.sock.sendall(self.go.read())
+    def sendall(self, d): self.tls.write(d); self.flush()
+    def sealed(self, d): self.tls.write(d); return self.go.read()
+    def makefile(self, *_):
+        class Raw(io.RawIOBase):
+            def readable(_): return True
+            def readinto(_, b):
+                try: d = self.step(self.tls.read, len(b))
+                except (ssl.SSLError, OSError): d = b""
+                b[:len(d)] = d; return len(d)
+        return io.BufferedReader(Raw(), 1 << 16)
+
+SEAL = 22  # What TLS 1.3 adds to a record.
+class Recorded(Model):
+    """The model in a process of its own, so nothing here holds up its times. It notes when each piece of text left."""
+    def __init__(self, l, script):
+        self.notes = l.dir / "sent.jsonl"; self.notes.touch(); super().__init__(); self.script = script
+    def accept(self): pass  # Only in its own process.
+    def fork(self):
+        self.pid = os.fork()
+        if self.pid: return self
+        try:
+            tls, self.ctx = self.ctx, argparse.Namespace(wrap_socket=lambda c, server_side: Cut(c, tls))
+            super().accept()
+        finally: os._exit(0)
+    def answer(self, c, items):
+        evs = list(events([{k: v for k, v in i.items() if k != "as"} for i in items], len(self.reqs))); how = items[0].get("as")
+        if not how: return [c.sendall(frame(e)) for e in evs]
+        first = next(i for i, e in enumerate(evs) if e["type"].endswith(".delta")); last = max(i for i, e in enumerate(evs) if e["type"].endswith(".delta"))
+        whole = "".join(e["delta"] for e in evs[first:last + 1]); reads = [tuple(map(int, r.split())) for r in (HERE / f"reads/turn{how}.txt").read_text().splitlines()]
+        n = sum(r[2] for r in reads); pieces = [whole[len(whole) * i // n:len(whole) * (i + 1) // n] for i in range(n)]; assert all(pieces)
+        records, upto, i = [], [], 0
+        def event(piece, pad): d = b"data: " + json.dumps({**evs[first], "delta": piece, "obfuscation": "x" * pad}).encode() + b"\n\n"; return b"%x\r\n%s\r\n" % (len(d), d)
+        # The provider's records do not end where its packets do: a read completes some records, and holds the start of the next.
+        least = [SEAL + sum(len(event(p, 0)) + 1 for p in pieces[a:a + r[2]]) for r, a in zip(reads, itertools.accumulate((r[2] for r in reads), initial=0))]
+        came = list(itertools.accumulate(r[1] for r in reads)); ends = came[:]
+        for k in range(len(ends) - 1, 0, -1): ends[k - 1] = max(min(came[k - 1], ends[k] - least[k]), came[k - 2] + 1 if k > 1 else 1)
+        c.sendall(b"".join(map(frame, evs[:first])))  # Before the records are sealed, which are numbered.
+        for k, r in enumerate(reads):
+            mine = pieces[i:i + r[2]]; i += r[2]; spare = max(0, ends[k] - (ends[k - 1] if k else 0) - least[k]); each, more = divmod(spare, len(mine))
+            records.append(c.sealed(b"".join(event(p, each + (j < more)) for j, p in enumerate(mine)))); upto.append(sum(map(len, records)))
+        wire = b"".join(records); at, sent, chars, left = time.monotonic(), 0, 0, []
+        for k, r in enumerate(reads):
+            at += r[0] / 1e6; time.sleep(max(0, at - time.monotonic() - 3e-4))
+            while time.monotonic() < at: pass
+            to = max(came[k] if k < len(reads) - 1 else len(wire), upto[k]); chars += sum(map(len, pieces[:r[2]])); del pieces[:r[2]]; left.append((time.monotonic(), chars)); c.sock.sendall(wire[sent:to]); sent = max(sent, to)
+        end = time.monotonic(); [c.sendall(frame(e)) for e in evs[last + 1:]]
+        with open(self.notes, "a") as f: f.write(json.dumps({"kind": evs[first]["type"], "left": left, "end": end}) + "\n")
+
+def recorded(l):
+    """CPU, lines, wakes and delays for answers at the pace of the real provider."""
+    wrote = {n: l.write() for n in (1, 2, 4)}; text = {n: l.text(5000 if n < 4 else 2100) for n in (1, 2, 4)}
+    l.model = Recorded(l, [*([{**w, "as": n}] for n, w in wrote.items()), [{"text": "ok"}], *([{"text": t, "as": n}] for n, t in text.items())]).fork(); script = l.model.script
+    def switches(pid): return sum(int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)", p.read_text(), re.M)[1]) for p in Path(f"/proc/{pid}/task").glob("*/status"))
+    def ask():
+        l.model.reqs.append(None); c, w, n = x.cpu(), switches(x.pid), len(x.ups); x.ask(script); at, r = x.wait(); assert r["stopReason"] == "end_turn", r
+        time.sleep(.1); return x.cpu() - c, switches(x.pid) - w, x.ups[n:], at
+    try:
+        x = l.start(); x.new(); out = {}
+        cpu, wakes, ups, _ = ask(); out["args"] = {"cpu": cpu, "wakes": wakes, "lines": len(ups)}
+        told = [ask() for _ in text]; notes = [json.loads(n) for n in l.model.notes.read_text().splitlines()][-len(told):]; late, firsts, lasts, ends = [], [], [], []
+        for (_, _, ups, answered), note, t in zip(told, notes, text.values()):
+            got = [(at, u["params"]["update"]["content"]["text"]) for at, u in ups if u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
+            assert "".join(g for _, g in got) == t, "the text is another one"
+            due, seen, mine = iter(note["left"]), 0, []; sent, upto = next(due)
+            for at, g in got:
+                for _ in g:
+                    seen += 1
+                    while seen > upto: sent, upto = next(due)
+                    mine.append((at - sent) * 1e3)
+            late += mine; firsts.append(mine[0]); lasts.append(mine[-1]); ends.append((answered - note["end"]) * 1e3)
+        late.sort()
+        out["text"] = {"cpu": sum(t[0] for t in told), "wakes": sum(t[1] for t in told), "lines": sum(len(t[2]) for t in told), "first_ms": statistics.median(firsts), "last_ms": statistics.median(lasts), "p50_ms": late[len(late) // 2], "p95_ms": late[len(late) * 95 // 100], "max_ms": late[-1], "end_ms": statistics.median(ends)}
+        out["cpu"] = x.end(); return out
+    finally: os.kill(l.model.pid, 9); os.waitpid(l.model.pid, 0)
+
 def disk():
     """A new folder on a disk. The page cache of /dev/shm takes no reads that never wait, a disk's does."""
     CERTS.parent.mkdir(parents=True, exist_ok=True); d = Path(tempfile.mkdtemp(prefix="disk-", dir=CERTS.parent))
@@ -329,6 +417,7 @@ def main():
         elif a.scenario == "stream":
             x = l.start(); x.new(); l.model.piece = 0.005; c0 = x.cpu(); x.turn([[{"text": l.text(6000)}]]); n = len(x.ups); out = {"cpu": x.cpu() - c0, "updates": n, "us_per_piece": (x.cpu() - c0) * 1e3 / n}
             c0 = x.cpu(); w = l.write(); x.turn([[w], [{"text": "ok"}]]); k = len(cut(json.dumps(w["args"]))); out["args_us_per_piece"] = (x.cpu() - c0) * 1e3 / k; x.end()
+        elif a.scenario == "recorded": out = recorded(l)
         elif a.scenario == "fleet":
             xs = []
             for _ in range(5): x = l.start(); x.new(); x.turn([[l.read()], [l.bash()], *l.tools(), [{"text": l.text(300)}]]); x.turn(small(l)); xs.append(x)
