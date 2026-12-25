@@ -32,6 +32,7 @@ use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use super::alarm::Alarm;
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage};
@@ -1767,20 +1768,36 @@ impl<C: Credentials> Client<C> {
             })?;
 
         let mut decoder = SseDecoder::default();
+        // Set again only when it goes off, because setting it for each piece costs CPU. So it may
+        // go off before the deadline, and never after it.
+        let mut alarm = Alarm::at(with.first_event);
         loop {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => {
+            if alarm.deadline() > deadline {
+                alarm.set(deadline);
+            }
+            let chunk = tokio::select! {
+                biased;
+                chunk = response.chunk() => chunk,
+                () = alarm.passed() => {
+                    if alarm.deadline() == deadline {
+                        return Err(stream.silent());
+                    }
+                    alarm.set(deadline);
+                    continue;
+                }
+            };
+            let chunk = match chunk {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
                     let lead = "The stream ended before the response finished";
                     return Err(stream.broken(lead, None));
                 }
-                Ok(Err(error)) => {
+                Err(error) => {
                     return Err(stream.broken("The stream broke off", Some(error.to_string())));
                 }
-                Err(_) => return Err(stream.silent()),
             };
             if decoder.push(chunk).is_err() {
                 let lead = "The provider sent an event past the size limit";
@@ -1800,7 +1817,7 @@ impl<C: Credentials> Client<C> {
             if got_event {
                 stream.last_event = Some(Instant::now());
             } else if Instant::now() >= deadline {
-                // `timeout_at` never looks at its timer while comments come without a pause.
+                // Nothing looks at the alarm while comments come without a pause.
                 return Err(stream.silent());
             }
         }
@@ -2596,6 +2613,22 @@ mod tests {
             assert_eq!(error.class, ErrorClass::Internal);
             assert!(error.message.contains("mid-stream"), "{}", error.message);
             assert!(within(elapsed, 200, 1200), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn a_stream_that_outlives_its_alarm_gets_the_whole_time_after_its_last_event() {
+        run(LIMIT, async {
+            let late = Reply::Sse(vec![
+                Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED])),
+                Part::Delay(Duration::from_millis(600)),
+                Part::Bytes(sse_body(&[&delta("Hel")])),
+                Part::Hang,
+            ]);
+            let (error, elapsed) = time_failure(late, 300, 1000).await;
+            assert!(error.message.contains("mid-stream"), "{}", error.message);
+            // The alarm goes off after 300 and 1000 ms, and the deadline is 1000 ms after the text.
+            assert!(within(elapsed, 1600, 1950), "{elapsed:?}");
         });
     }
 

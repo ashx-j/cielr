@@ -106,7 +106,7 @@ impl SseDecoder {
                 }
                 self.dispatched = true;
                 return Some(match &self.data {
-                    Data::Line(from, to) => String::from_utf8_lossy(&self.buf[*from..*to]),
+                    Data::Line(from, to) => text(&self.buf[*from..*to]),
                     Data::Joined(text) => Cow::Borrowed(text.as_str()),
                     Data::None => unreachable!("checked above"),
                 });
@@ -141,6 +141,11 @@ impl SseDecoder {
     }
 }
 
+/// `String::from_utf8_lossy` alone looks at every byte by itself, also where all of them are ASCII.
+fn text(bytes: &[u8]) -> Cow<'_, str> {
+    str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +178,17 @@ mod tests {
             events,
             ["{\"delta\":\"caf\u{e9}\"}", "first\nsecond", "last"]
         );
+    }
+
+    #[test]
+    fn bytes_that_are_no_utf8_become_replacement_characters() {
+        let mut decoder = SseDecoder::default();
+        let mut events = Vec::new();
+        for chunk in [&b"data: a\xff\xc3"[..], b"\n\ndata: \xe2\x82", b"\xac\n\n"] {
+            decoder.push(chunk).expect("the body fits");
+            drain(&mut decoder, &mut events);
+        }
+        assert_eq!(events, ["a\u{fffd}\u{fffd}", "\u{20ac}"]);
     }
 
     #[test]
