@@ -1,6 +1,6 @@
 """What goes wrong with a WebSocket, played on 1 binary: ws.py <binary>. Prints for each case whether the turn ended well, how long it took,
 and the requests it sent: W is a whole one, P one with only the new items, and the sockets that were opened. Every whole request after
-a named response is compared by lab.py. The binary's name starts with `ws`, as lab.py wants."""
+a named response is compared by lab.py. The binary's name starts with `ws`, as lab.py wants. Any other name plays only the idle case."""
 import argparse, json, re, sys, time
 from pathlib import Path
 import lab
@@ -25,7 +25,7 @@ def main(binary):
         w, p, k = m.whole, m.pieces, m.shakes; x.turn(small(l)); line["next turn"] = {"whole": m.whole - w, "pieces": m.pieces - p, "sockets": m.shakes - k}
         print(json.dumps(line), flush=True); x.end()
     two = lambda: small(l)
-    try:
+    def breaks():
         play("nothing", None, None)
         play("the server closes the idle socket", lambda x: (m.live.shutdown(2)), None)
         for name, how in ("the response is gone", LOST), ("the socket is 60 minutes old", OLD), ("rate limit", LIMIT), ("server error", BUSY), ("the socket closes after the request", "close"): play(name, None, [how, *two()])
@@ -33,12 +33,15 @@ def main(binary):
         def stop(x): time.sleep(.3); x.p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": x.sid}}).encode() + b"\n"); x.p.stdin.flush()
         m.think = 1; play("the user stops the answer", None, [[{"text": l.text(300)}]], stop); m.think = 0
         play("compaction", lambda x: (setattr(m, "script", [[{"text": "The summary."}]]), x.ask([[{"text": "The summary."}]], text="/compact"), x.wait()), None)
-        for secs in (0, 0.05):  # Idle, without and with a ping each 50 ms.
-            x = l.start(); x.new(); x.turn(small(l)); time.sleep(1); w, c, n, end = wakes(x), x.cpu(), 0, time.monotonic() + 10
+    ws = Path(binary).name.startswith("ws")
+    try:
+        if ws: breaks()
+        for secs in (0, 0.05) if ws else (0,):  # Idle, without and with a ping each 50 ms. The threads for files end after 10 s.
+            x = l.start(); x.new(); x.turn(small(l)); time.sleep(12); w, c, n, end = wakes(x), x.cpu(), 0, time.monotonic() + 10
             lab.PONGS.clear()
             while time.monotonic() < end:
                 time.sleep(secs or 1)
                 if secs: m.live.sendall(b"\x89\x04ping"); n += 1
-            time.sleep(.1); print(json.dumps({"case": f"10 s idle, {n} pings", "pongs": len(lab.PONGS), "wakes": wakes(x) - w, "cpu_ms": round(x.cpu() - c, 3)}), flush=True); x.end()
+            time.sleep(.1); print(json.dumps({"case": f"{Path(binary).name}: 10 s idle, {n} pings", "pongs": len(lab.PONGS), "wakes": wakes(x) - w, "cpu_ms": round(x.cpu() - c, 3)}), flush=True); x.end()
     finally: lab.shutil.rmtree(l.dir, ignore_errors=True)
 main(sys.argv[1])
