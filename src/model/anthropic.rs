@@ -336,8 +336,12 @@ impl<'a> Parts<'a> {
     async fn read(item: &'a InputItem, log: &'a mut LogWindow<'_>) -> Result<Parts<'a>, Stop> {
         #[derive(Deserialize)]
         struct Fields<'a> {
-            #[serde(default, borrow, alias = "output")]
+            #[serde(rename = "type", borrow)]
+            kind: Cow<'a, str>,
+            #[serde(default, borrow)]
             content: Option<&'a RawValue>,
+            #[serde(default, borrow)]
+            output: Option<&'a RawValue>,
         }
         #[derive(Deserialize)]
         struct Part<'a> {
@@ -353,7 +357,11 @@ impl<'a> Parts<'a> {
         }
         let json = log.json(item).await?.unwrap_or_default();
         let fields: Fields = serde_json::from_slice(json).map_err(malformed)?;
-        Ok(match fields.content {
+        let stored = match &*fields.kind {
+            "function_call_output" => fields.output,
+            _ => fields.content,
+        };
+        Ok(match stored {
             None => Parts::Lent(&[]),
             Some(text) if text.get().starts_with('"') => Parts::Stored(vec![as_written(text)?]),
             Some(parts) => {
