@@ -239,12 +239,10 @@ impl Head {
         }
     }
 
-    /// Whether another request may follow on the connection. A server that speaks HTTP/1.0, or
-    /// says the length of a body in 2 ways, gets a new connection each time.
+    /// Whether another request may follow on the connection. A server that speaks HTTP/1.0 gets a
+    /// new connection each time.
     pub fn keeps_the_connection(&self) -> bool {
-        let framed_twice = self.headers.get("transfer-encoding").is_some()
-            && self.headers.get("content-length").is_some();
-        self.is_1_1 && self.status != 101 && !framed_twice && !self.headers.close_the_connection()
+        self.is_1_1 && self.status != 101 && !self.headers.close_the_connection()
     }
 }
 
@@ -358,7 +356,7 @@ mod tests {
         assert!(!keeps("HTTP/1.0 200 OK\r\nconnection: keep-alive\r\n\r\n"));
         assert!(!keeps("HTTP/1.1 101 Switching\r\n\r\n"));
         let twice = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n";
-        assert!(!keeps(twice));
+        assert!(keeps(twice), "as hyper does, the length counts for nothing");
     }
 
     #[test]
