@@ -22,6 +22,7 @@ pub mod background;
 mod bash;
 mod edit;
 mod find;
+mod folder;
 mod grep;
 mod input;
 mod ls;

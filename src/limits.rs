@@ -139,6 +139,10 @@ pub const GREP_DEFAULT_MATCHES: usize = 100;
 /// Characters of one line `grep` shows. Past it the line is cut and marked.
 pub const GREP_MAX_LINE_CHARS: usize = 500;
 
+/// Folders inside each other a search keeps open. It opens what is deeper by its whole path.
+#[cfg(target_os = "linux")]
+pub const WALK_OPEN_FOLDERS: usize = 64;
+
 /// Bytes of one line `grep` reads and matches. Past it the rest of the line is skipped, so a
 /// huge minified or generated file costs no more memory than this.
 pub const GREP_LINE_MAX_BYTES: usize = MIB;

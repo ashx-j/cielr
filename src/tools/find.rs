@@ -12,6 +12,7 @@ use ignore::overrides::Override;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
+use super::folder::Kind;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
@@ -75,7 +76,7 @@ fn find(
         };
         if glob.is_match(matched) {
             let mut path = relative(root, &entry.path);
-            if entry.kind.is_dir() {
+            if entry.kind == Kind::Folder {
                 path.push('/');
             }
             found.push(path);

@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 
 use ignore::overrides::{Override, OverrideBuilder};
@@ -28,6 +28,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
+use super::folder::Kind;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
@@ -111,17 +112,18 @@ fn grep(
     let mut buffer = vec![0; READ_BYTES];
     if metadata.is_file() {
         let shown = root.file_name().unwrap_or_default().to_string_lossy();
-        search.file(root, &shown, &mut buffer, &mut found, cancel)?;
+        search.file(File::open(root), &shown, &mut buffer, &mut found, cancel)?;
     } else if is_dir {
-        for entry in Walk::all(root, private, globs) {
+        let mut walk = Walk::all(root, private, globs);
+        while let Some(entry) = walk.next() {
             if cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
-            if !entry.kind.is_file() {
+            if entry.kind != Kind::File {
                 continue;
             }
             let shown = relative(root, &entry.path);
-            search.file(&entry.path, &shown, &mut buffer, &mut found, cancel)?;
+            search.file(walk.open(&entry), &shown, &mut buffer, &mut found, cancel)?;
             if found.matches >= search.limit || found.bytes() > TOOL_RESULT_MAX_BYTES {
                 break;
             }
@@ -185,13 +187,13 @@ impl Search {
     /// Fails only on cancel.
     fn file(
         &self,
-        path: &Path,
+        file: io::Result<File>,
         shown: &str,
         buffer: &mut Vec<u8>,
         found: &mut Found,
         cancel: &CancelSignal,
     ) -> Result<(), String> {
-        let Ok(file) = File::open(path) else {
+        let Ok(file) = file else {
             return Ok(());
         };
         let mut pieces = Pieces::new(file, buffer, cancel);
@@ -858,7 +860,7 @@ mod tests {
         let mut found = super::Found::default();
         search("x")
             .file(
-                &path,
+                std::fs::File::open(&path),
                 "a.txt",
                 &mut Vec::new(),
                 &mut found,
@@ -884,7 +886,7 @@ mod tests {
         };
         search
             .file(
-                &path,
+                std::fs::File::open(&path),
                 "a.txt",
                 &mut Vec::new(),
                 &mut found,
@@ -904,7 +906,13 @@ mod tests {
         let cancel = CancelSignal::default();
         cancel.cancel();
         let mut found = super::Found::default();
-        let result = search("x").file(&path, "a.txt", &mut Vec::new(), &mut found, &cancel);
+        let result = search("x").file(
+            std::fs::File::open(&path),
+            "a.txt",
+            &mut Vec::new(),
+            &mut found,
+            &cancel,
+        );
         assert_eq!(result, Err("Operation aborted".into()));
     }
 

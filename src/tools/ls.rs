@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
+use super::folder::Kind;
 use super::truncate::{self, format_size};
 use super::walk::Walk;
 use super::{
@@ -71,7 +72,7 @@ fn ls(
             break;
         }
         // Follows symlinks, as lunR does.
-        let is_dir = match kind.is_file() {
+        let is_dir = match kind == Kind::File {
             true => readable.then_some(false),
             false => std::fs::metadata(&path).ok().map(|found| found.is_dir()),
         };
