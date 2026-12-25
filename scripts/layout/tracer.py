@@ -14,7 +14,7 @@ from pathlib import Path
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 LIBC.ptrace.restype = ctypes.c_long
-TRACEME, PEEKUSER, POKEUSER, CONT, SETOPTIONS, GETEVENTMSG = 0, 3, 6, 7, 0x4200, 0x4201
+TRACEME, PEEKUSER, POKEUSER, CONT, DETACH, SETOPTIONS, GETEVENTMSG = 0, 3, 6, 7, 17, 0x4200, 0x4201
 FORK, VFORK, CLONE, EXEC = 1, 2, 3, 4
 FOLLOW = sum(1 << event for event in (FORK, VFORK, CLONE, EXEC)) | 1 << 20  # PTRACE_O_EXITKILL
 RIP = 16 * 8
@@ -79,7 +79,8 @@ def ptrace(request, tid, address=0, data=0):
 
 def trace(program, command, **options):
     """Runs the command to its end. Returns the addresses of the functions of `program` that it and
-    its children ran, in order, and its exit code."""
+    its children ran, in order, and its exit code. What `program` starts runs untraced, because a
+    traced process does not stay stopped, and a test stops Claude Code."""
     root = os.fork()
     if root == 0:
         ptrace(TRACEME, 0)
@@ -122,7 +123,12 @@ def trace(program, command, **options):
             else:
                 expected.add(child.value)
         elif event == EXEC:
+            started = ours[tid]
             ours[tid] = program.runs_in(tid)
+            if started and not ours[tid]:
+                del ours[tid]
+                ptrace(DETACH, tid)
+                continue
             if ours[tid]:
                 for address, _, marked in program.code:
                     poke(tid, address, marked)
