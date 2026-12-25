@@ -13,6 +13,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
+use libc::{F_GETFL, O_ACCMODE, O_DIRECT, O_NONBLOCK, O_RDONLY, O_WRONLY, c_int};
+
 pub enum NonBlocking {
     Pipe(File),
     Socket(OwnedFd),
@@ -20,25 +22,36 @@ pub enum NonBlocking {
 
 impl NonBlocking {
     /// The read end `fd`. `None` where reads have to wait: for a file, a terminal or a named
-    /// pipe, without `/proc`, or when the pipe is another user's.
+    /// pipe, without `/proc`, or when the pipe is another user's or opened in an unusual mode.
     pub fn read_end(fd: BorrowedFd<'_>) -> Option<NonBlocking> {
-        NonBlocking::open(fd, OpenOptions::new().read(true))
+        NonBlocking::open(fd, O_RDONLY)
     }
 
     /// The write end `fd`, as `read_end`.
     pub fn write_end(fd: BorrowedFd<'_>) -> Option<NonBlocking> {
-        NonBlocking::open(fd, OpenOptions::new().write(true))
+        NonBlocking::open(fd, O_WRONLY)
     }
 
-    fn open(fd: BorrowedFd<'_>, access: &mut OpenOptions) -> Option<NonBlocking> {
+    fn open(fd: BorrowedFd<'_>, access: c_int) -> Option<NonBlocking> {
         let link = format!("/proc/self/fd/{}", fd.as_raw_fd());
         let target = read_link(&link).ok()?;
         // A named pipe has a path here. Opened again after its writer left, it would never
         // become readable, so its end would not be seen.
         let target = target.to_str()?;
         if target.starts_with("pipe:") {
-            let pipe = access.custom_flags(libc::O_NONBLOCK).open(link).ok()?;
-            Some(NonBlocking::Pipe(pipe))
+            // SAFETY: `F_GETFL` only reads the flags of an open descriptor.
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), F_GETFL) };
+            // A pipe opened again has none of the client's flags. With `O_DIRECT` each write is a
+            // packet, and in another access mode `fd` may not even allow what cielR needs.
+            if flags & (O_ACCMODE | O_DIRECT) != access {
+                return None;
+            }
+            let pipe = OpenOptions::new()
+                .read(access == O_RDONLY)
+                .write(access == O_WRONLY)
+                .custom_flags(O_NONBLOCK)
+                .open(link);
+            Some(NonBlocking::Pipe(pipe.ok()?))
         } else if target.starts_with("socket:") {
             Some(NonBlocking::Socket(fd.try_clone_to_owned().ok()?))
         } else {
