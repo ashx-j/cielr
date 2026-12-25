@@ -344,8 +344,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (window, refused) => window.min(refused.unwrap_or(window)),
             }
         };
-        let cancel = self.cancel.clone();
-        let replaced = thread
+        let synced = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
                 let last_round = match all_images {
@@ -355,9 +354,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let mut tail = Vec::new();
                 let mut items = log.history.ahead(&entries[cut..]);
                 for (index, entry) in entries.iter().enumerate().skip(cut) {
-                    if cancel.is_cancelled() {
-                        return Ok(None);
-                    }
                     let record = kept(&mut items, entry, index >= last_round);
                     tail.extend(record.map_err(read_failure)?);
                 }
@@ -400,14 +396,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(tail);
                 let compaction = record::Compaction { info, start };
                 log.append(vec![Record::Compaction(compaction)], false)
-                    .and_then(|()| Ok(Some(log.writer()?.sync())))
+                    .and_then(|()| Ok(log.writer()?.sync()))
                     .map_err(log_failure)
             })
             .await
             .map_err(Unreplaced::Log)?;
-        let Some(synced) = replaced else {
-            return Ok(None);
-        };
         self.wrote.set(true);
 
         let (logged, latest) = {
