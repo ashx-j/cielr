@@ -29,6 +29,7 @@
 
 pub mod fork;
 pub mod history;
+mod line_hash;
 mod lock;
 pub mod prune;
 pub mod record;

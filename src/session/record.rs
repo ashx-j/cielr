@@ -17,6 +17,8 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use super::line_hash::line_hashes;
+
 /// Version of the log format, in every header. A log with another version fails to load.
 pub const LOG_VERSION: u32 = 1;
 
@@ -388,29 +390,8 @@ pub struct Lines(pub Box<[u64]>);
 
 impl Lines {
     pub fn of(text: &str) -> Lines {
-        Lines(lines(text.as_bytes()).map(line_hash).collect())
+        Lines(line_hashes(text))
     }
-}
-
-/// `str::lines`, whose search is slow for the short lines of code.
-fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let ends = memchr::memchr_iter(b'\n', text).map(|newline| newline + 1);
-    let unended = (!text.is_empty() && !text.ends_with(b"\n")).then_some(text.len());
-    let mut start = 0;
-    ends.chain(unended).map(move |end| {
-        let line = &text[std::mem::replace(&mut start, end)..end];
-        match line.strip_suffix(b"\n") {
-            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
-            None => line,
-        }
-    })
-}
-
-/// Cut from SHA-256, so the agent cannot write a line that passes for one the file had.
-fn line_hash(line: &[u8]) -> u64 {
-    let digest = ring::digest::digest(&ring::digest::SHA256, line);
-    let (first, _) = digest.as_ref().split_first_chunk().expect("32 bytes");
-    u64::from_le_bytes(*first)
 }
 
 impl Serialize for Lines {
