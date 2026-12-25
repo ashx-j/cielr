@@ -10,7 +10,7 @@ use super::{
     LIMIT, Scratch, answer, body, call_in, engine_on, message, new_thread_with, settings, turn,
 };
 use crate::acp::ErrorClass;
-use crate::engine::{Listen, Settings, Stop, Thread, ToolSet};
+use crate::engine::{Engine, Listen, Settings, Stop, Thread, ToolSet};
 use crate::limits::ANTHROPIC_PAUSES_MAX;
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::Api;
@@ -93,15 +93,9 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
         let at = bytes.windows(3).position(|text| text == b"Hi.").unwrap();
         [&bytes[..at], b"ab\xff", &bytes[at + 3..]].concat()
     }
-    const SHORT: &str = "failed to fill whole buffer";
-    const CHANGED: &str = "it was changed";
-    let damages = [
-        (cut as fn(&[u8]) -> Vec<u8>, SHORT),
-        (moved, CHANGED),
-        (overwritten, CHANGED),
-    ];
+    let damages = [cut as fn(&[u8]) -> Vec<u8>, moved, overwritten];
     let cases = [Api::ChatGpt, Api::Anthropic].map(|api| damages.map(|damage| (api, damage)));
-    for (api, (damage, why)) in cases.into_iter().flatten() {
+    for (api, damage) in cases.into_iter().flatten() {
         let scratch = Scratch::new();
         run(LIMIT, async {
             let (first, settings) = match api {
@@ -121,8 +115,42 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             assert!(!failure.retryable);
             let named = format!("Could not read {}", log.display());
             assert!(failure.message.contains(&named), "{failure:?}");
+            let why = "something else changed it, resume the thread to read it again";
             assert!(failure.message.contains(why), "{failure:?}");
-            assert_eq!(server.seen().len(), 1, "{why}");
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+}
+
+#[test]
+fn a_resume_of_an_open_thread_reads_a_log_that_something_else_changed() {
+    // The log changes after a turn of the thread, or between its resume and its first turn.
+    for used in [true, false] {
+        let scratch = Scratch::new();
+        run(LIMIT, async {
+            let replies = ["Hi.", "Yes."].map(|text| answer(&[message(text)]));
+            let server = FakeServer::start(replies.into()).await;
+            let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+            let made = new_thread_with(&engine, &scratch, None, settings(None)).await;
+            assert_eq!(turn(&made, "hello").await.0, Ok(Stop::EndTurn));
+            let log = log_path(&scratch, made.id());
+            let thread = match used {
+                true => made,
+                false => {
+                    made.close().await.unwrap();
+                    engine.resume(made.id(), settings(None)).await.unwrap()
+                }
+            };
+            let changed = std::fs::read_to_string(&log).unwrap().replace("Hi.", "Ho.");
+            std::fs::write(&log, changed).unwrap();
+
+            for _ in 0..2 {
+                assert!(turn(&thread, "go on").await.0.is_err());
+            }
+            thread.resumed();
+            assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+            let sent = String::from_utf8(body(&server, 1)).unwrap();
+            assert!(sent.contains("Ho.") && !sent.contains("Hi."), "{sent}");
         });
     }
 }

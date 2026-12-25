@@ -70,7 +70,7 @@ impl Items {
                 continue;
             };
             let slice = history.slice(item);
-            if !item.images.is_empty() {
+            if item.image_key {
                 items.with_images.push((items.list.len(), slice.clone()));
             }
             let kind = match api {
@@ -113,9 +113,11 @@ impl Items {
 
 /// What a record's item is to route `anthropic`, if that takes no look into the item.
 fn kind(record: &Record<LogItem>) -> Option<Kind> {
+    if !record.item()?.known {
+        return None;
+    }
     Some(match record {
         Record::User(_) => Kind::Input,
-        Record::Assistant(item) if item.search => return None,
         Record::Assistant(_) | Record::Thinking(_) => Kind::Block(Block::Other),
         Record::ToolCall(call) => Kind::Block(Block::Call(call.call_id.as_str().into())),
         Record::ToolResult(result) => Kind::Result(result.call_id.as_str().into()),
@@ -669,7 +671,7 @@ mod tests {
     use crate::model::testkit::{FakeCredentials, FakeServer, Reply, run};
     use crate::session::fork::{ForkCopy, fork};
     use crate::session::record::{Compaction, Header, LOG_VERSION, ToolCall, TurnEnd};
-    use crate::session::tests::TempHome;
+    use crate::session::tests::{TempHome, history_of};
 
     /// A small generator, so a failing thread can be made again from its seed.
     struct Random(u64);
@@ -850,6 +852,96 @@ mod tests {
                     "encrypted_content": text})));
                 vec![thinking, call, result]
             }
+        }
+    }
+
+    /// The body of a request with `items`, or why there is none.
+    async fn outcome(items: Result<Vec<InputItem>, Failure>) -> Result<Vec<u8>, String> {
+        let items = items.map_err(|failure| failure.message)?;
+        let server = FakeServer::start(vec![Reply::status(400, &[], "{}")]).await;
+        let http = http_client().unwrap();
+        let key = FakeCredentials::new("key");
+        let client = Client::new(http, server.url(), key, Timing::default()).on(Api::Anthropic);
+        let request = Request {
+            prefix: b"{\"messages\":[",
+            items: &items,
+        };
+        let error = client.send(&request, |_| {}).await.unwrap_err();
+        let body = server.seen().pop().map(|seen| seen.body);
+        body.ok_or(error.message)
+    }
+
+    #[test]
+    fn an_item_that_cielr_did_not_write_is_sent_or_refused_as_one_in_memory() {
+        let result = |id: &str, item: &str| {
+            Record::ToolResult(ToolResult {
+                call_id: id.to_owned(),
+                item: RawValue::from_string(item.to_owned()).unwrap(),
+                interrupted: false,
+            })
+        };
+        let user = |item: &str| Record::User(RawValue::from_string(item.to_owned()).unwrap());
+        // Whether the request goes out.
+        let cases = [
+            (
+                r#"{"type":"function_call_output","call_id":"c","output":"a\/b"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"function_call_output","call_id":"c","output":"\u0041"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"function_call_output","call_id":"c","output":"\u001b[0m"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"function_call_output","call_id":"other","output":"a"}"#,
+                true,
+            ),
+            (
+                r#"{"call_id":"c","type":"function_call_output","output":"a"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"function_call_output","call_id":"c","output":"\ud800"}"#,
+                false,
+            ),
+            (r#"{"call_id":"c","output":"a"}"#, false),
+            (
+                r#"{"type":"function_call_output","call_id":"c","output":[{"blob":"1.png"}]}"#,
+                false,
+            ),
+        ];
+        let call = raw(&json!({"type": "tool_use", "id": "c", "name": "read", "input": {}}));
+        for (item, sent) in cases {
+            let records = vec![
+                user(
+                    r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"\u003ca>"}]}"#,
+                ),
+                Record::ToolCall(ToolCall {
+                    call_id: "c".to_owned(),
+                    name: "read".to_owned(),
+                    item: call.clone(),
+                }),
+                result("c", item),
+            ];
+            let memory = (records.iter()).filter_map(|record| {
+                let body = record.item()?;
+                Some(match has_images(record) {
+                    true => blob_item(body, Path::new(""), &HashSet::new()),
+                    false => Ok(InputItem::Raw(body.clone())),
+                })
+            });
+            let memory: Result<Vec<InputItem>, Failure> = memory.collect();
+            let (home, history) = history_of(records);
+            run(Duration::from_secs(10), async {
+                let mut items = Items::of(&history, Api::Anthropic, takes);
+                let read = items.read_images(&home).await.map(|()| items.list);
+                let (log, memory) = (outcome(read).await, outcome(memory).await);
+                assert_eq!(log, memory, "{item}");
+                assert_eq!(log.is_ok(), sent, "{item}: {log:?}");
+            });
         }
     }
 

@@ -12,6 +12,8 @@ use serde_json::json;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::fork::{self, ForkCopy, source_compacted};
+#[cfg(target_os = "linux")]
+use super::history::LogFile;
 use super::history::{History, InterruptedResult, LogWriter};
 use super::prune::{delete, prune, prune_if_due};
 use super::record::*;
@@ -350,6 +352,68 @@ fn an_item_changed_in_the_log_is_never_read() {
             assert_eq!(ahead.item(item).is_ok(), whole);
         }
     });
+}
+
+/// The write of an access time waits for the disk, on the thread every session runs on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_of_the_log_leaves_its_access_time() {
+    let home = TempHome::new();
+    fs::create_dir_all(&*home).unwrap();
+    let path = home.join("log");
+    fs::write(&path, "a line").unwrap();
+    let day = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+    let accessed = fs::FileTimes::new().set_accessed(day);
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_times(accessed).unwrap();
+    let file = LogFile::open(path.clone()).unwrap();
+    file.load_ahead(0, 6);
+    file.read_exact_at(&mut [0; 6], 0).unwrap();
+    file.read_cached(&mut [0; 6], 0);
+    assert_eq!(fs::metadata(&path).unwrap().accessed().unwrap(), day);
+}
+
+/// Linux refuses `O_NOATIME` there, so the read goes to the blocking pool.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_log_of_another_user_is_not_read_on_the_callers_thread() {
+    // SAFETY: the call takes nothing and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    let file = LogFile::open("/etc/passwd".into()).unwrap();
+    file.read_exact_at(&mut [0; 4], 0).unwrap();
+    assert!(root || file.read_cached(&mut [0; 4], 0) == 0);
+}
+
+#[test]
+fn an_environment_item_is_known_by_its_words_and_not_by_their_spelling() {
+    let items = [
+        (
+            r#"{"role":"developer","content":[{"text":"<environment>\ncwd: /"}]}"#,
+            true,
+        ),
+        (
+            r#"{"role":"developer","content":[{"text":"\u003cenvironment>"}]}"#,
+            true,
+        ),
+        (
+            r#"{"role":"developer","content":[{"text":"x <environment>"}]}"#,
+            false,
+        ),
+        (
+            r#"{"role":"user","content":[{"text":"<environment> \"developer\""}]}"#,
+            false,
+        ),
+    ];
+    let records =
+        items.map(|(item, _)| Record::User(RawValue::from_string(item.to_owned()).unwrap()));
+    let (_home, history) = history_of(records.into());
+    for (entry, (item, environment)) in history.entries().iter().zip(items) {
+        assert_eq!(
+            entry.record.item().unwrap().environment,
+            environment,
+            "{item}"
+        );
+    }
 }
 
 #[test]

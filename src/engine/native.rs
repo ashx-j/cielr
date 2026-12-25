@@ -226,6 +226,7 @@ impl<C: Credentials> Native<C> {
                 moved: false,
             })),
             log_order: Arc::default(),
+            resumed: Cell::default(),
             logging_exits: tokio::sync::Mutex::new(()),
             wakes: background::Wakes::default(),
             state: RefCell::new(State {
@@ -354,6 +355,8 @@ pub struct NativeThread<C> {
     log: Arc<Mutex<Log>>,
     /// Held by each log operation from before it starts until it ends (`with_log`).
     log_order: Arc<tokio::sync::Mutex<()>>,
+    /// `Thread::resumed` was called since the last turn began.
+    resumed: Cell<bool>,
     /// Held while exits are logged, so 2 callers do not log the same one.
     logging_exits: tokio::sync::Mutex<()>,
     pub(super) wakes: background::Wakes,
@@ -644,8 +647,12 @@ impl<C: Credentials> NativeThread<C> {
     async fn lock_log(&self) -> Result<(), Failure> {
         let want = self.settings();
         let api = self.shared.config.api;
+        let resumed = self.resumed.take();
         let (logged, latest, offers, rejections, last) = self
             .with_log(move |log| {
+                if resumed {
+                    log.read_again();
+                }
                 log.lock()?;
                 let history = &log.history;
                 Ok::<_, session::Error>((
@@ -887,6 +894,10 @@ impl<C: Credentials> Thread for NativeThread<C> {
 
     fn set_mode(&self, mode: Mode) {
         self.state.borrow_mut().want.mode = mode;
+    }
+
+    fn resumed(&self) {
+        self.resumed.set(true);
     }
 
     fn set_mcp_servers(&self, servers: Vec<HttpServer>) {

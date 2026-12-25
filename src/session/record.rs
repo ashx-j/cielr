@@ -550,23 +550,27 @@ pub struct LogItem {
     pub(super) sum: u64,
     /// The message is an environment item (`prompt::environment`).
     pub environment: bool,
-    /// Part of the model's answer that has to do with a tool search of the Anthropic API.
-    pub search: bool,
+    /// Its record says what it is on route `anthropic` (`is_known`).
+    pub known: bool,
+    /// It has an `IMAGE_KEY`, so a request takes it apart.
+    pub image_key: bool,
     /// The image files a message or a tool result names, in order.
     pub images: Box<[String]>,
 }
 
 impl LogItem {
-    fn new(of: Of, item: &str, at: u64) -> LogItem {
+    fn new(of: Of<'_>, item: &str, at: u64) -> LogItem {
+        let image_key = matches!(of, Of::Message | Of::Result(_)) && item.contains(IMAGE_KEY);
         LogItem {
             at,
             len: item.len().try_into().expect("an item is under 4 GiB"),
             sum: Sum::of(item.as_bytes()),
             environment: of == Of::Message && is_environment(item),
-            search: of == Of::Answer && is_search(item),
-            images: match of {
-                Of::Message | Of::Result => image_names(item).into(),
-                Of::Answer | Of::Other => Box::default(),
+            known: is_known(of, item),
+            image_key,
+            images: match image_key {
+                true => image_names(item).into(),
+                false => Box::default(),
             },
         }
     }
@@ -627,12 +631,14 @@ impl<'l> NewLines<'l> {
 
 /// What a request item is part of.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Of {
+pub enum Of<'r> {
     Message,
-    /// Text of the model, or a part of its answer that cielR does not act on.
+    /// Text or thinking of the model, or a part of its answer that cielR does not act on.
     Answer,
-    Result,
-    Other,
+    /// With the id its record has.
+    Call(&'r str),
+    Result(&'r str),
+    Offer,
 }
 
 /// In the JSON of a message or a tool result, these quotes unescaped can only be the key of an
@@ -658,9 +664,6 @@ struct StoredPart<'a> {
 
 /// The image files a message or a tool result names, in order.
 pub fn image_names(item: &str) -> Vec<String> {
-    if !item.contains(IMAGE_KEY) {
-        return Vec::new();
-    }
     let stored = serde_json::from_str::<Stored>(item);
     let parts = stored.map(|stored| stored.content).unwrap_or_default();
     parts.into_iter().filter_map(|part| part.blob).collect()
@@ -669,19 +672,36 @@ pub fn image_names(item: &str) -> Vec<String> {
 /// Whether a message is an environment item (`prompt::environment`).
 fn is_environment(message: &str) -> bool {
     const START: &str = "<environment>";
-    message.contains(START)
+    // These quotes unescaped cannot be inside a text.
+    message.contains("\"developer\"")
         && serde_json::from_str::<Stored>(message).is_ok_and(|message| {
             let first = message.content.first();
             message.role == "developer" && first.is_some_and(|part| part.text.starts_with(START))
         })
 }
 
-/// Whether an answer's item is a search for tools that the Anthropic API ran, or what it found. In
-/// JSON these quotes unescaped cannot be inside a text.
-fn is_search(answer: &str) -> bool {
-    ["\"server_tool_use\"", "\"tool_search_tool_result\""]
-        .into_iter()
-        .any(|kind| answer.contains(kind))
+/// Whether an item starts as cielR and the Anthropic API write it, with the type and the id its
+/// record stands for. Any other one, such as a tool search or one that something changed, has to be
+/// read to know what it is.
+fn is_known(of: Of<'_>, item: &str) -> bool {
+    let has_id = |start: &str, id: &str| {
+        let rest = item.strip_prefix(start);
+        let rest = rest.and_then(|rest| rest.strip_prefix(id));
+        rest.is_some_and(|rest| rest.starts_with('"'))
+    };
+    match of {
+        Of::Message => item.starts_with(r#"{"type":"message","#),
+        Of::Answer => [
+            r#"{"type":"text","#,
+            r#"{"type":"thinking","#,
+            r#"{"type":"redacted_thinking","#,
+        ]
+        .iter()
+        .any(|start| item.starts_with(start)),
+        Of::Call(id) => has_id(r#"{"type":"tool_use","id":""#, id),
+        Of::Result(id) => has_id(r#"{"type":"function_call_output","call_id":""#, id),
+        Of::Offer => item.starts_with(r#"{"type":"additional_tools","#),
+    }
 }
 
 impl<B> Record<B> {
@@ -710,31 +730,31 @@ impl<B> Record<B> {
     }
 
     /// The record with each of its request items changed, in the order the log has them.
-    fn map<C>(self, mut change: impl FnMut(Of, B) -> C) -> Record<C> {
+    fn map<C>(self, mut change: impl FnMut(Of<'_>, B) -> C) -> Record<C> {
         let Ok(record) = self.try_map(&mut |of, item| Ok::<_, Infallible>(change(of, item)));
         record
     }
 
     pub(super) fn try_map<C, E>(
         self,
-        change: &mut impl FnMut(Of, B) -> Result<C, E>,
+        change: &mut impl FnMut(Of<'_>, B) -> Result<C, E>,
     ) -> Result<Record<C>, E> {
         Ok(match self {
             Record::User(item) => Record::User(change(Of::Message, item)?),
             Record::Assistant(item) => Record::Assistant(change(Of::Answer, item)?),
-            Record::Thinking(item) => Record::Thinking(change(Of::Other, item)?),
+            Record::Thinking(item) => Record::Thinking(change(Of::Answer, item)?),
             Record::ToolCall(call) => Record::ToolCall(ToolCall {
+                item: change(Of::Call(&call.call_id), call.item)?,
                 call_id: call.call_id,
                 name: call.name,
-                item: change(Of::Other, call.item)?,
             }),
             Record::ToolResult(result) => Record::ToolResult(ToolResult {
+                item: change(Of::Result(&result.call_id), result.item)?,
                 call_id: result.call_id,
-                item: change(Of::Result, result.item)?,
                 interrupted: result.interrupted,
             }),
             Record::ToolsOffered(offered) => Record::ToolsOffered(ToolsOffered {
-                item: change(Of::Other, offered.item)?,
+                item: change(Of::Offer, offered.item)?,
                 read_only: offered.read_only,
             }),
             Record::Compaction(compaction) => Record::Compaction(Compaction {
