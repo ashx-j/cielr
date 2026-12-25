@@ -326,9 +326,6 @@ pub const HTTP_KEEPALIVE_PROBES: u32 = 3;
 #[cfg(target_os = "linux")]
 pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
 
-/// Up to this much text of a prompt is prepared on the runtime's thread (`acp::prompt::is_quick`).
-pub const PROMPT_QUICK_MAX_BYTES: usize = 32 * KIB;
-
 /// The first wait before a model request is retried. Each later one is twice the one before.
 pub const MODEL_BACKOFF: Duration = Duration::from_secs(1);
 
