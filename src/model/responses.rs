@@ -38,9 +38,9 @@ use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Usage}
 use crate::http::{self, Answer, Halted, Headers, PIECE, PIECES_AT_ONCE, Unanswered, Upload, Url};
 use crate::image::{self, ImageFile};
 use crate::limits::{
-    ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_BACKOFF, MODEL_BETWEEN_EVENTS,
-    MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES, PROVIDER_WORDS_MAX_CHARS,
-    RETRY_AFTER_MAX,
+    ERROR_BODY_ARRIVED_MAX_BYTES, ERROR_BODY_MAX_BYTES, MODEL_ARGUMENTS_NAP, MODEL_BACKOFF,
+    MODEL_BETWEEN_EVENTS, MODEL_CONNECT, MODEL_FIRST_EVENT, MODEL_REFUSAL_PAUSE, MODEL_RETRIES,
+    PROVIDER_WORDS_MAX_CHARS, RETRY_AFTER_MAX,
 };
 use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
@@ -1047,9 +1047,30 @@ struct Stream {
     request_id: Option<String>,
     /// The answer so far on route `anthropic`, whose events are of another kind.
     message: Option<anthropic::Message>,
+    /// The bytes so far of a tool call's arguments that the model still writes.
+    arguments: usize,
+    /// The last events came so close together that cielR can sleep through some.
+    is_quick: bool,
 }
 
 impl Stream {
+    /// How many bytes come at least before cielR can do something. It has no use for the pieces of a
+    /// tool call's arguments, because the end of the call repeats them all.
+    fn useless_bytes(&self) -> usize {
+        match self.is_quick && cfg!(target_os = "linux") {
+            true => self.arguments,
+            false => 0,
+        }
+    }
+
+    /// Notes when `events` events came.
+    fn heard(&mut self, events: usize) {
+        let now = Instant::now();
+        let before = self.last_event.replace(now);
+        self.is_quick =
+            events > 1 || before.is_some_and(|before| now - before < MODEL_ARGUMENTS_NAP / 2);
+    }
+
     /// Handles one event's data. Returns the finished response at a terminal event.
     fn handle(
         &mut self,
@@ -1081,8 +1102,13 @@ impl Stream {
             "response.reasoning_summary_part.done" => {
                 self.emit(on_event, StreamEvent::ReasoningDelta("\n\n"));
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+            "response.function_call_arguments.delta" => {
                 self.output = true;
+                self.arguments += delta.len();
+            }
+            "response.function_call_arguments.done" => {
+                self.output = true;
+                self.arguments = 0;
             }
             "response.output_item.added" => {
                 if let Some(item) = event.item {
@@ -1094,6 +1120,7 @@ impl Stream {
                     .item
                     .ok_or_else(|| self.fatal("An output item ended without the item", None))?;
                 self.output = true;
+                self.arguments = 0;
                 self.items.push(item.to_owned());
                 on_event(StreamEvent::ItemDone(
                     self.items.last().expect("just pushed"),
@@ -1783,7 +1810,13 @@ impl<C: Credentials> Client<C> {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let chunk = match timeout_at(deadline, response.chunk()).await {
+            let next = async {
+                match stream.useless_bytes().saturating_sub(decoder.held()) {
+                    0 => response.chunk().await,
+                    bytes => response.chunk_after(bytes, MODEL_ARGUMENTS_NAP).await,
+                }
+            };
+            let chunk = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
                     let lead = "The stream ended before the response finished";
@@ -1798,9 +1831,9 @@ impl<C: Credentials> Client<C> {
                 let lead = "The provider sent an event past the size limit";
                 return Err(stream.fatal(lead, None));
             }
-            let mut got_event = false;
+            let mut events = 0;
             while let Some(data) = decoder.next_event() {
-                got_event = true;
+                events += 1;
                 let remedy = self.credentials.remedy();
                 if let Some(finished) = stream.handle(&data, on_event, remedy)? {
                     if way.kept {
@@ -1809,8 +1842,8 @@ impl<C: Credentials> Client<C> {
                     return Ok(finished);
                 }
             }
-            if got_event {
-                stream.last_event = Some(Instant::now());
+            if events > 0 {
+                stream.heard(events);
             } else if Instant::now() >= deadline {
                 // `timeout_at` never looks at its timer while comments come without a pause.
                 return Err(stream.silent());
@@ -3358,6 +3391,44 @@ mod tests {
             assert_eq!(done, 0, "no tool call finished");
             assert_eq!(server.seen().len(), 1, "output began, so no retry");
         });
+    }
+
+    /// Pieces of a call's arguments at a model's pace, so cielR sleeps through some.
+    fn paced_arguments(pieces: usize, pause: u64) -> Vec<Part> {
+        let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"bash","arguments":""}}"#;
+        let piece = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"sleep "}"#;
+        let mut parts = vec![Part::Bytes(sse_body(&[CREATED, added]))];
+        for _ in 0..pieces {
+            parts.push(Part::Delay(Duration::from_millis(pause)));
+            parts.push(Part::Bytes(sse_body(&[piece])));
+        }
+        parts
+    }
+
+    #[test]
+    fn what_comes_in_the_middle_of_a_tool_call_is_seen_though_the_stream_stays_open() {
+        let error = r#"{"type":"error","code":"server_error","message":"It broke."}"#;
+        run(LIMIT, async {
+            let mut parts = paced_arguments(100, 2);
+            parts.extend([Part::Bytes(sse_body(&[error])), Part::Hang]);
+            let (error, elapsed) = time_failure(Reply::Sse(parts), 5000, 5000).await;
+            assert!(error.message.contains("It broke."), "{}", error.message);
+            assert!(within(elapsed, 200, 2000), "{elapsed:?}");
+        });
+    }
+
+    #[test]
+    fn slow_arguments_are_no_silence_and_a_silence_after_quick_ones_is() {
+        for (pieces, pause) in [(12, 50), (100, 2)] {
+            run(LIMIT, async {
+                let mut parts = paced_arguments(pieces, pause);
+                parts.push(Part::Hang);
+                let (error, elapsed) = time_failure(Reply::Sse(parts), 5000, 300).await;
+                assert!(error.message.contains("mid-stream"), "{}", error.message);
+                let least = pieces as u64 * pause + 300;
+                assert!(within(elapsed, least, least + 1500), "{elapsed:?}");
+            });
+        }
     }
 
     #[test]

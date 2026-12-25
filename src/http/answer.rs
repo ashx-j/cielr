@@ -6,9 +6,12 @@ use std::ops::Range;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+use tokio::time::timeout;
+
 use super::body::{Framing, Step};
 use super::connection::Connection;
 use super::head::{Head, Headers};
+use super::link::Link;
 use super::{Error, Home};
 use crate::limits::HTTP_READS_AT_DROP_MAX;
 
@@ -68,7 +71,53 @@ impl Answer {
 
     /// The next bytes of the body, `None` after the last ones.
     pub async fn chunk(&mut self) -> Result<Option<&[u8]>, Error> {
+        self.wake_after(1);
         let next = poll_fn(|cx| self.poll_next(cx)).await;
+        self.taken(next)
+    }
+
+    /// As `chunk`, for a caller that has no use for less than `bytes` more of the body. cielR sleeps
+    /// while they arrive in small pieces, for up to `nap`.
+    pub async fn chunk_after(
+        &mut self,
+        bytes: usize,
+        nap: Duration,
+    ) -> Result<Option<&[u8]>, Error> {
+        let arrived = poll_fn(|cx| {
+            let next = self.poll_next(cx);
+            if next.is_pending() {
+                self.wake_after(bytes);
+            }
+            next
+        });
+        let next = match timeout(nap, arrived).await {
+            Ok(next) => next,
+            Err(_) => {
+                self.link(Link::look);
+                poll_fn(|cx| match self.poll_next(cx) {
+                    Poll::Pending => {
+                        self.wake_after(1);
+                        self.poll_next(cx)
+                    }
+                    next => next,
+                })
+                .await
+            }
+        };
+        self.taken(next)
+    }
+
+    fn wake_after(&mut self, bytes: usize) {
+        self.link(|link| link.wake_after(bytes));
+    }
+
+    fn link(&mut self, change: impl FnOnce(&mut Link)) {
+        if let Some(connection) = &mut self.connection {
+            change(&mut connection.link);
+        }
+    }
+
+    fn taken(&self, next: io::Result<Option<Range<usize>>>) -> Result<Option<&[u8]>, Error> {
         let Some(range) = next.map_err(Error::Body)? else {
             return Ok(None);
         };
@@ -100,6 +149,7 @@ impl Answer {
                 }
                 Ok(Step::End { skip }) => {
                     connection.take(skip, 0);
+                    connection.link.wake_after(1);
                     match (self.connection.take(), self.home.take()) {
                         (Some(connection), Some(home)) => home.keep(connection),
                         (Some(connection), None) => connection.link.end(),
@@ -127,6 +177,7 @@ impl Answer {
     }
 
     fn read_what_arrived(&mut self) {
+        self.wake_after(1);
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..HTTP_READS_AT_DROP_MAX {
             if !matches!(self.poll_next(&mut cx), Poll::Ready(Ok(Some(_)))) {
