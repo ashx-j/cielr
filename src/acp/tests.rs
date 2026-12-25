@@ -495,6 +495,34 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn requests_that_come_right_before_a_sockets_end_are_answered() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let (mut client, stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        let requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": scratch.work(), "mcpServers": []}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
+                "params": {"sessionId": "none"}}),
+        ];
+        let lines: String = requests.iter().map(|line| format!("{line}\n")).collect();
+        std::io::Write::write_all(&mut client, lines.as_bytes()).unwrap();
+        drop(client);
+        let server = FakeServer::start(Vec::new()).await;
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env(TEST_RESPONSES_URL_ENV, server.url());
+        let stdin = std::os::fd::OwnedFd::from(stdin).into();
+        let acp = Acp::launch_on(stdin, &scratch, "chatgpt", command).await;
+        let answers = acp.rest().await;
+        let closed = |line: &String| serde_json::from_str::<Value>(line).unwrap()["id"] == 3;
+        assert!(answers.iter().any(closed), "{answers:?}");
+    });
+}
+
 /// The process id a command wrote into `file`, once its line is whole.
 async fn read_pid(file: &Path) -> u32 {
     loop {
@@ -3623,7 +3651,16 @@ impl Acp {
     }
 
     /// Runs `command`, this test binary with the environment of `route`, as `cielr acp`.
-    async fn launch(scratch: &Scratch, route: &str, mut command: tokio::process::Command) -> Acp {
+    async fn launch(scratch: &Scratch, route: &str, command: tokio::process::Command) -> Acp {
+        Acp::launch_on(Stdio::piped(), scratch, route, command).await
+    }
+
+    async fn launch_on(
+        stdin: Stdio,
+        scratch: &Scratch,
+        route: &str,
+        mut command: tokio::process::Command,
+    ) -> Acp {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![scratch.dir.join("bin")];
         paths.extend(std::env::split_paths(&path));
@@ -3644,7 +3681,7 @@ impl Acp {
             .env("USERPROFILE", scratch.dir.join("user"))
             .env("PATH", std::env::join_paths(paths).unwrap())
             .current_dir(scratch.work())
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)

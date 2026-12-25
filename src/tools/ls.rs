@@ -53,16 +53,14 @@ fn ls(
     let mut entries: Vec<_> = Walk::folder(dir, private)
         .map(|entry| {
             let name = entry.name.to_string_lossy().into_owned();
-            (name, entry.path, entry.kind)
+            (name, entry.path)
         })
         .collect();
-    entries.sort_by_cached_key(|(name, ..)| name.to_lowercase());
+    entries.sort_by_cached_key(|(name, _)| name.to_lowercase());
 
-    // An entry that cannot be read is left out. For a file only the folder can be the reason.
-    let readable = std::fs::metadata(dir.join(".")).is_ok();
     let mut listed = Vec::new();
     let mut more = false;
-    for (name, path, kind) in entries {
+    for (name, path) in entries {
         if cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
@@ -70,15 +68,14 @@ fn ls(
             more = true;
             break;
         }
-        // Follows symlinks, as lunR does.
-        let is_dir = match kind.is_file() {
-            true => readable.then_some(false),
-            false => std::fs::metadata(&path).ok().map(|found| found.is_dir()),
+        // Follows symlinks, as lunR does; an entry that cannot be read is left out.
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
         };
-        listed.push(match is_dir {
-            Some(true) => format!("{name}/"),
-            Some(false) => name,
-            None => continue,
+        listed.push(if metadata.is_dir() {
+            format!("{name}/")
+        } else {
+            name
         });
     }
     if listed.is_empty() {
@@ -101,4 +98,32 @@ fn ls(
         ));
     }
     Ok(text_output(with_notices(cut.text.to_owned(), &notices)))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::tools::test_support::{Scratch, call, link_folder, run_test, text, write_file};
+
+    #[test]
+    fn a_file_whose_path_is_too_long_to_read_is_left_out() {
+        run_test(Duration::from_secs(10), async {
+            let scratch = Scratch::new();
+            let mut folder = scratch.0.clone();
+            while folder.as_os_str().len() < 3900 {
+                folder.push("d".repeat(100));
+            }
+            std::fs::create_dir_all(&folder).unwrap();
+            link_folder(&folder, &scratch.path("short"));
+            for name in ["a", &"b".repeat(200)] {
+                write_file(&scratch.path("short").join(name), "");
+            }
+            let folder = folder.to_str().unwrap();
+            let out = call("ls", json!({"path": folder}), &scratch.context()).await;
+            assert_eq!(text(&out), "a");
+        });
+    }
 }
