@@ -3,18 +3,26 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::PAD;
 use base64::engine::simd::Simd;
-use rustls::pki_types::CertificateDer;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore,
+    SignatureScheme,
+};
 
 use crate::limits::ROOTS_READ_BYTES;
 
@@ -26,11 +34,81 @@ const LINE: usize = 64;
 /// The TLS settings reqwest makes when it is given none. `None` when they are left to reqwest: the
 /// system has no certificates, or 2 roots of the same name, whose order can matter.
 pub fn client_config() -> Option<ClientConfig> {
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(system_roots()?)
+    let config = ClientConfig::builder();
+    let verifier = Verifier::new(system_roots()?, config.crypto_provider().clone())?;
+    let mut config = (config.dangerous())
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Some(config)
+}
+
+/// Checks as rustls does and answers as `rustls_platform_verifier::Verifier` does, which names a
+/// certificate that is not for servers in its own words and with another alert.
+#[derive(Debug)]
+struct Verifier(Arc<WebPkiServerVerifier>);
+
+impl Verifier {
+    fn new(roots: RootCertStore, provider: Arc<CryptoProvider>) -> Option<Verifier> {
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider);
+        verifier.build().ok().map(Verifier)
+    }
+}
+
+/// Named as in `rustls_platform_verifier`, because rustls shows the name.
+#[derive(Debug)]
+struct EkuError;
+
+impl fmt::Display for EkuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("certificate had invalid extensions")
+    }
+}
+
+impl std::error::Error for EkuError {}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use CertificateError::{InvalidPurpose, InvalidPurposeContext, Other};
+
+        (self.0)
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .map_err(|error| match error {
+                rustls::Error::InvalidCertificate(
+                    InvalidPurpose | InvalidPurposeContext { .. },
+                ) => Other(OtherError(Arc::new(EkuError))).into(),
+                error => error,
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        (self.0).verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        (self.0).verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
 }
 
 /// The certificates of the file and the folders that `SSL_CERT_FILE` and `SSL_CERT_DIR` name, or
@@ -98,7 +176,7 @@ impl Default for Roots {
 }
 
 impl Roots {
-    /// `None` as for `client_config`.
+    /// `None` as for `verifier`.
     fn into_store(self) -> Option<RootCertStore> {
         (!self.share_a_name && !self.store.is_empty()).then_some(self.store)
     }
@@ -195,12 +273,16 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
-    use rustls::RootCertStore;
-    use rustls::pki_types::CertificateDer;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::crypto::ring;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{AlertDescription, Error, RootCertStore};
     use rustls_native_certs::{load_certs_from_paths, load_native_certs};
 
-    use super::{ROOTS_READ_BYTES, Roots, read, system_roots};
+    use super::{ROOTS_READ_BYTES, Roots, Verifier, read, system_roots};
     use crate::tools::test_support::Scratch;
 
     /// Root certificates that OpenSSL made, each after a line with its name. One has name
@@ -234,6 +316,35 @@ mod tests {
         if let Some(ours) = system_roots() {
             assert_same(&ours, load_native_certs().certs);
         }
+    }
+
+    /// The certificate is its own root, so only its purpose is wrong.
+    #[test]
+    fn a_certificate_that_is_not_for_servers_is_refused_as_by_the_platform_verifier() {
+        let pem = include_bytes!("roots/client_only.pem");
+        let certificate = CertificateDer::from_pem_slice(pem).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let provider = Arc::new(ring::default_provider());
+        let ours = Verifier::new(roots, provider.clone()).unwrap();
+        let theirs = rustls_platform_verifier::Verifier::new_with_extra_roots(
+            [certificate.clone()],
+            provider,
+        );
+        let refusal = |verifier: &dyn ServerCertVerifier| {
+            let host = ServerName::try_from("localhost").unwrap();
+            let refused =
+                verifier.verify_server_cert(&certificate, &[], &host, &[], UnixTime::now());
+            let refused = refused.unwrap_err();
+            let words = refused.to_string();
+            let Error::InvalidCertificate(why) = refused else {
+                panic!("{words}");
+            };
+            (words, AlertDescription::from(why))
+        };
+        let refused = refusal(&ours);
+        assert_eq!(refused, refusal(&theirs.unwrap()));
+        assert!(refused.0.contains("EkuError"), "{}", refused.0);
     }
 
     #[test]

@@ -42,6 +42,7 @@ tokio = { version = "=1.54.1", features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustls-native-certs = "=0.8.5"
+rustls-platform-verifier = "=0.7.1"
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "=1.54.1", features = ["net"] }
