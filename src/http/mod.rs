@@ -5,12 +5,14 @@
 //! - `connection` adds the bytes that arrived, `head` and `body` read an answer in them, and
 //!   `answer` hands it out.
 //! - `upload` sends a request body while it is written.
+//! - `ahead` opens a connection before its request is ready.
 //!
-//! The client has no timer, and a request runs only while its caller waits for it, who sets the
-//! deadlines. An idle connection stays open until its next use or until the server closes it,
-//! which is all that a task waits for. The client never follows a redirect, and it sends
-//! a request once: what goes out twice is the caller's decision.
+//! A request runs only while its caller waits for it, who sets the deadlines. An idle connection
+//! stays open until its next use or until the server closes it, which is all that a task waits
+//! for. The client never follows a redirect, and it sends a request once: what goes out twice is
+//! the caller's decision.
 
+mod ahead;
 mod answer;
 mod body;
 mod connect;
@@ -30,22 +32,27 @@ mod url;
 use std::fmt;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 
 use rustls::ClientConfig;
 use rustls::client::Resumption;
+use tokio::net::lookup_host;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{self, AbortHandle};
 
+pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
 pub use url::{BadUrl, Url, file_url};
 
+use ahead::Opening;
 use connection::Connection;
 use head::Head;
+use link::Link;
 use proxy::{Proxies, Proxy};
 
 use crate::{identity, tls};
@@ -59,6 +66,10 @@ struct Shared {
     proxies: Proxies,
     idle: Mutex<Vec<Idle>>,
     waiting: Mutex<Vec<Waiting>>,
+    /// Taken by the next request to their origin.
+    opening: Mutex<Vec<Opening>>,
+    /// 1 permit, for the thread that `open_ahead` starts.
+    looking: Arc<Semaphore>,
 }
 
 /// An open connection without a request.
@@ -89,6 +100,16 @@ struct Origin {
     https: bool,
     host: String,
     port: u16,
+}
+
+impl Origin {
+    fn of(url: &Url) -> Origin {
+        Origin {
+            https: url.https,
+            host: url.host().to_owned(),
+            port: url.port(),
+        }
+    }
 }
 
 /// Where a connection goes when its answer ended.
@@ -125,6 +146,8 @@ impl Client {
             proxies,
             idle: Mutex::default(),
             waiting: Mutex::default(),
+            opening: Mutex::default(),
+            looking: Arc::new(Semaphore::new(1)),
         }))
     }
 
@@ -146,24 +169,18 @@ impl Client {
             return Err(Error::Unusable(why.to_owned()));
         }
         let url = &request.url;
-        let origin = Origin {
-            https: url.https,
-            host: url.host().to_owned(),
-            port: url.port(),
-        };
-        let proxy = self.0.proxies.of(url.https, url.host());
+        let origin = Origin::of(url);
         let connection = match self.idle(&origin) {
             Some(connection) => connection,
             None => {
                 let mut freed = self.0.wait_for(&origin);
                 // On the heap, since it is large and most requests find a connection.
-                let mut opened = Box::pin(connect::open(url, proxy, self.0.tls.as_ref()));
+                let mut opened = Box::pin(self.open(&origin, url));
                 tokio::select! {
                     biased;
                     Ok(connection) = &mut freed => connection,
-                    link = &mut opened => {
-                        let failed = |cause| Error::Connect(url.to_string(), cause);
-                        Connection::new(link.map_err(failed)?)
+                    opened = &mut opened => {
+                        opened.map_err(|cause| Error::Connect(url.to_string(), cause))?
                     }
                 }
             }
@@ -180,6 +197,25 @@ impl Client {
 
     pub async fn send(&self, request: Request, body: &[u8]) -> Result<Answer, Error> {
         self.connect(request).await?.send(body).await
+    }
+
+    async fn link(&self, url: &Url) -> io::Result<Link> {
+        let hop = connect::first_hop(url, self.proxy(url))?;
+        let addresses = async { Ok(lookup_host(hop).await?.collect()) };
+        self.link_to(url, addresses).await
+    }
+
+    /// `addresses` are those of `connect::first_hop`.
+    async fn link_to(
+        &self,
+        url: &Url,
+        addresses: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+    ) -> io::Result<Link> {
+        connect::open(url, self.proxy(url), self.0.tls.as_ref(), addresses).await
+    }
+
+    fn proxy(&self, url: &Url) -> Option<&Proxy> {
+        self.0.proxies.of(url.https, url.host())
     }
 
     fn idle(&self, origin: &Origin) -> Option<Connection> {
