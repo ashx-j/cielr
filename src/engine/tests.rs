@@ -23,7 +23,7 @@ use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
-use crate::model::{Api, Credentials, ModelError};
+use crate::model::{Api, Credentials, ModelError, ReadyCheck};
 use crate::prompt::instructions::Homes;
 use crate::session::history::History;
 use crate::session::record::{INTERRUPTED, Record, ToolCall};
@@ -99,8 +99,9 @@ impl Credentials for Account {
         })
     }
 
-    async fn is_ready(&self) -> bool {
-        self.accounts.borrow().contains_key(&self.registration)
+    fn ready_check(&self) -> ReadyCheck {
+        let ready = self.accounts.borrow().contains_key(&self.registration);
+        Box::new(move || ready)
     }
 
     async fn refresh(&self, _failed: &str) -> Result<String, ModelError> {
