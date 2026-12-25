@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -213,10 +213,12 @@ impl Secrets {
     }
 }
 
-/// Prefers the longest match, so no part of a secret stays behind.
+/// Prefers the longest match, so no part of a secret stays behind. The kind the crate would choose
+/// takes 6 times the memory, and is no faster at the usual text, which has no secret.
 fn finder(mut secrets: Vec<String>) -> AhoCorasick {
     secrets.retain(|secret| secret.len() >= MIN_BYTES);
     (AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest))
+        .kind(Some(AhoCorasickKind::ContiguousNFA))
         .build(secrets)
         .expect("an entry is far smaller than the 2 GiB a finder can hold")
 }
