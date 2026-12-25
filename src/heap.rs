@@ -8,15 +8,19 @@
 //!   and the heap never reads or writes free memory.
 //! - Blocks go to the lowest free address, so they stay together. A slab returns to its chunk with
 //!   its last block. Linux gets back what no allocation needed for a while, and never on a timer.
-//! - 1 lock guards it all, since 1 thread of cielR does nearly all the work. A panic would take memory
-//!   while the lock is held, so the heap aborts instead.
+//! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
+//!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
+//!   a part of its own. A block always goes back to the part its chunk is in.
+//! - A panic would take memory while a lock is held, so the heap aborts instead.
 
 mod system;
 
 use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
 use std::process::abort;
 use std::ptr::{self, null_mut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 const PAGE: usize = 4096;
 const CHUNK: usize = 1 << 20;
@@ -27,12 +31,22 @@ const LARGEST_RUN: usize = 64;
 /// buffers of 16 for the body, and 4 of 5 for TLS. With less than that, every piece would give pages
 /// back and fault them in again.
 const MOST_KEPT: usize = 96;
+/// The kept pages that stay when there are more than `MOST_KEPT`. The others go back together, since
+/// pages next to each other take 1 call.
+const KEPT_LEFT: usize = 64;
 /// The kept pages that stay although nothing needs them. The next turn takes them again, so with none
 /// a turn of text would fault in more pages than the C library's malloc does.
 const LEAST_KEPT: usize = 8;
 /// The allocations and the frees between 2 checks for kept pages that nothing needs. A piece of a
 /// request takes and drops about 17 blocks, so the pages of an upload stay until it ends.
 const CHECK_EVERY: usize = 64;
+/// The checks of the first part between 2 looks at the others.
+const LOOK_EVERY: usize = 4;
+/// The first part, and 1 for each thread of tokio's pool (`limits::BLOCKING_THREADS`).
+const PARTS: usize = 5;
+/// How often a thread waits for another before it moves. A few searches at once stay below it, so
+/// their threads share the first part and its free memory.
+const MOST_WAITS: usize = if cfg!(miri) { 2 } else { 64 };
 /// The most slabs one passes on its way to its place in the list of its class.
 const MOST_PASSED: usize = 64;
 /// Pages the head of a chunk takes.
@@ -157,6 +171,8 @@ struct Slab {
 
 /// The head of a chunk, at its start.
 struct Chunk {
+    /// The part of the heap it belongs to, as long as it exists.
+    part: usize,
     next: *mut Chunk,
     free_pages: usize,
     free: Bits,
@@ -168,7 +184,9 @@ struct Chunk {
     slabs: [Slab; PAGES],
 }
 
+/// A part of the heap.
 struct State {
+    part: usize,
     chunks: *mut Chunk,
     /// Free pages that still hold memory, in all chunks.
     kept: usize,
@@ -176,14 +194,30 @@ struct State {
     unneeded: usize,
     /// How many of the kept pages nothing needed between the 2 checks before.
     unneeded_before: usize,
-    /// Since the last check.
+    /// All there were, and how many of them at the last check and the last look.
     allocations: usize,
+    checked: usize,
+    looked: usize,
+    /// Since the last check.
     frees: usize,
+    checks: usize,
     /// For each class, its slabs with a free block, the lowest address first.
     slabs: [*mut Slab; CLASSES.len()],
 }
 
-pub struct Heap(Mutex<State>);
+pub struct Heap([Mutex<State>; PARTS]);
+
+thread_local! {
+    /// The part this thread takes blocks from.
+    static PART: Cell<usize> = const { Cell::new(0) };
+    /// How often it waited there.
+    static WAITS: Cell<usize> = const { Cell::new(0) };
+}
+/// Threads that moved to another part.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+/// `PART`'s address in the thread that took the first chunk. It is the one of the runtime, whose
+/// blocks live long, and never moves.
+static FIRST: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: the pointers lead to chunks, which no thread owns.
 unsafe impl Send for State {}
@@ -215,24 +249,76 @@ fn run_of(size: usize, align: usize) -> Option<usize> {
 
 impl Heap {
     pub const fn new() -> Heap {
-        Heap(Mutex::new(State {
+        let mut parts = [const { Mutex::new(State::new(0)) }; PARTS];
+        let mut part = 1;
+        while part < PARTS {
+            parts[part] = Mutex::new(State::new(part));
+            part += 1;
+        }
+        Heap(parts)
+    }
+
+    /// std's lock takes no memory on Linux, as of Rust 1.99.
+    fn lock(&self, part: usize) -> MutexGuard<'_, State> {
+        self.0[part].lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The part this thread takes blocks from.
+    fn own(&self) -> MutexGuard<'_, State> {
+        let part = PART.get();
+        match self.0[part].try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => self.wait(part),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait(&self, mut part: usize) -> MutexGuard<'_, State> {
+        WAITS.set(WAITS.get() + 1);
+        if WAITS.get() >= MOST_WAITS && FIRST.load(Relaxed) != here() {
+            WAITS.set(0);
+            part = 1 + MOVED.fetch_add(1, Relaxed) % (PARTS - 1);
+            PART.set(part);
+        }
+        self.lock(part)
+    }
+
+    /// Looks at the parts for which a thread moved.
+    #[cold]
+    #[inline(never)]
+    unsafe fn look(&self) {
+        for part in &self.0[1..] {
+            if let Ok(mut state) = part.try_lock() {
+                unsafe { state.look() };
+            }
+        }
+    }
+}
+
+/// What tells this thread from the others.
+fn here() -> usize {
+    PART.with(|part| ptr::from_ref(part).addr())
+}
+
+impl State {
+    const fn new(part: usize) -> State {
+        State {
+            part,
             chunks: null_mut(),
             kept: 0,
             unneeded: 0,
             unneeded_before: 0,
             allocations: 0,
+            checked: 0,
+            looked: 0,
             frees: 0,
+            checks: 0,
             slabs: [null_mut(); CLASSES.len()],
-        }))
+        }
     }
 
-    /// std's lock takes no memory on Linux, as of Rust 1.99.
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl State {
     /// Takes a block of a class, or returns null when Linux has no memory.
     unsafe fn block(&mut self, class: usize) -> *mut u8 {
         self.allocations += 1;
@@ -357,6 +443,10 @@ impl State {
                         return (null_mut(), false);
                     }
                     chunk.expose_provenance();
+                    if self.part == 0 && self.chunks.is_null() {
+                        let _ = FIRST.compare_exchange(0, here(), Relaxed, Relaxed);
+                    }
+                    (*chunk).part = self.part;
                     (*chunk).next = self.chunks;
                     (*chunk).free_pages = PAGES - HEAD;
                     (*chunk).free.set(HEAD, PAGES - HEAD);
@@ -393,37 +483,47 @@ impl State {
             (*chunk).free_pages += count;
             self.kept += count;
             if self.kept > MOST_KEPT {
-                self.give_back(self.kept - MOST_KEPT);
+                self.give_back(self.kept - KEPT_LEFT, true);
             }
         }
     }
 
     /// Notes that a block was freed, and gives back the kept pages that nothing needed since the
     /// check before the last one, except for `LEAST_KEPT`. A run of only frees or only allocations
-    /// says nothing about what is needed.
-    unsafe fn count_free(&mut self) {
+    /// says nothing about what is needed. True when it is time to look at the other parts.
+    unsafe fn count_free(&mut self) -> bool {
         self.frees += 1;
-        if self.frees < CHECK_EVERY || self.allocations < CHECK_EVERY {
-            return;
+        if self.frees < CHECK_EVERY || self.allocations - self.checked < CHECK_EVERY {
+            return false;
         }
         let count = self.unneeded.min(self.unneeded_before);
         self.unneeded_before = self.unneeded - count;
         let count = count.min(self.kept.saturating_sub(LEAST_KEPT));
         if count > 0 {
-            unsafe { self.give_back(count) };
+            unsafe { self.give_back(count, true) };
         }
         self.unneeded = self.kept;
-        self.allocations = 0;
+        self.checked = self.allocations;
         self.frees = 0;
+        self.checks += 1;
+        self.part == 0 && self.checks.is_multiple_of(LOOK_EVERY)
+    }
+
+    /// Gives all free memory back when no thread took a block since the last look.
+    unsafe fn look(&mut self) {
+        if self.looked == self.allocations && !self.chunks.is_null() {
+            unsafe { self.give_back(self.kept, false) };
+        }
+        self.looked = self.allocations;
     }
 
     /// Gives the memory of `count` kept pages back to Linux, those `pages` would take last, and
-    /// every empty chunk but 1.
-    unsafe fn give_back(&mut self, count: usize) {
+    /// every empty chunk but 1, or with no `spare` every one.
+    unsafe fn give_back(&mut self, count: usize, spare: bool) {
         unsafe {
             let mut stay = self.kept - count;
             let mut link = &raw mut self.chunks;
-            let mut spare = false;
+            let mut spare = !spare;
             while !(*link).is_null() {
                 let chunk = *link;
                 if (*chunk).free_pages == PAGES - HEAD {
@@ -480,10 +580,10 @@ impl Heap {
     unsafe fn take(&self, size: usize, align: usize) -> *mut u8 {
         unsafe {
             if let Some(class) = class_of(size, align) {
-                return self.lock().block(class);
+                return self.own().block(class);
             }
             match run_of(size, align) {
-                Some(pages) => self.lock().pages(pages).0,
+                Some(pages) => self.own().pages(pages).0,
                 None => system::map(size, align),
             }
         }
@@ -495,14 +595,18 @@ impl Heap {
             if class.is_none() && run.is_none() {
                 return system::unmap(block, size, align);
             }
-            let mut state = self.lock();
+            let (chunk, offset) = chunk_of(block);
+            let mut state = self.lock((*chunk).part);
             if let Some(class) = class {
                 state.free_block(block, class);
             } else if let Some(pages) = run {
-                let (chunk, offset) = chunk_of(block);
                 state.free_pages(chunk, offset / PAGE, pages);
             }
-            state.count_free();
+            let look = state.count_free();
+            drop(state);
+            if look && MOVED.load(Relaxed) > 0 {
+                self.look();
+            }
         }
     }
 }
@@ -536,8 +640,8 @@ unsafe impl GlobalAlloc for Heap {
         unsafe {
             let (size, align) = (layout.size(), layout.align());
             let (block, zero) = match (class_of(size, align), run_of(size, align)) {
-                (Some(class), _) => (self.lock().block(class), false),
-                (None, Some(pages)) => self.lock().pages(pages),
+                (Some(class), _) => (self.own().block(class), false),
+                (None, Some(pages)) => self.own().pages(pages),
                 (None, None) => (system::map(size, align), true),
             };
             if !zero && !block.is_null() {
@@ -563,7 +667,7 @@ unsafe impl GlobalAlloc for Heap {
                         }
                         let (chunk, offset) = chunk_of(block);
                         let first = offset / PAGE;
-                        let mut state = self.lock();
+                        let mut state = self.lock((*chunk).part);
                         if new < old {
                             state.free_pages(chunk, first + new, old - new);
                             return ptr::with_exposed_provenance_mut(block.addr());
