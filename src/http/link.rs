@@ -25,6 +25,8 @@ pub struct Tcp {
     /// Queued bytes. Those before `written` are out.
     queue: Vec<u8>,
     written: usize,
+    /// How often it may still be read.
+    reads_left: usize,
 }
 
 pub struct Tls {
@@ -39,7 +41,16 @@ impl Link {
             stream,
             queue: Vec::new(),
             written: 0,
+            reads_left: usize::MAX,
         })
+    }
+
+    /// Fails the reads of the socket after the next `count`.
+    pub fn bound_reads(&mut self, count: usize) {
+        match self {
+            Link::Tcp(tcp) => tcp.reads_left = count,
+            Link::Tls(tls) => tls.under.bound_reads(count),
+        }
     }
 
     /// Does the TLS handshake with `host` over this link. The last flight of it may still be
@@ -65,6 +76,8 @@ impl Link {
     ) -> Poll<io::Result<usize>> {
         match self {
             Link::Tcp(tcp) => {
+                let left = tcp.reads_left.checked_sub(1);
+                tcp.reads_left = left.ok_or_else(|| io::Error::other("too much to read"))?;
                 let before = into.filled().len();
                 ready!(Pin::new(&mut tcp.stream).poll_read(cx, into))?;
                 Poll::Ready(Ok(into.filled().len() - before))

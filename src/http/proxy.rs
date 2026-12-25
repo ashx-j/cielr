@@ -110,7 +110,8 @@ fn proxy(value: &str) -> Option<Proxy> {
             let scheme = match scheme.to_ascii_lowercase().as_str() {
                 "http" => Scheme::Http,
                 "https" => Scheme::Https,
-                socks @ ("socks4" | "socks4a" | "socks5" | "socks5h") => {
+                // In upper case it counts as none, as it did with reqwest.
+                socks @ ("socks4" | "socks4a" | "socks5" | "socks5h") if socks == scheme => {
                     Scheme::Socks(socks.to_owned())
                 }
                 _ => return None,
@@ -243,6 +244,7 @@ mod tests {
         for none in [
             "",
             "ftp://proxy",
+            "SOCKS5://proxy",
             "proxy/x",
             "http://",
             "a proxy",

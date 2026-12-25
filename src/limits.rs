@@ -290,6 +290,10 @@ pub const HTTP_HEAD_MAX_BYTES: usize = 408 * KIB;
 /// the rest of the request unsent.
 pub const HTTP_EARLY_ANSWER_MAX_BYTES: usize = 256 * KIB;
 
+/// Reads that cielR does at once from a connection between 2 requests. A server has nothing to say
+/// then but a few TLS session tickets, so cielR closes a connection with more to read.
+pub const HTTP_IDLE_READS_MAX: usize = 8;
+
 /// Header lines of an answer, and lines after its last chunk. More fail the request.
 pub const HTTP_HEADERS_MAX: usize = 100;
 

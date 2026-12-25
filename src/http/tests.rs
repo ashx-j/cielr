@@ -163,12 +163,14 @@ fn a_request_says_what_it_did_before() {
         .header("x-one", "1")
         .header("authorization", "Bearer mine")
         .header("host", "b.test")
+        .header("authorization", "Bearer too")
         .header("user-agent", "mine")
         .header("content-length", "0")
         .header("transfer-encoding", "gzip");
     assert_eq!(
         head(&own, None, Length::Known(17)),
-        "POST / HTTP/1.1\r\nauthorization: Bearer mine\r\nx-one: 1\r\nhost: b.test\r\n\
+        "POST / HTTP/1.1\r\nauthorization: Bearer mine\r\nauthorization: Bearer too\r\n\
+         x-one: 1\r\nhost: b.test\r\n\
          user-agent: mine\r\naccept: */*\r\ncontent-length: 17\r\n\r\n"
     );
 }
@@ -643,6 +645,79 @@ fn a_streamed_body_goes_on_after_the_head_of_its_answer() {
         hello(&client, port, 1).await;
     });
     server.join().unwrap();
+}
+
+#[test]
+fn an_early_good_answer_that_breaks_off_says_why() {
+    fn start(stream: &mut impl Write) {
+        let start = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc";
+        stream.write_all(start).unwrap();
+        stream.flush().unwrap();
+    }
+    let body = Parts(vec![Part::Bytes(numbers(20_000_000))]);
+    let failed = |client: Client, url: Url| {
+        run(LIMIT, async {
+            let connected = client.connect(Request::new("POST", url)).await.unwrap();
+            let Ok(mut answer) = connected.stream(&body).await else {
+                panic!("no answer");
+            };
+            body_of(&mut answer).await.unwrap_err().cause()
+        })
+    };
+
+    let (port, server) = serve(|listener| {
+        let mut stream = accept(&listener);
+        read_head(&mut stream);
+        start(&mut stream);
+        // Closing with something unread resets the connection.
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    let why = failed(plain(), get(port).url);
+    assert_ne!(why, "end of file before message length reached");
+    server.join().unwrap();
+
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        start(&mut stream);
+        stream.sock.write_all(&[b'x'; 100]).unwrap();
+        let _ = std::io::copy(&mut stream.sock, &mut std::io::sink());
+    });
+    let client = Client::with(Some(trusting()), Proxies::default());
+    let why = failed(client, url(format!("https://localhost:{port}/")));
+    assert!(why.contains("corrupt message"), "{why}");
+    server.join().unwrap();
+}
+
+/// A read of them all would hold up everything else.
+#[test]
+fn a_server_that_says_much_between_2_requests_loses_the_connection() {
+    for (updates, is_idle) in [(1, true), (2000, false)] {
+        let (port, server) = serve(move |listener| {
+            let mut stream = secured(accept(&listener));
+            while stream.conn.is_handshaking() {
+                stream.conn.complete_io(&mut stream.sock).unwrap();
+            }
+            let mut said = Vec::new();
+            for _ in 0..updates {
+                stream.conn.refresh_traffic_keys().unwrap();
+                while stream.conn.wants_write() {
+                    stream.conn.write_tls(&mut said).unwrap();
+                }
+            }
+            stream.sock.write_all(&said).unwrap();
+            stream.sock
+        });
+        run(LIMIT, async {
+            let (url, tls) = (url(format!("https://localhost:{port}/")), trusting().into());
+            let mut link = connect::open(&url, None, Some(&tls)).await.unwrap();
+            poll_fn(|cx| link.poll_flush(cx)).await.unwrap();
+            let mut connection = Connection::new(link);
+            let _open = server.join().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(connection.is_idle(), is_idle, "{updates}");
+        });
+    }
 }
 
 /// Also after a good answer started, which no longer counts for a request that never gets whole.

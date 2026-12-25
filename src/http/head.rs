@@ -42,7 +42,7 @@ impl Headers {
         self.get(name).and_then(plain)
     }
 
-    fn all<'a>(&'a self, name: &str) -> impl DoubleEndedIterator<Item = &'a [u8]> {
+    pub fn all<'a>(&'a self, name: &str) -> impl DoubleEndedIterator<Item = &'a [u8]> {
         let named = self.0.iter().filter(move |(other, _)| **other == *name);
         named.map(|(_, value)| &**value)
     }
@@ -231,7 +231,12 @@ impl Head {
                 length = Some(given);
             }
         }
-        Ok(length.map_or(Framing::UntilClose, Framing::Length))
+        match length {
+            // hyper keeps the 2 largest numbers for itself.
+            Some(length) if length > u64::MAX - 2 => Err(TOO_LARGE),
+            Some(length) => Ok(Framing::Length(length)),
+            None => Ok(Framing::UntilClose),
+        }
     }
 
     /// Whether another request may follow on the connection. A server that speaks HTTP/1.0, or
@@ -307,6 +312,10 @@ mod tests {
         assert_eq!(
             ok("content-length: 5\r\ncontent-length: 6\r\n"),
             Err(BAD_LENGTH)
+        );
+        assert_eq!(
+            ok(&format!("content-length: {}\r\n", u64::MAX)),
+            Err(TOO_LARGE)
         );
         for bad in ["+5", "-1", "", "5x", "99999999999999999999", "\u{e9}"] {
             assert_eq!(

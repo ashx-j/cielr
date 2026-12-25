@@ -342,8 +342,10 @@ impl Request {
         };
         // The name and password of the address come first, and `authorization` in their place.
         if let Some(credentials) = url.credentials() {
-            let own = headers.get("authorization");
-            line("authorization", own.unwrap_or(credentials.as_bytes()));
+            if headers.get("authorization").is_none() {
+                line("authorization", credentials.as_bytes());
+            }
+            (headers.all("authorization")).for_each(|value| line("authorization", value));
         }
         for (name, value) in headers.iter() {
             let is_written = name == "authorization" && url.credentials().is_some();

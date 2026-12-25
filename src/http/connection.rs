@@ -12,7 +12,7 @@ use tokio::task::{unconstrained, yield_now};
 use super::body::Arriving;
 use super::head::{self, Head};
 use super::link::Link;
-use crate::limits::{HTTP_EARLY_ANSWER_MAX_BYTES, HTTP_HEAD_MAX_BYTES};
+use crate::limits::{HTTP_EARLY_ANSWER_MAX_BYTES, HTTP_HEAD_MAX_BYTES, HTTP_IDLE_READS_MAX};
 
 /// What a connection reads at once. A longer head makes its buffer grow.
 const READ_BYTES: usize = 8 * 1024;
@@ -25,6 +25,8 @@ pub struct Connection {
     /// How many of the unread bytes hold no whole head, as a look at them showed.
     headless: usize,
     failed: Option<FailedSend>,
+    /// Why the connection broke, for the next read.
+    broken: Option<io::Error>,
 }
 
 /// Why sending failed. A server may answer and close while a request still goes out. The answer
@@ -42,6 +44,7 @@ impl Connection {
             unread: 0..0,
             headless: 0,
             failed: None,
+            broken: None,
         }
     }
 
@@ -64,6 +67,9 @@ impl Connection {
     /// queued, so a server that answers before it read a whole request goes on getting it. When
     /// sending fails, what arrived before still counts.
     pub fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.broken.take() {
+            return Poll::Ready(Err(error));
+        }
         if self.unread.is_empty() {
             self.unread = 0..0;
             if self.buffer.len() > READ_BYTES {
@@ -122,7 +128,10 @@ impl Connection {
             }
             match self.poll_fill(cx) {
                 Poll::Ready(Ok(1..)) => {}
-                Poll::Ready(_) => return Poll::Ready(false),
+                Poll::Ready(end) => {
+                    self.broken = end.err();
+                    return Poll::Ready(false);
+                }
                 Poll::Pending if self.link.is_flushed() && self.failed.is_none() => {
                     return Poll::Ready(true);
                 }
@@ -168,8 +177,11 @@ impl Connection {
         if !self.unread.is_empty() || !self.link.is_flushed() {
             return Poll::Ready(());
         }
+        self.link.bound_reads(HTTP_IDLE_READS_MAX);
         // tokio has a task that did much work see nothing for a while. That is no silence.
         let read = unconstrained(poll_fn(|cx| self.poll_fill(cx).map(drop)));
-        pin!(read).poll(cx)
+        let said = pin!(read).poll(cx);
+        self.link.bound_reads(usize::MAX);
+        said
     }
 }
