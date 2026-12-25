@@ -133,7 +133,7 @@ class World(lab.Lab):
     """A home, a project and a model for 1 process. Each world of a seed is the same."""
     def __init__(self, label, binary, a, root=None):
         certs(); self.label, self.a, self.big = label, a, 1
-        self.dir = Path(tempfile.mkdtemp(prefix="soak-", dir=root or (None if WINDOWS else "/dev/shm"))); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
+        self.dir = Path(tempfile.mkdtemp(prefix="soak-", dir=root or a.root or (None if WINDOWS else "/dev/shm"))); (self.dir / "user").mkdir(); (self.dir / "work").mkdir()
         self.bin = Path(binary).resolve(); self.rng = random.Random(a.seed); self.claude = a.scenario == "claude"
         self.model = Anthropic() if self.claude else Model(); self.home = self.dir / "home"; (self.home / "status").mkdir(parents=True)
         if self.claude:
@@ -623,7 +623,7 @@ def main():
     if sys.argv[1] == "table": return table(sys.argv[2:])
     if sys.argv[1] == "certs": certs(); return print(lab.CERTS / "ca.pem")
     p = argparse.ArgumentParser(); p.add_argument("scenario"); p.add_argument("binaries", nargs="+", type=lambda t: tuple(t.split("=", 1))); p.add_argument("--seed", default="1"); p.add_argument("--turns", type=int, default=2000); p.add_argument("--minutes", type=float, default=50); p.add_argument("--out")
-    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
+    p.add_argument("--strace", action="store_true"); p.add_argument("--kind", default="images"); p.add_argument("--leave", action="store_true"); p.add_argument("--serial", action="store_true"); p.add_argument("--socket", action="store_true"); p.add_argument("--perf"); p.add_argument("--heavy", action="store_true"); p.add_argument("--each", action="store_true"); p.add_argument("--root", help="where the homes are. /dev/shm, the default, refuses reads that never wait, so level 3 reads its log the slow way there"); p.add_argument("--limits", type=lambda t: [float(x) for x in t.split(",")], default=[160, 120, 100, 80, 60])
     a = p.parse_args(); out = open(a.out, "a") if a.out else sys.stdout
     {"life": life, "peak": peak, "burst": burst, "wide": wide, "crowd": crowd, "huge": huge, "deep": deep, "many": many, "pages": pages, "cost": cost, "claude": claude, "win": win}[a.scenario](a)
 if __name__ == "__main__": main()

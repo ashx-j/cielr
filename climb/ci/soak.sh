@@ -10,7 +10,7 @@ for b in $binaries; do
   [ "$part" != win ] || cp "bin/$l" "bin/$l.exe"
   all+=("$l=bin/$l$([ "$part" != win ] || echo .exe)")
 done
-soak() { echo "soak.py $*" >&2; python3 climb/soak.py "$1" "${all[@]}" --out "$out" "${@:2}" || echo "FAILED: $* ($?)" | tee -a "failed-$part.txt"; }
+soak() { echo "soak.py $*" >&2; python3 climb/soak.py "$1" "${all[@]}" --out "$out" --root "$RUNNER_TEMP" "${@:2}" || echo "FAILED: $* ($?)" | tee -a "failed-$part.txt"; }
 huge() { echo "$1" | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; cat /sys/kernel/mm/transparent_hugepage/enabled; }
 ca=$(python3 climb/soak.py certs)
 case $part in
