@@ -818,7 +818,7 @@ impl http::Body for RequestBody<'_> {
         }
         writer.write(b"]}").await?;
         let Buffer { bytes, filled } = &writer.buffer;
-        writer.upload.write(&bytes[..*filled]).await?;
+        writer.upload.write_last(&bytes[..*filled]).await?;
         self.whole.store(true, Ordering::Relaxed);
         Ok(())
     }

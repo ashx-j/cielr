@@ -11,12 +11,15 @@ use super::connection::Connection;
 use super::head::Head;
 use crate::limits::MODEL_REFUSAL_PAUSE;
 
-/// The body bytes in 1 chunk. With the chunk's size line and line ends they fill 1 TLS record.
+/// The body bytes that fill 1 TLS record, with a chunk's size line and line ends around them.
 pub const PIECE: usize = 16 * 1024 - 8;
 
-/// Chunks that go to the socket in 1 write. Fewer, larger writes cost less, and the queued ones
-/// are all that a request holds of its body.
+/// Pieces that go to the socket in 1 write, as 1 chunk. Fewer, larger writes cost less, and the
+/// queued ones are all that a request holds of its body.
 pub const PIECES_AT_ONCE: usize = 4;
+
+/// Ends the body after its last chunk.
+const END: &[u8] = b"0\r\n\r\n";
 
 /// A source of body bytes.
 pub trait Body {
@@ -33,11 +36,12 @@ pub struct Halted;
 /// Takes a request's body and sends it in chunks.
 pub struct Upload<'a> {
     connection: &'a mut Connection,
-    /// What goes out before the next piece: the request's head at first, the end of the last
-    /// chunk later.
-    front: Vec<u8>,
-    /// Chunks queued since the last write.
+    /// The request's head, until it is queued in front of the first chunk.
+    head: Vec<u8>,
+    /// Bytes of the body queued since the last write.
     queued: usize,
+    /// Whether the end of the body is queued.
+    ended: bool,
     /// The head of an answer that came before the body was whole, or why the connection broke.
     came: Option<io::Result<Head>>,
     /// The body of an early answer that the rest of the request may still matter for.
@@ -59,8 +63,9 @@ impl<'a> Upload<'a> {
     ) -> Upload<'a> {
         Upload {
             connection,
-            front: head,
+            head,
             queued: 0,
+            ended: false,
             came: None,
             answer: None,
             heard: None,
@@ -69,10 +74,21 @@ impl<'a> Upload<'a> {
         }
     }
 
-    /// Sends `bytes` in chunks of a `PIECE`. Give it whole ones, except at the end of the body.
+    /// Sends `bytes` in chunks. Give it whole pieces, except at the end of the body.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), Halted> {
-        for piece in bytes.chunks(PIECE) {
-            self.halted = !self.goes_on(piece).await;
+        self.write_chunks(bytes, false).await
+    }
+
+    /// Sends the last `bytes` of the body. Its end shares their TLS record.
+    pub async fn write_last(&mut self, bytes: &[u8]) -> Result<(), Halted> {
+        self.write_chunks(bytes, true).await
+    }
+
+    async fn write_chunks(&mut self, bytes: &[u8], last: bool) -> Result<(), Halted> {
+        let mut chunks = bytes.chunks(PIECES_AT_ONCE * PIECE).peekable();
+        while let Some(chunk) = chunks.next() {
+            self.ended = last && chunks.peek().is_none();
+            self.halted = !self.goes_on(chunk).await;
             if self.halted {
                 return Err(Halted);
             }
@@ -80,22 +96,23 @@ impl<'a> Upload<'a> {
         Ok(())
     }
 
-    /// Queues `piece` as 1 chunk. With enough of them it waits until the socket took all. A server
-    /// that starts its answer may want the whole request before it goes on, so an early head does not
-    /// end the body. `false` when it is no use to go on.
-    async fn goes_on(&mut self, piece: &[u8]) -> bool {
-        let size = format!("{:X}\r\n", piece.len());
-        self.front.extend_from_slice(size.as_bytes());
-        let queued = (self.connection.link).queue(&[&self.front, piece].map(IoSlice::new));
-        self.front.clear();
-        self.front.extend_from_slice(b"\r\n");
-        if let Err(error) = queued {
+    /// Queues `chunk`. With enough queued it waits until the socket took all. A server that starts
+    /// its answer may want the whole request before it goes on, so an early head does not end the
+    /// body. `false` when it is no use to go on.
+    async fn goes_on(&mut self, chunk: &[u8]) -> bool {
+        let mut front = std::mem::take(&mut self.head);
+        front.extend_from_slice(format!("{:X}\r\n", chunk.len()).as_bytes());
+        let end = if self.ended { END } else { b"" };
+        // In 1 call, because each one starts a TLS record.
+        let parts = [&front, chunk, b"\r\n", end].map(IoSlice::new);
+        if let Err(error) = self.connection.link.queue(&parts) {
             self.came = Some(Err(error));
             return false;
         }
-        self.queued += 1;
-        // A shorter piece is the last one, and goes out together with the end.
-        if self.queued < PIECES_AT_ONCE || piece.len() < PIECE {
+        self.queued += chunk.len();
+        // What is no whole piece is the last one, and goes out together with the end.
+        let whole = chunk.len().is_multiple_of(PIECE);
+        if self.ended || self.queued < PIECES_AT_ONCE * PIECE || !whole {
             return true;
         }
         self.queued = 0;
@@ -148,8 +165,10 @@ impl<'a> Upload<'a> {
     /// Queues the end of the body, which goes out while the answer is awaited or read. Gives the
     /// head of the answer if it came already.
     pub(super) fn end(self) -> io::Result<Option<Head>> {
-        let parts = [self.front.as_slice(), b"0\r\n\r\n"];
-        self.connection.link.queue(&parts.map(IoSlice::new))?;
+        if !self.ended {
+            let parts = [&self.head, END].map(IoSlice::new);
+            self.connection.link.queue(&parts)?;
+        }
         self.came.transpose()
     }
 }

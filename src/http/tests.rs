@@ -105,10 +105,13 @@ impl Body for Parts {
     type Error = Halted;
 
     async fn write_to(&self, upload: &mut Upload<'_>) -> Result<(), Halted> {
-        for part in &self.0 {
+        let Some((last, parts)) = self.0.split_last() else {
+            return Ok(());
+        };
+        for part in parts {
             upload.write(part).await?;
         }
-        Ok(())
+        upload.write_last(last).await
     }
 }
 
@@ -589,7 +592,8 @@ fn a_chunked_body_arrives_as_written() {
         body.len(),
         expected.len()
     );
-    let chunks = parts.0.iter().flat_map(|part| part.chunks(upload::PIECE));
+    let write = upload::PIECES_AT_ONCE * upload::PIECE;
+    let chunks = parts.0.iter().flat_map(|part| part.chunks(write));
     assert!(sizes.iter().copied().eq(chunks.map(<[u8]>::len)));
     assert_eq!(bodies[1].0, [upload::PIECE]);
     assert_eq!(bodies[2], (Vec::new(), Vec::new()));
@@ -1084,6 +1088,66 @@ fn requests_go_through_tls() {
     let url = url(format!("https://localhost:{port}/"));
     run(LIMIT, ask_twice(&client, url, &body));
     server.join().unwrap();
+}
+
+/// A stream that keeps what was read from it.
+struct Kept {
+    stream: TcpStream,
+    read: Vec<u8>,
+}
+
+impl Read for Kept {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.stream.read(into)?;
+        self.read.extend_from_slice(&into[..read]);
+        Ok(read)
+    }
+}
+
+impl Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[test]
+fn the_head_and_the_end_of_a_body_share_its_tls_records() {
+    const RECORD: usize = 16 * 1024;
+    let (port, server) = serve(|listener| {
+        let kept = Kept {
+            stream: accept(&listener),
+            read: Vec::new(),
+        };
+        let mut stream = secured(kept);
+        let head = read_head(&mut stream).len();
+        read_chunks(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+        let (mut records, mut rest) = (Vec::new(), &stream.sock.read[..]);
+        while let [kind, _, _, high, low, after @ ..] = rest {
+            let size = usize::from(u16::from_be_bytes([*high, *low]));
+            records.push((*kind, size));
+            rest = &after[size..];
+        }
+        (head, records)
+    });
+    run(LIMIT, async {
+        let client = Client::with(Some(trusting()), Proxies::default());
+        let request = Request::new("POST", url(format!("https://localhost:{port}/")));
+        let connected = client.connect(request).await.unwrap();
+        let body = Parts(vec![numbers(2 * upload::PIECE + 100)]);
+        assert!(connected.stream(&body, soon()).await.is_ok());
+    });
+    let (head, records) = server.join().unwrap();
+    // The end of the handshake is the first record that has the kind of data.
+    let data = records.iter().filter(|(kind, _)| *kind == 23).skip(1);
+    let sizes: Vec<usize> = data.map(|(_, size)| size - 17).collect();
+    let chunk = "8054\r\n".len() + 2 * upload::PIECE + 100 + "\r\n0\r\n\r\n".len();
+    assert_eq!(sizes, [RECORD, RECORD, head + chunk - 2 * RECORD]);
 }
 
 #[test]
