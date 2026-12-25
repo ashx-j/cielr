@@ -90,7 +90,7 @@ def trace(program, command, **options):
             log = os.open(options["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.dup2(log, 1)
             os.dup2(log, 2)
-        os.execvpe(command[0], [str(part) for part in command], options.get("env", os.environ))
+        os.execvp(command[0], [str(part) for part in command])
     os.waitpid(root, 0)
     ptrace(SETOPTIONS, root, 0, FOLLOW)
     ptrace(CONT, root)
