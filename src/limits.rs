@@ -246,9 +246,19 @@ pub const MODELS_ANSWER_MAX_BYTES: usize = 4 * MIB;
 /// keeps the cache it had. Below Ciel's 60 s limit on the command, with room for the write.
 pub const STATUS_REFRESH_DEADLINE: Duration = Duration::from_secs(50);
 
-/// How long a status refresh past its deadline still waits until a token refresh saved its tokens.
-/// With `RUN_SHUTDOWN_WAIT` after it the command still ends before Ciel's limit.
+/// The same in a process that serves a native route. A `session/new` without a list of models waits
+/// for it.
+pub const MODELS_REFRESH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long `cielr status --refresh` past its deadline still waits until a token refresh saved its
+/// tokens. With `RUN_SHUTDOWN_WAIT` after it the command still ends before Ciel's limit.
 pub const STATUS_TOKEN_SAVE_WAIT: Duration = Duration::from_secs(5);
+
+/// A native route's list of models older than this is asked for again when a thread opens.
+pub const MODELS_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The largest file whose text the permission request of a `write` shows next to the new text.
+pub const ASKED_OLD_TEXT_MAX_BYTES: u64 = 256 * KIB as u64;
 
 /// How often a refresh that waits for another one's lock tries it again.
 pub const STATUS_LOCK_POLL: Duration = Duration::from_millis(100);

@@ -2506,7 +2506,10 @@ impl Sink for Answering<'_> {
             order: 1,
             by_user: true,
             by_other: false,
-            answers: questions.iter().map(|_| vec!["jest".to_owned()]).collect(),
+            answers: questions
+                .iter()
+                .map(|_| vec![user::Given::Chosen("jest".to_owned())])
+                .collect(),
         })
     }
 }
