@@ -549,7 +549,7 @@ async fn save(file: &mut OutputFile, written: &Mutex<Written>, bytes: &[u8]) {
 }
 
 /// The end of an output as text, without the rest of a character the cut split.
-fn readable(output: &[u8]) -> String {
+pub fn readable(output: &[u8]) -> String {
     let split = (output.iter().take(3))
         .take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000)
         .count();

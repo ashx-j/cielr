@@ -83,7 +83,7 @@ impl Route {
     }
 
     /// The document's `label`.
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Route::Claude => "Claude subscription",
             Route::ChatGpt => "ChatGPT subscription",

@@ -70,11 +70,24 @@ pub struct InitializeResponse {
     /// Always 1, whatever version the client asked for.
     pub protocol_version: u16,
     pub agent_capabilities: AgentCapabilities,
-    /// Always empty: sign-in happens in a terminal.
-    pub auth_methods: [(); 0],
+    /// The sign-in of the route, for a client that can open a terminal for it.
+    pub auth_methods: Vec<AuthMethod>,
     pub agent_info: Implementation,
     #[serde(rename = "_meta")]
     pub meta: CielrMeta<WireMark>,
+}
+
+/// A sign-in the client offers its user.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// The client starts cielR once more in a terminal, with `args` after its own arguments.
+    Terminal {
+        id: String,
+        name: String,
+        args: Vec<String>,
+    },
 }
 
 /// `_meta.cielr` of the `initialize` answer.
@@ -97,13 +110,14 @@ pub struct AgentCapabilities {
     pub session_capabilities: SessionCapabilities,
 }
 
-/// The prompt content cielR reads beyond text: images only.
+/// The prompt content cielR reads beyond text and links.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCapabilities {
     pub image: bool,
     pub audio: bool,
+    /// False for Ciel, which puts what the user attached into its text.
     pub embedded_context: bool,
 }
 
@@ -191,6 +205,9 @@ pub enum ConfigKind {
 pub struct ConfigValue {
     pub value: String,
     pub name: String,
+    /// Of a mode, and not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// The answer to `session/prompt` that ended without an error.
@@ -375,6 +392,9 @@ pub enum SessionUpdate<'a> {
 pub struct ToolCall<'a> {
     pub tool_call_id: ToolCallId<'a>,
     pub title: Cow<'a, str>,
+    /// Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Cow<'a, str>>,
     pub kind: ToolKind,
     pub status: ToolCallStatus,
     /// The absolute path, for tools that read, search or change a file.
@@ -418,12 +438,16 @@ pub enum ToolCallStatus {
 #[cfg_attr(test, derive(Deserialize))]
 pub struct ToolCallLocation<'a> {
     pub path: Cow<'a, str>,
+    /// The line a `read` starts at. Not for Ciel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
 }
 
 impl<'a> ToolCallLocation<'a> {
     pub fn new(path: &'a Path) -> Self {
         Self {
             path: path.to_string_lossy(),
+            line: None,
         }
     }
 }
