@@ -307,13 +307,17 @@ fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt(
     for cancelled in [true, false] {
         let scratch = Scratch::new();
         run(LIMIT, async {
-            let rest = match cancelled {
-                true => vec![Part::Hang],
-                false => vec![Part::Delay(Duration::from_secs(1)), Part::Cut],
+            let begun = |rest| begun_reply(Duration::ZERO, rest);
+            let mut replies = match cancelled {
+                true => vec![begun(vec![Part::Hang])],
+                false => vec![
+                    begun(vec![Part::Delay(Duration::from_secs(1)), Part::Cut]),
+                    // The answer is asked for again, now with the second prompt.
+                    Reply::status(400, &[], "{}"),
+                ],
             };
-            let server =
-                FakeServer::start(vec![begun_reply(Duration::ZERO, rest), text_reply("Done.")])
-                    .await;
+            replies.push(text_reply("Done."));
+            let server = FakeServer::start(replies).await;
             let mut acp = Acp::start(&scratch, &server).await;
             let session = acp.new_session(&scratch).await;
             acp.send(&[prompt_request(2, &session, "First.")]).await;
@@ -346,11 +350,43 @@ fn a_turn_that_breaks_off_after_the_early_answer_keeps_only_the_answered_prompt(
             }
             acp.prompt(4, &session, "Third.").await;
             acp.end().await;
-            let next = &model_bodies(&server)[1];
+            let next = model_bodies(&server).pop().unwrap();
             assert_eq!(next.matches("First.").count(), 1, "{next}");
             assert!(!next.contains("Second."), "{next}");
         });
     }
+}
+
+#[test]
+fn a_paragraph_break_parts_a_broken_text_from_the_next_one() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = vec![
+            begun_reply(Duration::ZERO, [Part::Cut]),
+            text_reply("Done."),
+            text_reply("Yes."),
+        ];
+        let server = FakeServer::start(replies).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        let session = acp.new_session(&scratch).await;
+        let mut shown = String::new();
+        for (id, prompt) in [(2, "First."), (3, "Second.")] {
+            acp.send(&[prompt_request(id, &session, prompt)]).await;
+            let lines = acp.lines_until(|line| line["id"] == id).await;
+            for line in lines.iter().filter(|line| is_text(line)) {
+                shown += line["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap();
+            }
+        }
+        acp.end().await;
+        assert_eq!(shown, "One\n\nDone.Yes.");
+        let next = &model_bodies(&server)[2];
+        assert!(
+            next.contains(r#""Done.""#) && !next.contains("One"),
+            "{next}"
+        );
+    });
 }
 
 /// Kills cielR, and returns the request of `prompt` in the thread it resumes.
