@@ -14,7 +14,7 @@ use super::bodies::{
 };
 use super::images::{images_of, left_out};
 use super::review::acted_before;
-use super::{Entry, History, Logged, State, Turn, held_blocks, last_seq, lock, log_failure, raw};
+use super::{Entry, History, Logged, Turn, held_blocks, last_seq, lock, log_failure, raw};
 use crate::acp::ErrorClass;
 use crate::approvals::{Mode, Rejections, files};
 use crate::engine::background;
@@ -95,6 +95,8 @@ struct Rest {
     acted: Vec<Record>,
     /// The files the agent changed before the cut.
     changed: Vec<Record>,
+    /// The MCP tools the prefix offers.
+    in_prefix: Offers,
     /// How many entries the history had then.
     read: usize,
     ends: Option<Ends>,
@@ -128,6 +130,7 @@ impl Rest {
             tail,
             acted: acted_before(history, cut)?,
             changed,
+            in_prefix: prefix_offers(history.read_prefix()?.as_deref()),
             read: entries.len(),
             ends: ends(entries, cut, entries.len()),
         })
@@ -173,10 +176,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             return Err(nothing_to_compact());
         }
         self.show_exits().await?;
-        if !self.catch_up().await? {
+        let Some(prefix) = self.catch_up().await? else {
             return Ok(Stop::Cancelled);
-        }
-        self.front(Offers::default()).await?;
+        };
+        self.front(prefix, Offers::default()).await?;
         match self.compact("request", instructions).await? {
             Compacted::Done(_) if !self.cancel.is_cancelled() => Ok(Stop::EndTurn),
             Compacted::Done(_) | Compacted::Cancelled => Ok(Stop::Cancelled),
@@ -376,8 +379,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let system_prompt = system_prompt.await.expect("the prompt's reader sends it");
         let environment = background::with_running(environment, &thread.context.commands.running());
         let (prefix, found) = {
-            let old = prefix_offers(&lock(&thread.log).history);
-            let in_prefix = |namespace: &str, name: &str| old.get(namespace, name).is_some();
+            let in_prefix =
+                |namespace: &str, name: &str| rest.in_prefix.get(namespace, name).is_some();
             thread.mcp.with_offers(|offers| {
                 let kept = stored_offers(offers, in_prefix);
                 let found = stored_offers(offers, |namespace, name| !in_prefix(namespace, name));
@@ -398,7 +401,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 (window, refused) => window.min(refused.unwrap_or(window)),
             }
         };
-        let synced = thread
+        let known = thread.state.borrow().logged.prefix.clone();
+        let (synced, written) = thread
             .with_log(move |log| {
                 let entries = log.history.entries();
                 let Rest {
@@ -407,6 +411,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     changed,
                     read,
                     ends: planned,
+                    ..
                 } = rest;
                 if ends(entries, cut, read) != planned {
                     let changed = "the thread's history changed during the compaction";
@@ -419,7 +424,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     tail.extend(kept.map_err(Unreplaced::Log)?);
                 }
                 // The turn does not know of a change `log_settings` wrote since it started.
-                let logged = Logged::read(&log.history);
+                let logged = Logged::read(&log.history, known)
+                    .map_err(|error| Unreplaced::Log(read_failure(error)))?;
                 let mut around = vec![Record::User(environment_item)];
                 around.extend((logged.mode != Mode::default()).then(|| {
                     Record::Config(raw(&ConfigBody {
@@ -455,21 +461,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 start.extend(changed);
                 start.extend(tail);
                 let compaction = record::Compaction { info, start };
-                log.append(vec![Record::Compaction(compaction)], false)
+                let synced = log
+                    .append(vec![Record::Compaction(compaction)], false)
                     .and_then(|()| Ok(log.writer()?.sync()))
-                    .map_err(|error| Unreplaced::Log(log_failure(error)))
+                    .map_err(|error| Unreplaced::Log(log_failure(error)))?;
+                let item = log.history.prefix().expect("a compaction writes a prefix");
+                let written = log.history.read(item).and_then(|prefix| {
+                    let logged = Logged::read(&log.history, None)?;
+                    Ok((prefix, logged, held_blocks(&log.history)))
+                });
+                Ok((synced, written.map_err(read_failure)))
             })
             .await?;
         self.wrote.set(true);
 
-        let (logged, latest) = {
-            let log = lock(&thread.log);
-            (Logged::read(&log.history), held_blocks(&log.history))
-        };
+        let (prefix, logged, latest) = written.map_err(Unreplaced::Log)?;
         let state = &mut *thread.state.borrow_mut();
         state.logged = logged;
         state.latest = latest;
-        let front = self.refront(state).map_err(Unreplaced::Log)?;
+        let api = thread.shared.config.api;
+        let front = encode_front(&prefix, &state.turn_settings(), self.sink.efforts(), api)
+            .map_err(Unreplaced::Log)?;
         let log = lock(&thread.log);
         state.used = estimated(&log.history, &front);
         state.used_seq = last_seq(&log.history);
@@ -614,14 +626,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     async fn recovery(&self, recovery: Recovery) -> Result<(), Failure> {
         self.append(vec![Record::Recovery(recovery)], false).await
     }
-
-    /// The front of the turn's requests from the history's prefix, with the turn's model.
-    fn refront(&self, state: &State) -> Result<Front, Failure> {
-        let log = lock(&self.thread.log);
-        let prefix = log.history.prefix().expect("a compaction writes a prefix");
-        let api = self.thread.shared.config.api;
-        encode_front(prefix, &state.turn_settings(), self.sink.efforts(), api)
-    }
 }
 
 /// The tokens of a request with `front` and the whole `history`, for a history whose size no
@@ -668,7 +672,7 @@ fn kept(log: &mut Ahead, entry: &Entry, images: bool) -> io::Result<Option<Recor
         Record::ToolResult(result) => {
             let long = result.item.bytes() > COMPACTION_TAIL_RESULT_MAX_BYTES;
             let item = log.item(&result.item)?;
-            let short = match long || !(images || result.item.images.is_empty()) {
+            let short = match long || !(images || result.item.image_files().is_empty()) {
                 true => shortened(&item, long, images),
                 false => None,
             };
