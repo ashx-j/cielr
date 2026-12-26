@@ -116,6 +116,7 @@ fn replay_cancel() {
 #[test]
 fn replay_set_config_option() {
     replay("set-config-option");
+    replay("plain/set-mode");
 }
 
 #[test]
@@ -5034,7 +5035,14 @@ impl Acp {
             "t3-code" => self.next().await,
             _ => self.next_where(|line| line["id"] == id).await,
         };
-        assert!(answer.get("result").is_some(), "{answer}");
+        let result = &answer["result"];
+        if option == "mode" && self.sets_modes {
+            assert_eq!(*result, json!({}), "{answer}");
+        } else {
+            let options = result["configOptions"].as_array().expect("the options");
+            assert!(options.iter().any(|now| now["id"] == option), "{answer}");
+            assert_eq!(result.as_object().unwrap().len(), 1, "{answer}");
+        }
     }
 
     async fn close_session(&mut self, id: u64, session: &str) {
