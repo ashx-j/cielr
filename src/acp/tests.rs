@@ -2984,6 +2984,42 @@ fn a_permission_request_shows_no_private_file() {
 }
 
 #[test]
+fn another_client_approves_a_projects_server_for_the_session_only() {
+    run(LIMIT, async {
+        for (answer, used) in [("once", true), ("always", false)] {
+            let scratch = Scratch::new();
+            let mcp = FakeMcp::start(|seen| standard(seen, "s1", "[]")).await;
+            let entry = json!({"mcpServers": {"web": {"type": "http", "url": mcp.url()}}});
+            scratch.write("work/.cielr/mcp.json", &entry.to_string());
+            let find =
+                json!([{"namespace": "mcp", "name": "find_tools", "arguments": {"query": "web"}}]);
+            let replies = vec![calls_reply(0, find), text_reply("Fine.")];
+            let server = FakeServer::start(replies).await;
+            let mut acp = Acp::start(&scratch, &server).await;
+            acp.client = "zed";
+            let session = acp.new_session(&scratch).await;
+            acp.send(&[prompt_request(3, &session, "Find it.")]).await;
+            let form = (acp.next_where(|line| line["method"] == "elicitation/create")).await;
+            let choices = &form["params"]["requestedSchema"]["properties"]["q1"]["oneOf"];
+            let choices = choices
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| &choice["const"]);
+            assert_eq!(choices.collect::<Vec<_>>(), ["once", "no"], "{form}");
+            // It does not say who answered.
+            let answer = json!({"action": "accept", "content": {"q1": answer}});
+            acp.send(&[json!({"jsonrpc": "2.0", "id": form["id"], "result": answer})])
+                .await;
+            acp.next_where(|line| line["id"] == 3).await;
+            acp.end().await;
+            assert_eq!(!mcp.seen().is_empty(), used);
+            assert!(!scratch.home().join("mcp-approved.json").exists());
+        }
+    });
+}
+
+#[test]
 fn a_close_during_a_compaction_cancels_it_and_keeps_the_history() {
     let scratch = Scratch::new();
     run(LIMIT, async {

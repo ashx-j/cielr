@@ -76,8 +76,8 @@ pub fn request<'a>(
 /// The answers to each question, from the client's answer to the form: a choice's value or typed
 /// text, and none for a question left blank. `None` for a form the user declined
 /// or cancelled, and for an answer cielR cannot read. A field cielR cannot read leaves only its
-/// question unanswered.
-pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
+/// question unanswered. A client that does not say who answered means the user, except Ciel.
+pub fn answers(answer: &Received, questions: &[Question], ciel: bool) -> Option<Reply> {
     let response = serde_json::from_str(answer.result.get()).ok()?;
     let ElicitationResponse::Accept { content, meta } = response else {
         return None;
@@ -95,7 +95,7 @@ pub fn answers(answer: &Received, questions: &[Question]) -> Option<Reply> {
         .collect();
     Some(Reply {
         order: answer.order,
-        by_user: AnswerMeta::by_user(meta),
+        by_user: AnswerMeta::by_user(meta).unwrap_or(!ciel),
         answers,
     })
 }

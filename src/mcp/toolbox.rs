@@ -358,19 +358,21 @@ impl Toolbox {
 
     /// Asks the user, with `ask`, about each server of a project's file that a call of a tool of
     /// `namespace` would start or contact and they have not decided on. Fails with the result of a
-    /// call that cannot run without their approval. `call` uses no server without it either.
+    /// call that cannot run without their approval. `call` uses no server without it either. With
+    /// `for_good` they may approve a server for longer than the session.
     ///
     /// Call it before anything else decides on the call: the user may change the mode while the
     /// form is open.
     pub async fn approve(
         &self,
         namespace: &str,
+        for_good: bool,
         ask: impl AsyncFn(&Question) -> Option<Reply>,
     ) -> Result<(), String> {
         let user = self.user.borrow().clone();
         for server in user.iter() {
             let used = [SEARCH, &server.namespace].contains(&namespace);
-            if used && !server.allow(&ask).await {
+            if used && !server.allow(for_good, &ask).await {
                 break;
             }
         }

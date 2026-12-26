@@ -185,8 +185,13 @@ impl UserServer {
     }
 
     /// Makes sure the user approved the server, with `ask` when they have not been asked. False
-    /// when they closed the form without an answer, so the caller asks nothing more now.
-    pub async fn allow(&self, ask: &impl AsyncFn(&Question) -> Option<Reply>) -> bool {
+    /// when they closed the form without an answer, so the caller asks nothing more now. Only with
+    /// `for_good` they may approve it for the later sessions too.
+    pub async fn allow(
+        &self,
+        for_good: bool,
+        ask: &impl AsyncFn(&Question) -> Option<Reply>,
+    ) -> bool {
         let Some(question) = &self.question else {
             return true;
         };
@@ -204,14 +209,18 @@ impl UserServer {
             label: label.to_owned(),
             value: value.to_owned(),
         };
+        let mut options = vec![
+            choice("Always use it in this project", ALWAYS),
+            choice("Use it in this session", ONCE),
+            choice("Do not use it", "no"),
+        ];
+        if !for_good {
+            options.remove(0);
+        }
         let question = Question {
             question: question.clone(),
             header: format!("MCP server {}", self.namespace),
-            options: vec![
-                choice("Always use it in this project", ALWAYS),
-                choice("Use it in this session", ONCE),
-                choice("Do not use it", "no"),
-            ],
+            options,
             multi_select: false,
             allow_other: false,
         };
@@ -224,7 +233,7 @@ impl UserServer {
             Some(ALWAYS | ONCE) if !reply.by_user => Allowed::No(
                 "cielR was not told that the user gave the approval. They can add the server to the mcp.json in cielR's own folder instead",
             ),
-            Some(ALWAYS) => {
+            Some(ALWAYS) if for_good => {
                 let (folders, key) = (self.folders.clone(), self.key.clone());
                 let name = self.namespace.clone();
                 let kept =

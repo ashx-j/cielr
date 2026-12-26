@@ -2123,7 +2123,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let questions = std::slice::from_ref(question);
                 self.sink.ask(&call.call_id, questions).await
             };
-            (self.uninterrupted(self.thread.mcp.approve(namespace, ask)))
+            let for_good = self.sink.approves_for_good();
+            (self.uninterrupted(self.thread.mcp.approve(namespace, for_good, ask)))
                 .await
                 .unwrap_or_else(|| Err("Operation aborted".to_owned()))?;
         }

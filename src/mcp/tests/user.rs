@@ -104,7 +104,7 @@ async fn approve(toolbox: &Toolbox, answer: &str, by_user: bool) -> usize {
             answers: vec![vec![answer.to_owned()]],
         })
     };
-    let _ = toolbox.approve(SEARCH, ask).await;
+    let _ = toolbox.approve(SEARCH, true, ask).await;
     asked.get()
 }
 

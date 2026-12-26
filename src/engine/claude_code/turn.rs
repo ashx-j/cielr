@@ -1628,8 +1628,9 @@ impl<S: Sink> Turn<'_, S> {
                 self.sink.ask(call.call_id, questions).await
             };
             let namespace = call.namespace.unwrap_or_default();
+            let for_good = self.sink.approves_for_good();
             tokio::select! {
-                approved = self.thread.mcp.approve(namespace, ask) => approved?,
+                approved = self.thread.mcp.approve(namespace, for_good, ask) => approved?,
                 () = cancel.cancelled() => return Err("Operation aborted".to_owned()),
             }
         }

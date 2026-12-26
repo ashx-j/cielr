@@ -927,12 +927,13 @@ impl<T: Thread + 'static> Session<T> {
     /// Asks the user `questions` of `ask_user` call `call_id` in one form, when the client
     /// can show forms. A cancel of the turn ends the wait in the engine.
     async fn ask(&self, view: &View, call_id: &str, questions: &[Question]) -> Option<Reply> {
-        if view.cancelled.get().is_some() || !self.peer.client.get().forms {
+        let client = self.peer.client.get();
+        if view.cancelled.get().is_some() || !client.forms {
             return None;
         }
         let form = questions::request(&self.id, call_id, questions);
         let answer = self.peer.request(AgentRequest::Elicitation(form)).await?;
-        questions::answers(&answer, questions).filter(|_| !view.too_late(&answer))
+        questions::answers(&answer, questions, client.ciel).filter(|_| !view.too_late(&answer))
     }
 }
 
@@ -1131,6 +1132,10 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
 
     async fn ask(&self, call_id: &str, questions: &[Question]) -> Option<Reply> {
         self.session.ask(self.view, call_id, questions).await
+    }
+
+    fn approves_for_good(&self) -> bool {
+        self.session.peer.client.get().ciel
     }
 
     fn window(&self) -> u64 {
