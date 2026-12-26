@@ -1585,7 +1585,8 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
         stream.write_all(OK).unwrap();
         stream.flush().unwrap();
     }
-    for over_tls in [false, true] {
+    // TLS can end with a word of its own, or with the connection.
+    for (over_tls, says_so) in [(false, false), (true, true), (true, false)] {
         let (close, closes) = std::sync::mpsc::channel();
         let (port, server) = serve(move |listener| {
             let mut stream = accept(&listener);
@@ -1594,8 +1595,10 @@ fn a_kept_connection_that_ends_before_the_request_is_stale() {
                 let mut stream = secured(stream);
                 answer_once(&mut stream);
                 closes.recv().unwrap();
-                stream.conn.send_close_notify();
-                stream.flush().unwrap();
+                if says_so {
+                    stream.conn.send_close_notify();
+                    stream.flush().unwrap();
+                }
             } else {
                 answer_once(&mut stream);
                 closes.recv().unwrap();

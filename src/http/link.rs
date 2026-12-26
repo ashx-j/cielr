@@ -249,7 +249,8 @@ impl Tls {
             read => read?,
         };
         let processed = self.session.process_new_packets();
-        let ended = (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
+        // Also a connection that was cut without a word of TLS. A request that waits has not gone out then.
+        let ended = read == 0 || (processed.as_ref()).is_ok_and(|state| state.peer_has_closed());
         let answers = self.session.wants_write() && !self.session.is_handshaking() && !ended;
         if answers || processed.is_err() {
             // The answer to a key update, or the alert that says why the connection ends. It goes
