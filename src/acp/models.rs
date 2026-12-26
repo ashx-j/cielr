@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::acp::ErrorClass;
 use crate::auth::route::SignIn;
 use crate::engine::{Failure, claude_code};
+use crate::identity::NAME;
 use crate::model::catalog::ModelInfo;
 use crate::status::{self, ClaudeEnv, Route, Sources, State};
 
@@ -36,13 +37,19 @@ impl Models {
     }
 
     /// The models of the native `route` as its provider lists them now, which the cache then holds.
-    /// Fails with class `auth` when the route is signed out.
+    /// Fails with class `auth` when the route is signed out, and on route `claude`, whose refresh would
+    /// start Claude Code.
     pub async fn fetch(
         home: &Path,
         route: Route,
         sources: &Sources,
         sign_in: Option<&SignIn>,
     ) -> Result<Models, Failure> {
+        if route == Route::Claude {
+            return Err(Failure::internal(format!(
+                "cielR knows no models of route claude yet; run `{NAME} status --json --route claude --refresh`."
+            )));
+        }
         let chatgpt = match sign_in {
             Some(SignIn::ChatGpt(chatgpt)) => Some(chatgpt),
             _ => None,
@@ -127,6 +134,19 @@ mod tests {
         PLAN_USE, listed, models_answer, offline_sources, sign_in, sources,
     };
     use crate::tools::test_support::Scratch;
+
+    #[test]
+    fn route_claude_starts_no_claude_code_for_a_list_of_models() {
+        let scratch = Scratch::new();
+        let home = scratch.path("home");
+        run(Duration::from_secs(10), async {
+            let sources = offline_sources();
+            let failure = Models::fetch(&home, Route::Claude, &sources, None).await;
+            let message = failure.unwrap_err().message;
+            assert!(message.contains("--route claude --refresh"), "{message}");
+        });
+        assert!(!home.join("status").exists());
+    }
 
     #[test]
     fn a_route_without_models_gets_them_from_its_provider() {
