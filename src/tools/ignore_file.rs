@@ -2,21 +2,24 @@
 //!
 //! The crate turns most lines with a wildcard into a regex. To compile those of a usual `.gitignore`
 //! costs more than the rest of a small search, and few of them match anything. So the crate gets a
-//! line only once an entry comes whose name the line can match.
+//! line only once an entry comes whose name the line can match, and the whole file once that would take
+//! longer.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::str::Chars;
-use std::{env, ffi::OsStr};
+use std::{env, ffi::OsStr, slice};
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob, gitconfig_excludes_path};
 use memchr::memmem;
 
-use crate::limits::IGNORE_FILE_BYTES;
+use crate::limits::{
+    IGNORE_FILE_BYTES, IGNORE_FILE_WILD_RULES, IGNORE_QUESTION_LOOKS, IGNORE_RULE_LOOKS,
+};
 
 /// The rules of 1 file.
 #[derive(Default)]
@@ -29,11 +32,15 @@ pub struct IgnoreFile {
     named: HashMap<Vec<u8>, Vec<usize>>,
     /// Which rules can match others, and what their names have.
     wild: Vec<(usize, NameParts)>,
+    /// All rules. Once it is there, no more of them are compiled alone.
+    whole: OnceCell<Gitignore>,
+    /// How much longer it took so far than to ask `whole` about every entry, in looks at a name. After
+    /// `IGNORE_RULE_LOOKS` for each rule of the file, that is what happens.
+    spent: Cell<usize>,
 }
 
 struct Rule {
-    /// 1 line, or all of a large file.
-    lines: String,
+    line: String,
     only_folders: bool,
     compiled: OnceCell<Gitignore>,
 }
@@ -74,28 +81,25 @@ impl IgnoreFile {
             ..IgnoreFile::default()
         };
         let size: usize = lines.iter().map(String::len).sum();
-        if size > IGNORE_FILE_BYTES {
-            // The crate refuses a set of rules that gets too large, but would take each of them alone.
-            rules.add(lines.join("\n"), None);
-        } else {
-            for line in lines {
-                let entries = entries_of(&line);
-                rules.add(line, entries);
-            }
+        for line in lines {
+            rules.add(line);
+        }
+        if size > IGNORE_FILE_BYTES || rules.wild.len() > IGNORE_FILE_WILD_RULES {
+            rules.spent.set(usize::MAX);
         }
         rules
     }
 
-    /// Adds a rule for these entries, or for any.
-    fn add(&mut self, lines: String, entries: Option<(Name, bool)>) {
+    fn add(&mut self, line: String) {
         let at = self.rules.len();
+        let entries = entries_of(&line);
         let (name, only_folders) = entries.unwrap_or((Name::Has(NameParts::default()), false));
         match name {
             Name::Is(name) => self.named.entry(name.into_bytes()).or_default().push(at),
             Name::Has(parts) => self.wild.push((at, parts)),
         }
         self.rules.push(Rule {
-            lines,
+            line,
             only_folders,
             compiled: OnceCell::new(),
         });
@@ -112,35 +116,56 @@ impl IgnoreFile {
         is_folder: bool,
         path: impl Fn() -> &'a Path,
     ) -> Match<&Glob> {
+        if self.is_empty() {
+            return Match::None;
+        }
+        if self.spent.get() > self.rules.len() * IGNORE_RULE_LOOKS {
+            return self.whole().matched(path(), is_folder);
+        }
+        let name = name.as_encoded_bytes();
+        let named = self.named.get(name).into_iter().flatten().copied();
+        let wild = self.wild.iter().filter(|(_, parts)| parts.are_in(name));
+        let mut can_match = named
+            .chain(wild.map(|(at, _)| *at))
+            .filter(|at| is_folder || !self.rules[*at].only_folders);
+        let (first, second) = (can_match.next(), can_match.next());
+        // To ask `whole` takes as long as to ask 1 rule.
+        let questions = [first, second].iter().flatten().count();
+        let looks = self.wild.len() + questions * IGNORE_QUESTION_LOOKS;
+        let longer = looks.saturating_sub(IGNORE_QUESTION_LOOKS);
+        self.spent.update(|spent| spent + longer);
+        let Some(first) = first else {
+            return Match::None;
+        };
+        if self.whole.get().is_some() || can_match.next().is_some() {
+            return self.whole().matched(path(), is_folder);
+        }
         let ask = |at: usize| {
             let rule = &self.rules[at];
-            if rule.only_folders && !is_folder {
-                return None;
-            }
-            let found = rule.compiled(&self.folder).matched(path(), is_folder);
-            (!found.is_none()).then_some((at, found))
+            let compiled = rule.compiled.get_or_init(|| {
+                self.spent.update(|spent| spent + IGNORE_RULE_LOOKS);
+                compile(&self.folder, slice::from_ref(rule))
+            });
+            compiled.matched(path(), is_folder)
         };
-        let name = name.as_encoded_bytes();
-        let named = self.named.get(name);
-        let named = named.and_then(|rules| rules.iter().rev().find_map(|at| ask(*at)));
-        let wild = (self.wild.iter().rev())
-            .filter(|(_, parts)| parts.are_in(name))
-            .find_map(|(at, _)| ask(*at));
-        let last = named.into_iter().chain(wild).max_by_key(|(at, _)| *at);
-        last.map_or(Match::None, |(_, found)| found)
+        match second {
+            Some(second) => ask(first.max(second)).or(ask(first.min(second))),
+            None => ask(first),
+        }
+    }
+
+    fn whole(&self) -> &Gitignore {
+        self.whole
+            .get_or_init(|| compile(&self.folder, &self.rules))
     }
 }
 
-impl Rule {
-    fn compiled(&self, folder: &Path) -> &Gitignore {
-        self.compiled.get_or_init(|| {
-            let mut rules = GitignoreBuilder::new(folder);
-            for line in self.lines.split('\n') {
-                let _ = rules.add_line(None, line);
-            }
-            rules.build().unwrap_or_else(|_| Gitignore::empty())
-        })
+fn compile(folder: &Path, rules: &[Rule]) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(folder);
+    for rule in rules {
+        let _ = builder.add_line(None, &rule.line);
     }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
 impl NameParts {
@@ -439,11 +464,9 @@ mod tests {
                 text.extend(numbers.pick(&["\n", "\n", "\r\n", "\n\n"]).as_bytes());
             }
             if numbers.below(50) == 0 {
-                text.extend(
-                    "a rule of a large file\n"
-                        .repeat(IGNORE_FILE_BYTES / 20)
-                        .as_bytes(),
-                );
+                let large = "a rule of a large file\n".repeat(IGNORE_FILE_BYTES / 20);
+                let wild = "no*thing\n".repeat(numbers.below(2 * IGNORE_FILE_WILD_RULES));
+                text.extend(numbers.pick(&[&large, &wild]).as_bytes());
             }
             let mut paths = Vec::new();
             while paths.len() < 40 {
@@ -460,6 +483,11 @@ mod tests {
                 let name: std::ffi::OsString =
                     std::os::unix::ffi::OsStringExt::from_vec(b"a\xFFb".to_vec());
                 paths.push((name.into(), false));
+            }
+            if numbers.below(30) == 0 {
+                // Enough for the search to compile the rules at once.
+                let times = IGNORE_RULE_LOOKS / 50;
+                paths = (0..times).flat_map(|_| paths.clone()).collect();
             }
             let found = compare(&text, &paths);
             seen = [seen[0] + found[0], seen[1] + found[1]];

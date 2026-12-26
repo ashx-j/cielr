@@ -170,9 +170,19 @@ pub const GREP_LINE_MAX_BYTES: usize = MIB;
 /// Most `context` lines `grep` shows around a match. A larger value is lowered to this.
 pub const GREP_MAX_CONTEXT_LINES: usize = 50;
 
-/// Bytes of 1 `.gitignore` or the like whose lines a search looks through for each entry. It compiles
-/// all rules of a larger file at once.
+/// Bytes of 1 `.gitignore` or the like whose lines a search compiles one by one, as it needs them. It
+/// compiles all rules of a larger file at once.
 pub const IGNORE_FILE_BYTES: usize = 16 * KIB;
+
+/// The same for its rules with a wildcard, whose names a search looks through for each entry.
+pub const IGNORE_FILE_WILD_RULES: usize = 100;
+
+/// Looks at the name of a rule that take as long as to ask the compiled rules of a file about an entry.
+pub const IGNORE_QUESTION_LOOKS: usize = 8;
+
+/// Looks at a name that a search spends for each rule of an ignore file before it compiles them all at
+/// once. To compile 1 takes as long as 500 to 10,000.
+pub const IGNORE_RULE_LOOKS: usize = 500;
 
 /// Default `limit` of the `find` tool, in paths.
 pub const FIND_DEFAULT_RESULTS: usize = 1000;
