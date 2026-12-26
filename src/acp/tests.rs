@@ -2467,6 +2467,51 @@ fn a_new_session_without_models_names_the_sign_in_or_the_reason() {
     });
 }
 
+/// Unix only: on Windows a file link needs an administrator or Developer Mode.
+#[cfg(unix)]
+#[test]
+fn what_a_client_cannot_show_comes_as_text() {
+    let scratch = Scratch::new();
+    // An instruction file that leads to a private file is left out, which a notice says.
+    std::os::unix::fs::symlink(
+        scratch.home().join("auth.json"),
+        scratch.work().join("AGENTS.md"),
+    )
+    .unwrap();
+    let plan = json!({"calls": [{"name": "propose_plan", "arguments": {"plan": "# Plan"}}],
+        "usage": [10, 0, 1, 0]});
+    let plan = reply(&serde_json::from_value(plan).unwrap(), 0);
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![plan, text_reply("A summary.")]).await;
+        let mut acp = Acp::start(&scratch, &server).await;
+        (acp.client, acp.forms) = ("other", false);
+        let session = acp.new_session(&scratch).await;
+        acp.set_option(3, &session, "mode", "plan").await;
+        let mut told = Vec::new();
+        for (id, text) in [(4, "Plan it."), (5, "/compact")] {
+            acp.send(&[prompt_request(id, &session, text)]).await;
+            loop {
+                let line = acp.next().await;
+                if line["id"] == id {
+                    assert_eq!(line["result"]["stopReason"], "end_turn", "{line}");
+                    break;
+                }
+                assert_ne!(kind(&line), "plan_update", "{line}");
+                if kind(&line) == "agent_message_chunk" {
+                    let text = line["params"]["update"]["content"]["text"].as_str();
+                    told.push(text.unwrap().trim().to_owned());
+                }
+            }
+        }
+        assert!(told[0].starts_with("[cielR] Instruction or skill files were left out. "));
+        assert_eq!(
+            told[1..],
+            ["# Plan", "[cielR] The conversation is compacted."]
+        );
+        acp.end().await;
+    });
+}
+
 #[test]
 fn an_old_list_of_models_is_used_until_the_new_one_is_there() {
     run(LIMIT, async {

@@ -46,6 +46,7 @@ use crate::engine::{
     CompactionState, Ended, Event, Failure, Permission, Prompt, Sink, Steer, Stop, Thread,
     ToolCall, new_id,
 };
+use crate::identity::DISPLAY_NAME;
 use crate::limits::TITLE_FILES;
 use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
@@ -607,6 +608,7 @@ impl<T: Thread + 'static> Session<T> {
         let sink = TurnSink {
             session: &self,
             view: &view,
+            compact: matches!(work, Work::Compact(_)),
         };
         let ended = match work {
             Work::Prompt(prompt) => self.thread.turn(prompt, &sink).await,
@@ -760,6 +762,13 @@ impl<T: Thread + 'static> Session<T> {
     /// Sends one update of `view`'s turn, which names the turn from now on.
     fn update(&self, view: &View, update: SessionUpdate<'_>) {
         self.send_marked(view, update, false, None);
+    }
+
+    /// Shows `text` as a paragraph of the answer, for what the client has no update for.
+    fn tell(&self, view: &View, text: &str) {
+        let text = Cow::Owned(format!("\n\n{text}\n\n"));
+        let content = ContentBlock::Text { text };
+        self.update(view, SessionUpdate::AgentMessageChunk { content });
     }
 
     /// `turn_end` is set on the turn's last update, and `error` when it is a wake that failed.
@@ -956,6 +965,8 @@ pub fn error_data(failure: &Failure) -> Box<ErrorData> {
 struct TurnSink<'s, T> {
     session: &'s Session<T>,
     view: &'s View,
+    /// The turn is a `/compact`.
+    compact: bool,
 }
 
 impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
@@ -1031,6 +1042,9 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                     .collect();
                 session.update(view, SessionUpdate::Plan { entries });
             }
+            Event::PlanProposed { plan } if !session.peer.client.get().plans => {
+                session.tell(view, plan);
+            }
             Event::PlanProposed { plan } => {
                 let plan = ProposedPlan::Markdown {
                     plan_id: new_id(),
@@ -1060,7 +1074,7 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
             }
             Event::Notice { title, description } => {
                 if !session.peer.client.get().notices {
-                    return;
+                    return session.tell(view, &format!("[{DISPLAY_NAME}] {title}. {description}"));
                 }
                 let notice = SessionUpdate::Notice {
                     severity: NoticeSeverity::Warning,
@@ -1071,6 +1085,11 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
             }
             Event::Compaction { id, state } => {
                 if !session.peer.client.get().compactions {
+                    // The turn of a `/compact` has nothing else to show.
+                    if self.compact && matches!(state, CompactionState::Completed { .. }) {
+                        let told = format!("[{DISPLAY_NAME}] The conversation is compacted.");
+                        session.tell(view, &told);
+                    }
                     return;
                 }
                 let (status, summary, error) = match state {

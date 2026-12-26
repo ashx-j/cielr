@@ -127,17 +127,21 @@ pub struct Client {
     pub compactions: bool,
     /// cielR may send a `notice`.
     pub notices: bool,
+    /// cielR may send a `plan_update`, which Ciel takes without offering it.
+    pub plans: bool,
 }
 
 impl InitializeRequest {
     pub fn client(&self) -> Client {
         let offered = &self.client_capabilities;
         let session = offered.session.as_ref();
+        let ciel = (self.client_info.as_ref()).is_some_and(|info| info.name == CIEL_CLIENT);
         Client {
-            ciel: (self.client_info.as_ref()).is_some_and(|info| info.name == CIEL_CLIENT),
+            ciel,
             forms: (offered.elicitation.as_ref()).is_some_and(|e| e.form.is_some()),
             compactions: session.is_some_and(|s| s.compaction.is_some()),
             notices: session.is_some_and(|s| s.notices.is_some()),
+            plans: ciel || offered.plan.is_some(),
         }
     }
 }

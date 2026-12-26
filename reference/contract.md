@@ -166,6 +166,8 @@ From `mcpServers`, cielR uses HTTP servers and ignores any other kind with a war
 
 cielR sends `compaction_update` only when the client's capabilities include `session.compaction`, a `notice` only with `session.notices`, and asks questions only when they include `elicitation.form`. Ciel advertises all 3 (`packages/provider-acp/src/server/AcpSessionRuntime.ts:1887-1900`, `adapter.ts:3059`).
 
+A client that cannot show something gets it as a paragraph of the answer, an `agent_message_chunk`: a proposed plan without the capability `plan`, a notice without `session.notices`, starting with `[cielR]`, and 1 line at the end of a `/compact` without `session.compaction`.
+
 Methods cielR implements: `initialize`, `session/new`, `session/resume`, `session/fork`, `session/close`, `session/prompt`, `session/cancel`, `session/set_config_option`, and the extensions `_cielr/background_stop` ("Extension: background stop") and `_cielr/prewarm` ("Extension: prewarm"). It does not implement `session/load`, `session/set_model` or `session/set_mode`.
 
 ## ACP: other clients
@@ -177,6 +179,7 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 - The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
 - A fork that works deletes the newest thread without a prompt. For any other client that thread may be another chat, so it stays.
 - Every failed request has the code `-32000` ("ACP: errors").
+- A proposed plan comes as `plan_update` although the client does not advertise `plan` ("ACP: plans and todos").
 - The permission request of a `write` or `edit` has no diff, because Ciel shows the call's `rawInput` ("ACP: modes and permissions").
 - A list of models that changed while a thread is open is not announced, because Ciel reads the list from `cielr status`.
 
