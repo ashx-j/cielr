@@ -155,7 +155,11 @@ impl Link {
         ready!(self.poll_flush(cx))?;
         match self {
             Link::Tcp(tcp) => {
-                let sent = ready!(Pin::new(&mut tcp.stream).poll_write_vectored(cx, parts))?;
+                let t = crate::lab::tick();
+                let sent = Pin::new(&mut tcp.stream).poll_write_vectored(cx, parts);
+                crate::lab::add(crate::lab::SOCKET, t);
+                crate::lab::count(crate::lab::WRITES, 1);
+                let sent = ready!(sent)?;
                 tcp.sent += sent as u64;
                 Poll::Ready(Ok(sent))
             }

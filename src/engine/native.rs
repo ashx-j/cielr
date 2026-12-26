@@ -1427,9 +1427,11 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// with its number in `wake`, or none when it may send no request (`Wakes::begin`).
     async fn run(&self, prompt: Option<Prompt>, wake: Option<u32>) -> Result<Stop, Failure> {
         let thread = self.thread;
+        crate::lab::mark("turn");
         if !self.lock_log().await? {
             return Ok(Stop::Cancelled);
         }
+        crate::lab::mark("log locked");
         let _ahead = prompt.as_ref().and_then(|_| thread.open_ahead());
         self.stage_exits(wake).await?;
         let nothing = self.pending.borrow().is_empty();
@@ -1450,12 +1452,15 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 false => Stop::EndTurn,
             });
         }
+        crate::lab::mark("exits staged");
         let Some(prefix) = self.catch_up().await? else {
             return Ok(Stop::Cancelled);
         };
+        crate::lab::mark("caught up");
         let Some(new) = self.uninterrupted(thread.mcp.connect()).await else {
             return Ok(Stop::Cancelled);
         };
+        crate::lab::mark("mcp listed");
         let Some((mut front, read_with_front)) = self.front(prefix, new).await? else {
             return Ok(Stop::Cancelled);
         };
@@ -1483,6 +1488,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 dropped: Vec::new(),
             });
         }
+        crate::lab::mark("prompt staged");
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
         let mut unfinished = 0;
@@ -1503,6 +1509,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Room::Cancelled => return Ok(Stop::Cancelled),
             }
             self.limit_images().await?;
+            crate::lab::mark("room made");
             let finished = match on_heap(self.request(&front.bytes, sign_in.take())).await {
                 Err(failure)
                     if failure.class == ErrorClass::ContextOverflow && !self.answered.get() =>
@@ -1521,6 +1528,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 usage,
                 status,
             } = finished;
+            crate::lab::mark("answer over");
             let calls = match status {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
@@ -1581,7 +1589,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             if complete && !calls.is_empty() {
                 // The loop's top ends the turn when the user interrupted the tools.
+                crate::lab::mark("tools start");
                 sign_in = on_heap(self.run_tools(calls, callees)).await?;
+                crate::lab::mark("tools done");
                 // A proposed plan ends the turn, unless the user steered meanwhile.
                 if self.proposed.take()
                     && !self.cancel.is_cancelled()
@@ -2085,6 +2095,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             };
             read??;
             items.add_new(&self.pending.borrow(), &blobs)?;
+            crate::lab::mark("items listed");
             let request = Request {
                 prefix: front,
                 items: &items.list,

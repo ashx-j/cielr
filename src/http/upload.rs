@@ -107,7 +107,11 @@ impl<'a> Upload<'a> {
         let end = if self.ended { END } else { b"" };
         // In 1 call, because each one starts a TLS record.
         let parts = [&front, chunk, b"\r\n", end].map(IoSlice::new);
-        if let Err(error) = self.connection.link.queue(&parts) {
+        let t = crate::lab::tick();
+        let queued = self.connection.link.queue(&parts);
+        crate::lab::add(crate::lab::SEAL, t);
+        crate::lab::count(crate::lab::BYTES, chunk.len());
+        if let Err(error) = queued {
             self.came = Some(Err(error));
             return false;
         }

@@ -45,7 +45,16 @@ const SUBCOMMANDS: [&str; 7] = [
     "acp", "run", "login", "logout", "status", "skills", "sessions",
 ];
 
+mod lab;
+mod prof;
 fn main() -> ExitCode {
+    lab::start();
+    prof::start();
+    let code = main_();
+    prof::stop();
+    code
+}
+fn main_() -> ExitCode {
     // Lossy, so a non-UTF-8 argument cannot panic. A session id with one fails as no id.
     let args: Vec<String> = std::env::args_os()
         .skip(1)

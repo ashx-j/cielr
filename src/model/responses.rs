@@ -413,7 +413,10 @@ async fn read_log(
     } = wanted;
     let most = |piece: usize, filled: usize| (piece - filled).min(ahead).max(need);
     let len = most(*piece, buffer.filled);
+    let t = crate::lab::tick();
     let cached = log.read_cached(buffer.free(len), at);
+    crate::lab::add(crate::lab::READ, t);
+    crate::lab::count(crate::lab::READS, 1);
     if cached >= need {
         return Ok(cached);
     }
@@ -586,7 +589,9 @@ impl BodyWriter<'_, '_> {
         let Buffer { bytes, filled } = &mut self.buffer;
         let whole = *filled - *filled % PIECE;
         self.upload.write(&bytes[..whole]).await?;
+        let t = crate::lab::tick();
         bytes.copy_within(whole..*filled, 0);
+        crate::lab::add(crate::lab::MOVE, t);
         *filled -= whole;
         Ok(())
     }
@@ -632,7 +637,11 @@ impl BodyWriter<'_, '_> {
             }
             let mut room = (self.piece - self.buffer.filled) / 4 * 4;
             let free = self.buffer.free(room);
-            let len = match open.as_mut().and_then(|image| image.read_cached(free)) {
+            let t = crate::lab::tick();
+            let cached = open.as_mut().and_then(|image| image.read_cached(free));
+            crate::lab::add(crate::lab::READ, t);
+            crate::lab::count(crate::lab::READS, 1);
+            let len = match cached {
                 Some(len) => len,
                 None => {
                     if open.is_some() {
@@ -651,7 +660,9 @@ impl BodyWriter<'_, '_> {
                     len
                 }
             };
+            let t = crate::lab::tick();
             self.buffer.filled += image::encode(self.buffer.free(room), len);
+            crate::lab::add(crate::lab::ENCODE, t);
             self.flush_full().await?;
         }
         Ok(())
@@ -703,8 +714,12 @@ impl BodyWriter<'_, '_> {
                 if *filled > from {
                     return Err(misplaced(slice));
                 }
+                let t = crate::lab::tick();
                 bytes.copy_within(from..from + len, *filled);
+                crate::lab::add(crate::lab::MOVE, t);
+                let t = crate::lab::tick();
                 sum.add(&bytes[*filled..*filled + len]);
+                crate::lab::add(crate::lab::SUM, t);
                 *filled += len;
                 written += len;
                 if written < slice.len {
@@ -834,6 +849,7 @@ impl http::Body for RequestBody<'_> {
         let Buffer { bytes, filled } = &writer.buffer;
         writer.upload.write_last(&bytes[..*filled]).await?;
         self.whole.store(true, Ordering::Relaxed);
+        crate::lab::mark("body over");
         Ok(())
     }
 }
@@ -2003,7 +2019,10 @@ impl<C: Credentials> Client<C> {
                 // The end of a refused upload leaves time to classify what the provider said so far.
                 let refused_until = first_event - MODEL_REFUSAL_PAUSE;
                 unread::CLIENT.before_request().await;
+                crate::lab::mark("connected");
                 let answer = connected.stream(&body, refused_until).await;
+                crate::lab::mark("answer's head");
+                crate::lab::flush();
                 // The provider got nothing, so this is still the same try. A new connection is never
                 // stale.
                 if let Err(Unanswered::Http(http::Error::Stale(..))) = answer {

@@ -65,7 +65,10 @@ impl ClientRequest {
             "session/resume" => Self::ResumeSession(serde_json::from_str(params)?),
             "session/fork" => Self::ForkSession(serde_json::from_str(params)?),
             "session/close" => Self::CloseSession(serde_json::from_str(params)?),
-            "session/prompt" => Self::Prompt(serde_json::from_str(params)?),
+            "session/prompt" => {
+                crate::lab::mark("prompt read");
+                Self::Prompt(serde_json::from_str(params)?)
+            }
             "session/set_config_option" => Self::SetConfigOption(serde_json::from_str(params)?),
             "_cielr/background_stop" => Self::BackgroundStop(serde_json::from_str(params)?),
             _ => return Ok(None),
