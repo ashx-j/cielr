@@ -15,9 +15,9 @@
 //!   becomes an `InputItem` that reads each file as the request is written.
 //! - A request's new input (the prompt, steering messages, the environment item) goes into the
 //!   log only once the model answered it: when its response finished, or failed or was
-//!   interrupted after output began. A prompt the model never answered leaves no trace but the
-//!   end of a turn the client saw, so it is not kept. Once a later prompt came, the ones before
-//!   it have to be answered, so the new input is written while the response still streams
+//!   interrupted after the model began an item. A prompt the model never answered leaves no trace
+//!   but the end of a turn the client saw, so it is not kept. Once a later prompt came, the ones
+//!   before it have to be answered, so the new input is written while the response still streams
 //!   (`Turn::owes_answer`).
 //!
 //! Write order for tools ("Session log" in `PLAN.md`): a response's items, its tool calls among
@@ -2006,10 +2006,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             && prompts.count() > usize::from(turn.queue.is_empty())
     }
 
-    /// Completes once output began and the turn owes an answer. Nothing wakes it when output begins,
-    /// so the same task has to poll it after the request each time.
-    async fn answer_due(&self, output_began: &Cell<bool>) {
-        poll_fn(|_| match output_began.get() {
+    /// Completes once the model began and the turn owes an answer. Nothing wakes it when that
+    /// happens, so the same task has to poll it after the request each time.
+    async fn answer_due(&self, model_began: &Cell<bool>) {
+        poll_fn(|_| match model_began.get() {
             true => Poll::Ready(()),
             false => Poll::Pending,
         })
@@ -2024,7 +2024,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Sends one request and streams its answer. `None` when the user interrupted it. Sets
-    /// `answered` when output began, if the request did not finish.
+    /// `answered` when the model began an item, also one it shows nothing of, if the request did
+    /// not finish.
     async fn request(
         &self,
         front: &[u8],
@@ -2033,7 +2034,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         if !self.warmed().await {
             return Ok(None);
         }
-        let output_began = Cell::new(false);
+        let model_began = Cell::new(false);
         let result = {
             let has_level = self.thread.state.borrow().turn_settings().effort.is_some();
             let efforts = self.sink.efforts();
@@ -2052,18 +2053,18 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 items: &items.list,
             };
             let send = self.thread.client.send_signed(sign_in, &request, |event| {
-                output_began.set(true);
+                model_began.set(true);
                 match event {
                     StreamEvent::TextDelta(text) | StreamEvent::RefusalDelta(text) => {
                         self.emit(Event::Text(text));
                     }
                     StreamEvent::ReasoningDelta(text) => self.emit(Event::Thinking(text)),
-                    StreamEvent::ItemAdded(_) | StreamEvent::ItemDone(_) => {}
+                    StreamEvent::Item => {}
                 }
             });
             let writing = Cell::new(false);
             let mut write = pin!(async {
-                self.answer_due(&output_began).await;
+                self.answer_due(&model_began).await;
                 writing.set(true);
                 let written = on_heap(self.commit(Vec::new(), false)).await;
                 writing.set(false);
@@ -2088,10 +2089,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             }
             result
         };
-        // A request that failed or was interrupted before any output leaves its input
+        // A request that failed or was interrupted before the model began leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
-        if result.as_ref().is_none_or(Result::is_err) && output_began.get() {
+        if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
             self.answered.set(true);
         }
         match result {

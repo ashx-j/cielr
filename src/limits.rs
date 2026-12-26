@@ -1,6 +1,5 @@
 //! Every limit of the "Limits" table in `PLAN.md`. Code that enforces a limit reads it from
 //! here, and each limit gets a test when its behavior is built.
-#![expect(dead_code, reason = "each limit is used once its behavior is built")]
 
 use std::time::Duration;
 
@@ -297,6 +296,7 @@ pub const NOT_LOADED_MAX: usize = 20;
 pub const REPEAT_BLOCK_MIN_BYTES: usize = KIB;
 
 /// How much of a file of root certificates is read at once, a few certificates.
+#[cfg(target_os = "linux")]
 pub const ROOTS_READ_BYTES: usize = 32 * KIB;
 
 /// Time to connect to a model provider, TLS included. Past it the attempt fails as a broken

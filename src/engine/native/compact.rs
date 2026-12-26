@@ -152,7 +152,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// the provider refused the request for good, one of them may be why, and it would be in every
     /// later request too. A log that cannot be read stops `/compact` as well.
     pub(super) fn name_way_out(&self, error: ModelError) -> Failure {
-        let refused = error.class == ErrorClass::Internal && !error.retryable;
+        let refused = error.class == ErrorClass::Internal && !error.retryable && !error.unsent;
         let log = self.thread.paths.log();
         let in_log = error.message.contains(&*log.to_string_lossy());
         let failure = Failure::from(error);
@@ -560,7 +560,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                     role: responses::Role::User,
                     content: vec![Content::Text(text.into())],
                 }];
-                let output_began = Cell::new(false);
+                // Set also when it only thinks and shows nothing, because that costs tokens too.
+                let model_began = Cell::new(false);
                 let sent = Request {
                     prefix: &front,
                     items: &items,
@@ -568,7 +569,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 let result = tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => return Ok(None),
-                    result = self.thread.client.send(&sent, |_| output_began.set(true)) => result,
+                    result = self.thread.client.send(&sent, |_| model_began.set(true)) => result,
                 };
                 match result {
                     Ok(finished) => {
@@ -593,7 +594,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                         Some(error)
                     }
                     Err(error) => {
-                        if unpaid(&error, output_began.get()) {
+                        if unpaid(&error, model_began.get()) {
                             self.recovery(Recovery::Unpaid { request }).await?;
                         }
                         return Err(error.into());
@@ -760,12 +761,13 @@ fn answer_text(finished: &Finished) -> Result<String, Failure> {
 
 /// Whether a failed request cost nothing and may work later as it is: the provider got no
 /// request, or turned it away before it wrote anything because of the account or its own load.
-fn unpaid(error: &ModelError, output_began: bool) -> bool {
+fn unpaid(error: &ModelError, model_began: bool) -> bool {
     let turned_away = matches!(
         error.class,
         ErrorClass::Auth | ErrorClass::UsageLimit | ErrorClass::RateLimit | ErrorClass::Overloaded
     );
-    !output_began && (turned_away || (error.before_stream && error.retryable))
+    let not_answered = error.before_stream && (error.retryable || error.unsent);
+    !model_began && (turned_away || not_answered)
 }
 
 fn already_asked() -> Failure {

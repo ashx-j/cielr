@@ -24,7 +24,8 @@ pub fn first_hop<'a>(url: &'a Url, proxy: Option<&'a Proxy>) -> io::Result<(&'a 
         None => (url.host(), url.port()),
         Some(proxy) => {
             if let Scheme::Socks(scheme) = &proxy.scheme {
-                return Err(io::Error::other(format!("unsupported scheme {scheme}")));
+                let why = format!("unsupported scheme {scheme}");
+                return Err(io::Error::new(io::ErrorKind::Unsupported, why));
             }
             (proxy.host.as_str(), proxy.port)
         }
@@ -173,9 +174,16 @@ impl fmt::Display for NoProxySignIn {
 
 impl std::error::Error for NoProxySignIn {}
 
-/// Whether every other try to connect fails like this.
+/// Whether every other try to connect fails like this: a proxy that wants another sign-in, a SOCKS
+/// proxy (`first_hop`), or a server whose certificate fails its check.
 pub fn is_final(cause: &io::Error) -> bool {
-    (cause.get_ref()).is_some_and(|cause| cause.is::<NoProxySignIn>())
+    cause.get_ref().is_some_and(|inner| {
+        let is_refused = matches!(
+            inner.downcast_ref(),
+            Some(rustls::Error::InvalidCertificate(_))
+        );
+        is_refused || inner.is::<NoProxySignIn>() || cause.kind() == io::ErrorKind::Unsupported
+    })
 }
 
 /// Asks the proxy at the end of `link` for a connection to the server of `url`.

@@ -796,9 +796,11 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
     let scratch = Scratch::new();
     let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"write","arguments":""}}"#;
     let arguments = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x.txt\""}"#;
+    let text =
+        r#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"So"}"#;
     run(LIMIT, async {
         let cut = Reply::Sse(vec![
-            Chunk::Bytes(sse_body(&[CREATED, added, arguments])),
+            Chunk::Bytes(sse_body(&[CREATED, text, added, arguments])),
             Chunk::Cut,
         ]);
         let server = FakeServer::start(vec![cut]).await;
@@ -826,13 +828,80 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         );
         assert!(!scratch.file("x.txt").exists());
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
-        // Output began, so the model got the prompt.
+        // The client saw a part of the answer, so the model got the prompt.
         assert!(seen.contains(&Seen::Kept(1)));
         assert_eq!(server.seen().len(), 1);
         assert_eq!(
             kinds(&scratch, thread.id()),
             ["prefix", "user", "user", "turn_end"]
         );
+    });
+}
+
+#[test]
+fn an_answer_that_breaks_off_unseen_is_asked_for_again_and_its_prompt_is_kept() {
+    let scratch = Scratch::new();
+    let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"write","arguments":""}}"#;
+    let arguments = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x.txt\""}"#;
+    let cut = || {
+        Reply::Sse(vec![
+            Chunk::Bytes(sse_body(&[CREATED, added, arguments])),
+            Chunk::Cut,
+        ])
+    };
+    run(LIMIT, async {
+        let write = call("call_1", "write", json!({"path": "x.txt", "content": "x"}));
+        let replies = vec![cut(), cut(), cut(), answer(&[write]), text_answer("o", "k")];
+        let server = FakeServer::start(replies).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+
+        let (failed, seen) = turn(&thread, "keep the tests").await;
+        assert_eq!(failed.unwrap_err().class, ErrorClass::Internal);
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(server.seen().len(), 2);
+
+        let (result, seen) = turn(&thread, "write it").await;
+        assert_eq!(result, Ok(Stop::EndTurn));
+        let calls = seen.iter().filter(|seen| matches!(seen, Seen::Call(_)));
+        assert_eq!(calls.count(), 1, "{seen:?}");
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(server.seen().len(), 5);
+        let sent = String::from_utf8(body(&server, 4)).unwrap();
+        assert!(sent.contains("keep the tests"), "{sent}");
+    });
+}
+
+#[test]
+fn a_stop_while_the_model_thinks_silently_keeps_the_prompt() {
+    let scratch = Scratch::new();
+    let thinks = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
+    run(LIMIT, async {
+        let begun = Chunk::Bytes(sse_body(&[CREATED, thinks]));
+        let silent = Reply::Sse(vec![begun, Chunk::Hang]);
+        let server = FakeServer::start(vec![silent, text_answer("o", "k")]).await;
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let timing = Timing {
+            between_events: LIMIT,
+            ..fast()
+        };
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let stop = async {
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Nothing tells the client that the model thinks.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            thread.interrupt();
+        };
+        let ((stopped, seen), ()) = join2(turn(&thread, "keep the tests"), stop).await;
+        assert_eq!(stopped, Ok(Stop::Cancelled));
+        assert!(seen.contains(&Seen::Kept(1)), "{seen:?}");
+        assert_eq!(turn(&thread, "go on").await.0, Ok(Stop::EndTurn));
+        let sent = String::from_utf8(body(&server, 1)).unwrap();
+        assert!(sent.contains("keep the tests"), "{sent}");
     });
 }
 

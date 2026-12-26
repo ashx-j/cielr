@@ -1,20 +1,24 @@
 //! Compaction on the native route (`PLAN.md` phase 2), against the fake Responses server.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
+use std::rc::Rc;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
-    CREATED, LIMIT, Scratch, body, done, engine, input, message, new_thread, new_thread_with, open,
-    prompt, settings, turn,
+    CREATED, LIMIT, Scratch, body, done, engine, engine_over, fast, input, message, new_thread,
+    new_thread_with, open, prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
 use crate::engine::native::NativeThread;
 use crate::engine::{CompactionState, Engine, Event, Failure, Permission, Prompt, Sink, Stop};
 use crate::engine::{Thread, ToolCall};
+use crate::http;
+use crate::model::Api;
 use crate::model::testkit::{FakeServer, Reply, run};
 use crate::prompt::repeats::drop_repeats;
 use crate::tools::test_support::in_json;
@@ -287,6 +291,46 @@ fn a_context_overflow_compacts_and_retries_once() {
         assert_eq!(compactions(&events), ["completed"]);
         assert!(!events.iter().any(|e| e.starts_with("kept")), "{events:?}");
         assert_eq!(server.seen().len(), 7);
+    });
+}
+
+#[test]
+fn a_summary_request_that_never_left_goes_out_whole_the_next_time() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let replies = ["One.", "Two.", "SUMMARY"].map(|text| answer(text, 100));
+        let server = FakeServer::start(replies.into()).await;
+        let thread = new_thread(&engine(&scratch, &server), &scratch, None).await;
+        let sink = Recorder::new(272_000);
+        for text in ["first", "second"] {
+            assert_eq!(say(&thread, text, &sink).await, Ok(Stop::EndTurn));
+        }
+        thread.close().await.unwrap();
+        sink.take();
+
+        // cielR speaks no SOCKS, so nothing goes out.
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let engine_there = engine_over(
+            http::Client::through("socks5://127.0.0.1:1"),
+            &scratch,
+            "https://model.test/".to_owned(),
+            Rc::new(RefCell::new(accounts)),
+            Api::ChatGpt,
+            fast(),
+        );
+        let id = thread.id();
+        let there = engine_there.resume(id, settings(None)).await.unwrap();
+        assert!(there.compact(None, &sink).await.result.is_err());
+        assert_eq!(compactions(&sink.take()), ["failed"]);
+        there.close().await.unwrap();
+
+        let engine = engine(&scratch, &server);
+        let back = engine.resume(id, settings(None)).await.unwrap();
+        assert_eq!(back.compact(None, &sink).await.result, Ok(Stop::EndTurn));
+        assert_eq!(compactions(&sink.take()), ["completed"]);
+        assert_eq!(server.seen().len(), 3);
+        let summarized = summary_request(&server, 2);
+        assert!(summarized.contains("first") && summarized.contains("second"));
     });
 }
 

@@ -4,10 +4,6 @@
 //! and `openai`. `anthropic` is how the same client speaks the Messages API on route `anthropic`.
 //! The client asks a `Credentials` for its token, so the sign-in code in `auth/` plugs in without
 //! the client knowing where tokens live.
-#![expect(
-    dead_code,
-    reason = "the ACP layer (phase 2) and the routes of phase 5 use the rest"
-)]
 
 use std::fmt;
 use std::ops::Add;
@@ -32,9 +28,10 @@ pub mod testkit;
 /// fake.
 ///
 /// The client calls `token` before each request. After a 401 it calls `refresh` with the token
-/// that failed, at most once per request, and never twice at once in one process: concurrent
-/// 401s wait for the first refresh and reuse its token (`responses::Client::send`). Across
-/// processes the implementation guards the refresh itself, under its file lock.
+/// that failed, at most once per request, and never twice at once: concurrent 401s wait for the
+/// first refresh and reuse its token (`responses::Client::send`). Each thread has its own client,
+/// so the implementation guards the refresh between clients and processes itself, under the lock
+/// of the sign-in file.
 pub trait Credentials {
     /// The token to send now. An implementation refreshes first when the token expires within
     /// 60 s. Fails with class `auth` when the route or the thread's registration is signed out.
@@ -127,6 +124,10 @@ impl Api {
     }
 
     /// Where model requests go.
+    #[allow(
+        dead_code,
+        reason = "`endpoints` keeps tests and `fake-endpoint` builds away from the providers"
+    )]
     pub fn url(self) -> &'static str {
         match self {
             Api::ChatGpt | Api::OpenAi => responses::URL,
@@ -193,10 +194,14 @@ pub struct ModelError {
     /// token to send. The provider then never got the prompt, which the contract's `kept` rule
     /// reads. A timeout waiting for the answer counts as no answer.
     pub before_stream: bool,
+    /// The provider never had the whole request of any attempt, so it did no work.
+    pub unsent: bool,
+    /// The stream had begun and then went silent until its deadline.
+    pub silent: bool,
 }
 
 impl ModelError {
-    /// An error with no reset time, no provider code or param, and `before_stream` false.
+    /// An error with no reset time, no provider code or param, and the last 3 false.
     pub fn new(class: ErrorClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -206,6 +211,8 @@ impl ModelError {
             code: None,
             param: None,
             before_stream: false,
+            unsent: false,
+            silent: false,
         }
     }
 }

@@ -13,7 +13,7 @@
 //!    events come back through a callback, and `send` returns the finished items and the usage.
 //!
 //! The request and stream rules are "Request and stream rules for every Responses route" in
-//! `reference/native-routes.md`: retries before the first output event, deadlines per request,
+//! `reference/native-routes.md`: retries before the first output, deadlines per request,
 //! usage limits never retried, and 1 token refresh after a 401.
 
 use std::borrow::Cow;
@@ -443,6 +443,11 @@ fn check(slice: &LogSlice, sum: u64) -> Result<(), Stop> {
     checked.map_err(|error| Stop::Io(slice.log.path().to_owned(), error))
 }
 
+/// `slice` begins before the end of the item in front of it, or right there.
+fn misplaced(slice: &LogSlice) -> Stop {
+    Stop::Io(slice.log.path().to_owned(), slice.log.has_changed())
+}
+
 /// The part of the session log the `anthropic` route read last. Items mostly follow each other in
 /// the log, so a read brings the next ones along.
 pub(super) struct LogWindow<'r> {
@@ -667,7 +672,7 @@ impl BodyWriter<'_, '_> {
                 self.write(b",").await?;
             }
             let at = slice.at + written as u64;
-            let ahead = (end - at) as usize;
+            let ahead = end.checked_sub(at).ok_or_else(|| misplaced(slice))? as usize;
             if self.piece - self.buffer.filled < LOG_READ_MIN.min(ahead) {
                 self.flush().await?;
             }
@@ -687,15 +692,19 @@ impl BodyWriter<'_, '_> {
                 if place >= at + read as u64 {
                     break;
                 }
-                let from = start + (place - at) as usize;
+                let gap = place.checked_sub(at).ok_or_else(|| misplaced(slice))?;
+                let from = start + gap as usize;
                 let len = (slice.len - written).min(end - from);
-                sum.add(&bytes[from..from + len]);
                 if from > start {
-                    // The log has more than this 1 byte between two items.
                     bytes[*filled] = b',';
                     *filled += 1;
                 }
+                // The log has a byte or more between two items, which the comma goes over.
+                if *filled > from {
+                    return Err(misplaced(slice));
+                }
                 bytes.copy_within(from..from + len, *filled);
+                sum.add(&bytes[*filled..*filled + len]);
                 *filled += len;
                 written += len;
                 if written < slice.len {
@@ -834,19 +843,25 @@ impl http::Body for RequestBody<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// What the engine hears while a response streams, borrowed from the stream: copy what you
-/// keep. Only output events are reported, and `send` retries only before the first one, so no
-/// event is reported twice. A function call seen here runs only if `send` returns it in
-/// `Finished::items`: a stream that breaks off fails the request.
+/// keep. `send` sends a request again only before the client was shown anything (`is_output`), so
+/// nothing is shown twice. A function call runs only if `send` returns it in `Finished::items`, and no
+/// event tells of one before that.
 #[derive(Debug)]
 pub enum StreamEvent<'a> {
     TextDelta(&'a str),
     RefusalDelta(&'a str),
     /// Reasoning summary or reasoning text. A summary part ends with `"\n\n"`, as in lunR.
     ReasoningDelta(&'a str),
-    /// An output item began, such as a function call whose arguments are still streaming.
-    ItemAdded(&'a RawValue),
-    /// An output item finished. The same bytes are in `Finished::items`.
-    ItemDone(&'a RawValue),
+    /// The model began or finished an item, such as a function call or thinking it streams nothing
+    /// of. It comes again when the request is sent again.
+    Item,
+}
+
+impl StreamEvent<'_> {
+    /// Whether the engine shows it to the client. After it the request is not sent again.
+    pub fn is_output(&self) -> bool {
+        !matches!(self, StreamEvent::Item)
+    }
 }
 
 /// A response that streamed to its end.
@@ -1079,7 +1094,7 @@ struct Stream {
     /// The connection took the whole request, as `RequestBody::whole` says.
     whole: Arc<AtomicBool>,
     items: Vec<Box<RawValue>>,
-    /// An output event arrived, so the attempt can no longer be retried.
+    /// Output arrived (`StreamEvent::is_output`), so the attempt can no longer be retried.
     output: bool,
     /// When the last event arrived. Once set, the deadline is the one between events. Comment
     /// lines, which carry no event, do not move it.
@@ -1128,13 +1143,12 @@ impl Stream {
         remedy: &str,
     ) -> Result<Option<Finished>, Failure> {
         if let Some(message) = &mut self.message {
-            let heard = message.handle(data, &mut self.items, on_event);
+            let heard = message.handle(data, &mut self.items, &mut |event: StreamEvent<'_>| {
+                self.output |= event.is_output();
+                on_event(event);
+            });
             return match heard.map_err(|error| self.malformed_event(&error))? {
                 Heard::Nothing => Ok(None),
-                Heard::Output => {
-                    self.output = true;
-                    Ok(None)
-                }
                 Heard::Finished(finished) => Ok(Some(finished)),
                 Heard::Failed => Err(self.provider_failure(data, remedy)),
             };
@@ -1158,23 +1172,13 @@ impl Stream {
             "response.reasoning_summary_part.done" => {
                 self.emit(on_event, StreamEvent::ReasoningDelta("\n\n"));
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                self.output = true;
-            }
-            "response.output_item.added" => {
-                if let Some(item) = event.item {
-                    self.emit(on_event, StreamEvent::ItemAdded(item));
-                }
-            }
+            "response.output_item.added" => self.emit(on_event, StreamEvent::Item),
             "response.output_item.done" => {
                 let item = event
                     .item
                     .ok_or_else(|| self.fatal("An output item ended without the item", None))?;
-                self.output = true;
                 self.items.push(item.to_owned());
-                on_event(StreamEvent::ItemDone(
-                    self.items.last().expect("just pushed"),
-                ));
+                self.emit(on_event, StreamEvent::Item);
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 let response = event.response.transpose().map_err(|error| {
@@ -1213,7 +1217,7 @@ impl Stream {
     }
 
     fn emit(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>), event: StreamEvent<'_>) {
-        self.output = true;
+        self.output |= event.is_output();
         on_event(event);
     }
 
@@ -1235,7 +1239,9 @@ impl Stream {
             Some(_) => "The provider went silent mid-stream",
             None => "The provider sent no event in time",
         };
-        self.broken(lead, None)
+        let mut failure = self.broken(lead, None);
+        failure.error.silent = self.last_event.is_some();
+        failure
     }
 
     /// The connection broke off or went silent after the provider had the request. Retried only
@@ -1283,8 +1289,10 @@ impl Stream {
 enum Next {
     /// Retry after the backoff, or after the wait the provider asked for.
     Retry(Option<Duration>),
+    /// Retry at once, or after the backoff when an earlier attempt failed too.
+    RetryAtOnce,
     /// Retry after the backoff, though the provider may have worked on this attempt. At most
-    /// `Api::resends` times.
+    /// `Client::resends` times.
     Resend,
     /// Refresh the token and retry, once per request. A second time it is `Stop`.
     Refresh,
@@ -1374,7 +1382,7 @@ pub(super) fn classify(
     } else if status == Some(429) || named(&RATE_LIMIT_CODES) {
         let lead = "The provider's rate limit was hit".to_owned();
         (ErrorClass::RateLimit, Next::Retry(retry_after), lead)
-    } else if matches!(status, Some(500 | 502 | 503 | 504 | 529)) || named(&SERVER_ERROR_CODES) {
+    } else if matches!(status, Some(408 | 500..=599)) || named(&SERVER_ERROR_CODES) {
         let lead = "The provider failed".to_owned();
         (ErrorClass::Overloaded, Next::Retry(retry_after), lead)
     } else {
@@ -1397,6 +1405,8 @@ pub(super) fn classify(
             code: code.map(str::to_owned),
             param: field("param").map(str::to_owned),
             before_stream: false,
+            unsent: false,
+            silent: false,
         },
         next,
     }
@@ -1513,8 +1523,8 @@ fn retry_after(headers: &Headers) -> Option<Duration> {
 // Client
 // ---------------------------------------------------------------------------------------------
 
-/// The process's one HTTP client, for every model request and the model list. It is made at
-/// the first request and kept.
+/// Makes an HTTP client. A process calls it once at its start and shares the client among all its
+/// requests, so that they reuse its connections.
 pub fn http_client() -> Result<http::Client, http::Error> {
     http::Client::new()
 }
@@ -1599,11 +1609,15 @@ struct With<'a> {
     reading: &'a Reading,
 }
 
+const CONNECTION_FAILED: &str = "The connection to the provider failed";
+
 /// How `Client::attempt` got no answer from `send`.
 enum NoAnswer {
     /// The session log or an image file could not be read.
     Body(PathBuf, io::Error),
     Http(http::Error),
+    /// The upload stopped and the connection did not say why.
+    Closed,
     Deadline(&'static str),
 }
 
@@ -1651,12 +1665,12 @@ impl<C: Credentials> Client<C> {
         self
     }
 
-    /// Sends one model request and streams its answer. `on_event` hears each output event as
+    /// Sends one model request and streams its answer. `on_event` hears each `StreamEvent` as
     /// it arrives. Returns the finished items and the usage, or the contract's error class.
     ///
-    /// Before the first output event, a refused, reset or silent connection, a 429 without a
-    /// usage limit, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
-    /// retried, up to `Timing::max_retries` times, `Api::resends` of them after the provider had
+    /// Before the first output, a refused, reset or silent connection, a 429 without a usage
+    /// limit, a 408, a 5xx, and a `server_error` or `rate_limit_exceeded` inside the stream are
+    /// retried, up to `Timing::max_retries` times, `Client::resends` of them after the provider had
     /// the whole request. A 401 refreshes the token once and retries, where a token renews.
     /// Dropping the future stops the request, also during a wait.
     pub async fn send(
@@ -1735,6 +1749,12 @@ impl<C: Credentials> Client<C> {
         self.send_on(way, None, request, on_event).await
     }
 
+    /// How many resends in a row an answer gets that failed with `error`, after the provider may
+    /// have worked on it. A silent stream took minutes already.
+    fn resends(&self, error: &ModelError) -> u32 {
+        if error.silent { 1 } else { self.api.resends() }
+    }
+
     async fn send_on(
         &self,
         way: Way<'_>,
@@ -1749,7 +1769,8 @@ impl<C: Credentials> Client<C> {
                 token.map_err(|error| before_stream(error, false))?
             }
         };
-        let (mut retries, mut resends, mut reached) = (0, 0, false);
+        let (mut retries, mut resends) = (0, 0);
+        let (mut reached, mut sent) = (false, false);
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
         loop {
@@ -1766,6 +1787,8 @@ impl<C: Credentials> Client<C> {
             };
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
+            sent |= !failure.error.unsent;
+            failure.error.unsent = !sent;
             match failure.next {
                 Next::Refresh if renewable => {
                     renewable = false;
@@ -1782,8 +1805,15 @@ impl<C: Credentials> Client<C> {
                     sleep(self.timing.delay(retries, asked)).await;
                     retries += 1;
                 }
+                Next::RetryAtOnce if retries < self.timing.max_retries => {
+                    if retries > 0 {
+                        sleep(self.timing.delay(retries, None)).await;
+                    }
+                    retries += 1;
+                }
                 Next::Resend
-                    if retries < self.timing.max_retries && resends < self.api.resends() =>
+                    if retries < self.timing.max_retries
+                        && resends < self.resends(&failure.error) =>
                 {
                     sleep(self.timing.delay(retries, None)).await;
                     retries += 1;
@@ -1794,7 +1824,7 @@ impl<C: Credentials> Client<C> {
         }
     }
 
-    /// A new token after `failed` got a 401. One refresh runs at a time in the process, and a
+    /// A new token after `failed` got a 401. One refresh of this client runs at a time, and a
     /// request that waited for it uses the token it made.
     async fn refresh(&self, failed: &str) -> Result<String, ModelError> {
         let _one_at_a_time = self.refreshing.lock().await;
@@ -1826,7 +1856,7 @@ impl<C: Credentials> Client<C> {
         };
         stream.pass_piece(on_event);
         let again = match failure.next {
-            Next::Retry(_) | Next::Resend => true,
+            Next::Retry(_) | Next::RetryAtOnce | Next::Resend => true,
             Next::Refresh => self.credentials.renews(),
             Next::Stop => false,
         };
@@ -1840,6 +1870,7 @@ impl<C: Credentials> Client<C> {
             let before_stream = failure.error.before_stream;
             failure = stream.unreadable(&path, &error);
             failure.error.before_stream = before_stream;
+            failure.error.unsent = true;
         }
         Err(failure)
     }
@@ -1967,9 +1998,7 @@ impl<C: Credentials> Client<C> {
                 return answer.map_err(|why| match why {
                     Unanswered::Http(error) => NoAnswer::Http(error),
                     Unanswered::Body(Stop::Io(path, error)) => NoAnswer::Body(path, error),
-                    Unanswered::Body(Stop::Closed) => {
-                        unreachable!("only a broken upload is closed")
-                    }
+                    Unanswered::Body(Stop::Closed) => NoAnswer::Closed,
                 });
             }
         });
@@ -1977,34 +2006,38 @@ impl<C: Credentials> Client<C> {
             .unwrap_or_else(|_| Err(NoAnswer::Deadline("answer")));
 
         // Without the whole request the provider did no work, so sending it again costs nothing.
-        let whole = stream.whole.load(Ordering::Relaxed);
+        let unsent = !stream.whole.load(Ordering::Relaxed);
         let unanswered = |lead: &str, detail| {
             let mut failure = Stream::default().broken(lead, detail);
-            if !whole {
+            if unsent {
                 failure.next = Next::Retry(None);
             }
             failure
         };
-        let mut response = match answer {
-            Ok(response) => response,
-            Err(NoAnswer::Body(path, error)) => return Err(stream.unreadable(&path, &error)),
-            // A bad URL or header: a retry would fail the same way.
-            Err(NoAnswer::Http(error @ http::Error::Unusable(..))) => {
-                let lead = "The request to the provider could not be built";
-                return Err(stream.fatal(lead, Some(error.to_string())));
-            }
-            Err(NoAnswer::Http(error)) => {
-                let lead = "The connection to the provider failed";
-                if error.is_final() {
-                    return Err(stream.fatal(lead, Some(error.to_string())));
+        let mut response = answer.map_err(|why| {
+            let mut failure = match why {
+                NoAnswer::Body(path, error) => stream.unreadable(&path, &error),
+                NoAnswer::Http(error @ http::Error::Unusable(..)) => {
+                    let lead = "The connection to the provider cannot work";
+                    stream.fatal(lead, Some(error.to_string()))
                 }
-                return Err(unanswered(lead, Some(error.to_string())));
-            }
-            Err(NoAnswer::Deadline(what)) => {
-                let lead = format!("The provider did not {what} in time");
-                return Err(unanswered(&lead, None));
-            }
-        };
+                NoAnswer::Http(error) => {
+                    let mut failure = unanswered(CONNECTION_FAILED, Some(error.to_string()));
+                    // The server closed a connection that was open. Another one most likely works.
+                    if unsent && matches!(error, http::Error::Send(..)) {
+                        failure.next = Next::RetryAtOnce;
+                    }
+                    failure
+                }
+                NoAnswer::Closed => unanswered(CONNECTION_FAILED, None),
+                NoAnswer::Deadline(what) => {
+                    let lead = format!("The provider did not {what} in time");
+                    unanswered(&lead, None)
+                }
+            };
+            failure.error.unsent = unsent;
+            failure
+        })?;
         stream.request_id = request_id(response.headers());
 
         if !response.is_success() {
@@ -2580,6 +2613,20 @@ mod tests {
     }
 
     #[test]
+    fn a_408_and_every_5xx_are_retried() {
+        run(LIMIT, async {
+            for status in [408, 500, 501, 520, 599] {
+                let failed = Reply::status(status, &[], "{}");
+                let server = FakeServer::start(vec![failed, hello()]).await;
+                let client = client(server.url(), fast());
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert!(result.is_ok(), "{status}: {result:?}");
+                assert_eq!(server.seen().len(), 2, "{status}");
+            }
+        });
+    }
+
+    #[test]
     fn a_429_usage_limit_fails_at_once() {
         run(LIMIT, async {
             let limited = Reply::status(
@@ -2778,14 +2825,23 @@ mod tests {
         let unavailable = r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_unavailable","message":"busy"}}}"#;
         let arguments =
             r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}"#;
+        let thought =
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Hm"}"#;
         let reasoning_done = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
         let cut_after =
             |event| Reply::Sse(vec![Part::Bytes(sse_body(&[CREATED, event])), Part::Cut]);
         let cases = [
-            // The control: before any output the same failure is retried.
             (
                 "a failure before output",
                 Reply::sse(&[CREATED, unavailable]),
+                2,
+            ),
+            // The client saw none of it.
+            ("a cut after an item began", cut_after(MESSAGE_ADDED), 2),
+            ("a cut after a finished item", cut_after(reasoning_done), 2),
+            (
+                "a cut after function call arguments",
+                cut_after(arguments),
                 2,
             ),
             (
@@ -2793,12 +2849,7 @@ mod tests {
                 Reply::sse(&[CREATED, &delta("Hel"), unavailable]),
                 1,
             ),
-            (
-                "a cut after function call arguments",
-                cut_after(arguments),
-                1,
-            ),
-            ("a cut after a finished item", cut_after(reasoning_done), 1),
+            ("a cut after a thought", cut_after(thought), 1),
         ];
         for (case, reply, requests) in cases {
             run(LIMIT, async {
@@ -2815,7 +2866,7 @@ mod tests {
     fn a_key_pays_for_at_most_1_request_the_provider_may_have_worked_on() {
         run(LIMIT, async {
             // The answer began and broke off before any output, as while a model reasons.
-            let cut = || Reply::sse(&[CREATED]);
+            let cut = || Reply::sse(&[CREATED, MESSAGE_ADDED]);
             let server = FakeServer::start(vec![cut(), cut(), hello()]).await;
             let client = client(server.url(), fast()).on(Api::OpenAi);
             let (result, _) = send_text(&client, &[user("hi")]).await;
@@ -2868,6 +2919,91 @@ mod tests {
                 assert!(sent.is_err());
                 assert_eq!(requests.get(), expected, "{api:?}, whole: {whole}");
             }
+        });
+    }
+
+    #[test]
+    fn a_stream_that_went_silent_is_asked_for_1_more_time() {
+        run(LIMIT, async {
+            let begun = || Part::Bytes(sse_body(&[CREATED, MESSAGE_ADDED]));
+            let silent = || Reply::Sse(vec![begun(), Part::Hang]);
+            let cut = || Reply::Sse(vec![begun(), Part::Cut]);
+            for (api, replies, requests) in [
+                (Api::ChatGpt, vec![silent(), hello()], 2),
+                (Api::ChatGpt, vec![silent(), silent(), hello()], 2),
+                (Api::OpenAi, vec![silent(), silent(), hello()], 2),
+                (Api::ChatGpt, vec![cut(), cut(), cut(), hello()], 4),
+            ] {
+                let answers = replies.len() == requests;
+                let server = FakeServer::start(replies).await;
+                let timing = Timing {
+                    between_events: Duration::from_millis(200),
+                    ..fast()
+                };
+                let client = client(server.url(), timing).on(api);
+                let (result, _) = send_text(&client, &[user("hi")]).await;
+                assert_eq!(result.is_ok(), answers, "{result:?}");
+                assert_eq!(server.seen().len(), requests);
+            }
+        });
+    }
+
+    #[test]
+    fn a_connection_that_breaks_during_the_upload_is_replaced_at_once_the_first_time() {
+        let backoff = Duration::from_millis(1500);
+        run(LIMIT, async {
+            // Up to 1 more backoff of a wait is random, and the rest is for a slow machine.
+            for (breaks, took_from, took_to) in [(1, 0, 1), (2, 2, 4)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/", listener.local_addr().unwrap());
+                let serve = async {
+                    for _ in 0..breaks {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let _ = socket.read(&mut [0; 5000]).await;
+                    }
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (mut read, mut last) = (vec![0; 1 << 16], Vec::new());
+                    while !last.ends_with(b"0\r\n\r\n") {
+                        let count = socket.read(&mut read).await.unwrap();
+                        last.drain(..last.len().saturating_sub(5));
+                        last.extend_from_slice(&read[..count]);
+                    }
+                    let mut answer =
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n".to_vec();
+                    answer.extend(sse_body(&[CREATED, MESSAGE_DONE, COMPLETED]));
+                    socket.write_all(&answer).await.unwrap();
+                };
+                let timing = Timing { backoff, ..fast() };
+                // More than the connection takes in before the server reads.
+                let items: Vec<InputItem> = (0..800).map(|_| user(&"a".repeat(10_000))).collect();
+                let client = client(url, timing);
+                let started = Instant::now();
+                let ((sent, _), ()) = join2(send_text(&client, &items), serve).await;
+                sent.expect("the last try finished");
+                let took = started.elapsed();
+                let expected = took_from * backoff..took_to * backoff;
+                assert!(expected.contains(&took), "{breaks}: {took:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_connection_says_why() {
+        run(LIMIT, async {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://me:secret@{}/", gone.local_addr().unwrap());
+            drop(gone);
+            // Windows takes 2 s to say that a port is closed.
+            let timing = Timing {
+                connect: LIMIT,
+                first_event: LIMIT,
+                max_retries: 0,
+                ..fast()
+            };
+            let (sent, _) = send_text(&client(url, timing), &[user("hi")]).await;
+            let message = sent.unwrap_err().message;
+            assert!(message.contains("(os error "), "{message}");
+            assert!(!message.contains("secret"), "{message}");
         });
     }
 
@@ -3626,33 +3762,27 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_cut_mid_tool_call_fails() {
+    fn a_call_that_broke_off_is_not_in_the_answer_to_the_next_try() {
         let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"cielr","name":"bash","arguments":""}}"#;
         let args = r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"command\":\"rm"}"#;
+        // A model that reasons finishes this before its call.
+        let thought = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#;
         run(LIMIT, async {
             let cut = Reply::Sse(vec![
-                Part::Bytes(sse_body(&[CREATED, added, args])),
+                Part::Bytes(sse_body(&[CREATED, thought, added, args])),
                 Part::Cut,
             ]);
             let server = FakeServer::start(vec![cut, hello()]).await;
             let client = client(server.url(), fast());
-            let prefix = prefix();
-            let mut done = 0;
-            let result = client
-                .send(
-                    &Request {
-                        prefix: &prefix,
-                        items: &[user("hi")],
-                    },
-                    |event| {
-                        done += usize::from(matches!(event, StreamEvent::ItemDone(_)));
-                    },
-                )
-                .await;
-            let error = result.expect_err("a cut stream fails");
-            assert_eq!(error.class, ErrorClass::Internal);
-            assert_eq!(done, 0, "no tool call finished");
-            assert_eq!(server.seen().len(), 1, "output began, so no retry");
+            let (result, text) = send_text(&client, &[user("hi")]).await;
+            let items = result.expect("the second try finished").items;
+            assert_eq!(text, "Hello");
+            let views: Vec<_> = items.iter().map(|item| view(item)).collect();
+            assert!(
+                matches!(&views[..], [Ok(ItemView::Message { .. })]),
+                "{views:?}"
+            );
+            assert_eq!(server.seen().len(), 2);
         });
     }
 
@@ -3918,6 +4048,47 @@ mod tests {
                 });
                 let same = collect_body(&read).await == collect_body(&held).await;
                 assert!(same, "{left} bytes left in the first piece");
+            }
+        });
+    }
+
+    #[test]
+    fn items_of_the_log_that_touch_or_overlap_fail_the_request() {
+        let text = RawValue::from_string(format!("\"{}\"", "ab".repeat(100))).unwrap();
+        let (_home, history) = history_of(vec![Record::Assistant(text.clone())]);
+        let item = (history.entries().iter())
+            .find_map(|entry| entry.record.item())
+            .unwrap();
+        let whole = history.slice(item);
+        let part = |range: std::ops::Range<usize>| InputItem::Logged {
+            slice: LogSlice {
+                at: whole.at + range.start as u64,
+                len: range.len(),
+                sum: Sum::of(&text.get().as_bytes()[range]),
+                ..whole.clone()
+            },
+            kind: None,
+        };
+        run(LIMIT, async {
+            for (ranges, goes_out) in [
+                (vec![0..50, 51..202], true),
+                (vec![0..50, 50..202], false),
+                (vec![0..50, 50..100, 101..202], false),
+                (vec![0..50, 40..202], false),
+                (vec![100..202, 0..50], false),
+            ] {
+                let items: Vec<InputItem> = ranges.iter().cloned().map(part).collect();
+                let server = FakeServer::start(vec![hello()]).await;
+                let (sent, _) = send_text(&client(server.url(), fast()), &items).await;
+                assert_eq!(sent.is_ok(), goes_out, "{ranges:?}");
+                assert_eq!(server.seen().len(), usize::from(goes_out), "{ranges:?}");
+                if let Err(error) = sent {
+                    assert!(error.message.starts_with("Could not read"), "{error}");
+                    assert_eq!(
+                        (error.class, error.retryable),
+                        (ErrorClass::Internal, false)
+                    );
+                }
             }
         });
     }

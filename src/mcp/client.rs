@@ -907,9 +907,7 @@ impl Http {
         let response = match timeout_at(deadline, exchange).await {
             Ok(Ok(response)) => response,
             Ok(Err(http::Error::Unusable(why, _))) => {
-                return Err(Failure::Refused(format!(
-                    "could not take the request: {why}"
-                )));
+                return Err(Failure::Refused(format!("cannot be used: {why}")));
             }
             Ok(Err(error @ (http::Error::Connect(..) | http::Error::Stale(..)))) => {
                 asked.store(false, Ordering::Relaxed);

@@ -191,7 +191,10 @@ fn a_host_that_nobody_filled_in_fails_before_any_connection() {
     let request = Request::new("GET", url("http://{host}/a"));
     let error = run(LIMIT, async { plain().send(request, b"").await.map(drop) }).unwrap_err();
     assert!(matches!(error, Error::Unusable(..)), "{error:?}");
-    assert_eq!(error.to_string(), "builder error for url (http://{host}/a)");
+    assert_eq!(
+        error.to_string(),
+        "cannot send the request for url (http://{host}/a): Parsed Url is not a valid Uri"
+    );
     assert_eq!(error.cause(), "Parsed Url is not a valid Uri");
 }
 
@@ -498,7 +501,10 @@ fn a_request_goes_out_once() {
         assert_eq!(sent.cause(), "connection closed before message completed");
         assert_eq!(
             sent.to_string(),
-            format!("error sending request for url (http://127.0.0.1:{port}/)")
+            format!(
+                "error sending request for url (http://127.0.0.1:{port}/): {}",
+                sent.cause()
+            )
         );
     });
     server.join().unwrap();
@@ -1298,7 +1304,7 @@ fn a_certificate_for_another_name_or_from_nobody_fails() {
         run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err()
     };
     let other_name = ask(trusting(), "127.0.0.1");
-    assert!(matches!(other_name, Error::Connect(..)), "{other_name:?}");
+    assert!(matches!(other_name, Error::Unusable(..)), "{other_name:?}");
     assert!(
         other_name.cause().contains("certificate not valid"),
         "{}",
@@ -1468,9 +1474,9 @@ fn a_proxy_that_opens_no_tunnel_fails_the_request() {
         let request = Request::new("GET", url("https://model.test/"));
         let client = through(Scheme::Http, port);
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
-        assert!(matches!(failed, Error::Connect(..)), "{failed:?}");
+        let is_final = matches!(failed, Error::Unusable(..));
+        assert_eq!(is_final, why.ends_with("required"), "{failed:?}");
         assert_eq!(failed.cause(), why);
-        assert_eq!(failed.is_final(), why.ends_with("required"));
         server.join().unwrap();
     }
 }
@@ -1499,6 +1505,7 @@ fn a_socks_proxy_fails_every_request() {
     for address in ["http://a.test/", "https://a.test/"] {
         let request = Request::new("GET", url(address));
         let failed = run(LIMIT, async { client.send(request, b"").await.map(drop) }).unwrap_err();
+        assert!(matches!(failed, Error::Unusable(..)), "{failed:?}");
         assert_eq!(failed.cause(), "unsupported scheme socks5");
     }
 }
