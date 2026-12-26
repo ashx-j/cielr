@@ -9,7 +9,7 @@ a proxy and P-256 only, which no user has. The servers are this process and a sh
 connection also wait for the round trip of TCP. Measure starts and resumes with and without it, because work that waits for a server
 costs nothing next to one on the same machine. In ab.py it is `start+real+far` or `start+real+far=60`. A name lookup stays near.
 `recorded` replays how the real provider sent 3 answers on 2026-12-25 (climb/reads): each network read comes at its time, with its bytes
-and its number of events. It takes 50 s: a turn with the 3 as tool calls, then 3 turns with them as text. Every idea about streamed
+and its number of events. It takes 80 s: a turn with the 3 as tool calls, then 3 turns with them as text, and 3 as thinking. Every idea about streamed
 answers shows its gain here, because the provider sends bursts of 1 to 10 reads about every 320 ms, and not 1 piece every 5 ms.
 `search` plays ls, find and grep in a project with git's files (search.py). The other scenarios search only a plain folder.
 cielR runs on 1 processor. The client and the fake model run on those of the other physical cores, as in the exam, since no provider
@@ -252,7 +252,7 @@ class Recorded(Model):
 def recorded(l):
     """CPU, lines, wakes and delays for answers at the pace of the real provider."""
     wrote = {n: l.write() for n in (1, 2, 4)}; text = {n: l.text(5000 if n < 4 else 2100) for n in (1, 2, 4)}
-    l.model = Recorded(l, [*([{**w, "as": n}] for n, w in wrote.items()), [{"text": "ok"}], *([{"text": t, "as": n}] for n, t in text.items())]).fork(); script = l.model.script
+    l.model = Recorded(l, [*([{**w, "as": n}] for n, w in wrote.items()), [{"text": "ok"}], *([{kind: t, "as": n}] for kind in ("text", "think") for n, t in text.items())]).fork(); script = l.model.script
     def switches(pid): return sum(int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)", p.read_text(), re.M)[1]) for p in Path(f"/proc/{pid}/task").glob("*/status"))
     def ask():
         l.model.reqs.append(None); c, w, n = x.cpu(), switches(x.pid), len(x.ups); x.ask(script); at, r = x.wait(); assert r["stopReason"] == "end_turn", r
@@ -260,19 +260,21 @@ def recorded(l):
     try:
         x = l.start(); x.new(); out = {}
         cpu, wakes, ups, _ = ask(); out["args"] = {"cpu": cpu, "wakes": wakes, "lines": len(ups)}
-        told = [ask() for _ in text]; notes = [json.loads(n) for n in l.model.notes.read_text().splitlines()][-len(told):]; late, firsts, lasts, ends = [], [], [], []
-        for (_, _, ups, answered), note, t in zip(told, notes, text.values()):
-            got = [(at, u["params"]["update"]["content"]["text"]) for at, u in ups if u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
-            assert "".join(g for _, g in got) == t, "the text is another one"
-            due, seen, mine = iter(note["left"]), 0, []; sent, upto = next(due)
-            for at, g in got:
-                for _ in g:
-                    seen += 1
-                    while seen > upto: sent, upto = next(due)
-                    mine.append((at - sent) * 1e3)
-            late += mine; firsts.append(mine[0]); lasts.append(mine[-1]); ends.append((answered - note["end"]) * 1e3)
-        late.sort()
-        out["text"] = {"cpu": sum(t[0] for t in told), "wakes": sum(t[1] for t in told), "lines": sum(len(t[2]) for t in told), "first_ms": statistics.median(firsts), "last_ms": statistics.median(lasts), "p50_ms": late[len(late) // 2], "p95_ms": late[len(late) * 95 // 100], "max_ms": late[-1], "end_ms": statistics.median(ends)}
+        for kind, update in (("text", "agent_message_chunk"), ("think", "agent_thought_chunk")):
+            told = [ask() for _ in text]; notes = [json.loads(n) for n in l.model.notes.read_text().splitlines()][-len(told):]; late, firsts, lasts, ends = [], [], [], []
+            for (_, _, ups, answered), note, t in zip(told, notes, text.values()):
+                got = [(at, u["params"]["update"]["content"]["text"]) for at, u in ups if u["params"]["update"]["sessionUpdate"] == update]
+                if kind == "think": assert got.pop()[1] == "\n\n", "the end of the part is missing"
+                assert "".join(g for _, g in got) == t, f"the {kind} is another one"
+                due, seen, mine = iter(note["left"]), 0, []; sent, upto = next(due)
+                for at, g in got:
+                    for _ in g:
+                        seen += 1
+                        while seen > upto: sent, upto = next(due)
+                        mine.append((at - sent) * 1e3)
+                late += mine; firsts.append(mine[0]); lasts.append(mine[-1]); ends.append((answered - note["end"]) * 1e3)
+            late.sort()
+            out[kind] = {"cpu": sum(t[0] for t in told), "wakes": sum(t[1] for t in told), "lines": sum(len(t[2]) for t in told), "first_ms": statistics.median(firsts), "last_ms": statistics.median(lasts), "p50_ms": late[len(late) // 2], "p95_ms": late[len(late) * 95 // 100], "max_ms": late[-1], "end_ms": statistics.median(ends)}
         out["cpu"] = x.end(); return out
     finally: os.kill(l.model.pid, 9); os.waitpid(l.model.pid, 0)
 
