@@ -16,7 +16,6 @@
 //! `PLAN.md` phase 1. File and search work runs on tokio's blocking pool, never on the reactor.
 //! Every file tool checks its path against [`private`], and the walks of `grep`, `find` and
 //! `ls` leave private paths out.
-#![expect(dead_code, reason = "the engine calls the tools from phase 1 item 4")]
 
 pub mod background;
 mod bash;

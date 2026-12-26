@@ -3971,7 +3971,7 @@ async fn play(scratch: &Scratch, lines: &str, sidecar: &Sidecar) {
     let mut sent = 0;
     let server = FakeServer::answering(move |seen| {
         let Some(mut spec) = replies.get(sent).cloned() else {
-            return Reply::status(599, &[], r#"{"detail":"the script ran out"}"#);
+            return Reply::status(418, &[], r#"{"detail":"the script ran out"}"#);
         };
         spec.name_tasks(&String::from_utf8_lossy(&seen.body));
         sent += 1;

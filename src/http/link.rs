@@ -260,8 +260,13 @@ impl Tls {
         Poll::Ready(Ok(read))
     }
 
+    /// Takes all of `parts` or fails, since nobody would send the rest of a part.
     fn queue(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.session.writer().write_vectored(parts)
+        let whole = parts.iter().map(|part| part.len()).sum();
+        match self.session.writer().write_vectored(parts)? {
+            taken if taken == whole => Ok(whole),
+            _ => Err(io::ErrorKind::WriteZero.into()),
+        }
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -309,5 +314,35 @@ impl Write for Blocking<'_, '_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{ErrorKind, IoSlice};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
+
+    use super::{Link, Tls, tls_session};
+    use crate::model::testkit::run;
+    use crate::tls;
+
+    #[test]
+    fn bytes_that_tls_does_not_take_fail_the_request() {
+        run(Duration::from_secs(10), async {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(server.local_addr().unwrap()).await;
+            let config = Arc::new(tls::client_config().unwrap().0);
+            let mut session = tls_session(&config, "localhost").unwrap();
+            session.set_buffer_limit(Some(4));
+            let under = Link::tcp(stream.unwrap());
+            let mut link = Link::Tls(Box::new(Tls { under, session }));
+            let parts = [b"abc", b"def"].map(|part| IoSlice::new(part));
+            let failed = link.queue(&parts).unwrap_err();
+            assert_eq!(failed.kind(), ErrorKind::WriteZero);
+        });
     }
 }
