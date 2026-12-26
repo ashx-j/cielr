@@ -36,7 +36,7 @@ use super::common::{CielrMeta, ContentBlock, Empty, SessionId};
 use super::jsonrpc::{Envelope, RequestId, RpcError};
 use super::models::{self, Models};
 use super::peer::Peer;
-use super::session::{Activation, Session, error_data};
+use super::session::{Activation, Session, context_size, error_data};
 use super::stdio::{Input, Line, Out};
 use crate::approvals::Mode;
 use crate::auth::route::SignIn;
@@ -454,8 +454,9 @@ impl<E: Engine + 'static> Agent<E> {
                     self.drop_unprompted(id).await;
                 }
                 thread.set_mcp_servers(mcp_servers(fork.mcp_servers, from_ciel));
+                // Before the session is open, so that nothing about it comes ahead of the answer.
+                let used = context_size(&thread, from_ciel).await;
                 let session = self.open(thread, route);
-                let used = session.context_size().await;
                 self.answer_new(request, &session, used);
             }
             Err(failure) => self.fail_source(request, source, &failure),
