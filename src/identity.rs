@@ -48,6 +48,12 @@ pub const CLAUDE_CONFIG_DIR_ENV: &str = "CIELR_CLAUDE_CONFIG_DIR";
 #[cfg(windows)]
 pub const BASH_PATH_ENV: &str = "CIELR_BASH_PATH";
 
+/// `on` or `off`: whether route `chatgpt` sends a turn's requests over a WebSocket.
+pub const WEBSOCKET_ENV: &str = "CIELR_WEBSOCKET";
+
+/// What counts without `WEBSOCKET_ENV`.
+const WEBSOCKET_DEFAULT: bool = false;
+
 #[cfg(test)]
 pub use crate::endpoints::TEST_RESPONSES_URL_ENV;
 
@@ -65,6 +71,14 @@ pub const TEST_ANTHROPIC_URL_ENV: &str = "CIELR_TEST_ANTHROPIC_URL";
 /// builds never read it.
 #[cfg(test)]
 pub const TEST_CLAUDE_WARM_ENV: &str = "CIELR_TEST_CLAUDE_WARM_MS";
+
+pub fn uses_websocket() -> bool {
+    match std::env::var(WEBSOCKET_ENV).as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        _ => WEBSOCKET_DEFAULT,
+    }
+}
 
 /// cielR's folder: `CIELR_HOME` when set, else `~/.cielr`. Sessions, sign-ins and caches
 /// live under it.

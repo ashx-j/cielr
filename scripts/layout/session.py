@@ -16,6 +16,7 @@ import contextlib
 import ctypes
 import fcntl
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -132,6 +133,8 @@ class Provider(BaseHTTPRequestHandler):
         self.answer(200)
 
     def do_GET(self):
+        if self.headers.get("upgrade") == "websocket":
+            return self.websocket()
         self.answer(200, {})
 
     def do_POST(self):
@@ -159,6 +162,41 @@ class Provider(BaseHTTPRequestHandler):
             time.sleep(self.server.pause)
             self.piece(event)
         self.wfile.write(b"0\r\n\r\n")
+
+    def websocket(self):
+        """Answers over OpenAI's WebSocket mode until the client leaves."""
+        key = self.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        self.send_response(101)
+        for name, value in ("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()):
+            self.send_header(name, value)
+        self.end_headers()
+        self.close_connection, self.server.websocket = True, self
+        while self.request_came():
+            self.server.answers += 1
+            self.server.over_websocket += 1
+            for event in responses(self.server.script.get_nowait(), self.server.answers):
+                time.sleep(self.server.pause)
+                self.frame(0x81, json.dumps(event).encode())
+
+    def request_came(self):
+        """Reads up to the end of the next request, and answers pings. False when the client left."""
+        while head := self.rfile.read(2):
+            kind, size = head[0] & 15, head[1] & 127
+            if size > 125:
+                size = int.from_bytes(self.rfile.read(2 if size == 126 else 8), "big")
+            mask, data = self.rfile.read(4), self.rfile.read(size)
+            if kind == 9:
+                self.frame(0x8A, bytes(byte ^ mask[at % 4] for at, byte in enumerate(data)))
+                self.server.opened.set()
+            elif kind == 8:
+                return False
+            elif kind < 3 and head[0] & 128:
+                return True
+        return False
+
+    def frame(self, kind, data):
+        size = len(data)
+        self.wfile.write(bytes([kind]) + (bytes([size]) if size < 126 else struct.pack(">BH", 126, size) if size < 1 << 16 else struct.pack(">BQ", 127, size)) + data)
 
     def do_DELETE(self):
         self.answer(200)
@@ -243,6 +281,8 @@ class Server(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Provider)
         # What the model says to the next requests, each a list of items or the status of a refusal.
         self.tls, self.script, self.open, self.answers, self.searched, self.pause = tls, queue.Queue(), [], 0, False, 0.003
+        # The last WebSocket, whether the client heard from it, and how many requests came over one.
+        self.websocket, self.opened, self.over_websocket = None, threading.Event(), 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def handle_error(self, *_):
@@ -647,6 +687,25 @@ def resumed(start, work, write):
     ciel.end()
 
 
+def websocket(start, work, write):
+    """A thread that sends only what is new. The server closes its quiet connections once."""
+    ciel = start("chatgpt", CIELR_WEBSOCKET="on")
+    ciel.activate("session/new")
+    provider = ciel.provider
+    # An answer of a real model lasts longer than its server takes to open a WebSocket.
+    ciel.turn("Repair the parser.", [work.grep(), provider.opened], [work.read(8000)], [work.edit()], [work.bash()],
+              [("ciel.tool_search", {"text": "preview"})], [("ciel.open_preview", {"text": "/"})], [write(800)], told=write(5000))
+    provider.websocket.frame(0x89, b"ping")
+    ciel.turn("And now?", [work.bash()], ["Done."])
+    ciel.show("after a turn over a WebSocket")
+    provider.drop()
+    provider.opened.clear()
+    ciel.turn("Go on.", [work.read(8000), provider.opened], [work.bash()], ["Done."])
+    ciel.end()
+    if provider.over_websocket != 10:
+        raise SystemExit(f"{provider.over_websocket} of 10 requests came over a WebSocket")
+
+
 def varied(start, work, write):
     """The other options of the tools, what fails in them, and a command of the user's."""
     path, text = next((path, text) for path, text in work.files.items() if path.startswith("src/"))
@@ -795,6 +854,7 @@ PLAYS = {
     "openai": functools.partial(other_route, "openai"),
     "anthropic": functools.partial(other_route, "anthropic"),
     "claude": claude,
+    "websocket": websocket,
 }
 
 

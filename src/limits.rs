@@ -358,6 +358,33 @@ pub const HTTP_KEEPALIVE_PROBES: u32 = 3;
 #[cfg(target_os = "linux")]
 pub const HTTP_UNACKNOWLEDGED_MAX: Duration = Duration::from_secs(30);
 
+/// Time a model provider has to accept a WebSocket on an open connection. No request waits for it.
+pub const SOCKET_HANDSHAKE: Duration = Duration::from_secs(3);
+
+/// How long the server of a WebSocket may be quiet until a request asks it first whether it is still
+/// there. Shorter, and a request during a turn would wait for that.
+pub const SOCKET_QUIET: Duration = Duration::from_secs(10);
+
+/// Time that server has to answer. Past it the socket counts as broken.
+pub const SOCKET_ANSWERS: Duration = Duration::from_secs(2);
+
+/// How long a WebSocket stays open without a request. OpenAI pings it every 20 s, and each ping wakes
+/// the thread.
+pub const SOCKET_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// No request goes out on an older WebSocket. OpenAI closes them after 60 minutes, also in the
+/// middle of an answer.
+pub const SOCKET_AGE_MAX: Duration = Duration::from_secs(45 * 60);
+
+/// WebSockets in a row that may break before they gave a whole answer. After that none
+/// opens for `SOCKET_PAUSE`.
+pub const SOCKET_BREAKS_MAX: u32 = 2;
+
+/// How long no thread opens a WebSocket after one did not open while HTTP worked. Each pause
+/// is twice the one before, up to `SOCKET_PAUSE_MAX`, until a socket works.
+pub const SOCKET_PAUSE: Duration = Duration::from_secs(60);
+pub const SOCKET_PAUSE_MAX: Duration = Duration::from_secs(60 * 60);
+
 /// Servers a client can resume TLS sessions with. A further one takes the place of the oldest.
 pub const TLS_SERVERS_REMEMBERED: usize = 32;
 
