@@ -175,6 +175,8 @@ pub struct Toolbox {
     user: RefCell<Rc<[UserServer]>>,
     /// What searches found and no `find_new` returned yet.
     found: RefCell<Offers>,
+    /// A list ran, and what it found did not reach `offer`, such as when the user stopped the turn.
+    unoffered: Cell<bool>,
 }
 
 impl Toolbox {
@@ -191,6 +193,7 @@ impl Toolbox {
             has_folders: Cell::new(false),
             user: RefCell::new(Rc::new([])),
             found: RefCell::default(),
+            unoffered: Cell::default(),
         }
     }
 
@@ -260,8 +263,8 @@ impl Toolbox {
         }
     }
 
-    /// Lists the servers that have no list yet or failed to give one, and returns the tools the
-    /// thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
+    /// Lists the servers that have no list yet or failed to give one, or all when the thread did not
+    /// get the tools of the last lists. Returns the tools the thread was not offered. Of the user's servers that is only `find_tools`. Call it when a
     /// turn starts.
     pub async fn connect(&self) -> Offers {
         let folders = self.folders.borrow().clone();
@@ -276,7 +279,8 @@ impl Toolbox {
             let mut found = self.found.borrow_mut();
             found.put(SEARCH, find_tools);
         }
-        let new = self.list(|server| server.stale.get() || server.tries.get() > 0);
+        let all = self.unoffered.get();
+        let new = self.list(|server| all || server.stale.get() || server.tries.get() > 0);
         self.with_found(new.await)
     }
 
@@ -315,6 +319,7 @@ impl Toolbox {
 
     /// Adds tools `connect` or `find_new` returned, once they are logged.
     pub fn offer(&self, new: Offers) {
+        self.unoffered.set(false);
         self.offers.borrow_mut().extend(new);
     }
 
@@ -470,6 +475,7 @@ impl Toolbox {
         let servers = self.servers.borrow().clone();
         let mut new = Offers::default();
         for server in servers.iter().filter(|server| due(server)) {
+            self.unoffered.set(true);
             let name = server.client.name();
             let listed = timeout(self.timing.list, server.client.list_tools()).await;
             server.stale.set(!matches!(listed, Ok(Ok(_))));
@@ -527,6 +533,9 @@ impl Toolbox {
                     Some(_) => offers.put(&server.namespace, tool),
                 }
             }
+        }
+        if new.is_empty() {
+            self.unoffered.set(false);
         }
         new
     }

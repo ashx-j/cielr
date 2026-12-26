@@ -1,11 +1,13 @@
 //! Ciel's MCP tools on the native route (`PLAN.md` phase 2), against `mcp::testkit`'s fake MCP
 //! server and the fake Responses server.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use super::{
-    Account, LIMIT, Scratch, Seen, answer, body, call_in, engine, input, message, new_thread,
-    output_of, settings, text_answer, turn,
+    Account, LIMIT, Scratch, Seen, answer, body, call_in, engine, hold_files, input, message,
+    new_thread, output_of, run_on_one_blocking_thread, settings, text_answer, turn,
 };
 use crate::engine::native::NativeThread;
 use crate::engine::{Engine, Listen, NewThread, Stop, Thread, new_id};
@@ -73,6 +75,39 @@ fn additional(server: &FakeServer, index: usize) -> Vec<Vec<String>> {
         .iter()
         .filter(|item| item["type"] == "additional_tools");
     items.map(offered).collect()
+}
+
+#[test]
+fn a_stop_while_the_instruction_files_are_read_keeps_the_tools_for_the_next_prompt() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let server = FakeServer::start(vec![text_answer("Hi.", "")]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let (listed, mut lists) = tokio::sync::mpsc::unbounded_channel();
+        let mcp = FakeMcp::start(move |seen| {
+            if seen.method() == "tools/list" {
+                // The files are read once the tools are listed.
+                let _ = listed.send(hold_files(LIMIT));
+            }
+            standard(seen, "s1", START)
+        })
+        .await;
+        connect(&thread, &mcp);
+        let stop = async {
+            let held = lists.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            thread.interrupt();
+            held
+        };
+        let (ended, held) = tokio::join!(turn(&thread, "first"), stop);
+        assert_eq!(ended.0, Ok(Stop::Cancelled));
+        drop(held);
+        let release = async { drop(lists.recv().await) };
+        let (ended, ()) = tokio::join!(turn(&thread, "second"), release);
+        assert_eq!(ended.0, Ok(Stop::EndTurn));
+        assert_eq!(front(&server, 0), ["tool_search"]);
+    });
 }
 
 #[test]
