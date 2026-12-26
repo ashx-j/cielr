@@ -9,49 +9,8 @@ env:
   GH_TOKEN: "${{ github.token }}"
 defaults: { run: { shell: bash } }
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy: { max-parallel: 2, matrix: { include: [{ n: base, sha: 777261b153d16e5db52c11354ac7c4c35a4eca4b }, { n: cold, sha: 20b8d949a86889f4325ead9f504d94465fdd4fa7 }, { n: tasks, sha: db21947cf10782012b5e01ec523f0d9310acc421 }, { n: tasks-lines, sha: db21947cf10782012b5e01ec523f0d9310acc421 }] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
-          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
-          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "${{ matrix.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: |
-          export CARGO_PROFILE_RELEASE_STRIP=none; n=${{ matrix.n }}; case $n in *lines) export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only;; esac
-          cargo rustc --bin cielr --release --locked --target $TARGET --message-format json -- -C link-arg=-Wl,--print-map -W linker-messages > /tmp/build.json
-          python3 -c "import json;print(''.join(m['message']['message'] for m in map(json.loads,open('/tmp/build.json')) if m['reason']=='compiler-message' and m['message']['message'].startswith('linker stdout')))" > /tmp/out/$n.map
-          cp target/$TARGET/release/cielr /tmp/out/$n.sym; strip -o /tmp/out/$n /tmp/out/$n.sym
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "${{ matrix.n }}", path: /tmp/out, retention-days: 7 }
-  own:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy: { max-parallel: 2, matrix: { include: [{ n: base, sha: 777261b153d16e5db52c11354ac7c4c35a4eca4b }, { n: cold, sha: 20b8d949a86889f4325ead9f504d94465fdd4fa7 }, { n: tasks, sha: db21947cf10782012b5e01ec523f0d9310acc421 }] } }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - run: |
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
-          mkdir -p "$RUNNER_TEMP/zig" && tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
-          echo "ZIG=$RUNNER_TEMP/zig/zig" >> "$GITHUB_ENV"
-          git worktree add -q --detach /tmp/src "${{ matrix.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: |
-          python3 -B /tmp/lab/climb/cold/derive.py /tmp/src /tmp/out | tee /tmp/out/own.txt
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "own-${{ matrix.n }}", path: /tmp/out, retention-days: 7 }
   look:
-    needs: build
+
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -65,15 +24,11 @@ jobs:
           git worktree add -q --detach /tmp/src "${{ github.sha }}"; git worktree add -q --detach /tmp/lab "${{ github.sha }}"; cd /tmp/src; rustup toolchain install; mkdir -p /tmp/out
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: |
-          mkdir -p /tmp/bin; for n in base cold tasks tasks-lines; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D /tmp/bin; done; chmod +x /tmp/bin/*; cd /tmp/lab
+          mkdir -p /tmp/bin; touch /tmp/bin/x; for n in ; do gh run download ${{ github.run_id }} -R ${{ github.repository }} -n $n -D /tmp/bin; done; chmod +x /tmp/bin/*; cd /tmp/lab
           sudo apt-get update -q > /dev/null; sudo apt-get install -y -q valgrind > /dev/null; C=climb/cold; O=/tmp/out
-          for b in /tmp/bin/*.sym; do n=$(basename $b .sym); python3 -B $C/blocks.py $b $O/$n.blocks.json at_empty at_first at_turn at_long reopened everyday; { echo "=== $n"; python3 $C/cov.py $O/$n.blocks.json at_turn 0; } | tee -a $O/cov.txt; done
-          python3 -B $C/data.py /tmp/bin/base.sym $O/base.data.json at_empty at_first at_turn at_long
-          mkdir /tmp/inv; python3 climb/inv2/inv.py /tmp/bin/base.sym /tmp/inv --states "empty fleet"; for s in empty fleet0 fleet4; do mkdir -p $O/base.$s; cp /tmp/inv/$s/{pages.json,maps,smaps_rollup} $O/base.$s/; done
-          { for p in at_empty at_turn at_long; do echo "=== $p"; python3 $C/const.py /tmp/bin/base.sym $O/base.data.json $p; python3 $C/const2.py /tmp/bin/base.map $O/base.data.json $p $O/base.fleet0/pages.json; done; } > $O/const.txt
-          python3 climb/inv2/prog.py /tmp/bin/base.sym $O base.fleet0 > $O/prog.txt; python3 climb/inv2/shared.py /tmp/bin/base.sym $O/base.fleet0/pages.json >> $O/prog.txt
-          python3 $C/lines.py /tmp/bin/tasks-lines.sym $O/tasks-lines.blocks.json at_turn /tmp/lines.json; python3 $C/lines_report.py /tmp/lines.json > $O/lines.txt; gzip -c /tmp/lines.json > $O/lines.json.gz
-          python3 $C/tail.py $O/tasks-lines.blocks.json at_turn > $O/tail.txt; python3 $C/dup.py $O/tasks-lines.blocks.json at_turn 90 > $O/dup.txt; python3 $C/cov.py $O/tasks-lines.blocks.json at_turn 250 > $O/large.txt
+          for n in base cold tasks; do gh run download 51922037992 -R $GITHUB_REPOSITORY -n own-$n -D /tmp/own-$n; b=/tmp/own-$n/own.sym; chmod +x $b
+          python3 -B $C/blocks.py $b $O/$n.blocks.json at_empty at_turn at_long; python3 -B $C/data.py $b $O/$n.data.json at_empty at_turn
+          { echo "=== $n"; python3 $C/cov.py $O/$n.blocks.json at_turn 0; python3 $C/groups.py $b $O/$n.blocks.json $O/$n.data.json at_empty; python3 $C/groups.py $b $O/$n.blocks.json $O/$n.data.json at_turn; } > $O/$n.txt; done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "look", path: /tmp/out, retention-days: 7 }
