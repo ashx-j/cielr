@@ -182,6 +182,7 @@ impl<E: Engine + 'static> Agent<E> {
 
     fn request(self: &Rc<Self>, id: RequestId, request: ClientRequest) {
         let agent = self.clone();
+        let from_ciel = self.peer.client.get().ciel;
         match request {
             ClientRequest::Initialize(initialize) => {
                 self.peer.client.set(initialize.client());
@@ -191,11 +192,11 @@ impl<E: Engine + 'static> Agent<E> {
                 tokio::task::spawn_blocking(move || prune::prune_if_due(&home, SystemTime::now()));
             }
             ClientRequest::NewSession(new) => {
-                let servers = http_servers(new.mcp_servers);
+                let servers = http_servers(new.mcp_servers, from_ciel);
                 spawn(async move { agent.new_session(id, new.cwd, servers).await });
             }
             ClientRequest::ResumeSession(resume) => {
-                let servers = http_servers(resume.mcp_servers);
+                let servers = http_servers(resume.mcp_servers, from_ciel);
                 spawn(async move { agent.resume(id, resume.session_id, servers).await });
             }
             ClientRequest::ForkSession(fork) => {
@@ -327,6 +328,7 @@ impl<E: Engine + 'static> Agent<E> {
     /// `session/fork`, which Ciel sends in place of the first prompt of the `session/new` right
     /// before it. A fork that works replaces that session. After one that fails Ciel goes on with it.
     async fn fork(self: Rc<Self>, request: RequestId, fork: ForkSessionRequest) {
+        let from_ciel = self.peer.client.get().ciel;
         let replaced = self.unprompted.borrow().clone();
         let (models, catalog, registration) = blocking(self.route_reader(fork.cwd.clone())).await;
         let thread = NewThread {
@@ -341,7 +343,7 @@ impl<E: Engine + 'static> Agent<E> {
                 if let Some(id) = replaced {
                     self.drop_unprompted(id).await;
                 }
-                thread.set_mcp_servers(http_servers(fork.mcp_servers));
+                thread.set_mcp_servers(http_servers(fork.mcp_servers, from_ciel));
                 let session = self.open(thread, models, catalog);
                 self.answer_new(request, &session);
             }
@@ -530,7 +532,7 @@ fn fallback_settings(models: &Models) -> Settings {
 }
 
 /// The HTTP servers of an activation. cielR uses no others, and says so on stderr.
-fn http_servers(servers: Vec<McpServer>) -> Vec<HttpServer> {
+fn http_servers(servers: Vec<McpServer>, from_ciel: bool) -> Vec<HttpServer> {
     let http = servers.into_iter().filter_map(|server| match server {
         McpServer::Http(HttpMcpServer {
             name, url, headers, ..
@@ -540,6 +542,7 @@ fn http_servers(servers: Vec<McpServer>) -> Vec<HttpServer> {
             headers: (headers.into_iter())
                 .map(|header| (header.name, header.value))
                 .collect(),
+            from_ciel,
         }),
         McpServer::Other { kind, name } => {
             let kind = kind.as_deref().unwrap_or("stdio");

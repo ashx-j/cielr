@@ -22,8 +22,8 @@
 //! offers the model `find_tools`, which it answers itself. The next `find_new` returns what a
 //! search found. The engine calls `approve` before `call`, which asks the user about a server
 //! that a project's file brought. Such a server never has Ciel's trust: `find` gives that to
-//! the namespace `CIEL`, which `config` lets no entry have, and calls of it only ever go to an
-//! activation's server.
+//! the namespace `CIEL` of a server that Ciel sent. `config` lets no entry have the name, and calls
+//! of it only ever go to an activation's server.
 //!
 //! A server that fails costs its tools and a warning on stderr, never the turn. The next turn
 //! tries it again.
@@ -49,7 +49,8 @@ use crate::tools::{CancelSignal, ToolOutput, failure};
 
 /// The namespace of Ciel's tools, and the name Ciel gives its server in every activation
 /// (`packages/provider-acp/src/server/adapter.ts`, `acpMcpContext`). It sends no other server.
-/// Its tools run without a permission, so a server of the user's own must never get this name.
+/// Its tools run without a permission, so a server of the user's own must never get this name, nor
+/// does the name give any other client's server that.
 pub const CIEL: &str = "ciel";
 
 /// The namespace of cielR's `find_tools`.
@@ -63,6 +64,8 @@ pub struct HttpServer {
     pub name: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// Ciel sent it. Only then do the tools of the namespace `CIEL` have Ciel's trust.
+    pub from_ciel: bool,
 }
 
 /// The tools of one namespace.
@@ -148,6 +151,7 @@ pub struct Call<'a> {
 
 struct Server {
     namespace: String,
+    from_ciel: bool,
     client: Client,
     /// The names of the tools it owns: it was the first of its namespace to list them. Their
     /// definitions come from it, and their calls go to it.
@@ -234,6 +238,7 @@ impl Toolbox {
             match Client::http(&self.http, &server.name, &server.url, headers, self.timing) {
                 Ok(client) => Some(Server {
                     namespace,
+                    from_ciel: server.from_ciel,
                     client,
                     owns: RefCell::default(),
                     stale: Cell::new(true),
@@ -329,9 +334,11 @@ impl Toolbox {
         let tool = offers.get(namespace, name)?;
         let user = self.user.borrow();
         let mut projects = user.iter().filter(|server| server.is_projects());
+        let servers = self.servers.borrow();
+        let mut named_ciel = servers.iter().filter(|server| server.namespace == CIEL);
         Some(Found {
             owner: match namespace {
-                CIEL => Owner::Ciel,
+                CIEL if named_ciel.all(|server| server.from_ciel) => Owner::Ciel,
                 SEARCH => Owner::Cielr,
                 _ if projects.any(|server| server.namespace == namespace) => Owner::ProjectMcp,
                 _ => Owner::UserMcp,

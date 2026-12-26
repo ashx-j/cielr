@@ -19,6 +19,7 @@ fn http_server(server: &FakeMcp) -> HttpServer {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
+        from_ciel: true,
     }
 }
 
@@ -407,6 +408,12 @@ fn only_the_server_named_ciel_has_ciels_trust_and_none_can_pass_for_cielr() {
         call(&toolbox, "tool_search", "{}", Path::new("")).await;
         assert!(ciel.methods().contains(&"tools/call".to_owned()));
         assert!(!other.methods().contains(&"tools/call".to_owned()));
+
+        toolbox.set_servers(vec![HttpServer {
+            from_ciel: false,
+            ..named("ciel", &other)
+        }]);
+        assert_eq!(owner(CIEL), Some(Owner::UserMcp), "another client sent it");
     });
 }
 

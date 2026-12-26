@@ -174,6 +174,8 @@ cielR works with any ACP client. What a client offers in `initialize` decides wh
 
 **What only Ciel gets.** cielR knows Ciel by `clientInfo.name`, which is `t3-code`. The name decides these things and nothing else. A new entry needs the owner's approval.
 
+- The tools of an MCP server named `ciel` run without a question. Any other client's server of that name is a server like others.
+
 ## ACP: config options
 
 `session/new`, `session/resume` and `session/fork` return `configOptions`. A new session starts in mode `ask`. `session/resume` restores the thread's last model, effort and mode. `session/fork` takes the source's model and effort, and its mode starts at `ask`. They are the ones the source has now, also when they changed after its last turn, or the ones it had at the end of the turn the fork names.

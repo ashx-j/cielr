@@ -34,6 +34,7 @@ pub(super) fn connect(thread: &NativeThread<Account>, server: &FakeMcp) {
         name: "ciel".to_owned(),
         url: server.url(),
         headers: Vec::new(),
+        from_ciel: true,
     }]);
 }
 
