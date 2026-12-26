@@ -67,7 +67,8 @@ use crate::identity;
 use crate::limits::{
     ERROR_BODY_MAX_BYTES, MCP_ANSWER_MAX_BYTES, MCP_ANSWERS_AT_ONCE, MCP_CALL_TIMEOUT,
     MCP_ERROR_MAX_CHARS, MCP_LIST_MAX_BYTES, MCP_LIST_MAX_PAGES, MCP_LIST_TIMEOUT,
-    MCP_REQUEST_TIMEOUT, MCP_START_TIMEOUT, PROVIDER_WORDS_MAX_CHARS, SSE_EVENT_MAX_BYTES,
+    MCP_REQUEST_TIMEOUT, MCP_START_TIMEOUT, MCP_STREAM_END_WAIT, PROVIDER_WORDS_MAX_CHARS,
+    SSE_EVENT_MAX_BYTES,
 };
 use crate::model::sse::SseDecoder;
 
@@ -884,7 +885,8 @@ impl Http {
     }
 
     /// One POST of `body`, and its answer when the message has an `id`. `asked` turns true
-    /// once a connection is there, right before the request goes out on it.
+    /// once a connection is there, right before the request goes out on it, and false again when
+    /// that connection had ended.
     async fn round_trip(
         &self,
         body: &Bytes,
@@ -909,7 +911,10 @@ impl Http {
                     "could not take the request: {why}"
                 )));
             }
-            Ok(Err(error)) if !sent() => return Err(Failure::NotSent(error.cause())),
+            Ok(Err(error @ (http::Error::Connect(..) | http::Error::Stale(..)))) => {
+                asked.store(false, Ordering::Relaxed);
+                return Err(Failure::NotSent(error.cause()));
+            }
             Ok(Err(error)) => {
                 return Err(Failure::Unknown(format!(
                     "the connection failed: {}",
@@ -973,6 +978,7 @@ impl Http {
             while let Some(event) = decoder.next_event() {
                 match incoming(&event) {
                     Incoming::Answer(to, answer) if to == id => {
+                        response.finish(MCP_STREAM_END_WAIT);
                         return answer.map_err(|error| error.failure(&self.secrets));
                     }
                     Incoming::Request { id, method } => {

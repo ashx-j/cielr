@@ -22,6 +22,7 @@ use super::{
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
+use crate::http;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
 use crate::model::responses::{Timing, http_client};
 use crate::model::testkit::{FakeServer, Part as Chunk, Reply, join2, run, sse_body};
@@ -151,6 +152,17 @@ fn engine_timed(
     api: Api,
     timing: Timing,
 ) -> Native<Account> {
+    engine_over(http_client().unwrap(), scratch, url, accounts, api, timing)
+}
+
+fn engine_over(
+    http: http::Client,
+    scratch: &Scratch,
+    url: String,
+    accounts: Accounts,
+    api: Api,
+    timing: Timing,
+) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
@@ -161,11 +173,9 @@ fn engine_timed(
         url,
         timing,
     };
-    Native::new(config, http_client().unwrap(), move |registration| {
-        Account {
-            accounts: accounts.clone(),
-            registration: registration.unwrap_or("default").to_owned(),
-        }
+    Native::new(config, http, move |registration| Account {
+        accounts: accounts.clone(),
+        registration: registration.unwrap_or("default").to_owned(),
     })
 }
 
@@ -264,6 +274,17 @@ async fn turn(thread: &NativeThread<Account>, text: &str) -> (Result<Stop, Failu
         .turn(prompt(1, text), &Listen::new(|event| record(&seen, &event)))
         .await;
     (ended.result, seen.into_inner())
+}
+
+/// An engine that asks once, so that a deadline is not 4 of them.
+fn engine_without_retries(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
+    let timing = Timing {
+        max_retries: 0,
+        ..fast()
+    };
+    let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+    let accounts = Rc::new(RefCell::new(accounts));
+    engine_timed(scratch, server.url(), accounts, Api::ChatGpt, timing)
 }
 
 /// Runs `test` like `testkit::run`, on a runtime with 1 blocking thread, which `hold_files`
@@ -584,13 +605,7 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
     run_on_one_blocking_thread(async {
         let answers = ["One.", "Two."].map(|text| text_answer(text, "")).into();
         let server = FakeServer::start(answers).await;
-        let timing = Timing {
-            max_retries: 0,
-            ..fast()
-        };
-        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
-        let accounts = Rc::new(RefCell::new(accounts));
-        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
+        let engine = engine_without_retries(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
 
@@ -609,7 +624,7 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
             drop(locked);
             let before = match stops {
                 true => Duration::from_millis(50),
-                false => timing.first_event + Duration::from_secs(1),
+                false => fast().first_event + Duration::from_secs(1),
             };
             // A turn that failed still waits here, since its end needs the pool too.
             assert!(timeout(before, &mut hanging).await.is_err());
@@ -628,6 +643,46 @@ fn a_read_of_the_log_that_hangs_ends_with_its_deadline_or_a_stop() {
         }
         assert_eq!(server.seen().len(), 1);
         assert_eq!(turn(&thread, "second").await.0, Ok(Stop::EndTurn));
+    });
+}
+
+#[test]
+fn a_compaction_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
+    let scratch = Scratch::new();
+    run_on_one_blocking_thread(async {
+        let answers = ["One.", "SUMMARY"].map(|text| text_answer(text, "")).into();
+        let server = FakeServer::start(answers).await;
+        let engine = engine_without_retries(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        assert_eq!(turn(&thread, "first").await.0, Ok(Stop::EndTurn));
+
+        let sink = Listen::new(|_| {});
+        for stops in [false, true] {
+            let mut hanging = pin!(thread.compact(None, &sink));
+            tokio::select! {
+                biased;
+                _ = &mut hanging => panic!("the compaction waits for the lock"),
+                () = async {} => {}
+            }
+            let held = hold_files(LIMIT);
+            let before = match stops {
+                true => Duration::from_millis(50),
+                false => fast().first_event + Duration::from_secs(1),
+            };
+            // Its end needs the disk too.
+            assert!(timeout(before, &mut hanging).await.is_err());
+            if stops {
+                thread.interrupt();
+                let stopped = timeout(Duration::from_secs(3), &mut hanging).await;
+                assert_eq!(stopped.unwrap().result, Ok(Stop::Cancelled));
+            } else {
+                drop(held);
+                let failure = hanging.await.result.unwrap_err();
+                assert_eq!(failure.message, "The provider did not answer in time.");
+            }
+        }
+        assert_eq!(server.seen().len(), 1);
+        assert_eq!(thread.compact(None, &sink).await.result, Ok(Stop::EndTurn));
     });
 }
 
@@ -1193,14 +1248,21 @@ impl Sink for AllowWithCancel<'_> {
     }
 }
 
-/// A sink in mode `auto` that breaks the session log before each review, and keeps the reason
-/// of the block it gets.
-struct ReviewOnBrokenLog<'t> {
-    thread: &'t NativeThread<Account>,
+/// A sink in mode `auto` that does `before` before each review, holds what it gives until the review
+/// is over, and keeps the reason of the block it gets.
+struct ReviewAfter<F> {
+    before: F,
     reason: RefCell<String>,
 }
 
-impl Sink for ReviewOnBrokenLog<'_> {
+impl<F> ReviewAfter<F> {
+    fn new(before: F) -> ReviewAfter<F> {
+        let reason = RefCell::default();
+        ReviewAfter { before, reason }
+    }
+}
+
+impl<H, F: Fn() -> H> Sink for ReviewAfter<F> {
     fn event(&self, _event: Event<'_>) {}
 
     async fn permission(
@@ -1208,13 +1270,13 @@ impl Sink for ReviewOnBrokenLog<'_> {
         _call: &super::ToolCall<'_>,
         review: impl AsyncFnOnce(&ReviewModel) -> Verdict,
     ) -> Permission {
-        self.thread.break_log();
+        let _held = (self.before)();
         let model = ReviewModel {
             id: "gpt-6.2".to_owned(),
             effort: None,
         };
         let Verdict::Block { reason, .. } = review(&model).await else {
-            panic!("a review that cannot be logged is a block");
+            panic!("a review without the log is a block");
         };
         self.reason.replace(reason.clone());
         Permission::Reject(reason)
@@ -1239,16 +1301,65 @@ fn a_review_that_cannot_be_logged_blocks_and_keeps_the_reviewers_reason() {
             .await;
             let engine = engine(&scratch, &server);
             let thread = new_thread(&engine, &scratch, None).await;
-            let sink = ReviewOnBrokenLog {
-                thread: &thread,
-                reason: RefCell::default(),
-            };
+            let sink = ReviewAfter::new(|| thread.break_log());
             let ended = thread.turn(prompt(1, "touch it"), &sink).await;
             assert!(ended.result.is_err());
             assert_eq!(
                 sink.reason.into_inner(),
                 format!("{reason}cielR could not write the review to the session log.")
             );
+            assert!(!scratch.file("ran").exists());
+        });
+    }
+}
+
+#[test]
+fn a_call_whose_review_cannot_read_the_log_is_blocked_without_a_request() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        // The review of each names the other.
+        let calls =
+            ["call_1", "call_2"].map(|id| call(id, "bash", json!({"command": "touch ran"})));
+        let server = FakeServer::start(vec![answer(&calls)]).await;
+        let engine = engine(&scratch, &server);
+        let thread = new_thread(&engine, &scratch, None).await;
+        let log = compaction::log_path(&scratch, thread.id());
+        let sink = ReviewAfter::new(|| {
+            let text = std::fs::read_to_string(&log).unwrap();
+            std::fs::write(&log, text.replace("touch ran", "touch RAN")).unwrap();
+        });
+        let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+        assert!(ended.result.is_err());
+        let reason = sink.reason.into_inner();
+        assert_eq!(reason, "cielR could not read the session log.");
+        assert_eq!(server.seen().len(), 1);
+        assert!(!scratch.file("ran").exists());
+    });
+}
+
+#[test]
+fn a_review_whose_read_of_the_log_hangs_ends_with_its_deadline_or_a_stop() {
+    for stops in [false, true] {
+        let scratch = Scratch::new();
+        run_on_one_blocking_thread(async {
+            let calls = answer(&[call("call_1", "bash", json!({"command": "touch ran"}))]);
+            let server = FakeServer::start(vec![calls, text_answer("Stopped", ".")]).await;
+            let engine = engine_without_retries(&scratch, &server);
+            let thread = new_thread(&engine, &scratch, None).await;
+            let sink = ReviewAfter::new(|| {
+                if stops {
+                    thread.interrupt();
+                }
+                hold_files(LIMIT)
+            });
+            let ended = thread.turn(prompt(1, "touch it"), &sink).await;
+            let (result, reason, requests) = match stops {
+                false => (Stop::EndTurn, "cielR could not read the session log.", 2),
+                true => (Stop::Cancelled, "", 1),
+            };
+            assert_eq!(ended.result, Ok(result));
+            assert_eq!(*sink.reason.borrow(), reason);
+            assert_eq!(server.seen().len(), requests);
             assert!(!scratch.file("ran").exists());
         });
     }
