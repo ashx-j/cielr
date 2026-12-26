@@ -19,7 +19,7 @@ jobs:
           sudo modprobe sch_netem && echo netem || echo no netem; grep -m1 'model name' /proc/cpuinfo; uname -r
           sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.ipv4.tcp_allowed_congestion_control net.ipv4.tcp_slow_start_after_idle
           B=out/traced; export RAW=$PWD/out/raw.jsonl
-          gh run download 51913744387 -R ashx-j/cielr -n cielr -D w; for n in http ws; do cp w/cielr out/$n; chmod +x out/$n; done; sha256sum out/http
+          gh run download 51913744387 -R ashx-j/cielr -n cielr -D w; for n in http ws; do cp $(find w -type f -name cielr) out/$n; chmod +x out/$n; done; sha256sum out/http
           { for ms in 20 60; do for t in 1 20; do for n in http ws; do NET_MS=$ms unshare -Urmn python3 climb/ws/gap.py out/$n $t 3; done; NET_IDLE=0 NET_MS=$ms unshare -Urmn python3 climb/ws/gap.py out/http $t 3; done; done; } 2>&1 | tee out/gap.txt
           for a in "1 0" "20 0" "20 1"; do
             f=${a/ /-}; echo "##### perf $a"; sudo perf record -q -e cpu-clock -F 9000 -g -C 0 -o perf-$f.data -- sudo -u $USER env HOME=$HOME PERF=1 python3 climb/request.py $B $a 0 1; sudo chown $USER perf-$f.data
