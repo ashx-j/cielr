@@ -188,7 +188,8 @@ fn read_text(
     }
 
     let end = start + shown - 1;
-    let mut text = String::from_utf8_lossy(&shown_text).into_owned();
+    let mut text = String::from_utf8(shown_text)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     if end < total {
         let next = end + 1;
         let limit = format_size(TOOL_RESULT_MAX_BYTES);
