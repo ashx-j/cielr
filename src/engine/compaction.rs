@@ -294,6 +294,12 @@ pub fn estimate<B: Body>(record: &Record<B>) -> u64 {
     item.bytes() as u64 / 4 + images * IMAGE_TOKENS
 }
 
+/// `estimate` of all of `entries` after `seq`.
+pub fn estimate_after<B: Body>(entries: &[record::Entry<B>], seq: u64) -> u64 {
+    let after = entries.iter().filter(|entry| entry.seq > seq);
+    after.map(|entry| estimate(&entry.record)).sum()
+}
+
 /// A compaction to make: the history before `cut` becomes the summary, and the entries from
 /// `cut` on are kept.
 #[derive(Debug, Default)]

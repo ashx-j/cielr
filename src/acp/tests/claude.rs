@@ -954,6 +954,30 @@ fn a_mode_changed_during_a_turn_survives_a_kill_right_after_its_answer() {
 }
 
 #[test]
+fn a_thread_resumed_after_a_crash_has_a_size_with_what_the_crashed_turn_logged() {
+    with_claude(1, async |binary| {
+        let scratch = Scratch::new();
+        let server = FakeServer::start(vec![say("Yes."), bash("sleep 30")]).await;
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.client = "zed";
+        let session = cielr.acp.new_session(&scratch).await;
+        cielr.turn(1, &session, "Hello.").await;
+        let long = prompt_request(2, &session, &"x".repeat(40_000));
+        cielr.acp.send(&[long]).await;
+        cielr.acp.next_where(asks_permission).await;
+        cielr.acp.child.kill().await.unwrap();
+
+        let mut cielr = Cielr::start(&scratch, &server, &binary, None).await;
+        cielr.acp.client = "zed";
+        cielr.acp.resume(3, &session).await;
+        let usage = cielr.acp.next_where(|line| kind(line) == "usage_update");
+        let used = usage.await["params"]["update"]["used"].as_u64().unwrap();
+        assert!((10_100..10_700).contains(&used), "{used}");
+        cielr.end().await;
+    });
+}
+
+#[test]
 fn an_effort_change_keeps_the_process_and_a_model_change_restarts_it() {
     with_claude(1, async |binary| {
         let scratch = Scratch::new();
