@@ -1643,7 +1643,7 @@ impl<C: Credentials> Client<C> {
         self.send_signed(None, request, on_event).await
     }
 
-    /// Like `send`, with the sign-in that `Credentials::stored` read, unless that is too old.
+    /// Like `send`, with the token that `Credentials::stored` read, unless that is too old.
     pub async fn send_signed(
         &self,
         stored: Option<Stored>,
@@ -1718,8 +1718,8 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        let mut token = match stored.filter(Stored::is_fresh) {
-            Some(stored) => stored.token,
+        let mut token = match stored.and_then(Stored::fresh_token) {
+            Some(token) => token,
             None => {
                 let token = self.credentials.token().await;
                 token.map_err(|error| before_stream(error, false))?
@@ -3365,7 +3365,7 @@ mod tests {
             let old = crate::limits::STORED_SIGN_IN_MAX_AGE;
             for (age, token) in [(Duration::ZERO, "Bearer ahead"), (old, "Bearer old")] {
                 let stored = Stored {
-                    token: "ahead".into(),
+                    token: Some("ahead".into()),
                     read_at: std::time::Instant::now() - age,
                 };
                 let prefix = &prefix();

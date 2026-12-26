@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use super::compaction::log_path;
 use super::mcp::{ciel, connect};
 use super::{
-    Accounts, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine, engine_on, engine_with,
-    hold_files, message, new_thread, new_thread_with, run_on_one_blocking_thread, settings,
-    text_answer, turn,
+    Accounts, DUE_SIGN_IN, LIMIT, SLOW_SIGN_IN, Scratch, answer, body, call_in, engine, engine_on,
+    engine_with, hold_files, message, new_thread, new_thread_with, run_on_one_blocking_thread,
+    settings, text_answer, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::Mode;
@@ -626,5 +626,25 @@ fn a_turn_does_not_wait_for_a_look_at_the_sign_in_that_hangs() {
         let engine = engine_with(&scratch, server.url(), accounts);
         let thread = new_thread(&engine, &scratch, Some(SLOW_SIGN_IN)).await;
         assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+    });
+}
+
+#[test]
+fn a_turn_connects_while_its_sign_in_is_refreshed() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let accounts = Accounts::default();
+        let engine = engine_with(&scratch, server.url(), accounts.clone());
+        let thread = new_thread(&engine, &scratch, Some(DUE_SIGN_IN)).await;
+        let refresh = async {
+            while server.connections() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (accounts.borrow_mut()).insert(DUE_SIGN_IN.into(), "token".into());
+        };
+        let ((stop, ..), ()) = tokio::join!(turn(&thread, "hello"), refresh);
+        assert_eq!(stop, Ok(Stop::EndTurn));
+        assert_eq!(server.connections(), 1);
     });
 }

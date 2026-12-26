@@ -89,6 +89,8 @@ type Accounts = Rc<RefCell<HashMap<String, String>>>;
 
 /// A registration whose `stored` takes longer than any test.
 const SLOW_SIGN_IN: &str = "slow";
+/// A registration that needs a refresh, which ends once `Accounts` has its token.
+const DUE_SIGN_IN: &str = "due";
 
 /// The credentials of one registration, read from `Accounts` at each request.
 struct Account {
@@ -98,7 +100,11 @@ struct Account {
 
 impl Credentials for Account {
     async fn token(&self) -> Result<String, ModelError> {
-        let token = self.accounts.borrow().get(&self.registration).cloned();
+        let token = || self.accounts.borrow().get(&self.registration).cloned();
+        while self.registration == DUE_SIGN_IN && token().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let token = token();
         token.ok_or_else(|| {
             let message = format!(
                 "{} is signed out. Run cielr login chatgpt.",
@@ -111,6 +117,9 @@ impl Credentials for Account {
     fn stored(&self) -> ReadStored {
         let token = self.accounts.borrow().get(&self.registration).cloned();
         let is_slow = self.registration == SLOW_SIGN_IN;
+        if self.registration == DUE_SIGN_IN {
+            return Box::new(|| Some(Stored::needs_refresh()));
+        }
         Box::new(move || {
             if is_slow {
                 std::thread::sleep(LIMIT);

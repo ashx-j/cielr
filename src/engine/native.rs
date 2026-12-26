@@ -820,7 +820,8 @@ impl<C: Credentials> NativeThread<C> {
     }
 
     /// Opens the connection of a turn's first request, if there is none yet and `prewarm` opens
-    /// none. A sign-in that needs a refresh gets none, since the refresh may end the turn.
+    /// none. A sign-in that needs a refresh gets one too, because the refresh talks to another
+    /// server and takes longer. The turn closes it when the refresh fails.
     fn open_ahead(&self) -> Option<Ahead> {
         let warming = matches!(&*self.warming.borrow(), Some(task) if !task.is_finished());
         let url = self.client.url()?;

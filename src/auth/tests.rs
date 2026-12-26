@@ -519,19 +519,23 @@ fn a_failed_refresh_request_keeps_the_sign_in_and_is_retryable() {
 }
 
 #[test]
-fn a_sign_in_is_ready_only_with_a_token_that_needs_no_refresh() {
+fn a_stored_sign_in_says_whether_it_needs_a_refresh_first() {
     let (home, fake) = (TempHome::new(), FakeOAuth::start());
     let fresh = registration(1, "a1", now() + 3000);
     let expiring = registration(2, "b1", now() + 30);
     let mut signed_out = registration(3, "c1", now() + 3000);
     signed_out.tokens = None;
-    seed(&home, vec![fresh, expiring, signed_out], 1);
+    let mut spent = registration(4, "d1", now() + 30);
+    spent.tokens.as_mut().unwrap().refresh_token = None;
+    seed(&home, vec![fresh, expiring, signed_out, spent], 1);
     run(LIMIT, async {
         let chatgpt = chatgpt(&home, &fake);
-        assert!(chatgpt.credentials(1).stored()().is_some());
-        for id in [2, 3, 4] {
-            assert!(chatgpt.credentials(id).stored()().is_none());
-        }
+        let can_send = |id| {
+            let stored = chatgpt.credentials(id).stored()();
+            stored.map(|sign_in| sign_in.fresh_token().is_some())
+        };
+        let known = [1, 2, 3, 4, 5].map(can_send);
+        assert_eq!(known, [Some(true), Some(false), None, None, None]);
     });
     assert!(fake.token_forms().is_empty());
 }

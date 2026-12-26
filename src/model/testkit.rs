@@ -171,6 +171,7 @@ impl Seen {
 }
 
 struct Shared {
+    connections: usize,
     answer: Answer,
     seen: Vec<Seen>,
     first: Option<Box<First>>,
@@ -216,6 +217,7 @@ impl FakeServer {
             .local_addr()
             .expect("a bound listener has an address");
         let shared = Arc::new(Mutex::new(Shared {
+            connections: 0,
             answer,
             seen: Vec::new(),
             first: None,
@@ -226,6 +228,7 @@ impl FakeServer {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                accepting.lock().expect("no test panicked").connections += 1;
                 tokio::spawn(serve(stream, connection, accepting.clone()));
             }
         });
@@ -253,6 +256,11 @@ impl FakeServer {
         self.shared.lock().expect("no test panicked").first = Some(Box::new(answer));
     }
 
+    /// How many connections came so far.
+    pub fn connections(&self) -> usize {
+        self.shared.lock().expect("no test panicked").connections
+    }
+
     /// Every request read so far, in order.
     pub fn seen(&self) -> Vec<Seen> {
         self.shared.lock().expect("no test panicked").seen.clone()
@@ -278,6 +286,7 @@ async fn serve(stream: TcpStream, connection: usize, shared: Arc<Mutex<Shared>>)
                 answer,
                 seen,
                 first,
+                ..
             } = &mut *shared;
             let first = first.as_ref().filter(|_| !head);
             let reply = first.and_then(|first| first(seen));

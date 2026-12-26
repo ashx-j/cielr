@@ -59,25 +59,34 @@ pub trait Credentials {
     fn remedy(&self) -> &str;
 }
 
-/// Blocks. `None` when `token` would fail or ask the provider first.
+/// Blocks. `None` when `token` would fail without asking the provider.
 pub type ReadStored = Box<dyn FnOnce() -> Option<Stored> + Send>;
 
-/// A token as the sign-in file held it.
+/// A sign-in as its file held it.
 pub struct Stored {
-    token: String,
+    /// `None` when it needs a refresh first.
+    token: Option<String>,
     read_at: Instant,
 }
 
 impl Stored {
     pub fn new(token: String) -> Stored {
         Stored {
-            token,
+            token: Some(token),
             read_at: Instant::now(),
         }
     }
 
-    fn is_fresh(&self) -> bool {
-        self.read_at.elapsed() < limits::STORED_SIGN_IN_MAX_AGE
+    pub fn needs_refresh() -> Stored {
+        Stored {
+            token: None,
+            read_at: Instant::now(),
+        }
+    }
+
+    /// The token, if a request can go out with it. One that was read too long ago cannot.
+    pub fn fresh_token(self) -> Option<String> {
+        (self.token).filter(|_| self.read_at.elapsed() < limits::STORED_SIGN_IN_MAX_AGE)
     }
 }
 
