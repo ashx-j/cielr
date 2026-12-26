@@ -8,17 +8,16 @@
 //! whose `commondir` starts with an empty line.
 
 use std::cell::{LazyCell, OnceCell};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType, ReadDir};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ignore::Match;
-use ignore::gitignore::Gitignore;
 use ignore::overrides::Override;
 
 use super::Private;
-use super::ignore_file::{ignore_file, user_excludes};
+use super::ignore_file::{IgnoreFile, user_excludes};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -44,7 +43,7 @@ pub struct Walk {
     /// Folders without any are left out.
     rules: Vec<Rules>,
     /// The user's own git excludes, read when a path in a repository needs them.
-    user_excludes: OnceCell<Gitignore>,
+    user_excludes: OnceCell<IgnoreFile>,
     /// The folder the last entry named, which comes next.
     enter: Option<PathBuf>,
     /// The folder being read and the ones around it.
@@ -72,9 +71,9 @@ struct Rules {
     is_repository: bool,
     /// Whether it is one or lies in one.
     in_repository: bool,
-    ignore: Gitignore,
-    git_ignore: Gitignore,
-    git_exclude: Gitignore,
+    ignore: IgnoreFile,
+    git_ignore: IgnoreFile,
+    git_exclude: IgnoreFile,
 }
 
 impl Walk {
@@ -161,7 +160,7 @@ impl Walk {
     }
 
     fn skips(&self, path: &Path, name: &OsString, kind: FileType) -> bool {
-        self.is_ignored(path, kind.is_dir())
+        self.is_ignored(path, name, kind.is_dir())
             || self.skip_git && name == GIT
             || self.private.hides(path)
     }
@@ -169,7 +168,7 @@ impl Walk {
     /// Whether the globs or the ignore files leave out `path`. Any `.ignore` counts before any
     /// `.gitignore`, then git's excludes of the repository and of the user, and among files of 1
     /// kind the innermost.
-    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+    fn is_ignored(&self, path: &Path, name: &OsStr, is_dir: bool) -> bool {
         let chosen = self.globs.matched(path, is_dir);
         if !chosen.is_none() {
             return chosen.is_ignore();
@@ -178,29 +177,28 @@ impl Walk {
             let inside = path.strip_prefix(&self.root).unwrap_or(path);
             self.real_root.join(inside)
         });
-        let matched = |rules: &Rules, file: &Gitignore| match (file.is_empty(), rules.depth) {
-            (true, _) => Match::None,
-            (false, 0) => file.matched(&*real_path, is_dir).map(|_| ()),
-            (false, _) => file.matched(path, is_dir).map(|_| ()),
-        };
         let (mut ignore, mut git_ignore, mut exclude) = (Match::None, Match::None, Match::None);
         let mut left_repository = false;
         for rules in self.rules.iter().rev() {
+            let path = || match rules.depth {
+                0 => real_path.as_path(),
+                _ => path,
+            };
             if ignore.is_none() {
-                ignore = matched(rules, &rules.ignore);
+                ignore = rules.ignore.matched(name, is_dir, path);
             }
             if git_ignore.is_none() && !left_repository {
-                git_ignore = matched(rules, &rules.git_ignore);
+                git_ignore = rules.git_ignore.matched(name, is_dir, path);
             }
             if exclude.is_none() && !left_repository {
-                exclude = matched(rules, &rules.git_exclude);
+                exclude = rules.git_exclude.matched(name, is_dir, path);
             }
             left_repository |= rules.is_repository;
         }
         let mut found = ignore.or(git_ignore).or(exclude);
         if found.is_none() && self.in_repository() {
             let excludes = self.user_excludes.get_or_init(user_excludes);
-            found = excludes.matched(path, is_dir).map(|_| ());
+            found = excludes.matched(name, is_dir, || path);
         }
         found.is_ignore()
     }
@@ -246,8 +244,8 @@ impl Rules {
         has: impl Fn(&str) -> bool,
     ) -> Rules {
         let file = |applies: bool, name: &str| match applies && has(name) {
-            true => ignore_file(folder, &folder.join(name)),
-            false => Gitignore::empty(),
+            true => IgnoreFile::read(folder, &folder.join(name)),
+            false => IgnoreFile::default(),
         };
         let git = match is_repository && has(GIT) {
             true => shared_git_folder(&folder.join(GIT)),
@@ -259,8 +257,8 @@ impl Rules {
             in_repository,
             ignore: file(true, IGNORE),
             git_ignore: file(in_repository, GIT_IGNORE),
-            git_exclude: git.map_or_else(Gitignore::empty, |git| {
-                ignore_file(folder, &git.join("info/exclude"))
+            git_exclude: git.map_or_else(IgnoreFile::default, |git| {
+                IgnoreFile::read(folder, &git.join("info/exclude"))
             }),
         }
     }
@@ -317,7 +315,32 @@ mod tests {
             }
         }
         let rules = [
-            "*.log", "a", "/a", "target/", "!b.rs", "*", "!*.rs", "a/b.rs", "**/B", ".d", "e*", "[",
+            "*.log",
+            "a",
+            "/a",
+            "target/",
+            "!b.rs",
+            "*",
+            "!*.rs",
+            "a/b.rs",
+            "**/B",
+            ".d",
+            "e*",
+            "[",
+            "!a",
+            "/b.rs",
+            "!target/",
+            "[ab]*",
+            "*.l[!a]g",
+            "a/**",
+            "**/a/*.rs",
+            "e\\ e",
+            "e e ",
+            "{a,.d}",
+            "A.rs",
+            "/*/a",
+            "t*t",
+            "?",
         ];
         for file in [IGNORE, GIT_IGNORE] {
             if numbers.below(4) == 0 {

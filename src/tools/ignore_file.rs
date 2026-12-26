@@ -1,22 +1,224 @@
-//! The rules of `.gitignore`, `.ignore` and git's excludes, as the `ignore` crate reads them.
+//! What `.gitignore`, `.ignore` and git's excludes say, with the answers of the `ignore` crate.
+//!
+//! The crate turns most lines with a wildcard into a regex. To compile those of a usual `.gitignore`
+//! costs more than the rest of a small search, and few of them match anything. So the crate gets a
+//! line only once an entry comes whose name the line can match.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::{env, fs};
+use std::str::Chars;
+use std::{env, ffi::OsStr};
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder, Glob, gitconfig_excludes_path};
+use memchr::memmem;
 
-/// The rules in `file` for what `folder` holds. A file or line that cannot be read adds none.
-pub fn ignore_file(folder: &Path, file: &Path) -> Gitignore {
-    let mut rules = GitignoreBuilder::new(folder);
-    rules.add(file);
-    rules.build().unwrap_or_else(|_| Gitignore::empty())
+use crate::limits::IGNORE_FILE_BYTES;
+
+/// The rules of 1 file.
+#[derive(Default)]
+pub struct IgnoreFile {
+    /// The folder they are for.
+    folder: PathBuf,
+    /// As in the file, where the last one that matches decides.
+    rules: Vec<Rule>,
+    /// Which rules can match an entry with this name only.
+    named: HashMap<Vec<u8>, Vec<usize>>,
+    /// Which rules can match others, and what their names have.
+    wild: Vec<(usize, NameParts)>,
+}
+
+struct Rule {
+    /// 1 line, or all of a large file.
+    lines: String,
+    only_folders: bool,
+    compiled: OnceCell<Gitignore>,
+}
+
+/// What a rule that matches an entry says about its name. A rule may still not match a name like that.
+enum Name {
+    Is(String),
+    Has(NameParts),
+}
+
+/// How a name starts and ends, and a text in it. Each is empty where any name will do.
+#[derive(Default)]
+struct NameParts {
+    start: String,
+    end: String,
+    inside: String,
+}
+
+impl IgnoreFile {
+    /// The rules in `file` for what `folder` holds. A file or line that cannot be read adds none.
+    pub fn read(folder: &Path, file: &Path) -> IgnoreFile {
+        let Ok(file) = File::open(file) else {
+            return IgnoreFile::default();
+        };
+        let mut lines = Vec::new();
+        for (at, line) in BufReader::new(file).lines().enumerate() {
+            match line {
+                Ok(line) if at == 0 => lines.push(line.trim_start_matches('\u{FEFF}').to_owned()),
+                Ok(line) => lines.push(line),
+                Err(error) if error.kind() == ErrorKind::InvalidData => {}
+                Err(_) => break,
+            }
+        }
+        lines.retain(|line| !line.starts_with('#') && !line.trim_end_matches(' ').is_empty());
+
+        let mut rules = IgnoreFile {
+            folder: folder.to_owned(),
+            ..IgnoreFile::default()
+        };
+        let size: usize = lines.iter().map(String::len).sum();
+        if size > IGNORE_FILE_BYTES {
+            // The crate refuses a set of rules that gets too large, but would take each of them alone.
+            rules.add(lines.join("\n"), None);
+        } else {
+            for line in lines {
+                let entries = entries_of(&line);
+                rules.add(line, entries);
+            }
+        }
+        rules
+    }
+
+    /// Adds a rule for these entries, or for any.
+    fn add(&mut self, lines: String, entries: Option<(Name, bool)>) {
+        let at = self.rules.len();
+        let (name, only_folders) = entries.unwrap_or((Name::Has(NameParts::default()), false));
+        match name {
+            Name::Is(name) => self.named.entry(name.into_bytes()).or_default().push(at),
+            Name::Has(parts) => self.wild.push((at, parts)),
+        }
+        self.rules.push(Rule {
+            lines,
+            only_folders,
+            compiled: OnceCell::new(),
+        });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// What the file says about the entry `name`, whose whole path is `path`.
+    pub fn matched<'a>(
+        &self,
+        name: &OsStr,
+        is_folder: bool,
+        path: impl Fn() -> &'a Path,
+    ) -> Match<&Glob> {
+        let ask = |at: usize| {
+            let rule = &self.rules[at];
+            if rule.only_folders && !is_folder {
+                return None;
+            }
+            let found = rule.compiled(&self.folder).matched(path(), is_folder);
+            (!found.is_none()).then_some((at, found))
+        };
+        let name = name.as_encoded_bytes();
+        let named = self.named.get(name);
+        let named = named.and_then(|rules| rules.iter().rev().find_map(|at| ask(*at)));
+        let wild = (self.wild.iter().rev())
+            .filter(|(_, parts)| parts.are_in(name))
+            .find_map(|(at, _)| ask(*at));
+        let last = named.into_iter().chain(wild).max_by_key(|(at, _)| *at);
+        last.map_or(Match::None, |(_, found)| found)
+    }
+}
+
+impl Rule {
+    fn compiled(&self, folder: &Path) -> &Gitignore {
+        self.compiled.get_or_init(|| {
+            let mut rules = GitignoreBuilder::new(folder);
+            for line in self.lines.split('\n') {
+                let _ = rules.add_line(None, line);
+            }
+            rules.build().unwrap_or_else(|_| Gitignore::empty())
+        })
+    }
+}
+
+impl NameParts {
+    fn are_in(&self, name: &[u8]) -> bool {
+        name.starts_with(self.start.as_bytes())
+            && name.ends_with(self.end.as_bytes())
+            && (self.inside.is_empty() || memmem::find(name, self.inside.as_bytes()).is_some())
+    }
+}
+
+/// The names that the rule in `line` can match, and whether only folders. `None` for a line that this
+/// does not understand.
+fn entries_of(line: &str) -> Option<(Name, bool)> {
+    // The crate matches a name that is no Unicode with U+FFFD in place of what is wrong.
+    if line.contains(['{', '}', '\u{FFFD}']) {
+        return None;
+    }
+    let line = line.trim_end_matches(' ');
+    let line = line.strip_prefix('!').unwrap_or(line);
+    let folder = line.strip_suffix('/');
+    // The texts between the wildcards.
+    let mut pieces = vec![String::new()];
+    let mut chars = folder.unwrap_or(line).chars();
+    while let Some(char) = chars.next() {
+        match char {
+            // No wildcard after the last `/` matches a `/`, so what stands there is for the name alone.
+            '/' => pieces = vec![String::new()],
+            '*' | '?' => pieces.push(String::new()),
+            '[' => {
+                skip_class(&mut chars)?;
+                pieces.push(String::new());
+            }
+            '\\' => match chars.next()? {
+                '/' => return None,
+                char => pieces.last_mut()?.push(char),
+            },
+            char => pieces.last_mut()?.push(char),
+        }
+    }
+    let end = pieces.pop()?;
+    let Some(start) = pieces.first().cloned() else {
+        // Nothing stands after the last `/` in `**//`, which matches everything.
+        return (!end.is_empty()).then_some((Name::Is(end), folder.is_some()));
+    };
+    let inside = match start.is_empty() && end.is_empty() {
+        true => pieces.into_iter().max_by_key(String::len)?,
+        // To look inside the name takes longer.
+        false => String::new(),
+    };
+    let parts = NameParts { start, end, inside };
+    Some((Name::Has(parts), folder.is_some()))
+}
+
+/// Moves `chars` behind a class such as `[oa]`, whose `[` came last. It matches 1 byte, but no `/`.
+/// `None` when the class has no end or a `[` in it, as in `[[:alpha:]]`.
+fn skip_class(chars: &mut Chars) -> Option<()> {
+    let mut first = chars.next()?;
+    if matches!(first, '!' | '^') {
+        first = chars.next()?;
+    }
+    // A `]` that comes first is in the class and does not end it.
+    if first == '[' {
+        return None;
+    }
+    loop {
+        match chars.next()? {
+            ']' => return Some(()),
+            '[' => return None,
+            _ => {}
+        }
+    }
 }
 
 /// The user's own git excludes. As in the crate, they are for what the current folder holds.
-pub fn user_excludes() -> Gitignore {
+pub fn user_excludes() -> IgnoreFile {
     match (env::current_dir(), user_excludes_path()) {
-        (Ok(folder), Some(file)) if file.is_file() => ignore_file(&folder, &file),
-        _ => Gitignore::empty(),
+        (Ok(folder), Some(file)) if file.is_file() => IgnoreFile::read(&folder, &file),
+        _ => IgnoreFile::default(),
     }
 }
 
@@ -120,6 +322,237 @@ mod tests {
             configured += usize::from(!expected.unwrap().ends_with("git/ignore"));
         }
         assert!((100..380).contains(&configured), "{configured}");
+    }
+
+    /// Compares the rules of `text` with those of the crate alone, for each of `paths`.
+    /// Returns how many entries they ignore, and how many `!` keeps.
+    fn compare(text: &[u8], paths: &[(PathBuf, bool)]) -> [usize; 2] {
+        let scratch = Scratch::new();
+        let file = scratch.path("rules");
+        fs::write(&file, text).unwrap();
+        let mut crate_alone = GitignoreBuilder::new(&scratch.0);
+        crate_alone.add(&file);
+        let crate_alone = crate_alone.build().unwrap();
+        let ours = IgnoreFile::read(&scratch.0, &file);
+        let mut seen = [0; 2];
+        for (path, is_folder) in paths {
+            let path = scratch.0.join(path);
+            let expected = crate_alone.matched(&path, *is_folder);
+            let found = ours.matched(path.file_name().unwrap(), *is_folder, || &path);
+            seen[0] += usize::from(found.is_ignore());
+            seen[1] += usize::from(found.is_whitelist());
+            let line = |found: Match<&Glob>| match found {
+                Match::None => None,
+                Match::Ignore(glob) | Match::Whitelist(glob) => Some(glob.original().to_owned()),
+            };
+            assert_eq!(
+                line(found),
+                line(expected),
+                "{path:?} {}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        seen
+    }
+
+    /// Up to `most` of `parts` in a row.
+    fn join(numbers: &mut Numbers, most: usize, parts: &[&str]) -> String {
+        (0..=numbers.below(most))
+            .map(|_| numbers.pick(parts))
+            .collect()
+    }
+
+    #[test]
+    fn each_entry_gets_the_answer_of_the_crate() {
+        let pieces = [
+            "a",
+            "a",
+            "b",
+            "B",
+            ".",
+            "log",
+            "*",
+            "*",
+            "?",
+            "/",
+            "**",
+            " ",
+            "!",
+            "#",
+            "-",
+            ",",
+            "~",
+            "$",
+            "[ab]",
+            "[!a]",
+            "[^b]",
+            "[a-c]",
+            "[c-a]",
+            "[]a]",
+            "[!]]",
+            "[/]",
+            "[b/a]",
+            "[*]",
+            "[é]",
+            "[[:alpha:]]",
+            "[[]",
+            "[",
+            "]",
+            "{a,b}",
+            "{b/a,}",
+            "{",
+            "}",
+            "\\",
+            "\\*",
+            "\\ ",
+            "\\[",
+            "é",
+            "\u{FFFD}",
+            "\t",
+            "\r",
+        ];
+        let starts = [
+            "", "", "", "!", "/", "!/", "**/", "\\!", "\\#", "#", "\u{FEFF}", "a/", "[ab]/",
+        ];
+        let ends = ["", "", "", "/", "/**", "/*", " ", "  ", "\\", "//", "/ "];
+        let in_names: &[&str] = match cfg!(windows) {
+            true => &[
+                "a", "a", "b", "B", ".", "log", " a", "!", "#", "-", ",", "~", "$", "[", "]", "{",
+                "é",
+            ],
+            false => &[
+                "a", "a", "b", "B", ".", "log", " ", "!", "#", "-", ",", "~", "$", "[", "]", "{",
+                "é", "*", "?", "\\", "\u{FFFD}", "\t", "\r",
+            ],
+        };
+        let mut numbers = Numbers(11);
+        let mut seen = [0; 2];
+        for _ in 0..3000 {
+            let mut text = Vec::new();
+            for _ in 0..=numbers.below(5) {
+                text.extend(numbers.pick(&starts).as_bytes());
+                text.extend(join(&mut numbers, 4, &pieces).as_bytes());
+                text.extend(numbers.pick(&ends).as_bytes());
+                if numbers.below(30) == 0 {
+                    text.push(0xFF);
+                }
+                text.extend(numbers.pick(&["\n", "\n", "\r\n", "\n\n"]).as_bytes());
+            }
+            if numbers.below(50) == 0 {
+                text.extend(
+                    "a rule of a large file\n"
+                        .repeat(IGNORE_FILE_BYTES / 20)
+                        .as_bytes(),
+                );
+            }
+            let mut paths = Vec::new();
+            while paths.len() < 40 {
+                let path: PathBuf = (0..=numbers.below(3))
+                    .map(|_| join(&mut numbers, 3, in_names))
+                    .filter(|name| name != "." && name != "..")
+                    .collect();
+                if path.file_name().is_some() {
+                    paths.push((path, numbers.below(2) == 0));
+                }
+            }
+            #[cfg(unix)]
+            {
+                let name: std::ffi::OsString =
+                    std::os::unix::ffi::OsStringExt::from_vec(b"a\xFFb".to_vec());
+                paths.push((name.into(), false));
+            }
+            let found = compare(&text, &paths);
+            seen = [seen[0] + found[0], seen[1] + found[1]];
+        }
+        assert!(seen[0] > 2000 && seen[1] > 500, "{seen:?}");
+    }
+
+    /// A path that `line` could match: each wildcard stands for something.
+    fn example(line: &str, numbers: &mut Numbers) -> PathBuf {
+        let mut path = String::new();
+        let mut chars = line.trim_start_matches(['!', '/']).chars().peekable();
+        while let Some(char) = chars.next() {
+            match char {
+                '\\' => path.extend(chars.next()),
+                '*' if chars.next_if_eq(&'*').is_some() => {
+                    path += numbers.pick(&["x", "x/y", ".z"])
+                }
+                '*' => path += numbers.pick(&["", "x", "1.2", ".z"]),
+                '?' => path += numbers.pick(&["x", "1"]),
+                '[' => {
+                    let class: String = chars.by_ref().take_while(|char| *char != ']').collect();
+                    path.extend(
+                        class
+                            .chars()
+                            .nth(numbers.below(class.chars().count().max(1))),
+                    );
+                }
+                char => path.push(char),
+            }
+        }
+        if numbers.below(4) == 0 {
+            path = match numbers.below(4) {
+                0 => path.to_uppercase(),
+                1 => format!("{path}x"),
+                2 => format!("x{path}"),
+                _ => path.chars().skip(1).collect(),
+            };
+        }
+        let folder = numbers.pick(&["", "", "src", "src/a"]);
+        Path::new(folder)
+            .join(path.trim_matches('/'))
+            .components()
+            .collect()
+    }
+
+    /// Run it with a new version of the `ignore` crate.
+    #[test]
+    #[ignore = "needs CIELR_TEMPLATES, a checkout of github.com/github/gitignore"]
+    fn the_templates_of_github_get_the_answers_of_the_crate() {
+        let folder = env::var_os("CIELR_TEMPLATES").unwrap();
+        let mut folders = vec![PathBuf::from(folder)];
+        let (mut texts, mut lines) = (Vec::new(), Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension() == Some(OsStr::new("gitignore")) {
+                    let text = fs::read(path).unwrap();
+                    lines.extend(String::from_utf8_lossy(&text).lines().map(str::to_owned));
+                    texts.push(text);
+                }
+            }
+        }
+        lines.retain(|line| !line.is_empty() && !line.starts_with('#'));
+        let mut numbers = Numbers(5);
+        let mut seen = [0; 2];
+        for text in &texts {
+            let own = String::from_utf8_lossy(text).into_owned();
+            let own = own
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'));
+            let others: Vec<&String> = (0..300)
+                .map(|_| &lines[numbers.below(lines.len())])
+                .collect();
+            let mut paths = Vec::new();
+            for line in own
+                .flat_map(|line| [line; 8])
+                .chain(others.into_iter().map(String::as_str))
+            {
+                let path = example(line, &mut numbers);
+                if path.file_name().is_some() {
+                    paths.push((path, numbers.below(2) == 0));
+                }
+            }
+            let found = compare(text, &paths);
+            seen = [seen[0] + found[0], seen[1] + found[1]];
+        }
+        println!(
+            "{} templates, {seen:?} of the paths ignored and kept",
+            texts.len()
+        );
+        assert!(seen[0] > 10_000 && seen[1] > 100, "{seen:?}");
     }
 
     #[test]
