@@ -19,7 +19,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use super::ToolContext;
 use crate::{identity, limits};
@@ -193,7 +193,7 @@ fn private_paths() -> Vec<PrivatePath> {
         ] {
             let configured = user.join(inside);
             let real = real_user.clone();
-            let real = real.and_then(|user| follow(user, reversed_parts(inside)));
+            let real = real.and_then(|user| follow(user, inside));
             paths.push(PrivatePath {
                 real: real.unwrap_or_else(|| configured.clone()),
                 configured,
@@ -224,8 +224,9 @@ pub const UNREACHABLE: &str = if cfg!(windows) {
 
 /// Where a write of `path` lands: `path` with every symlink followed, dangling ones too, and
 /// its `..` parts applied to the folder reached by then. Parts that do not exist yet stay as
-/// they are, since a write creates them. It walks the path once from front to back, with 1
-/// system call for each part that exists and 1 for the first that does not. `None` past
+/// they are, since a write creates them. Windows resolves all that exists in 1 step. Elsewhere it
+/// walks the path once from front to back, with 1 system call for each part that exists and 1 for
+/// the first that does not. `None` past
 /// `limits::PATH_MAX_BYTES` or `limits::SYMLINK_HOPS`, for an NTFS stream, and through a link in
 /// a process's `/proc` folder, such as `fd/3` or `root`: Linux opens the file itself there, and
 /// the link's text can name another one. On Windows the result starts with `\\?\`, and
@@ -235,7 +236,7 @@ pub fn real(path: &Path) -> Option<PathBuf> {
     let path = std::path::absolute(path)
         .ok()
         .filter(|path| !too_long(path) && !names_stream(path))?;
-    follow(PathBuf::new(), reversed_parts(&path))
+    follow(PathBuf::new(), &path)
 }
 
 fn too_long(path: &Path) -> bool {
@@ -248,8 +249,36 @@ fn reversed_parts(path: &Path) -> Vec<OsString> {
     parts.map(|part| part.as_os_str().to_owned()).collect()
 }
 
-/// Where the parts `rest`, the last one first, lead from the resolved folder `real`.
-fn follow(mut real: PathBuf, mut rest: Vec<OsString>) -> Option<PathBuf> {
+/// Where `path` leads from the resolved folder `real`.
+fn follow(real: PathBuf, path: &Path) -> Option<PathBuf> {
+    if cfg!(windows)
+        && let Some((start, rest)) = resolved_start(&real.join(path))
+    {
+        return follow_parts(start, rest);
+    }
+    follow_parts(real, reversed_parts(path))
+}
+
+/// How far the absolute `path` exists, resolved, and the parts after that, the last one first.
+/// `None` for a device, and for a path with `..` or `.`, which Windows takes for the name of a file
+/// after `\\?\`.
+fn resolved_start(path: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let is_plain = |part: Component| match part {
+        Component::Prefix(prefix) => !matches!(prefix.kind(), Prefix::DeviceNS(_)),
+        part => !matches!(part, Component::ParentDir | Component::CurDir),
+    };
+    if !path.components().all(is_plain) {
+        return None;
+    }
+    path.ancestors().find_map(|start| {
+        let rest = path.strip_prefix(start).ok()?;
+        Some((start.canonicalize().ok()?, reversed_parts(rest)))
+    })
+}
+
+/// Where the parts `rest`, the last one first, lead from the resolved folder `real`, one after
+/// the other.
+fn follow_parts(mut real: PathBuf, mut rest: Vec<OsString>) -> Option<PathBuf> {
     let mut links = 0;
     while let Some(part) = rest.pop() {
         if part == ".." {
@@ -496,6 +525,66 @@ mod tests {
         let path = scratch.path(&"abcd/".repeat(limits::PATH_MAX_BYTES / 5));
         assert_eq!(real(&path), None);
         assert!(private(&scratch).check(&path, "x").is_err());
+    }
+
+    /// Every way to name a file on Windows leads to the same path as folder by folder.
+    #[test]
+    #[cfg(windows)]
+    fn a_path_resolved_at_once_is_the_one_its_folders_give() {
+        let scratch = Scratch::new();
+        std::fs::create_dir_all(scratch.path("Folder/inner")).unwrap();
+        std::fs::write(scratch.path("Folder/inner/a.txt"), "").unwrap();
+        std::fs::create_dir(scratch.path("gone")).unwrap();
+        link_folder(&scratch.path("Folder"), &scratch.path("link"));
+        link_folder(&scratch.path("link/inner"), &scratch.path("Folder/again"));
+        link_folder(&scratch.path("gone"), &scratch.path("nowhere"));
+        std::fs::remove_dir(scratch.path("gone")).unwrap();
+        // Only an administrator may make these.
+        let symlink = std::os::windows::fs::symlink_file;
+        let _ = symlink(r"..\link\inner\a.txt", scratch.path("Folder/up.txt"));
+        let _ = symlink("missing.txt", scratch.path("Folder/dangling.txt"));
+        let real_scratch = scratch.0.canonicalize().unwrap();
+        let verbatim = |rest: &str| real_scratch.join(rest);
+        let share = |rest: &str| {
+            let text = scratch.path(rest).to_str().unwrap().replacen(':', "$", 1);
+            PathBuf::from(format!(r"\\localhost\{text}"))
+        };
+        let paths = [
+            scratch.0.clone(),
+            scratch.path(r"Folder\inner\a.txt"),
+            scratch.path("FOLDER/INNER/A.TXT"),
+            scratch.path(r"Folder.\inner\a.txt. ."),
+            scratch.path(r"Folder\inner\new.txt"),
+            scratch.path(r"Folder\new\folder\New.txt"),
+            scratch.path(r"Folder\inner\a.txt\below"),
+            scratch.path(r"Folder\missing\..\inner\a.txt"),
+            scratch.path(r"link\inner\a.txt"),
+            scratch.path(r"link\inner\new.txt"),
+            scratch.path(r"link\again\a.txt"),
+            scratch.path(r"link\up.txt"),
+            scratch.path(r"link\dangling.txt"),
+            scratch.path(r"nowhere\new.txt"),
+            verbatim(r"link\inner\a.txt"),
+            verbatim(r"link\inner\new.txt"),
+            verbatim(r"link\again\..\inner\a.txt"),
+            verbatim(r"link\.\inner\a.txt"),
+            share(r"link\inner\a.txt"),
+            share(r"link\inner\new.txt"),
+            r"C:\".into(),
+            r"C:\PROGRA~1".into(),
+            r"C:\PROGRA~1\COMMON~1\new.txt".into(),
+            r"C:\PROGRA~1\NEWFOL~1\new.txt".into(),
+            r"Q:\no\such\drive.txt".into(),
+            r"\\.\nul".into(),
+            r"\\.\C:\Windows\new.txt".into(),
+        ];
+        for path in paths {
+            let whole = std::path::absolute(&path).unwrap();
+            let by_folder = follow_parts(PathBuf::new(), reversed_parts(&whole));
+            assert_eq!(real(&path), by_folder, "{}", path.display());
+        }
+        let resolved = verbatim(r"Folder\inner\a.txt");
+        assert_eq!(real(&scratch.path(r"link\again\a.txt")), Some(resolved));
     }
 
     #[test]

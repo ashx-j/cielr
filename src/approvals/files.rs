@@ -212,7 +212,8 @@ pub fn named(changed: &[PathBuf], command: &str, workspace: &Path) -> Vec<NamedC
         let targets = ends.iter().filter_map(|end| {
             let path = tools::from_git_bash(end).filter(|_| cfg!(windows));
             let path = workspace.join(path.unwrap_or_else(|| end.into()));
-            // `real` takes about 1 ms on Windows, and a long command has thousands of words.
+            // `real` opens a missing path once for each of its folders on Windows, and a long command
+            // has thousands of words.
             let skips = cfg!(windows) && is_missing(&path);
             (!skips).then(|| tools::real(&path)).flatten()
         });
