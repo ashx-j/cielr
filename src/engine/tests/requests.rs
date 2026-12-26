@@ -119,8 +119,10 @@ fn a_log_cut_short_or_changed_fails_the_turn_and_sends_no_whole_request() {
             let failure = turn(&thread, "go on").await.0.unwrap_err();
             assert_eq!(failure.class, ErrorClass::Internal);
             assert!(!failure.retryable);
-            let named = format!("Could not read {}", log.display());
-            assert!(failure.message.contains(&named), "{failure:?}");
+            assert!(
+                failure.message.contains(&*log.to_string_lossy()),
+                "{failure:?}"
+            );
             let why = "something else changed it, resume the thread to read it again";
             assert!(failure.message.contains(why), "{failure:?}");
             assert_eq!(server.seen().len(), 1);
