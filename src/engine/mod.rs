@@ -470,11 +470,6 @@ pub enum Event<'a> {
     TextLost {
         bytes: usize,
     },
-    /// The same on the native routes, where the turn itself asks again. The next text starts a new
-    /// paragraph for the client.
-    AnswerLost {
-        bytes: usize,
-    },
     Thinking(&'a str),
     /// The prompt is now in the model's history: on the native routes, its line is in the
     /// session log and the model's answer to the request it went in began. On route `claude`,
