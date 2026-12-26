@@ -46,7 +46,7 @@ pub use ahead::Ahead;
 pub use answer::Answer;
 pub use head::{BadHeader, Headers, reason};
 pub use upload::{Body, Halted, PIECE, PIECES_AT_ONCE, Upload};
-pub use url::{BadUrl, Url, file_url};
+pub use url::{BadUrl, Url, file_path, file_url};
 
 use ahead::Opening;
 use connection::Connection;

@@ -57,7 +57,7 @@ use crate::approvals::files::NamedChange;
 use crate::approvals::{Mode, ReviewModel, Target, Verdict};
 use crate::identity::DISPLAY_NAME;
 use crate::limits::{STEERING_QUEUE_MAX_BYTES, STEERING_QUEUE_MAX_MESSAGES};
-use crate::mcp::toolbox::HttpServer;
+use crate::mcp::toolbox::Servers;
 use crate::model::{ModelError, Usage};
 use crate::prompt::repeats::{Dropped, Latest};
 use crate::session;
@@ -152,7 +152,7 @@ pub trait Thread {
     /// Replaces the MCP servers the thread's tools come from with those of an activation, and
     /// lets the next turn read the user's own (`mcp::user`). Sends nothing: the next turn lists
     /// their tools. The thread keeps every tool it was offered.
-    fn set_mcp_servers(&self, servers: Vec<HttpServer>);
+    fn set_mcp_servers(&self, servers: Servers);
 
     /// Logs the model, thinking level and mode set since the log last recorded them, so a
     /// resume restores them. While a turn runs it logs only the mode, since the turn logs the
@@ -400,6 +400,11 @@ pub trait Sink {
         None
     }
 
+    /// Whether it wants `Event::ToolOutput`.
+    fn shows_output(&self) -> bool {
+        false
+    }
+
     /// Whether the user may approve a project's MCP server for longer than the session. That approval
     /// also counts in the other clients of this computer.
     fn approves_for_good(&self) -> bool {
@@ -494,6 +499,12 @@ pub enum Event<'a> {
     /// The call started running (ACP `in_progress`).
     ToolRunning {
         call_id: &'a str,
+    },
+    /// The end of what a running `bash` call printed so far, only to a sink that `shows_output`. It
+    /// replaces the one before.
+    ToolOutput {
+        call_id: &'a str,
+        text: &'a str,
     },
     /// The call ended. `output.is_error` makes it `failed`.
     ToolDone {

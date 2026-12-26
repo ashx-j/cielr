@@ -61,7 +61,8 @@ impl Sink for Recorder<'_> {
         let line = match event {
             Event::TurnStarted { .. } => "started".to_owned(),
             Event::Text(text) => format!("text {text}"),
-            Event::Thinking(_)
+            Event::ToolOutput { .. }
+            | Event::Thinking(_)
             | Event::TextLost { .. }
             | Event::AnswerLost { .. }
             | Event::Todos(_)
