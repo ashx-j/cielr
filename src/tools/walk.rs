@@ -9,7 +9,7 @@
 
 use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;
-use std::fs::{self, File, FileType, ReadDir};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::Override;
 
 use super::Private;
+use super::open::{self, Kind, Purpose};
 
 /// The files that say what a walk skips, and what makes a folder a repository.
 const IGNORE: &str = ".ignore";
@@ -28,8 +29,8 @@ const JJ: &str = ".jj";
 /// A walk of a folder that skips what `.gitignore` (and `.ignore`, and git's excludes) skip,
 /// keeps dotfiles, and visits entries sorted by name, a folder before what it holds. As in ripgrep,
 /// `.gitignore` applies only inside a git repository, so a `~/.gitignore` of a dotfiles setup does
-/// not hide other folders. It follows no symlink but the folder itself, and leaves out the private
-/// paths and what cannot be read.
+/// not hide other folders. It follows no symlink but the folder itself, also none that takes the place
+/// of a folder during the walk, and leaves out the private paths and what cannot be read.
 pub struct Walk {
     private: Private,
     /// Globs that decide before any ignore rule.
@@ -45,7 +46,7 @@ pub struct Walk {
     /// The user's own git excludes, read when a path in a repository needs them.
     user_excludes: OnceCell<Gitignore>,
     /// The folder the last entry named, which comes next.
-    enter: Option<PathBuf>,
+    enter: Option<(OsString, PathBuf)>,
     /// The folder being read and the ones around it.
     open: Vec<Folder>,
 }
@@ -54,13 +55,14 @@ pub struct Walk {
 pub struct Entry {
     pub path: PathBuf,
     pub name: OsString,
-    pub kind: FileType,
+    pub kind: Kind,
 }
 
 struct Folder {
+    opened: open::Folder,
     path: PathBuf,
     /// The entries still to visit, the next one last.
-    entries: Vec<(OsString, FileType)>,
+    entries: Vec<(OsString, Kind)>,
 }
 
 /// What the ignore files of 1 folder say.
@@ -77,42 +79,53 @@ struct Rules {
 }
 
 impl Walk {
-    /// All of `root` but `.git` folders. `globs` decide before the ignore rules.
-    pub fn all(root: &Path, private: Private, globs: Override) -> Walk {
+    /// All of `root` but `.git` folders. `real_root` is where it leads (`private::real`), and
+    /// `globs` decide before the ignore rules.
+    pub fn all(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
+        let mut walk = Walk::new(root, real_root, private, globs);
+        let _ = walk.open_root();
+        walk
+    }
+
+    /// Only the entries of `root` itself. Fails when it cannot be read.
+    pub fn folder(root: &Path, real_root: &Path, private: Private) -> io::Result<Walk> {
+        let mut walk = Walk {
+            skip_git: false,
+            max_depth: 1,
+            ..Walk::new(root, real_root, private, Override::empty())
+        };
+        walk.open_root()?;
+        Ok(walk)
+    }
+
+    fn new(root: &Path, real_root: &Path, private: Private, globs: Override) -> Walk {
         Walk {
             private,
             globs,
             skip_git: true,
             max_depth: usize::MAX,
             root: root.to_owned(),
-            real_root: PathBuf::new(),
+            real_root: real_root.to_owned(),
             rules: Vec::new(),
             user_excludes: OnceCell::new(),
-            enter: Some(root.to_owned()),
+            enter: None,
             open: Vec::new(),
         }
     }
 
-    /// Only the entries of `root` itself. Fails when it cannot be read.
-    pub fn folder(root: &Path, private: Private) -> io::Result<Walk> {
-        let listing = fs::read_dir(root)?;
-        let mut walk = Walk {
-            skip_git: false,
-            max_depth: 1,
-            enter: None,
-            ..Walk::all(root, private, Override::empty())
-        };
-        walk.open(root.to_owned(), listing);
-        Ok(walk)
+    fn open_root(&mut self) -> io::Result<()> {
+        let folder = open::Folder::at(&self.real_root, Purpose::List)?;
+        self.open(folder, self.root.clone())
     }
 
-    fn open(&mut self, path: PathBuf, listing: ReadDir) {
-        let mut entries: Vec<(OsString, FileType)> = listing
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                Some((entry.file_name(), entry.file_type().ok()?))
-            })
-            .collect();
+    /// Opens the file `entry`, the last one that the walk gave.
+    pub fn open_file(&self, entry: &Entry) -> io::Result<File> {
+        let folder = self.open.last().ok_or(io::ErrorKind::NotFound)?;
+        folder.opened.read(&entry.name)
+    }
+
+    fn open(&mut self, opened: open::Folder, path: PathBuf) -> io::Result<()> {
+        let mut entries = opened.entries()?;
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
         // In any case, since Windows finds a file in any.
         let has = |name: &str| (entries.iter()).any(|(entry, _)| entry.eq_ignore_ascii_case(name));
@@ -123,14 +136,17 @@ impl Walk {
         let in_repository = is_repository || self.in_repository();
         let depth = self.open.len() + 1;
         self.add_rules(Rules::read(&path, depth, is_repository, in_repository, has));
-        self.open.push(Folder { path, entries });
+        self.open.push(Folder {
+            opened,
+            path,
+            entries,
+        });
+        Ok(())
     }
 
     /// Reads the rules of the folders above `root`, which `is_repository` or not.
     fn read_rules_above(&mut self, is_repository: bool) {
-        let Ok(real_root) = self.root.canonicalize() else {
-            return;
-        };
+        let real_root = self.real_root.clone();
         let any = |_: &str| true;
         let above: Vec<&Path> = real_root.ancestors().skip(1).collect();
         // The nearest one is the one whose rules of git apply.
@@ -145,7 +161,6 @@ impl Walk {
             let is_repository = repository == Some(at);
             self.add_rules(Rules::read(folder, 0, is_repository, in_repository, any));
         }
-        self.real_root = real_root;
     }
 
     fn add_rules(&mut self, rules: Rules) {
@@ -159,7 +174,7 @@ impl Walk {
         self.rules.last().is_some_and(|rules| rules.in_repository)
     }
 
-    fn skips(&self, path: &Path, name: &OsString, kind: FileType) -> bool {
+    fn skips(&self, path: &Path, name: &OsString, kind: Kind) -> bool {
         self.is_ignored(path, kind.is_dir())
             || self.skip_git && name == GIT
             || self.private.hides(path)
@@ -209,10 +224,11 @@ impl Iterator for Walk {
     type Item = Entry;
 
     fn next(&mut self) -> Option<Entry> {
-        if let Some(folder) = self.enter.take()
-            && let Ok(listing) = fs::read_dir(&folder)
+        if let Some((name, path)) = self.enter.take()
+            && let Some(around) = self.open.last()
+            && let Ok(folder) = around.opened.folder(&name)
         {
-            self.open(folder, listing);
+            let _ = self.open(folder, path);
         }
         while let Some(folder) = self.open.last_mut() {
             let Some((name, kind)) = folder.entries.pop() else {
@@ -226,7 +242,7 @@ impl Iterator for Walk {
                 continue;
             }
             if kind.is_dir() && self.open.len() < self.max_depth {
-                self.enter = Some(path.clone());
+                self.enter = Some((name.clone(), path.clone()));
             }
             return Some(Entry { path, name, kind });
         }
@@ -298,9 +314,12 @@ fn shared_git_folder(git: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use ignore::overrides::OverrideBuilder;
 
     use super::*;
+    use crate::tools::real;
     use crate::tools::test_support::{Scratch, write_file};
 
     /// Numbers that are the same in every run.
@@ -400,7 +419,12 @@ mod tests {
                         .filter_map(|entry| Some(entry.ok()?.into_path()))
                         .filter(|path| *path != root)
                         .collect();
-                    let walk = Walk::all(&root, Private::of_prompt(&[]), chosen);
+                    // A tool refuses such a link before the walk.
+                    let Some(real_root) = real(&root) else {
+                        assert!(expected.is_empty());
+                        continue;
+                    };
+                    let walk = Walk::all(&root, &real_root, Private::of_prompt(&[]), chosen);
                     let walked: Vec<PathBuf> = walk.map(|entry| entry.path).collect();
                     assert_eq!(walked, expected, "{} {globs:?}", root.display());
                     seen += walked.len();

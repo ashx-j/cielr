@@ -214,6 +214,10 @@ pub const SYMLINK_HOPS: usize = 40;
 /// without the zero byte at the end.
 pub const PATH_MAX_BYTES: usize = 4095;
 
+/// How much of a folder's listing Windows gives at once, about 150 names.
+#[cfg(windows)]
+pub const FOLDER_LISTING_BYTES: usize = 16 * KIB;
+
 /// How long `cielr run` waits at exit for blocking work still running after its turn, such as
 /// a token refresh stuck on another process's lock past `REFRESH_WAIT_AT_EXIT`. Then it exits.
 pub const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);

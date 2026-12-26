@@ -402,6 +402,84 @@ fn a_tls_connection_opened_ahead_serves_the_first_request() {
     server.join().unwrap();
 }
 
+/// Windows may ask the network about a certificate for seconds, and other threads of cielR go on.
+#[test]
+#[cfg(windows)]
+fn the_runtime_goes_on_while_a_certificate_is_checked() {
+    use std::sync::{Mutex, mpsc};
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    /// Trusts everyone once it has heard from the runtime.
+    #[derive(Debug)]
+    struct Waiting(tokio::sync::Notify, Mutex<mpsc::Receiver<()>>);
+
+    impl ServerCertVerifier for Waiting {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.0.notify_one();
+            let heard = self.1.lock().unwrap().recv_timeout(LIMIT / 2);
+            heard.map_err(|_| rustls::Error::General("the runtime stood still".into()))?;
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            ]
+        }
+    }
+
+    let (port, server) = serve(|listener| {
+        let mut stream = secured(accept(&listener));
+        read_head(&mut stream);
+        stream.write_all(OK).unwrap();
+        stream.flush().unwrap();
+    });
+    let (heard, hears) = mpsc::channel();
+    let waiting = Arc::new(Waiting(tokio::sync::Notify::new(), Mutex::new(hears)));
+    let mut config = trusting();
+    (config.dangerous()).set_certificate_verifier(waiting.clone());
+    run(LIMIT, async {
+        let client = Client::with(Some(config), Proxies::default());
+        let get = Request::new("GET", url(format!("https://localhost:{port}/")));
+        let other = async {
+            waiting.0.notified().await;
+            heard.send(()).unwrap();
+        };
+        let (answer, ()) = tokio::join!(client.send(get, b""), other);
+        assert_eq!(body_of(&mut answer.unwrap()).await.unwrap(), b"hello");
+    });
+    server.join().unwrap();
+}
+
 #[test]
 fn a_request_waits_for_no_connection_opened_ahead_that_gets_no_answer() {
     let (port, server) = serve(|listener| {

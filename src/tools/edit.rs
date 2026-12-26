@@ -12,11 +12,14 @@
 //! a CR or a BOM.
 
 use std::borrow::Cow;
+use std::io::{self, Write};
+use std::path::Path;
 
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 
-use super::{FileDiff, Private, ToolContext, ToolOutput, refuse_special, resolve, text_output};
+use super::write::read;
+use super::{FileDiff, Private, ToolContext, ToolOutput, is_approved, open, resolve, text_output};
 
 const BOM: &str = "\u{FEFF}";
 
@@ -63,26 +66,27 @@ fn edits_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<R
     }
 }
 
-pub fn run(args: Args, ctx: &ToolContext) -> Result<ToolOutput, String> {
+pub fn run(args: Args, target: Option<&Path>, ctx: &ToolContext) -> Result<ToolOutput, String> {
     if args.edits.is_empty() {
         return Err(
             "Edit tool input is invalid. edits must contain at least one replacement.".into(),
         );
     }
     let path = resolve(&ctx.cwd, &args.path);
-    let fail = |e: std::io::Error| format!("Could not edit file: {}. {e}.", args.path);
-    Private::of(ctx).check(&path, &args.path)?;
-    refuse_special(&path, &args.path)?;
-    let bytes = std::fs::read(&path).map_err(fail)?;
+    let fail = |e: io::Error| format!("Could not edit file: {}. {e}.", args.path);
+    let (real, file) = Private::of(ctx).open(&path, &args.path)?;
+    is_approved(&real, target)?;
+    let bytes = file.and_then(read).map_err(fail)?;
     let mut raw = String::from_utf8(bytes)
         .map_err(|_| format!("Could not edit file: {}. It is not UTF-8 text.", args.path))?;
     let (bom, old_text) = split_bom(&raw);
     let new_text = apply(old_text, &args.edits, &args.path)?;
-    let written = match bom {
-        "" => std::fs::write(&path, &new_text),
-        _ => std::fs::write(&path, format!("{bom}{new_text}")),
-    };
-    written.map_err(fail)?;
+    open::rewrite(&path, &real)
+        .and_then(|mut file| match bom {
+            "" => file.write_all(new_text.as_bytes()),
+            _ => file.write_all(format!("{bom}{new_text}").as_bytes()),
+        })
+        .map_err(fail)?;
     let bom = bom.len();
     raw.drain(..bom);
     let mut output = text_output(format!(
