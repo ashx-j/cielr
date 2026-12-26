@@ -561,6 +561,27 @@ fn a_steering_prompt_after_a_refused_first_one_goes_out_with_the_folder() {
     });
 }
 
+#[test]
+fn a_prompt_fails_while_the_folder_of_the_thread_is_gone() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let server = FakeServer::start(vec![answer(&[message("Hi.")])]).await;
+        let engine = engine_on(&scratch, server.url(), Api::ChatGpt);
+        let thread = new_thread_with(&engine, &scratch, None, settings(None)).await;
+        std::fs::remove_dir_all(scratch.cwd()).unwrap();
+        let failure = turn(&thread, "hello").await.0.unwrap_err();
+        let missing = format!(
+            "The thread's folder {} is missing.",
+            scratch.cwd().display()
+        );
+        assert_eq!(failure.message, missing);
+        assert!(server.seen().is_empty() && !scratch.cwd().exists());
+
+        std::fs::create_dir(scratch.cwd()).unwrap();
+        assert_eq!(turn(&thread, "hello").await.0, Ok(Stop::EndTurn));
+    });
+}
+
 /// A search next to a call of cielR's is answered at the start of the next answer, where a
 /// compaction may cut.
 #[test]

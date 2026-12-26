@@ -1923,18 +1923,28 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     }
 
     /// Reads what the turn needs from the items of the log before its first request: the tools the
-    /// thread was offered, and the calls to repair. Returns the JSON of the thread's prefix, for
-    /// `front`, or nothing when the user interrupted.
+    /// thread was offered, and the calls to repair. Fails when the thread has tools but its folder
+    /// is gone. Returns the JSON of the thread's prefix, for `front`, or nothing when the user
+    /// interrupted.
     async fn catch_up(&self) -> Result<Option<Option<Box<RawValue>>>, Failure> {
-        let offers = |history: &History| {
+        let thread = self.thread;
+        let has_tools = thread.settings().tools != ToolSet::None;
+        let cwd = has_tools.then(|| thread.context.cwd.clone());
+        // The folder may be on a mount that hangs, so nothing else may wait for this look at it.
+        let read = thread.read_log(move |history| {
+            let missing = cwd.filter(|cwd| !cwd.is_dir());
             let prefix = history.read_prefix()?;
-            Ok((logged_offers(history, prefix.as_deref())?, prefix))
-        };
-        let Some(read) = self.uninterrupted(self.thread.read_log(offers)).await else {
+            Ok((logged_offers(history, prefix.as_deref())?, prefix, missing))
+        });
+        let Some(read) = self.uninterrupted(read).await else {
             return Ok(None);
         };
-        let (offers, prefix) = read?;
-        self.thread.mcp.restore(offers);
+        let (offers, prefix, missing) = read?;
+        if let Some(cwd) = missing {
+            let missing = format!("The thread's folder {} is missing.", cwd.display());
+            return Err(Failure::internal(missing));
+        }
+        thread.mcp.restore(offers);
         Ok(self.repair_history().await?.then_some(prefix))
     }
 

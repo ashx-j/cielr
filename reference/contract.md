@@ -217,7 +217,7 @@ A change the client asked for with `session/set_config_option` is answered in th
   - A fork reads the source's stored thread and does not need the source to be closed or idle.
   - Without `_meta`, the fork holds the source's history up to its last finished turn. With `_meta: {"cielr": {"turnId": "<id>"}}` on the request, it holds the history up to the end of that turn.
   - A fork that works drops the unprompted session that the last `session/new` before it made. Any other session stays, and so does that one when the fork fails.
-  - The fork's `cwd` comes from the `session/fork` request and may differ from the source's. The fork then follows the instruction files and skills of its own folder. When that folder is missing, the fork's prompt fails and not the `session/fork`.
+  - The fork's `cwd` comes from the `session/fork` request and may differ from the source's. The fork then follows the instruction files and skills of its own folder. When that folder is missing, the fork's prompt fails and not the `session/fork`, as the prompt of any thread whose folder is gone.
   - The fork inherits no running command of the source.
   - The fork inherits the rejected calls of the history it holds ("Rejected calls"), and no `allow_always`. A rejected file stays the file at its absolute path, also when the fork's `cwd` differs.
   - The fork knows every file the source changed without a review ("Files changed without a review"), also in turns after the one it starts from, since the files stay as those turns left them.
