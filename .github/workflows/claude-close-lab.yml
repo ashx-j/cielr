@@ -34,7 +34,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy: { fail-fast: false, matrix: { load: [disk, cpu, disk-but-home-in-memory] } }
+    strategy: { fail-fast: false, matrix: { mode: [open, ENOSYS, EPERM] } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -48,12 +48,4 @@ jobs:
           openssl req -newkey rsa:2048 -nodes -subj "/CN=api.anthropic.com" -keyout server.key -out server.csr 2>/dev/null
           printf 'subjectAltName=DNS:api.anthropic.com\nbasicConstraints=CA:FALSE\n' >ext
           openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.pem 2>/dev/null
-      - env: { ONLY: "2a 5a 5d", LOAD: "${{ matrix.load }}" }
-        run: |
-          case $LOAD in
-            cpu) for i in 1 2 3 4 5 6; do (while :; do :; done) & done ;;
-            *) for i in 1 2 3 4; do (while :; do dd if=/dev/zero of=$HOME/hog$i bs=1M count=64 conv=fsync 2>/dev/null; done) & done ;;
-          esac
-          [ "$LOAD" = disk-but-home-in-memory ] && export PLAY_IN=/dev/shm
-          python3 lab/play.py "$(cat lab/rounds)" open main=$PWD/bins/main new=$PWD/bins/new
-          kill $(jobs -p)
+      - run: python3 lab/play.py "$(cat lab/rounds)" ${{ matrix.mode }} main=$PWD/bins/main new=$PWD/bins/new
