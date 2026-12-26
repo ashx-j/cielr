@@ -976,24 +976,11 @@ struct WireEvent<'a, R> {
     response: Option<R>,
 }
 
-/// Reads an event in 1 pass, since the last one of an answer repeats all tools and arguments. A
-/// malformed response fails alone, because only some events need theirs.
-fn read_event(
-    data: &str,
-) -> serde_json::Result<WireEvent<'_, serde_json::Result<WireResponse<'_>>>> {
-    fn with<'a, R, S>(event: WireEvent<'a, R>, read: impl FnOnce(R) -> S) -> WireEvent<'a, S> {
-        WireEvent {
-            kind: event.kind,
-            delta: event.delta,
-            item: event.item,
-            response: event.response.map(read),
-        }
-    }
-    if let Ok(event) = serde_json::from_str(data) {
-        return Ok(with(event, Ok));
-    }
-    let event: WireEvent<'_, &RawValue> = serde_json::from_str(data)?;
-    Ok(with(event, |raw| serde_json::from_str(raw.get())))
+fn ends_answer(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.completed" | "response.done" | "response.incomplete"
+    )
 }
 
 /// The JSON of an event's response.
@@ -1098,7 +1085,12 @@ impl Stream {
                 Heard::Failed => Err(self.provider_failure(data, remedy)),
             };
         }
-        let event = read_event(data).map_err(|error| self.malformed_event(&error))?;
+        // In 1 pass, since the last event of an answer repeats all tools and arguments. The response is
+        // in a box, because the many small events have none.
+        let event: WireEvent<'_, Box<WireResponse<'_>>> = match serde_json::from_str(data) {
+            Ok(event) => event,
+            Err(_) => self.read_malformed(data)?,
+        };
         let delta = event.delta.as_deref().unwrap_or("");
         match &*event.kind {
             "response.output_text.delta" => self.emit(on_event, StreamEvent::TextDelta(delta)),
@@ -1127,14 +1119,8 @@ impl Stream {
                     self.items.last().expect("just pushed"),
                 ));
             }
-            "response.completed" | "response.done" | "response.incomplete" => {
-                let response = event.response.transpose().map_err(|error| {
-                    self.fatal(
-                        "The provider sent a malformed response",
-                        Some(error.to_string()),
-                    )
-                })?;
-                let response = response.unwrap_or_default();
+            kind if ends_answer(kind) => {
+                let response = event.response.unwrap_or_default();
                 let status = response.status.as_deref().unwrap_or("completed");
                 if status == "failed" {
                     return Err(self.provider_failure(response_json(data), remedy));
@@ -1161,6 +1147,31 @@ impl Stream {
             _ => {}
         }
         Ok(None)
+    }
+
+    /// Reads an event that is malformed, or only its response is. That fails the event which ends the
+    /// answer, and no other one needs it.
+    #[cold]
+    fn read_malformed<'d>(
+        &self,
+        data: &'d str,
+    ) -> Result<WireEvent<'d, Box<WireResponse<'d>>>, Failure> {
+        let event: WireEvent<'_, &RawValue> =
+            serde_json::from_str(data).map_err(|error| self.malformed_event(&error))?;
+        let response = event.response.filter(|_| ends_answer(&event.kind));
+        let response = response.map(|raw| serde_json::from_str(raw.get()));
+        let response = response.transpose().map_err(|error| {
+            self.fatal(
+                "The provider sent a malformed response",
+                Some(error.to_string()),
+            )
+        })?;
+        Ok(WireEvent {
+            kind: event.kind,
+            delta: event.delta,
+            item: event.item,
+            response,
+        })
     }
 
     fn emit(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>), event: StreamEvent<'_>) {
