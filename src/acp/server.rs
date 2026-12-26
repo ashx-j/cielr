@@ -198,6 +198,8 @@ impl<E: Engine + 'static> Agent<E> {
                 }
             }
             (Some(id), None) => self.peer.answered(&id, envelope.result),
+            // What some clients answer to a notification they do not know. An error gets no answer.
+            (None, None) if envelope.error.is_some() => {}
             (None, None) => self.peer.fail(
                 None,
                 RpcError::InvalidRequest("The line has no method and no id.".into()),
