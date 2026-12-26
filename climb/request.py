@@ -12,9 +12,9 @@ def play(binary, turns, images, far, plays):
     try:
         b = l.start(); b.new()
         for i in range(turns): b.turn([[{"think": l.text(250)}, l.read()], [{"think": l.text(200)}, l.read(), l.grep()], [{"text": l.text(700)}]], images=1 if images and i in (3, 11) else 0)
-        b.end(); trace = l.dir / "trace"; os.environ["CIELR_TRACE"] = str(trace); start = lab.Lab.start
+        b.end(); import shutil; shutil.copytree(l.dir / 'home/sessions', l.dir / 'kept'); trace = l.dir / "trace"; os.environ["CIELR_TRACE"] = str(trace); start = lab.Lab.start
         for _ in range(plays):
-            trace.unlink(missing_ok=True); env = dict(os.environ)
+            shutil.rmtree(l.dir / 'home/sessions'); shutil.copytree(l.dir / 'kept', l.dir / 'home/sessions'); trace.unlink(missing_ok=True); env = dict(os.environ)
             # `start` makes its own environment, so the path goes in through a wrapper.
             wrap = l.dir / "run"; wrap.write_text(f"#!/bin/sh\nCIELR_TRACE={trace} exec {l.dir}/cielr \"$@\"\n"); wrap.chmod(0o755); keep, l.bin = l.bin, wrap
             x = l.start(); l.bin = keep; n = len(l.model.reqs); x.resume(b.sid); l.model.think = think; time.sleep(think)
@@ -40,6 +40,7 @@ if __name__ == "__main__":
     b, t, i = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); far = float(sys.argv[4]) if len(sys.argv) > 4 else 0; plays = int(sys.argv[5]) if len(sys.argv) > 5 else 6
     rows = play(b, t, i, far, plays)
     if not rows: sys.exit()
+    if 'RAW' in os.environ: open(os.environ['RAW'], 'a').write(json.dumps({'args': sys.argv[2:], 'ms': os.environ.get('NET_MS'), 'think': os.environ.get('THINK'), 'rows': rows}) + '\n')
     med = lambda k, f: st.median(f(r) for r in rows if k(r))
     for name, k in (("first request after a resume", lambda r: r["k"] == 0), ("later requests of a turn", lambda r: r["k"] >= 4)):
         g = lambda f: round(med(k, f), 3)
