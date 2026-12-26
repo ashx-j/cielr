@@ -272,7 +272,7 @@ Ciel's approval policy treats only `edit`, `delete` and `move` as file changes (
 - On the native routes a model request goes out once every line before it is written, so the client hears how a tool call ended before the provider does. A client that stopped reading holds it up by at most 100 ms.
 - On the native routes a `write` or `edit` starts once the client left at most 256 KiB of cielR's lines unread, or after 1 s.
 - A `write` or `edit` ends with a `diff` content that holds the file's full old and new text, as ACP defines it, with `oldText: null` for a new file.
-- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
+- A `bash` call ends with its output as text `content` and `rawOutput: {"exitCode": <n or null>}`, plus `"outputPath": "<file>"` only when the result was cut and cielR could make the file. `exitCode` is `null` when cielR killed the command for a timeout or a cancel, or a signal ended the shell. The call is `completed` for code 0 and `failed` otherwise. A background `bash` has the shapes of "Background commands".
 - A process that a `bash` command leaves running with `&` ends on Windows once the call returns, and on Linux runs on until it next writes to the call's closed output.
 
 Stop reasons: `end_turn`, `cancelled`, `max_tokens`, `refusal`.
