@@ -778,7 +778,7 @@ fn a_compaction_that_summarized_nothing_leaves_no_summary_to_preserve() {
     });
 }
 
-fn image_prompt(text: &str) -> Prompt {
+pub(super) fn image_prompt(text: &str) -> Prompt {
     let mut prompt = prompt(1, text);
     prompt.parts.push(crate::engine::Part::Image {
         data: vec![7; 30],

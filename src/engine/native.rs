@@ -915,7 +915,6 @@ impl<C: Credentials> NativeThread<C> {
             cancel,
             sink,
             pending: RefCell::new(Vec::new()),
-            answered: Cell::new(false),
             wrote: Cell::new(false),
             shown: Cell::new(false),
             proposed: Cell::new(false),
@@ -951,12 +950,8 @@ impl<C: Credentials> NativeThread<C> {
         if let Some(running) = &mut self.state.borrow_mut().turn {
             running.open = false;
         }
-        let committed = if turn.answered.get() {
-            turn.commit(Vec::new(), false).await
-        } else {
-            turn.drop_pending().await;
-            Ok(())
-        };
+        turn.drop_pending(|pending| !pending.answered).await;
+        let committed = turn.commit(Vec::new(), false).await;
         let ended = turn.end().await;
         let result = committed.and(stop).and_then(|stop| ended.map(|()| stop));
         sink.ended(result.as_ref().copied());
@@ -1240,9 +1235,6 @@ struct Turn<'t, C, S> {
     sink: &'t S,
     /// New input of the next request, written to the log once the model answers it.
     pending: RefCell<Vec<Pending>>,
-    /// The model began answering `pending`, and no answer to it is logged yet. When the turn ends
-    /// like this, `turn` writes `pending` once steering is closed.
-    answered: Cell<bool>,
     /// The turn appended to the log, so it ends with a `turn_end` record.
     wrote: Cell<bool>,
     /// The client may know the turn's id, so it ends with one too.
@@ -1273,6 +1265,20 @@ struct Pending {
     /// The blocks the repeat check took out of a prompt's message that the thread still held
     /// when it was staged, to put back after a compaction.
     dropped: Vec<(usize, Dropped)>,
+    /// The model began an answer to it that did not finish. When the turn ends before another one
+    /// does, `turn` writes it once steering is closed.
+    answered: bool,
+}
+
+impl From<Record> for Pending {
+    fn from(record: Record) -> Pending {
+        Pending {
+            record,
+            prompt: None,
+            dropped: Vec::new(),
+            answered: false,
+        }
+    }
 }
 
 impl Pending {
@@ -1392,11 +1398,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let notice = background::notice(&untold, wake);
         let message = Record::User(message_body("user", &[PartBody::text(&notice)]));
         let told = untold.into_iter().map(background::Untold::told);
-        pending.extend([message].into_iter().chain(told).map(|record| Pending {
-            record,
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend([message].into_iter().chain(told).map(Pending::from));
         Ok(())
     }
 
@@ -1454,11 +1456,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             let Some(text) = text else {
                 return Ok(Stop::Cancelled);
             };
-            self.pending.borrow_mut().push(Pending {
-                record: Record::User(message_body("developer", &[PartBody::text(&text)])),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            let environment = Record::User(message_body("developer", &[PartBody::text(&text)]));
+            self.pending.borrow_mut().push(environment.into());
         }
         let mut fit = Fit::Unchecked;
         let mut refusal = None;
@@ -1505,13 +1504,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 // In the history, the refused input and what it got would have every later request
                 // refused too.
                 Status::Refused => {
-                    let is_environment = |pending: &mut Pending| pending.is_environment();
-                    let environment: Vec<Pending> = (self.pending.borrow_mut())
-                        .extract_if(.., is_environment)
-                        .collect();
-                    self.drop_pending().await;
-                    // No prompt brought it, and a steering prompt that waits needs it.
-                    self.pending.borrow_mut().extend(environment);
+                    // No prompt brought the environment, and a steering prompt that waits needs it.
+                    self.drop_pending(|pending| !pending.is_environment()).await;
                     Vec::new()
                 }
                 Status::Mismatched => Vec::new(),
@@ -1577,7 +1571,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             unfinished = if again.is_some() { unfinished + 1 } else { 0 };
             if again.is_some_and(|most| unfinished > most) && !self.cancel.is_cancelled() {
                 // The model had the prompt, so the thread keeps it.
-                self.answered.set(true);
+                self.mark_answered();
                 let how = match status {
                     Status::Paused => "paused its answer without finishing it",
                     _ => "wrote a tool call that does not fit the tool",
@@ -1845,27 +1839,27 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             record: Record::User(body),
             prompt: Some(id),
             dropped,
+            answered: false,
         });
         if !held.is_empty() {
-            pending.push(Pending {
-                record: Record::Held(Held { blocks: held }),
-                prompt: None,
-                dropped: Vec::new(),
-            });
+            pending.push(Record::Held(Held { blocks: held }).into());
         }
-        pending.extend(asked.map(|asked| Pending {
-            record: Record::Asked(Box::new(asked)),
-            prompt: None,
-            dropped: Vec::new(),
-        }));
+        pending.extend(asked.map(|asked| Record::Asked(Box::new(asked)).into()));
         Ok(())
     }
 
-    /// Drops the new input, which the thread does not keep, and deletes the images of its prompts.
-    async fn drop_pending(&self) {
-        self.answered.set(false);
-        let pending = self.pending.take();
-        let images: Vec<String> = (pending.iter())
+    /// The model began an answer to all of the new input.
+    fn mark_answered(&self) {
+        for pending in &mut *self.pending.borrow_mut() {
+            pending.answered = true;
+        }
+    }
+
+    /// Drops the new input that `is_dropped`, which the thread does not keep, and deletes the images
+    /// of its prompts.
+    async fn drop_pending(&self, is_dropped: impl Fn(&Pending) -> bool) {
+        let images: Vec<String> = (self.pending.borrow_mut())
+            .extract_if(.., |pending| is_dropped(pending))
             .flat_map(|pending| images::names(&pending.record))
             .collect();
         if images.is_empty() {
@@ -1883,6 +1877,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         let mut index = 0;
         while index < pending.len() {
             let entry = &mut pending[index];
+            let answered = entry.answered;
             index += 1;
             hold(&mut latest, &entry.record);
             let Record::User(body) = &mut entry.record else {
@@ -1916,9 +1911,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 _ => pending.insert(
                     index,
                     Pending {
-                        record: Record::Held(Held { blocks: restored }),
-                        prompt: None,
-                        dropped: Vec::new(),
+                        answered,
+                        ..Record::Held(Held { blocks: restored }).into()
                     },
                 ),
             }
@@ -2037,9 +2031,9 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         }
     }
 
-    /// Sends one request and streams its answer. Sets `answered` when the model began an item, also
-    /// one it shows nothing of, if the request did not finish. `resent` counts how often in a row
-    /// the answer was asked for again.
+    /// Sends one request and streams its answer. Marks the new input answered when the model began an
+    /// item, also one it shows nothing of, if the request did not finish. `resent` counts how often
+    /// in a row the answer was asked for again.
     async fn request(
         &self,
         front: &[u8],
@@ -2112,12 +2106,8 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
         // A request that failed or was interrupted before the model began leaves its input
         // unwritten: the model never answered it, so its prompt is not kept. This covers a
         // failure before the stream, a refusal at its start, and a token that could not be had.
-        // Input that `write` committed is not pending anymore, and what comes next is unanswered.
-        if result.as_ref().is_none_or(Result::is_err)
-            && model_began.get()
-            && !self.pending.borrow().is_empty()
-        {
-            self.answered.set(true);
+        if result.as_ref().is_none_or(Result::is_err) && model_began.get() {
+            self.mark_answered();
         }
         let error = match result {
             None => return Ok(Reply::Interrupted),
@@ -2131,6 +2121,10 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
             if text_bytes.get() > 0 {
                 let bytes = text_bytes.get();
                 self.emit(Event::TextLost { bytes });
+            }
+            // On `anthropic` a refusal of the next answer still drops it.
+            if self.thread.shared.config.api != Api::Anthropic {
+                self.commit(Vec::new(), false).await?;
             }
             return Ok(match self.uninterrupted(sleep(wait)).await {
                 Some(()) => Reply::BrokeOff,
@@ -2148,7 +2142,6 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
     /// Writes the new input, then `answer`, and reports each prompt kept. The held blocks of
     /// the kept prompts join the thread's latest ones.
     async fn commit(&self, answer: Vec<Record>, sync: bool) -> Result<(), Failure> {
-        self.answered.set(false);
         let pending = mem::take(&mut *self.pending.borrow_mut());
         let prompts: Vec<u64> = pending.iter().filter_map(|p| p.prompt).collect();
         let held: Vec<(String, String)> = pending
@@ -2205,7 +2198,7 @@ impl<C: Credentials, S: Sink> Turn<'_, C, S> {
                 Ok(ItemView::Reasoning { .. }) => Kind::Reasoning,
                 Ok(ItemView::Message { .. } | ItemView::Other) => Kind::Other,
                 Err(error) => {
-                    self.answered.set(true);
+                    self.mark_answered();
                     return Err(error.into());
                 }
             };

@@ -166,6 +166,8 @@ struct View {
     open: RefCell<Vec<Open>>,
     /// The prompts the engine reported kept.
     kept: RefCell<Vec<u64>>,
+    /// The client was shown a text that broke off, and no text since.
+    broke_off: Cell<bool>,
 }
 
 /// A prompt of a turn that waits for its answer.
@@ -221,6 +223,7 @@ impl View {
             usage: Cell::new(Tokens::default()),
             open: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
+            broke_off: Cell::new(false),
         }
     }
 
@@ -969,13 +972,17 @@ impl<T: Thread + 'static> Sink for TurnSink<'_, T> {
                 }
             }
             Event::Text(delta) => {
+                if view.broke_off.take() {
+                    let content = text("\n\n");
+                    session.update(view, SessionUpdate::AgentMessageChunk { content });
+                }
                 let chunk = SessionUpdate::AgentMessageChunk {
                     content: text(delta),
                 };
                 session.update(view, chunk);
             }
-            // The client has shown it.
-            Event::TextLost { .. } => {}
+            // The client keeps it, so the next text starts a new paragraph.
+            Event::TextLost { bytes } => view.broke_off.set(view.broke_off.get() || bytes > 0),
             Event::Thinking(delta) => {
                 let chunk = SessionUpdate::AgentThoughtChunk {
                     content: text(delta),

@@ -819,9 +819,15 @@ fn a_turn_asks_a_proxy_that_wants_a_sign_in_once() {
 fn a_stream_cut_mid_tool_call_runs_no_tool() {
     let scratch = Scratch::new();
     run(LIMIT, async {
-        let cut = || cut_after(&[&text_delta("So"), CALL_ADDED, CALL_ARGUMENTS]);
-        let server = FakeServer::start(vec![cut(), cut()]).await;
-        let engine = engine(&scratch, &server);
+        let cut = cut_after(&[&text_delta("So"), CALL_ADDED, CALL_ARGUMENTS]);
+        let server = FakeServer::start(vec![cut]).await;
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let timing = Timing {
+            max_retries: 0,
+            ..fast()
+        };
+        let engine = engine_timed(&scratch, server.url(), accounts, Api::ChatGpt, timing);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());
         let steered = RefCell::new(None);
@@ -847,7 +853,7 @@ fn a_stream_cut_mid_tool_call_runs_no_tool() {
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Call(_))));
         // The client saw a part of the answer, so the model got the prompt.
         assert!(seen.contains(&Seen::Kept(1)));
-        assert_eq!(server.seen().len(), 2);
+        assert_eq!(server.seen().len(), 1);
         assert_eq!(
             kinds(&scratch, thread.id()),
             ["prefix", "user", "user", "turn_end"]
@@ -952,6 +958,27 @@ fn a_broken_answer_is_asked_for_3_times_more_on_the_plan_and_once_on_a_key() {
     }
 }
 
+/// An answer of `api`'s route that shows a text and breaks off a little later.
+fn broken_answer(api: Api) -> Reply {
+    let mut shown = match api {
+        Api::Anthropic => {
+            let block = json!({"type": "text", "text": "So"});
+            let Reply::Sse(mut parts) = Reply::blocks(&[block], "end_turn") else {
+                unreachable!()
+            };
+            let Chunk::Bytes(events) = parts.remove(0) else {
+                unreachable!()
+            };
+            events
+        }
+        _ => sse_body(&[CREATED, &text_delta("So"), "content_block_stop"]),
+    };
+    let end = String::from_utf8_lossy(&shown).find("content_block_stop");
+    shown.truncate(end.unwrap());
+    let wait = Chunk::Delay(Duration::from_millis(300));
+    Reply::Sse(vec![Chunk::Bytes(shown), wait, Chunk::Cut])
+}
+
 #[test]
 fn a_message_that_comes_after_a_broken_answer_joins_the_next_try() {
     let scratch = Scratch::new();
@@ -961,9 +988,14 @@ fn a_message_that_comes_after_a_broken_answer_joins_the_next_try() {
         let engine = engine(&scratch, &server);
         let thread = new_thread(&engine, &scratch, None).await;
         let seen = RefCell::new(Vec::new());
+        let requests_when_kept = Cell::new(0);
         let listen = Listen::new(|event| {
-            if let Event::TextLost { .. } = event {
-                assert!(thread.steer(prompt(2, "in French")).is_ok());
+            match event {
+                Event::TextLost { .. } => {
+                    assert!(thread.steer(prompt(2, "in French")).is_ok());
+                }
+                Event::Kept { prompt: 1 } => requests_when_kept.set(server.seen().len()),
+                _ => {}
             }
             record(&seen, &event);
         });
@@ -978,6 +1010,7 @@ fn a_message_that_comes_after_a_broken_answer_joins_the_next_try() {
             "{sent}"
         );
         assert_eq!(server.seen().len(), 2);
+        assert_eq!(requests_when_kept.get(), 1, "in the log before the wait");
     });
 }
 
