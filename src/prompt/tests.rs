@@ -17,8 +17,8 @@ use super::repeats::{Latest, drop_repeats, hash, leading_blocks};
 use super::*;
 use crate::limits::{
     COMMANDS_MAX, DESCRIPTION_MAX_CHARS, FOLDER_ENTRIES_MAX, FRONTMATTER_MAX_BYTES,
-    INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES, LOADED_FILE_MAX_BYTES,
-    REPEAT_BLOCK_MIN_BYTES, SKILLS_LIST_MAX_BYTES, SKILLS_MAX,
+    GIT_HEAD_MAX_BYTES, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_FILES_MAX_BYTES,
+    LOADED_FILE_MAX_BYTES, REPEAT_BLOCK_MIN_BYTES, SKILLS_LIST_MAX_BYTES, SKILLS_MAX,
 };
 use crate::tools::test_support::link_folder;
 
@@ -412,6 +412,24 @@ fn a_worktree_head_is_read_through_its_gitdir_file() {
     );
     let text = environment(&tmp.dir("other"), "sh", UNIX_EPOCH);
     assert!(text.contains("git branch: none, HEAD is detached at 0fa1cff\n"));
+}
+
+#[test]
+fn a_branch_is_the_first_line_of_head_and_no_longer_than_1_kb() {
+    let tmp = TempDir::new();
+    let start = "ref: refs/heads/";
+    let longest = "x".repeat(GIT_HEAD_MAX_BYTES - start.len());
+    let branch = |name: &str| Head::Branch(name.into());
+    for (head, expected) in [
+        (format!("{start}büro/fix-1\r\n"), branch("büro/fix-1")),
+        (format!("{start}topic\n\nmore\n"), branch("topic")),
+        (format!("{start}{longest}\n"), branch(&longest)),
+        (format!("{start}{longest}x\n"), Head::Unknown),
+        (format!("{start}a\rb\n"), Head::Unknown),
+    ] {
+        tmp.write("repo/.git/HEAD", &head);
+        assert_eq!(git_head(&tmp.dir("repo")), Some(expected), "{head:?}");
+    }
 }
 
 #[cfg(unix)]

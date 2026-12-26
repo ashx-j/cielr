@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::instructions::{real, repo_root};
+use crate::limits::GIT_HEAD_MAX_BYTES;
 use crate::project::{may_follow, read_file};
 
 /// Where a repository's HEAD points.
@@ -42,7 +43,7 @@ pub fn environment(cwd: &Path, shell: &str, now: SystemTime) -> String {
 /// The HEAD of the repository `cwd` is in, read from its files without running `git`. A
 /// worktree's or submodule's `.git` file names its own git folder in a `gitdir:` line, which
 /// holds its HEAD. `None` outside a repository. The repository is looked up from `cwd` with
-/// its symlinks resolved.
+/// its symlinks resolved. Git allows no control character in the name of a branch.
 pub fn git_head(cwd: &Path) -> Option<Head> {
     let cwd = real(cwd);
     let dot_git = repo_root(&cwd)?.join(".git");
@@ -52,9 +53,10 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
     let Some(head) = read_text(&git_dir.join("HEAD")) else {
         return Some(Head::Unknown);
     };
-    let head = head.trim();
+    let head = head.trim().lines().next().unwrap_or_default().trim_end();
     Some(match head.strip_prefix("ref:") {
-        Some(target) => {
+        _ if head.len() > GIT_HEAD_MAX_BYTES => Head::Unknown,
+        Some(target) if !target.trim().contains(char::is_control) => {
             let target = target.trim();
             Head::Branch(
                 target
@@ -66,7 +68,7 @@ pub fn git_head(cwd: &Path) -> Option<Head> {
         None if !head.is_empty() && head.bytes().all(|b| b.is_ascii_hexdigit()) => {
             Head::Detached(head.to_owned())
         }
-        None => Head::Unknown,
+        _ => Head::Unknown,
     })
 }
 
