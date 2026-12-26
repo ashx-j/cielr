@@ -6,11 +6,11 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::pin;
 use std::task::{Context, Poll};
 
 use memchr::{memchr_iter, memrchr};
-use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::truncate::{self, format_size};
 use crate::limits::{COMMAND_OUTPUT_MAX_BYTES, TOOL_RESULT_MAX_BYTES, TOOL_RESULT_MAX_LINES};
@@ -93,7 +93,7 @@ impl Pipes {
             stderr: child.stderr.take(),
             order,
             stderr_first: false,
-            buffer: vec![0; size],
+            buffer: Vec::with_capacity(size),
         }
     }
 
@@ -103,34 +103,34 @@ impl Pipes {
 
     /// The next bytes of either pipe. `None` once both are closed. Cancel-safe.
     pub async fn next(&mut self) -> Option<&[u8]> {
-        let read = poll_fn(|cx| {
-            let mut buffer = ReadBuf::new(&mut self.buffer);
-            let found = (self.stderr_first && poll_pipe(&mut self.stderr, cx, &mut buffer))
-                || poll_pipe(&mut self.stdout, cx, &mut buffer)
-                || poll_pipe(&mut self.stderr, cx, &mut buffer);
-            let read = buffer.filled().len();
+        self.buffer.clear();
+        poll_fn(|cx| {
+            let buffer = &mut self.buffer;
+            let found = (self.stderr_first && poll_pipe(&mut self.stderr, cx, buffer))
+                || poll_pipe(&mut self.stdout, cx, buffer)
+                || poll_pipe(&mut self.stderr, cx, buffer);
             match found || self.are_closed() {
-                true => Poll::Ready(read),
+                true => Poll::Ready(()),
                 false => Poll::Pending,
             }
         })
         .await;
         self.stderr_first = self.order == Order::InTurns && !self.stderr_first;
-        (read > 0).then(|| &self.buffer[..read])
+        (!self.buffer.is_empty()).then_some(&*self.buffer)
     }
 }
 
-/// Whether `pipe` gave bytes. Drops it at its end or on an error.
+/// Whether `pipe` gave bytes for the empty `buffer`. Drops it at its end or on an error.
 fn poll_pipe(
     pipe: &mut Option<impl AsyncRead + Unpin>,
     cx: &mut Context<'_>,
-    buffer: &mut ReadBuf<'_>,
+    buffer: &mut Vec<u8>,
 ) -> bool {
     let Some(open) = pipe else {
         return false;
     };
-    match Pin::new(open).poll_read(cx, buffer) {
-        Poll::Ready(Ok(())) if !buffer.filled().is_empty() => true,
+    match pin!(open.read_buf(buffer)).poll(cx) {
+        Poll::Ready(Ok(read)) if read > 0 => true,
         Poll::Ready(_) => {
             *pipe = None;
             false
