@@ -578,9 +578,7 @@ impl Error {
     pub fn is_final(&self) -> bool {
         match self {
             Error::Unusable(..) => true,
-            Error::Connect(_, cause) => {
-                (cause.get_ref()).is_some_and(|cause| cause.is::<connect::NoProxySignIn>())
-            }
+            Error::Connect(_, cause) => connect::is_final(cause),
             Error::Send(..) | Error::Body(_) => false,
         }
     }

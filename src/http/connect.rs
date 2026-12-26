@@ -173,6 +173,11 @@ impl fmt::Display for NoProxySignIn {
 
 impl std::error::Error for NoProxySignIn {}
 
+/// Whether every other try to connect fails like this.
+pub fn is_final(cause: &io::Error) -> bool {
+    (cause.get_ref()).is_some_and(|cause| cause.is::<NoProxySignIn>())
+}
+
 /// Asks the proxy at the end of `link` for a connection to the server of `url`.
 async fn tunnel(link: &mut Link, url: &Url, credentials: Option<&str>) -> io::Result<()> {
     let refused = |why: &str| Err(io::Error::other(format!("tunnel error: {why}")));

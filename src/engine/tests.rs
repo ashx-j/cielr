@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::native::{Config, Native, NativeThread};
@@ -152,6 +153,17 @@ fn engine_timed(
     api: Api,
     timing: Timing,
 ) -> Native<Account> {
+    engine_over(http_client().unwrap(), scratch, url, accounts, api, timing)
+}
+
+fn engine_over(
+    http: http::Client,
+    scratch: &Scratch,
+    url: String,
+    accounts: Accounts,
+    api: Api,
+    timing: Timing,
+) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
@@ -162,11 +174,9 @@ fn engine_timed(
         url,
         timing,
     };
-    Native::new(config, http_client().unwrap(), move |registration| {
-        Account {
-            accounts: accounts.clone(),
-            registration: registration.unwrap_or("default").to_owned(),
-        }
+    Native::new(config, http, move |registration| Account {
+        accounts: accounts.clone(),
+        registration: registration.unwrap_or("default").to_owned(),
     })
 }
 
@@ -729,6 +739,42 @@ fn a_stop_ends_a_prompt_that_waits_for_the_lock_of_another_process() {
         }
         drop(lock);
         assert_eq!(turn(&thread, "third").await.0, Ok(Stop::EndTurn));
+    });
+}
+
+/// A proxy may lock an account after a few wrong passwords.
+#[test]
+fn a_turn_asks_a_proxy_that_wants_a_sign_in_once() {
+    let scratch = Scratch::new();
+    run(LIMIT, async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = http::Client::through(&format!("http://{}", listener.local_addr().unwrap()));
+        let asked = Cell::new(0);
+        let proxy = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                asked.set(asked.get() + 1);
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream.write_all(b"HTTP/1.1 407 No\r\n\r\n").await;
+            }
+        };
+        let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+        let accounts = Rc::new(RefCell::new(accounts));
+        let url = "https://model.test/".to_owned();
+        let engine = engine_over(http, &scratch, url, accounts, Api::ChatGpt, fast());
+        let thread = new_thread(&engine, &scratch, None).await;
+        let turns = async {
+            for turns in 1..3 {
+                let failure = turn(&thread, "hello").await.0.unwrap_err();
+                assert!(!failure.retryable);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(asked.get(), turns);
+            }
+        };
+        tokio::select! {
+            () = turns => {}
+            () = proxy => {}
+        }
     });
 }
 
