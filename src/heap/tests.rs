@@ -598,6 +598,31 @@ fn a_turn_that_needs_a_few_pages_again_and_again_keeps_no_others() {
 
 #[cfg_attr(miri, ignore = "no page goes back")]
 #[test]
+fn held_pages_go_back_before_a_mapping_is_made_or_grows() {
+    let heap = Heap::new();
+    heap.hold();
+    heap.lock(0).block(0);
+    let hold_pages = || {
+        let mut state = heap.lock(0);
+        piece(&mut state, &heap.holds);
+        small_work(&mut state, &heap.holds, 3 * CHECK_EVERY);
+        assert!(state.owed > 0);
+    };
+    let kept = || heap.lock(0).kept;
+    let layout = Layout::from_size_align(CHUNK, 8).unwrap();
+    for zeroed in [false, true] {
+        hold_pages();
+        let mut block = Block::new(&heap, layout, zeroed, 1);
+        assert_eq!(kept(), LEAST_KEPT, "zeroed: {zeroed}");
+        hold_pages();
+        block.resize(&heap, 2 * CHUNK);
+        assert_eq!(kept(), LEAST_KEPT, "a larger one, zeroed: {zeroed}");
+        block.free(&heap);
+    }
+}
+
+#[cfg_attr(miri, ignore = "no page goes back")]
+#[test]
 fn kept_pages_serve_the_next_piece_and_go_back_when_nothing_needs_them() {
     let heap = Heap::new();
     let small = Layout::from_size_align(40, 8).unwrap();

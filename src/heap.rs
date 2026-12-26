@@ -11,8 +11,8 @@
 //!   About the first `MOST_PASSED` of them are in the order of their addresses, the others are not.
 //! - A slab returns to its chunk with its last block. Linux gets back what no allocation needed for a
 //!   while, and never on a timer. While a turn works the heap holds that instead, since the next tool
-//!   call or request needs the same pages again. Linux gets it at `release`, or once a long
-//!   answer needed none of it.
+//!   call or request needs the same pages again. Linux gets it at `release`, before a mapping,
+//!   or once a long answer needed none of it.
 //! - The heap has parts, each with a lock and chunks of its own. All threads share the first part,
 //!   since 1 thread of cielR does nearly all the work. A thread that often waits for another moves to
 //!   a part of its own until that part rests. A block always goes back to the part its chunk is in.
@@ -326,12 +326,24 @@ impl Heap {
 
     /// Gives back what the heap held. It may come before its `hold`, for a while without one.
     pub fn release(&self) {
-        if self.holds.fetch_sub(1, Relaxed) <= 0 {
-            return;
+        if self.holds.fetch_sub(1, Relaxed) > 0 {
+            self.give_owed();
         }
+    }
+
+    fn give_owed(&self) {
         let parts = if MOVED.load(Relaxed) > 0 { PARTS } else { 1 };
         for number in 0..parts {
             self.lock(number).give_owed();
+        }
+    }
+
+    /// Gives back what the heap holds before it takes a mapping, which has no use for those pages. They
+    /// would lie next to it at the peak of the process.
+    #[inline(never)]
+    fn before_mapping(&self) {
+        if self.holds.load(Relaxed) > 0 {
+            self.give_owed();
         }
     }
 
@@ -752,7 +764,10 @@ impl Heap {
         match place_of(size, align) {
             Place::Slab(class) => self.own().block(class),
             Place::Run(pages) => self.own().pages(pages).0,
-            Place::Mapping => system::map(size, align),
+            Place::Mapping => {
+                self.before_mapping();
+                system::map(size, align)
+            }
         }
     }
 
@@ -836,7 +851,10 @@ unsafe impl GlobalAlloc for Heap {
         let (block, zero) = match place_of(size, align) {
             Place::Slab(class) => (self.own().block(class), false),
             Place::Run(pages) => self.own().pages(pages),
-            Place::Mapping => (system::map(size, align), true),
+            Place::Mapping => {
+                self.before_mapping();
+                (system::map(size, align), true)
+            }
         };
         if !zero && !block.is_null() {
             // SAFETY: the block is new and has at least `size` bytes.
@@ -854,6 +872,9 @@ unsafe impl GlobalAlloc for Heap {
                 (Place::Slab(old), Place::Slab(new)) => old == new,
                 (Place::Run(old), Place::Run(new)) => self.resize(block, old, new),
                 (Place::Mapping, Place::Mapping) if align <= PAGE => {
+                    if new_size > size {
+                        self.before_mapping();
+                    }
                     let moved = system::remap(block, size, new_size);
                     if !moved.is_null() {
                         return moved;
