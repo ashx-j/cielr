@@ -88,9 +88,9 @@ pub async fn run(
     let group = child.id();
     let mut pipes = Pipes::of(&mut child, READ_BYTES, Order::InTurns);
     let deadline = tokio::time::sleep(timeout);
-    let grace = tokio::time::sleep(PIPE_GRACE);
-    tokio::pin!(deadline, grace);
+    tokio::pin!(deadline);
     let mut exited = None;
+    let mut quiet_since = Instant::now();
 
     let stop = loop {
         if exited.is_some() && pipes.are_closed() {
@@ -99,14 +99,14 @@ pub async fn run(
         tokio::select! {
             bytes = pipes.next(), if !pipes.are_closed() => if let Some(bytes) = bytes {
                 sink.push(bytes).await;
-                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                quiet_since = Instant::now();
             },
             status = child.wait(), if exited.is_none() => {
                 let status = status.map_err(|e| format!("Could not wait for bash: {e}"))?;
                 exited = Some(status);
-                grace.as_mut().reset(Instant::now() + PIPE_GRACE);
+                quiet_since = Instant::now();
             }
-            () = &mut grace, if exited.is_some() => break None,
+            () = quiet_until(quiet_since + PIPE_GRACE), if exited.is_some() => break None,
             () = &mut deadline => break Some(Stop::Timeout(timeout.as_secs_f64())),
             () = cancel.cancelled() => break Some(Stop::Cancel),
         }
@@ -125,6 +125,11 @@ pub async fn run(
         ctx.commands.left(group, &args.command);
     }
     Ok(sink.finish(exited, stop).await)
+}
+
+/// Ends at `end`. The timer is made at the first poll, so a wait that is never polled costs none.
+async fn quiet_until(end: Instant) {
+    tokio::time::sleep_until(end).await;
 }
 
 /// The call's `timeout`, if it has one.
