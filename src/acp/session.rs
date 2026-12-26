@@ -27,6 +27,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tokio::sync::{MutexGuard, Notify};
+use tokio::time::timeout;
 
 use super::agent::{
     self, AgentNotification, AgentRequest, CompactionStatus, ConfigCategory, ConfigKind,
@@ -50,7 +51,7 @@ use crate::engine::{
     ToolCall, new_id,
 };
 use crate::identity::DISPLAY_NAME;
-use crate::limits::TITLE_FILES;
+use crate::limits::{CONTEXT_SIZE_WAIT, TITLE_FILES};
 use crate::mcp::toolbox::Servers;
 use crate::model::Usage;
 use crate::model::catalog::{self, ModelInfo};
@@ -272,6 +273,15 @@ pub struct Activation<T> {
     pub models: Models,
 }
 
+/// How full the context of `thread` is, for a client that opens it. 0 is unknown, also for Ciel, which
+/// does not get it.
+pub async fn context_size(thread: &impl Thread, ciel: bool) -> u64 {
+    match ciel {
+        true => 0,
+        false => (timeout(CONTEXT_SIZE_WAIT, thread.context_size()).await).unwrap_or(0),
+    }
+}
+
 /// Makes `models` offer the model of `thread`, whose level that model may not offer any more.
 fn fit(models: &mut Models, thread: &impl Thread) {
     let settings = thread.settings();
@@ -354,12 +364,9 @@ impl<T: Thread + 'static> Session<T> {
         );
     }
 
-    /// How full the context of the thread is, for another client than Ciel that opens it. 0 is unknown.
+    /// `context_size` of its thread.
     pub async fn context_size(&self) -> u64 {
-        match self.peer.client.get().ciel {
-            true => 0,
-            false => self.thread.context_size().await,
-        }
+        context_size(&self.thread, self.peer.client.get().ciel).await
     }
 
     /// Sends a `context_size`, once cielR knows it and the model's window.

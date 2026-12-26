@@ -2932,9 +2932,12 @@ fn a_connection_has_1_initialize_before_anything_else() {
         acp.send(&[json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
             "params": {"cwd": scratch.work(), "mcpServers": []}})])
             .await;
-        let early = acp.next().await["error"].take();
-        assert_eq!(early["code"], -32600);
-        assert_eq!(early["data"], json!({"details": early["message"]}));
+        acp.send(&[json!("no message")]).await;
+        for code in [-32600, -32700] {
+            let error = acp.next().await["error"].take();
+            assert_eq!(error["code"], code);
+            assert_eq!(error["data"], json!({"details": error["message"]}));
+        }
         acp.new_session(&scratch).await;
         acp.send(&[
             json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {

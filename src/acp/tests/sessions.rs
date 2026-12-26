@@ -427,6 +427,16 @@ fn a_thread_another_process_went_on_with_has_the_size_of_its_log_or_none() {
         let used = used_after(&mut acp, "session/load", named.clone()).await;
         assert_eq!(used, 100_001);
 
+        // The mode waits 3 s for the other process, and the resume not for the mode.
+        let mode = json!({"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+            "params": {"sessionId": session, "configId": "mode", "value": "plan"}});
+        let resume =
+            json!({"jsonrpc": "2.0", "id": 4, "method": "session/resume", "params": named});
+        acp.send(&[mode, resume]).await;
+        let first = acp.next_where(|line| line.get("id").is_some()).await;
+        assert_eq!(first["id"], 4, "{first}");
+        acp.next_where(|line| line["id"] == 3).await;
+
         killed_in_a_long_turn(other, &session).await;
         let used = used_after(&mut acp, "session/load", named).await;
         assert!((110_001..110_500).contains(&used), "{used}");

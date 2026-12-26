@@ -223,6 +223,10 @@ pub const BASH_MAX_TIMEOUT: Duration = Duration::from_secs(2_147_483);
 /// class `session_busy`.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long the answer to a client that opens a thread waits for the size of its context, which other
+/// work on the log may hold up.
+pub const CONTEXT_SIZE_WAIT: Duration = Duration::from_millis(500);
+
 /// How long a stopped turn still waits for the session lock and for the instruction files. Usually
 /// they come at once, and the log then keeps the settings of the turn.
 pub const STOPPED_TURN_WAIT: Duration = Duration::from_millis(250);
