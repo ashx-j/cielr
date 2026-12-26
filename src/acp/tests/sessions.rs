@@ -255,7 +255,9 @@ fn a_loaded_thread_shows_what_its_turns_showed() {
         let mut elsewhere = named.clone();
         elsewhere["cwd"] = json!(scratch.dir);
         let refused = answer(&mut acp, "session/load", elsewhere).await;
-        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        let error = &refused["error"];
+        assert_eq!(error["code"], -32602, "{refused}");
+        assert_eq!(error["data"], json!({"details": error["message"]}));
         for folder in [&scratch.dir, &scratch.work()] {
             let folder = in_json(folder);
             assert!(refused.to_string().contains(&folder), "{refused}");
@@ -627,11 +629,12 @@ fn ciel_and_the_claude_route_get_no_session_load() {
             let params = json!({"sessionId": new_id(), "cwd": "/", "mcpServers": []});
             for (method, offered) in [("list", others), ("delete", others), ("load", loads)] {
                 let answer = answer(&mut acp, &format!("session/{method}"), params.clone()).await;
-                assert_eq!(
-                    answer["error"]["code"] != -32601,
-                    offered,
-                    "{method}: {answer}"
-                );
+                let error = &answer["error"];
+                assert_eq!(error["code"] != -32601, offered, "{method}: {answer}");
+                if !offered {
+                    let details = others.then(|| json!({"details": error["message"]}));
+                    assert_eq!(error.get("data"), details.as_ref());
+                }
             }
             acp.end().await;
         }
