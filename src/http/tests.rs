@@ -1646,6 +1646,8 @@ fn a_failed_read_of_the_roots_is_not_kept() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_of_the_roots_that_hangs_stops_nothing_else() {
+    use tokio::time::timeout;
+
     let name = "http::tests::a_read_of_the_roots_that_hangs_stops_nothing_else";
     let Some(home) = crate::model::testkit::with_own_roots(name) else {
         return;

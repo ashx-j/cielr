@@ -286,7 +286,8 @@ mod os {
 
         /// A pipe in the file's place would wait for its other end. This way it opens at once or
         /// fails, and so do its reads and writes. A file has to be waited for only while another
-        /// program holds a lease on it.
+        /// program holds a lease on it. The flag means nothing else for a file, unless a FUSE
+        /// program acts on it: a read can then fail with "Resource temporarily unavailable".
         fn open_file(&self, name: &OsStr, flags: c_int) -> io::Result<File> {
             match self.open(name, flags | O_NONBLOCK) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.open(name, flags),
