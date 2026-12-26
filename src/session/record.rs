@@ -672,11 +672,21 @@ impl<'l> NewLines<'l> {
     /// The place of the next `item`. Only the few bytes between two items come before it.
     fn find(&mut self, item: &str) -> u64 {
         let start = (self.next..self.bytes.len())
-            .find(|start| self.bytes[*start..].starts_with(item.as_bytes()))
+            .find(|start| starts_with(&self.bytes[*start..], item.as_bytes()))
             .expect("the lines hold the items of their records");
         self.next = start + item.len();
         self.at + start as u64
     }
+}
+
+/// `<[u8]>::starts_with` in steps of 16 bytes. That one calls the C library's `memcmp`, and zig's takes
+/// 1 byte at a time, which is slow for the result of a tool.
+fn starts_with(bytes: &[u8], start: &[u8]) -> bool {
+    let Some(bytes) = bytes.get(..start.len()) else {
+        return false;
+    };
+    let ((bytes, bytes_end), (start, start_end)) = (bytes.as_chunks::<16>(), start.as_chunks());
+    bytes.iter().zip(start).all(|(a, b)| a == b) && bytes_end == start_end
 }
 
 /// What a request item is part of.
@@ -1012,5 +1022,25 @@ impl<'de, B: Deserialize<'de>> Deserialize<'de> for Entry<B> {
         }
 
         deserializer.deserialize_map(EntryVisitor(PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_with;
+
+    #[test]
+    fn starts_with_says_what_the_one_of_slices_says() {
+        let bytes: Vec<u8> = (0..50).collect();
+        for len in 0..=bytes.len() {
+            let start = &bytes[..len];
+            assert!(starts_with(&bytes, start) && starts_with(start, start));
+            assert!(!starts_with(start, &bytes[..=len.min(49)]) || len == 50);
+            for at in 0..len {
+                let mut other = start.to_vec();
+                other[at] ^= 1;
+                assert!(!starts_with(&bytes, &other), "byte {at} of {len}");
+            }
+        }
     }
 }
