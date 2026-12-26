@@ -1,7 +1,7 @@
 """Finds behavior in which 2 cielR binaries differ: plays the same random session against both and compares all that the
 model, an MCP server, the client and the disk see.
 
-Usage: differ.py <binary A> <binary B> [--seeds N] [--seed FIRST] [--only NAME,...] [--jobs 1] [--list] [--keep DIR]
+Usage: differ.py <binary A> <binary B> [--seeds N] [--seed FIRST] [--only NAME,...] [--jobs 1] [--list] [--keep DIR] [--socket]
 
 A case is a function `case_<name>(w)` that plays a session against a `World`. Its choices come from `w.rng`, so a seed
 always plays the same session. `--only` takes names of cases, with `*`. A case marked slow runs only for the first seed,
@@ -17,12 +17,16 @@ When A and B differ, both play again, `TRIES` times in all, and `MORE` times whe
   RARE       B did what A never did, in fewer plays. It can be a new race in B or an old one of A: play that seed again.
   UNSTEADY   B did nothing that A did not do too.
   BROKEN     The case itself failed. The run exits with 2.
+
+With `--socket` B sends the requests of its turns over a WebSocket (`Sockets`). A request there counts as the one that HTTP
+would have had, so both have to say the same.
 """
 import argparse, base64, binascii, collections, copy, ctypes, difflib, faulthandler, fcntl, fnmatch, hashlib, inspect, json, os, pickle, random, re
 import select, selectors, shutil, signal, socket, ssl, stat, struct, subprocess, sys, tempfile, termios, threading, time, traceback, zlib
 from pathlib import Path
 
 TRIES, MORE = 4, 12
+SOCKET = False  # See `--socket`.
 ROOT = Path("/tmp/w")
 HOME, USER, WORK, OTHER, BIN, TLS = (ROOT / n for n in ("home", "user", "work", "other", "bin", "tls"))
 PROXY, TLS_PROXY, MCP, MCP_TLS = 3128, 3129, 8931, 8932
@@ -222,7 +226,7 @@ class Server:
         self.replies = collections.defaultdict(collections.deque)  # by kind of request, or by (kind, session)
         self.requests, self.connections, self.cert, self.tls12, self.handlers = [], [], "good", False, {}
         self.proxy_answer = b"HTTP/1.1 200 Connection established\r\n\r\n"
-        self.listening, self.failed = {}, {}
+        self.listening, self.failed, self.sockets = {}, {}, Sockets(self)
         for port in (443, 80, PROXY, TLS_PROXY, MCP, MCP_TLS): self.listen(port)
     def listen(self, port):
         sock = socket.create_server(("127.0.0.1", port), backlog=64); self.listening[port] = sock
@@ -295,6 +299,8 @@ class Server:
         fields = {k.lower(): v.strip() for k, _, v in (h.partition(":") for h in headers)}
         request = {"port": port, "line": line, "headers": headers, "reused": None, "session": fields.get("session-id", ""), "sock": connection["stream"].sock, "body": None, "log": [], "at": time.monotonic()}
         early, own = None, port in (MCP, MCP_TLS)
+        if "sec-websocket-key" in fields: self.sockets.serve(stream, reader, fields, connection); return False
+        if line.startswith("POST") and not own: self.sockets.heads[request["session"]] = line, headers
         if self.world.fresh and not own:
             # A client can open a spare connection when an earlier one becomes free at the same moment. Used first now, it counts
             # as what the client had without it.
@@ -331,7 +337,9 @@ class Server:
         if reply.code >= 400 and not own: self.fail(request, reply)
         for mark in reply.before:
             if not self.mark(mark, stream, request): return False
-        for part in reply.wire():
+        waits = Sockets.on and request["kind"] == "model" and reply.code == 200 and self.world.route_id == "chatgpt"; wire = reply.wire()
+        for i, part in enumerate(wire):
+            if waits and i == len(wire) - 1: self.sockets.wait(request["session"])
             if isinstance(part, bytes):
                 try: stream.sendall(part)
                 except (OSError, ssl.SSLError): request["log"].append("the client went away"); return False
@@ -370,6 +378,118 @@ class Server:
         return b"".join(parts)
     def queue(self, kind, session):
         return self.replies[kind, session] if (kind, session) in self.replies else self.replies[kind]
+
+class Sockets:
+    """OpenAI's WebSocket mode for `Server`. A request on a socket is written down as the POST that HTTP would have had: with
+    the headers of the last POST of its session, and with the items that the response it names already has. A refusal is given again
+    over HTTP, where the client goes with it, and counts once."""
+    on = False
+    counts = collections.Counter()
+    def __init__(self, server): self.server, self.open, self.heads = server, set(), {}
+    def wait(self, session):
+        """Holds the end of an answer until the client has its socket, so that most requests go over it."""
+        end = time.monotonic() + 0.4
+        while session not in self.open:
+            if time.monotonic() > end: return
+            time.sleep(0.005)
+        if self.fresh_open: self.fresh_open = False; time.sleep(0.05)
+    fresh_open = False
+    def serve(self, stream, reader, fields, connection):
+        session = fields.get("session-id", ""); key = fields["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+        stream.sendall(f"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n".encode())
+        held = None
+        try:
+            while True:
+                body = self.message(stream, reader, session)
+                if body is None: return
+                held = self.request(stream, body, held, fields, session, connection)
+                if held is False: return
+        finally: self.open.discard(session)
+    def message(self, stream, reader, session):
+        parts = []
+        while True:
+            first, second = reader.exactly(2); n = second & 127
+            if n > 125: n = int.from_bytes(reader.exactly(2 if n == 126 else 8), "big")
+            assert second & 128 and not first & 0x70, "a frame that no client sends"
+            mask = reader.exactly(4); data = reader.exactly(n)
+            data = (int.from_bytes(data, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
+            kind = first & 15
+            if kind == 8: return None
+            if kind == 9:
+                self.send(stream, 10, data)
+                if session not in self.open: self.fresh_open = True; self.open.add(session)
+            elif kind != 10:
+                parts.append(data)
+                if first & 128: return b"".join(parts)
+    def send(self, stream, kind, data):
+        n = len(data); size = bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n)
+        stream.sendall(bytes([0x80 | kind]) + size + data)
+    def say(self, stream, event): self.send(stream, 1, json.dumps(event).encode())
+    def request(self, stream, body, held, fields, session, connection):
+        """What the socket then holds: the id of its last response, and the items up to its end. False when it is closed."""
+        server, world = self.server, self.server.world; start = b'{"type":"response.create",'
+        assert body.startswith(start) and b'"stream":' not in body[:body.index(b',"input":[')], body[:200]
+        named = re.search(rb',"previous_response_id":"([^"]*)","input":\[', body[:body.index(b',"input":[') + 10]); at = body.index(b',"input":[')
+        settings, new = body[len(start):named.start() if named else at], body[at + 10:-2]
+        if named and (not held or held[0] != named[1].decode()):
+            self.say(stream, {"type": "error", "status": 400, "error": {"type": "invalid_request_error", "code": "previous_response_not_found", "message": "Gone."}}); return None
+        items = held[1] + b"," + new if named else new; self.counts["new items" if named else "whole"] += 1
+        settings = settings.replace(b'"store":false,', b'"store":false,"stream":true,', 1)
+        post = b"{" + settings + b',"input":[' + items + b"]}"
+        line, headers = self.heads[session]; headers = [f"authorization: {fields['authorization']}" if h.lower().startswith("authorization:") else h for h in headers]
+        request = {"port": 443, "line": line, "headers": headers, "reused": None, "session": session, "sock": connection["stream"].sock, "body": post, "log": [], "at": time.monotonic()}
+        with server.lock:
+            queue = server.queue("model", session); early = queue and getattr(queue[0], "read", "all") not in ("all", "slow")
+        if early: self.say(stream, {"type": "error", "status": 503, "error": {"code": "early"}}); self.counts["refused"] += 1; return None
+        request["kind"], reply = world.route(request)
+        if reply and reply.code >= 400:
+            with server.lock: server.queue("model", session).appendleft(reply)
+            try: error = json.loads(b"".join(p for p in reply.parts if isinstance(p, bytes))); error = error if isinstance(error, dict) else {}
+            except ValueError: error = {}
+            self.say(stream, {**error, "type": "error", "status": reply.code}); self.counts["refused"] += 1; return None
+        server.pause(request); world.fresh = None
+        with server.lock: server.requests.append(request)
+        world.changed()
+        if not reply: stream.close("eof"); return False
+        for mark in reply.before:
+            if not server.mark(mark, stream, request): return False
+        left, name, end = b"", None, None
+        for part in reply.parts:
+            if not isinstance(part, bytes):
+                if not server.mark(part, stream, request): return False
+                continue
+            events, left = events_in(left + part)
+            for data in events:
+                try: event = json.loads(data)
+                except ValueError: event = {}
+                if not isinstance(event, dict): event = {}
+                if event.get("type") == "response.created": name = event["response"]["id"]
+                if event.get("type") == "response.output_item.done": items += b"," + raw_item(data)
+                if event.get("type") in LAST: end = event["type"]
+                try: self.send(stream, 1, data)
+                except (OSError, ssl.SSLError): request["log"].append("the client went away"); return False
+        if not end or reply.framing == "close" or reply.end != "keep":
+            if reply.end == "later": time.sleep(0.05); world.idle_closed.set()
+            server.heard(reply.end); stream.close("eof" if reply.end == "keep" else "notify" if reply.end == "later" else reply.end); return False
+        return (name, items) if end in ("response.completed", "response.done") else None
+
+def events_in(data):
+    """The data of each whole event of a stream, and what is left."""
+    out, event, lines = [], [], re.split(rb"\r\n|\r|\n", data); done = 0
+    for i, line in enumerate(lines[:-1]):
+        if not line: out += [b"\n".join(event)] if any(event) else []; event = []; done = i + 1; continue
+        name, _, value = line.partition(b":")
+        if name == b"data": event.append(value[1:] if value.startswith(b" ") else value)
+    return out, b"\n".join(lines[done:])
+
+def raw_item(data):
+    """The item of an event as it was written."""
+    text, at, scan = text_of(data), 0, json.JSONDecoder(strict=False).raw_decode; space = re.compile(r"[\s,:{]*")
+    while True:
+        key, at = scan(text, space.match(text, at).end()); start = space.match(text, at).end() if text[at:].lstrip(" \t\r\n:")[:1] != "{" else text.index("{", at)
+        _, at = scan(text, start)
+        if key == "item": return text[start:at].encode("utf-8", "surrogateescape")
 
 def text_of(data): return data.decode("utf-8", "surrogateescape")
 
@@ -532,6 +652,7 @@ class World:
     window = 272000
     def environment(self, **more):
         env = {"HOME": str(USER), "CIELR_HOME": str(HOME), "PATH": f"{BIN}:/usr/bin:/bin", "LANG": "C.UTF-8", "TZ": "UTC", "HTTPS_PROXY": f"http://127.0.0.1:{PROXY}", "CIEL_THREAD_ID": "thread-7"}
+        if Sockets.on: env["CIELR_WEBSOCKET"] = "on"
         if self.route_id in KEYS: env[KEYS[self.route_id]] = "sk-differ-0123456789"
         return {k: v for k, v in {**env, **self.env, **more}.items() if v is not None}
     def run(self, *args, stdin=b"", cwd=WORK, limit=WAIT, during=None, **env):
@@ -1641,7 +1762,8 @@ def play(case, seed, binary):
     trace = {}
     for a in w.agents:
         trace[f"process {a.number}"] = [f"exit {a.exit}", *(f"left running: {c}" for _, c in a.left)]
-        a.errors.seek(0); trace[f"stderr of process {a.number}"] = by_server(text_of(a.errors.read()).split("\n"))
+        a.errors.seek(0); trace[f"stderr of process {a.number}"] = by_server([l for l in text_of(a.errors.read()).split("\n") if ": WebSocket: " not in l])
+        a.errors.seek(0); Sockets.counts.update(re.sub(r"\d+", "N", l.partition(": WebSocket: ")[2])[:90] for l in text_of(a.errors.read()).split("\n") if ": WebSocket: " in l)
         for sid, lines in by_session(a).items():
             trace[f"messages of process {a.number}" + (f", session {w.sessions.index(sid) + 1}" if sid in w.sessions else "")] = shown_lines(lines, w.groups)
     trace["commands"] = [l for c in w.commands for l in c]
@@ -1649,7 +1771,7 @@ def play(case, seed, binary):
     for r in w.server.requests:
         name = r["kind"] + " requests" + (f" of session {w.sessions.index(r['session']) + 1}" if r["session"] in w.sessions else "")
         body = "(not read)" if r["body"] is None else text_of(r["body"])
-        trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[r["reused"]]), *r["headers"], *r["log"], "", body]))
+        trace.setdefault(name, []).append("\n".join([f"{r['line']} to port {r['port']}" + ({True: " on a kept connection", False: " on a connection of its own", None: ""}[None if SOCKET else r["reused"]]), *r["headers"], *r["log"], "", body]))
     for name in trace:  # cielR posts these next to its other work
         if name.startswith("mcp") and any(x in name for x in ("answers", "cancelled", "DELETE")): trace[name].sort()
     # Requests that follow each other at once need 1 connection or 2 by chance (`settle`), and the second may be given up
@@ -1657,7 +1779,7 @@ def play(case, seed, binary):
     logs = list(dict.fromkeys(f"to port {c['port']}: " + " | ".join(c["log"]) for c in sorted(w.server.connections, key=lambda c: c["port"])))
     trace["connections"] = [l for l in logs if not any(o != l and o.startswith(l) for o in logs)]
     trace["cielR's folder"] = tree(HOME, w.sessions); trace["workspace"] = tree(WORK) + tree(OTHER) + tree(USER)
-    return normal(trace, w)
+    return {**normal(trace, w), "sockets": dict(Sockets.counts)}
 
 def by_server(lines):
     """Warnings about the tools of MCP servers that were listed at once, in the order of the servers."""
@@ -1802,7 +1924,8 @@ def play_all(plays, jobs, files):
     while waiting or running_:
         while waiting and len(running_) < jobs:
             key, case, seed, binary = waiting.popleft()
-            out, pid = in_child(lambda: play(case, seed, binary), files)
+            def job(): Sockets.on = SOCKET and bool(key[2]); return play(case, seed, binary)
+            out, pid = in_child(job, files)
             chooser.register(out, selectors.EVENT_READ); running_[out] = (key, pid, [], time.monotonic())
         for event, _ in chooser.select():
             key, pid, parts, began = running_[event.fd]; data = os.read(event.fd, 1 << 20)
@@ -1813,7 +1936,8 @@ def play_all(plays, jobs, files):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("a", nargs="?"); p.add_argument("b", nargs="?"); p.add_argument("--seeds", type=int, default=1); p.add_argument("--seed", type=int, default=1); p.add_argument("--only")
-    p.add_argument("--jobs", type=int, default=1); p.add_argument("--list", action="store_true"); p.add_argument("--keep", type=Path); args = p.parse_args()
+    p.add_argument("--jobs", type=int, default=1); p.add_argument("--list", action="store_true"); p.add_argument("--keep", type=Path); p.add_argument("--socket", action="store_true"); args = p.parse_args()
+    global SOCKET; SOCKET = args.socket; sockets = collections.Counter()
     cases = {name[5:]: f for name, f in globals().items() if name.startswith("case_")}
     if args.list:
         for name, f in cases.items(): print(f"{name:14} {'slow   ' if getattr(f, 'slow', 0) else 'manual ' if getattr(f, 'manual', 0) else '       '}{inspect.getdoc(f)}")
@@ -1826,7 +1950,8 @@ def main():
     todo = [(seed, name) for seed in range(args.seed, args.seed + args.seeds) for name in picked if seed == args.seed or args.only or not hasattr(cases[name], "slow")]
     plays = [((seed, name, side), cases[name], seed, binaries[side]) for seed, name in todo for side in (0, 1)]
     seen, count, broke, shown = collections.defaultdict(lambda: ([], [])), collections.Counter(), 0, set()
-    def add(key, trace): seen[key[:2]][key[2]].append(trace)
+    def add(key, trace):
+        sockets.update(trace.pop("sockets", {})); seen[key[:2]][key[2]].append(trace)
     for key, trace in play_all(plays, args.jobs, files):
         add(key, trace); a, b = seen[key[:2]]
         if not (a and b): continue
@@ -1852,6 +1977,7 @@ def main():
             args.keep.mkdir(exist_ok=True, parents=True)
             for side, traces in zip("AB", (a, b)):
                 for i, t in enumerate(traces): (args.keep / f"{name}-{seed}-{side}{i}.json").write_text(json.dumps(t, indent=1))
+    if SOCKET: print("On B's sockets: " + ", ".join(f"{n} {what}" for what, n in sockets.most_common()))
     print("The longest plays: " + ", ".join(f"{name} {seed} ({t} s)" for t, name, seed in sorted(set(times), reverse=True)[:8]))
     print(f"{len(todo)} sessions in {time.monotonic() - began:.0f} s: {count['DIFFERENT']} different, {count['RARE']} rare, {count['UNSTEADY']} unsteady, {broke} broken")
     return 1 if count["DIFFERENT"] else 2 if broke else 0

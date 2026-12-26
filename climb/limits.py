@@ -103,8 +103,8 @@ class Model(lab.Model):
     """lab.py's model, whose script may hold a function that makes an answer from the end of the request."""
     def __init__(self): self.greeted = {}; super().__init__()
 
-    def answer(self, c, items):
-        super().answer(c, items(self.reqs[-1][2].decode(errors="replace")) if callable(items) else items)
+    def answer(self, c, items, *say):
+        return super().answer(c, items(self.reqs[-1][2].decode(errors="replace")) if callable(items) else items, *say)
 
     def joined(self, c):
         """Notes the bytes of the handshake, which are all that came so far but what is still unread.
@@ -125,7 +125,7 @@ class Lab(lab.Lab):
 
     def __init__(self, binary, seed):
         super().__init__(argparse.Namespace(binary=binary, seed=f"limits {seed}", pace=False, prof=None, strace=None, nopin=False))
-        self.model = Model()
+        sockets = self.model.sockets; self.model = Model(); self.model.sockets = sockets
 
     def before(self):
         super().before()

@@ -18,7 +18,7 @@ jobs:
           only="@TWO@" main=$1 failed=0; shift; set +e
           for new; do
             echo "##### ${new#bin/}" | tee -a differ${{ matrix.n }}.txt
-            python3 climb/differ.py "$main" "$new" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) ${only:+--only "$only"} --jobs 4 --keep "kept/${new#bin/}" 2>&1 | tee -a differ${{ matrix.n }}.txt
+            python3 climb/differ.py "$main" "$new" --seeds "$seeds" --seed $((1 + ${{ matrix.n }} * seeds)) ${only:+--only "$only"} --jobs 4 $([[ $new != bin/ws* ]] || echo --socket) --keep "kept/${new#bin/}" 2>&1 | tee -a differ${{ matrix.n }}.txt
             [ "${PIPESTATUS[0]}" = 0 ] || failed=1
           done
           exit $failed

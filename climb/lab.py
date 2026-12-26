@@ -149,7 +149,7 @@ class Model:
             if not line: return
             h = {}
             while (l := f.readline().strip()): k, _, v = l.decode().partition(":"); h[k.lower()] = v.strip()
-            if h.get("upgrade", "").lower() == "websocket" and self.takes(c): return self.socket(c, f, h["sec-websocket-key"])
+            if h.get("upgrade", "").lower() == "websocket" and self.takes(c): return self.socket(c, f, h["sec-websocket-key"], h.get("session-id"))
             if line.startswith(b"HEAD"): c.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"); continue
             if "content-length" in h: body = f.read(int(h["content-length"]))
             else:
@@ -159,19 +159,35 @@ class Model:
             at = time.monotonic(); self.reqs.append((at, len(body), body[-2000:])); self.up += len(body); self.whole += 1
             items = self.next(body[body.index(b',"input":[') + 10:-2], True)
             if items is None: return
-            c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+            c.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"); self.opened_socket(h.get("session-id"))
             if self.think: time.sleep(self.think)
             self.answer(c, items)
     def joined(self, c): self.conns.append(c)
-    def socket(self, c, f, key):
+    sockets, greeted_by = False, ()
+    def opened_socket(self, session):
+        """An answer of a real model lasts longer than its server takes to open a WebSocket, so it waits for that here."""
+        end = time.monotonic() + 0.3
+        while self.sockets and session not in self.greeted_by and time.monotonic() < end: time.sleep(0.001)
+    def pings(self, c):
+        """As OpenAI's server, every 20 s."""
+        try:
+            while True:
+                time.sleep(20)
+                with c.lock: c.sendall(b"\x89\x04ping")
+        except OSError: pass
+    def socket(self, c, f, key, session):
         """OpenAI's WebSocket mode, https://developers.openai.com/api/docs/guides/websocket-mode: the socket holds the last response,
         and a request that names it adds to it. With `check` such a request first hears that the response is gone, as after a reconnect,
         and the whole request that cielR then sends has to hold the same settings and, byte for byte, the history put together here."""
         self.shakes += 1; accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + accept + b"\r\n\r\n")
+        self.live = c; c.lock = threading.Lock(); threading.Thread(target=self.pings, args=(c,), daemon=True).start()
+        try: self.talk(c, f, session)
+        finally: self.greeted_by = {*self.greeted_by} - {session}
+    def talk(self, c, f, session):
         held = expected = None  # (the response's id, the items that led to it and its own, as they were sent)
-        self.live = c
-        while (body := message(c, f)) is not None:
+        def greeted(): self.greeted_by = {*self.greeted_by, session}
+        while (body := message(c, f, greeted)) is not None:
             at = time.monotonic(); body, size = unmasked(body); settings, name, items = create(body); self.up += size
             assert b'"stream"' not in settings, settings[-200:]
             if name:
@@ -200,7 +216,7 @@ class Model:
         return ev["response"]["id"], ev["response"]["output"]
 
 PONGS = []
-def message(c, f):
+def message(c, f, greeted=lambda: None):
     """The frames of the next message, masked as they came, None at its end."""
     parts = []
     while True:
@@ -209,7 +225,11 @@ def message(c, f):
         n = head[1] & 127; n = int.from_bytes(f.read(2 if n == 126 else 8), "big") if n > 125 else n
         assert head[1] & 128, "a client masks its frames"
         parts.append((f.read(4), f.read(n)))
-        if head[0] & 15 == 10: PONGS.append(time.monotonic()); parts.pop(); continue
+        if head[0] & 15 in (9, 10):
+            parts, (mask, said) = parts[:-1], parts[-1]
+            if head[0] & 15 == 10: PONGS.append(time.monotonic())
+            else: c.sendall(bytes([0x8a, len(said)]) + bytes(b ^ mask[i % 4] for i, b in enumerate(said))); greeted()
+            continue
         if head[0] & 128: return parts
 def unmasked(parts):
     out = [(int.from_bytes(d, "big") ^ int.from_bytes((m * (len(d) // 4 + 1))[:len(d)], "big")).to_bytes(len(d), "big") for m, d in parts]
@@ -220,7 +240,8 @@ def create(body):
     if m := re.search(rb',"previous_response_id":"([^"]*)","input":\[', body): return body[:m.start()], m[1].decode(), body[m.end():-2]
     settings, _, items = body.partition(b',"input":[{"role":"developer"'); return settings, None, b'{"role":"developer"' + items[:-2]
 def say(c, ev):
-    d = json.dumps(ev).encode(); n = len(d); c.sendall((b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big"))) + d)
+    d = json.dumps(ev).encode(); n = len(d)
+    with c.lock: c.sendall((b"\x81" + (bytes([n]) if n < 126 else b"\x7e" + n.to_bytes(2, "big") if n < 65536 else b"\x7f" + n.to_bytes(8, "big"))) + d)
 def frame(ev):
     d = f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode()
     return b"%x\r\n%s\r\n" % (len(d), d) + (b"0\r\n\r\n" if ev["type"] == "response.completed" else b"")
@@ -264,6 +285,7 @@ class Lab:
         self.bin = self.dir / "cielr"; shutil.copy(a.binary, self.bin)
         if not a.nopin: os.sched_setaffinity(0, others(CPU))  # Before the model's threads start, which inherit it.
         self.rng = random.Random(a.seed); self.model = Model(*((0.2, 0.005) if a.pace else (0, 0)), self.real, far, getattr(a, "up", 0) * 1e6, getattr(a, "check", False))
+        self.model.sockets = Path(a.binary).name.startswith("ws")
         ver = subprocess.run([self.bin, "--version"], capture_output=True, text=True).stdout.split()[1]
         home = self.dir / "home"; self.disk = getattr(a, "disk", False) and disk()
         if self.disk: home.symlink_to(self.disk); home = self.disk
@@ -298,7 +320,7 @@ class Lab:
     def start(self):
         env = {"HOME": str(self.dir / "user"), "CIELR_HOME": str((self.dir / "home").resolve()), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HTTPS_PROXY": f"http://127.0.0.1:{self.model.port}", "SSL_CERT_FILE": str(CERTS / "bundle.pem")}
         if self.real: del env["HTTPS_PROXY"], env["SSL_CERT_FILE"]
-        if Path(self.a.binary).name.startswith("ws"): env["CIELR_WEBSOCKET"] = "1"
+        if Path(self.a.binary).name.startswith("ws"): env["CIELR_WEBSOCKET"] = "on"
         if self.a.prof: env["CIELR_PROF"] = self.a.prof
         cmd = [str(self.bin), "acp", "--route", "chatgpt"]
         if self.a.strace: cmd = ["strace", "-f", "-ttt", *self.strace_options, "-o", self.a.strace, *cmd]

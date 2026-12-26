@@ -10,7 +10,7 @@ an update that cielR writes within a few us after the byte still counts as in ti
 cielR's calls, and the counted bytes say which call wrote what. But it slows every call, so its threads run in another order.
 The table also counts by the last byte of the request, where a late update is worse. The file keeps the calls around 5 late ones.
 """
-import argparse, collections, fcntl, gc, json, math, os, re, select, socket, struct, sys, termios, time
+import argparse, base64, collections, fcntl, gc, hashlib, json, math, os, re, select, socket, struct, sys, termios, threading, time
 from pathlib import Path
 import lab
 
@@ -29,7 +29,7 @@ def mine():
 
 class Model(lab.Model):
     """Only connects. `Client.play` reads the requests and answers them."""
-    def __init__(self, *_): self.open, self.poll, self.end = {}, select.poll(), {}; super().__init__()
+    def __init__(self, *_): self.shaken, self.waiting, self.open, self.poll, self.end = {}, None, {}, select.poll(), {}; super().__init__()
 
     def accept(self):
         os.sched_setaffinity(0, {mine()})  # Its other threads inherit it.
@@ -64,17 +64,48 @@ class Model(lab.Model):
         try:
             if c[1].recv(1, socket.MSG_PEEK): return False
         except OSError: pass
-        self.poll.unregister(c[1]); del self.open[c[1].fileno()]; c[1].close(); return True
+        self.poll.unregister(c[1]); self.shaken.pop(c[1], None); del self.open[c[1].fileno()]; c[1].close(); return True
 
     def take(self, c):
         """The body of the request on `c`, and which bytes of which connection of cielR it was."""
-        first = self.end[c[1]]; body = self.read(c[2]); self.end[c[1]] = bytes_in(c[1])
+        first = self.end[c[1]]; body = self.read(c); self.end[c[1]] = bytes_in(c[1])
         return body, (c[1].getpeername()[1], first, self.end[c[1]])
 
-    @staticmethod
-    def read(f):
-        """The body of a request, or None for one that has none."""
+    def answer(self, c, items):
+        """An answer over HTTP goes on once the client has its WebSocket, since a real one lasts longer than that takes."""
+        events = list(lab.events(items, len(self.reqs)))
+        if c[1] in self.shaken:
+            for ev in events: lab.say(c[0], ev)
+            return
+        c[0].sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+        rest = lambda: c[0].sendall(b"".join(map(lab.frame, events)))
+        if self.sockets and not any(self.shaken.values()): self.waiting = rest
+        else: rest()
+
+    def frames(self, c):
+        """The message that begins on a WebSocket, or False for a ping."""
+        parts, f = [], c[2]
+        while True:
+            head = f.read(2); n = head[1] & 127
+            if n > 125: n = int.from_bytes(f.read(2 if n == 126 else 8), "big")
+            parts.append((f.read(4), f.read(n)))
+            if head[0] & 15 == 9:
+                c[0].sendall(b"\x8a\x00"); self.shaken[c[1]] = True
+                if self.waiting: self.waiting = self.waiting()
+                return False
+            if head[0] & 128: return lab.unmasked(parts)[0]
+
+    def read(self, c):
+        """The body of a request, None for one that has none, or False for what is no request."""
+        f = c[2]
+        if c[1] in self.shaken: return self.frames(c)
         line = f.readline(); chunked = False
+        if line.startswith(b"GET"):
+            while (h := f.readline().strip()):
+                if h.lower().startswith(b"sec-websocket-key:"): key = h.split()[1]
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            c[0].sendall(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + accept + b"\r\n\r\n")
+            self.shaken[c[1]] = False; c[0].lock = threading.Lock(); return False
         assert line.startswith((b"POST", b"HEAD")), line
         while (h := f.readline().strip().lower()): chunked |= h == b"transfer-encoding: chunked"
         if line.startswith(b"HEAD"): return None
@@ -155,6 +186,7 @@ class Client(lab.Acp):
                 hear(lines); due = 3 if before == TOOLS[-1] else 1
                 if m.closed(c): continue
                 body, sent = m.take(c); between = list(self.drain()); hear(between)
+                if body is False: continue
                 if body is None: c[0].sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"); continue
                 then = time.monotonic() + AFTER; after = []
                 while time.monotonic() < then: after += self.drain()
@@ -166,7 +198,7 @@ class Client(lab.Acp):
                     for kind in {(u := j.get("params", {}).get("update", {})).get("sessionUpdate", "?") + " " + u.get("status", "") for j in after}: late[before, kind.strip()] += 1
                     assert ended == due, f"{ended} calls ended before the request after {before}"
                 before, items = script[n]; n += 1; ended = 0; ends = 0; m.reqs.append(0)
-                c[0].sendall(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" + b"".join(map(lab.frame, lab.events(items, len(m.reqs)))))
+                m.answer(c, items)
             elif (end := hear(lines)):
                 assert end["result"]["stopReason"] == "end_turn" and n == len(script), end
                 return
