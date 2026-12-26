@@ -3,8 +3,7 @@
 //! title.
 
 use std::borrow::Cow;
-use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 
 use serde_json::value::to_raw_value;
@@ -20,7 +19,7 @@ use crate::engine;
 use crate::limits::ASKED_OLD_TEXT_MAX_BYTES;
 use crate::session::record;
 use crate::tools::background::Exit;
-use crate::tools::{Content, Input, Private, ToolOutput, same_path};
+use crate::tools::{Content, Input, Private, ToolOutput, open_unwaiting, same_path};
 
 /// The `tool_call` of a call the model made, which is also the `toolCall` of its permission
 /// request. With the call's `target`, the title says when it is outside the project or hidden.
@@ -81,19 +80,27 @@ pub async fn asked_change<'a>(call: &engine::ToolCall<'a>) -> Vec<ToolCallConten
 }
 
 /// The text of the file that a `write` to `path` replaces, `None` without one. Fails for a file that
-/// cannot be shown, such as a private one, whose write fails after the question. It blocks.
+/// cannot be shown, such as a private one, whose write fails after the question. A command may move
+/// the file or let it grow meanwhile, so it checks the open file, and what it reads. It blocks.
 fn old_text(path: &Path) -> Result<Option<String>, ()> {
-    if Private::of_prompt(&[]).denies(path) {
-        return Err(());
-    }
-    let meta = match fs::metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        meta => meta.map_err(|_| ())?,
+    let private = Private::of_prompt(&[]);
+    let file = match open_unwaiting(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound && !private.denies(path) => {
+            return Ok(None);
+        }
+        file => file.map_err(|_| ())?,
     };
-    if !meta.is_file() || meta.len() > ASKED_OLD_TEXT_MAX_BYTES {
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) || private.denies_open(&file, path) {
         return Err(());
     }
-    fs::read_to_string(path).map(Some).map_err(|_| ())
+    let mut text = Vec::new();
+    let read = file
+        .take(ASKED_OLD_TEXT_MAX_BYTES + 1)
+        .read_to_end(&mut text);
+    if read.map_err(|_| ())? as u64 > ASKED_OLD_TEXT_MAX_BYTES {
+        return Err(());
+    }
+    String::from_utf8(text).map(Some).map_err(|_| ())
 }
 
 /// The `tool_call_update` that starts a call running.
@@ -345,6 +352,13 @@ mod tests {
         let binary = asked(&scratch.path("binary"));
         assert_eq!(binary[0]["oldText"], Value::Null);
         assert_eq!(binary[1]["content"]["type"], "text", "{binary}");
+    }
+
+    /// Linux says that this file has no bytes, and it has millions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_more_than_the_limit_of_an_old_text_is_read_whatever_size_the_file_says() {
+        assert!(super::old_text(Path::new("/proc/kallsyms")).is_err());
     }
 
     #[test]

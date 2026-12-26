@@ -54,7 +54,7 @@ pub use input::Input;
 
 pub use saved::cut_result;
 
-pub use private::{Private, UNREACHABLE, file_key, leads_out, real, same_path};
+pub use private::{Private, UNREACHABLE, file_key, leads_out, open_unwaiting, real, same_path};
 
 /// One content block of a tool result.
 #[derive(Debug, Clone, PartialEq)]
