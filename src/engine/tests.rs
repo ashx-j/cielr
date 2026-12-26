@@ -44,6 +44,7 @@ mod ending;
 mod mcp;
 mod recovery;
 mod requests;
+mod socket;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -173,7 +174,8 @@ fn engine_timed(
     api: Api,
     timing: Timing,
 ) -> Native<Account> {
-    engine_over(http_client().unwrap(), scratch, url, accounts, api, timing)
+    let http = http_client().unwrap();
+    engine_over(http, scratch, url, accounts, api, timing)
 }
 
 fn engine_over(
@@ -184,6 +186,19 @@ fn engine_over(
     api: Api,
     timing: Timing,
 ) -> Native<Account> {
+    let websocket = crate::identity::uses_websocket();
+    engine_of(http, scratch, url, accounts, api, timing, websocket)
+}
+
+fn engine_of(
+    http: http::Client,
+    scratch: &Scratch,
+    url: String,
+    accounts: Accounts,
+    api: Api,
+    timing: Timing,
+    websocket: bool,
+) -> Native<Account> {
     let config = Config {
         home: scratch.home(),
         homes: Homes {
@@ -193,6 +208,7 @@ fn engine_over(
         api,
         url,
         timing,
+        websocket,
     };
     Native::new(config, http, move |registration| Account {
         accounts: accounts.clone(),
@@ -208,6 +224,22 @@ fn engine(scratch: &Scratch, server: &FakeServer) -> Native<Account> {
 fn engine_on(scratch: &Scratch, url: String, api: Api) -> Native<Account> {
     let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
     engine_as(scratch, url, Rc::new(RefCell::new(accounts)), api)
+}
+
+/// The plan route's engine, signed in, over a WebSocket or over HTTP.
+fn plan_engine(scratch: &Scratch, url: String, websocket: bool) -> Native<Account> {
+    let accounts = HashMap::from([("default".to_owned(), "token".to_owned())]);
+    let accounts = Rc::new(RefCell::new(accounts));
+    let http = http_client().unwrap();
+    engine_of(
+        http,
+        scratch,
+        url,
+        accounts,
+        Api::ChatGpt,
+        fast(),
+        websocket,
+    )
 }
 
 fn settings(effort: Option<&str>) -> Settings {

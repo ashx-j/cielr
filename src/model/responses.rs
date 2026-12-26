@@ -34,6 +34,7 @@ use serde_json::value::RawValue;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use self::socket::{OnSocket, Sockets, Tried};
 use super::anthropic::{self, Heard};
 use super::sse::SseDecoder;
 use super::{Api, Credentials, ErrorClass, ModelError, ReadStored, Stored, Unsent, Usage};
@@ -50,6 +51,10 @@ use crate::session::history::{LogFile, LogSlice};
 use crate::session::sum::Sum;
 use crate::tasks;
 use crate::unread;
+
+mod socket;
+
+pub use socket::Pause;
 
 /// The documented ChatGPT plan route, and the OpenAI key route.
 pub const URL: &str = "https://api.openai.com/v1/responses";
@@ -555,6 +560,8 @@ pub(super) struct BodyWriter<'a, 'b> {
     /// How much `buffer` takes before its chunks go out.
     piece: usize,
     reading: &'a Reading,
+    /// The next item is the first of its list, so no comma comes before it.
+    first: bool,
 }
 
 impl BodyWriter<'_, '_> {
@@ -671,7 +678,7 @@ impl BodyWriter<'_, '_> {
         let mut loaded = None;
         while let Some(slice) = slices.get(index) {
             if written == 0 {
-                self.write(b",").await?;
+                self.write_comma().await?;
             }
             let at = slice.at + written as u64;
             let ahead = end.checked_sub(at).ok_or_else(|| misplaced(slice))? as usize;
@@ -720,6 +727,13 @@ impl BodyWriter<'_, '_> {
         Ok(())
     }
 
+    async fn write_comma(&mut self) -> Result<(), Stop> {
+        match std::mem::take(&mut self.first) {
+            true => Ok(()),
+            false => self.write(b",").await,
+        }
+    }
+
     /// Writes `,` and an item for each of `items`.
     async fn write_items(&mut self, items: &[InputItem]) -> Result<(), Stop> {
         let mut logged = Vec::new();
@@ -730,7 +744,7 @@ impl BodyWriter<'_, '_> {
             }
             self.write_logged(&logged).await?;
             logged.clear();
-            self.write(b",").await?;
+            self.write_comma().await?;
             self.write_item(item).await?;
         }
         self.write_logged(&logged).await
@@ -823,6 +837,7 @@ impl http::Body for RequestBody<'_> {
             },
             piece: BODY_PIECE,
             reading: self.reading,
+            first: false,
         };
         let Request { prefix, items } = self.request;
         writer.write(prefix).await?;
@@ -1016,6 +1031,8 @@ fn response_json(data: &str) -> &str {
 #[derive(Deserialize, Default)]
 struct WireResponse<'a> {
     #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
     status: Option<Cow<'a, str>>,
     #[serde(default)]
     usage: Option<WireUsage>,
@@ -1089,6 +1106,16 @@ struct Stream {
     /// The text or the thinking of events that came together. It goes on in 1 piece, before an event
     /// of any other kind, before cielR waits and before the attempt fails.
     piece: Option<(PieceKind, String)>,
+    /// The events come over a WebSocket, which may still hold some of another answer.
+    on_socket: bool,
+    /// The id of the response on a WebSocket, once it began.
+    response_id: Option<String>,
+    /// Its last event names no response, so nothing can go on from it.
+    ends_unnamed: bool,
+    /// The provider itself said that the request failed.
+    refused: bool,
+    /// The log or an image could not be read for the request.
+    sourceless: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1119,6 +1146,23 @@ impl Stream {
         }
     }
 
+    /// Waits for what comes next, and passes the piece on before it does.
+    async fn passes_piece<T>(
+        &mut self,
+        on_event: &mut impl FnMut(StreamEvent<'_>),
+        next: impl Future<Output = T>,
+    ) -> T {
+        let mut next = pin!(next);
+        poll_fn(|cx| {
+            let next = next.as_mut().poll(cx);
+            if next.is_pending() {
+                self.pass_piece(on_event);
+            }
+            next
+        })
+        .await
+    }
+
     /// Handles one event's data. Returns the finished response at a terminal event.
     fn handle(
         &mut self,
@@ -1145,6 +1189,9 @@ impl Stream {
             Err(_) => self.read_malformed(data)?,
         };
         let delta = event.delta.as_deref().unwrap_or("");
+        if self.on_socket {
+            self.check_response(&event)?;
+        }
         let kind = match &*event.kind {
             "response.output_text.delta" => Some(PieceKind::Text),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -1235,15 +1282,51 @@ impl Stream {
         })
     }
 
+    /// Fails unless `event` is about the response that this request began.
+    fn check_response(
+        &mut self,
+        event: &WireEvent<'_, Box<WireResponse<'_>>>,
+    ) -> Result<(), Failure> {
+        let id = || Some(event.response.as_ref()?.id.as_ref()?.to_string());
+        let fits = match (&*event.kind, &self.response_id) {
+            ("response.created", None) => {
+                self.response_id = id();
+                if let Some(id) = &self.response_id {
+                    self.request_id = Some(format!("unknown, response id {id}"));
+                }
+                self.response_id.is_some()
+            }
+            ("error" | "response.failed", _) => true,
+            ("response.created", Some(_)) | (_, None) => false,
+            ("response.completed" | "response.done" | "response.incomplete", known) => {
+                let ended = id();
+                self.ends_unnamed = ended.is_none();
+                self.ends_unnamed || ended == *known
+            }
+            _ => true,
+        };
+        match fits {
+            true => Ok(()),
+            false => Err(self.broken("The provider sent a part of another answer", None)),
+        }
+    }
+
     fn emit(&mut self, on_event: &mut impl FnMut(StreamEvent<'_>), event: StreamEvent<'_>) {
         self.output = true;
         on_event(event);
     }
 
     /// A failure the provider reported inside the stream. Retried only before any output.
-    fn provider_failure(&self, json: &str, remedy: &str) -> Failure {
-        let body = serde_json::from_str(json).unwrap_or(Value::Null);
-        let mut failure = classify(None, &body, None, self.request_id.as_deref(), remedy);
+    fn provider_failure(&mut self, json: &str, remedy: &str) -> Failure {
+        let body: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        // A WebSocket's error has what the head of an HTTP answer says.
+        let head = |key| find_key(&body, key, 2).filter(|_| self.on_socket);
+        let status = head("status").and_then(Value::as_u64);
+        let id = (head("x-request-id").or_else(|| head("request_id"))).and_then(Value::as_str);
+        let id = id.or(self.request_id.as_deref());
+        let status = status.and_then(|status| status.try_into().ok());
+        self.refused = true;
+        let mut failure = classify(status, &body, None, id, remedy);
         if self.output {
             failure.next = Next::Stop;
         } else if matches!(failure.next, Next::Retry(_)) {
@@ -1600,6 +1683,8 @@ pub struct Client<C> {
     /// holds its cached prompt. Without it 1 of 17 requests found its thread's history cached.
     session: Option<String>,
     api: Api,
+    /// Set when the requests of `send_signed` go over a WebSocket.
+    sockets: Option<Sockets>,
 }
 
 /// What an attempt of a request goes out on.
@@ -1612,6 +1697,8 @@ struct Way<'a> {
     kept: bool,
     /// Set when the provider's rate limit was hit or it asked for a wait before the next attempt.
     limited: Option<&'a Cell<bool>>,
+    /// The WebSocket that the first attempt tries. Another attempt opens one for the next request.
+    socket: Option<OnSocket<'a>>,
 }
 
 /// What 1 attempt of a request has besides its way.
@@ -1645,6 +1732,7 @@ impl<C: Credentials> Client<C> {
             timing,
             session: None,
             api: Api::ChatGpt,
+            sockets: None,
         }
     }
 
@@ -1692,17 +1780,29 @@ impl<C: Credentials> Client<C> {
         request: &Request<'_>,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_signed(None, request, on_event).await
+        self.send_on(self.way(), None, request, on_event).await
     }
 
-    /// Like `send`, with the token that `Credentials::stored` read, unless that is too old.
+    /// Like `send`, with the token that `Credentials::stored` read, unless that is too old, and
+    /// over the thread's WebSocket if it has one. There the request may name the response before it
+    /// in place of the items that the provider got with that, if those are at least the first
+    /// `settled`.
     pub async fn send_signed(
         &self,
         stored: Option<Stored>,
         request: &Request<'_>,
+        settled: usize,
         on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<Finished, ModelError> {
-        self.send_on(self.way(), stored, request, on_event).await
+        let sockets = self.sockets.as_ref();
+        if let Some(sockets) = sockets.filter(|_| settled > request.items.len()) {
+            sockets.forget();
+        }
+        let way = Way {
+            socket: sockets.map(|sockets| OnSocket { sockets, settled }),
+            ..self.way()
+        };
+        self.send_on(way, stored, request, on_event).await
     }
 
     /// What `read` gives, which a request needs before it goes out. It gets as long as all tries of a
@@ -1742,6 +1842,7 @@ impl<C: Credentials> Client<C> {
             session: self.session.as_deref(),
             kept: true,
             limited: None,
+            socket: None,
         }
     }
 
@@ -1759,6 +1860,7 @@ impl<C: Credentials> Client<C> {
             session: None,
             kept: false,
             limited: None,
+            socket: None,
         };
         self.send_on(way, None, request, on_event).await
     }
@@ -1781,6 +1883,7 @@ impl<C: Credentials> Client<C> {
         let (mut reached, mut sent) = (false, false);
         let mut renewable = self.credentials.renews();
         let reading = Reading::default();
+        let mut socket = way.socket;
         loop {
             let first_event = Instant::now() + self.timing.first_event;
             let with = With {
@@ -1788,10 +1891,24 @@ impl<C: Credentials> Client<C> {
                 first_event,
                 reading: &reading,
             };
-            let attempt = self.attempt(way, request, with, &mut on_event);
-            let mut failure = match attempt.await {
-                Ok(finished) => return Ok(finished),
-                Err(failure) => failure,
+            let mut failure = if let Some(socket) = socket.take() {
+                let tried = self.try_socket(socket, request, with, &mut on_event);
+                match Box::pin(tried).await {
+                    Tried::Finished(finished) => return Ok(finished),
+                    Tried::Failed(failure) => failure,
+                    Tried::OverHttp { sent: whole } => {
+                        // The provider may have worked on it, as before a `Next::Resend`.
+                        retries += u32::from(whole);
+                        resends += u32::from(whole);
+                        sent |= whole;
+                        continue;
+                    }
+                }
+            } else {
+                match self.attempt(way, request, with, &mut on_event).await {
+                    Ok(finished) => return Ok(finished),
+                    Err(failure) => failure,
+                }
             };
             reached |= !failure.error.before_stream;
             failure.error.before_stream = !reached;
@@ -1892,23 +2009,16 @@ impl<C: Credentials> Client<C> {
                 failure.error.before_stream = true;
                 failure
             })?;
+        if let Some(OnSocket { sockets, .. }) = way.socket {
+            self.open_socket(sockets, way.session, with.token);
+        }
 
         let mut decoder = SseDecoder::default();
         loop {
             let deadline = stream
                 .last_event
                 .map_or(with.first_event, |at| at + self.timing.between_events);
-            let next = async {
-                let mut next = pin!(response.chunk());
-                poll_fn(|cx| {
-                    let next = next.as_mut().poll(cx);
-                    if next.is_pending() {
-                        stream.pass_piece(on_event);
-                    }
-                    next
-                })
-                .await
-            };
+            let next = stream.passes_piece(on_event, response.chunk());
             let chunk = match timeout_at(deadline, next).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => {
@@ -2090,22 +2200,22 @@ mod tests {
     use crate::session::record::Record;
     use crate::session::tests::history_of;
 
-    const LIMIT: Duration = Duration::from_secs(10);
+    pub(super) const LIMIT: Duration = Duration::from_secs(10);
 
-    const CREATED: &str =
+    pub(super) const CREATED: &str =
         r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#;
-    const MESSAGE_ADDED: &str = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#;
-    const MESSAGE_DONE: &str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello","annotations":[]}]}}"#;
-    const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":105}}}"#;
+    pub(super) const MESSAGE_ADDED: &str = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#;
+    pub(super) const MESSAGE_DONE: &str = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello","annotations":[]}]}}"#;
+    pub(super) const COMPLETED: &str = r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":105}}}"#;
 
-    fn delta(text: &str) -> String {
+    pub(super) fn delta(text: &str) -> String {
         format!(
             r#"{{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"{text}"}}"#
         )
     }
 
     /// A whole text answer, "Hello".
-    fn hello() -> Reply {
+    pub(super) fn hello() -> Reply {
         Reply::sse(&[
             CREATED,
             MESSAGE_ADDED,
@@ -2116,7 +2226,7 @@ mod tests {
         ])
     }
 
-    fn fast() -> Timing {
+    pub(super) fn fast() -> Timing {
         Timing {
             connect: Duration::from_secs(2),
             first_event: Duration::from_secs(2),
@@ -2126,7 +2236,7 @@ mod tests {
         }
     }
 
-    fn client(url: String, timing: Timing) -> Client<FakeCredentials> {
+    pub(super) fn client(url: String, timing: Timing) -> Client<FakeCredentials> {
         let http = http_client().expect("the client builds");
         Client::new(http, url, FakeCredentials::new("old"), timing)
     }
@@ -2136,7 +2246,7 @@ mod tests {
             .expect("the schema is JSON")
     }
 
-    fn prefix() -> Vec<u8> {
+    pub(super) fn prefix() -> Vec<u8> {
         let tools = [Function {
             name: "read",
             description: "Read a file.",
@@ -2159,7 +2269,7 @@ mod tests {
         )
     }
 
-    fn user(text: &str) -> InputItem {
+    pub(super) fn user(text: &str) -> InputItem {
         InputItem::Message {
             role: Role::User,
             content: vec![Content::Text(text.into())],
@@ -2193,6 +2303,7 @@ mod tests {
     async fn collect_body(request: &Request<'_>) -> Vec<u8> {
         let server = FakeServer::start(vec![hello()]).await;
         server.take_key();
+        server.compares(false);
         let client = client(server.url(), fast());
         client
             .send(request, |_| {})
@@ -3470,7 +3581,7 @@ mod tests {
                 };
                 let prefix = &prefix();
                 let request = Request { prefix, items: &[] };
-                let sent = client.send_signed(Some(stored), &request, |_| {}).await;
+                let sent = client.send_signed(Some(stored), &request, 0, |_| {}).await;
                 sent.expect("the request finished");
                 let seen = server.seen();
                 assert_eq!(seen[seen.len() - 1].header("authorization"), Some(token));

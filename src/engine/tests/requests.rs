@@ -779,6 +779,7 @@ fn a_turn_connects_while_its_sign_in_is_refreshed() {
         };
         let ((stop, ..), ()) = tokio::join!(turn(&thread, "hello"), refresh);
         assert_eq!(stop, Ok(Stop::EndTurn));
-        assert_eq!(server.connections(), 1);
+        // The WebSocket has one too.
+        assert_eq!(server.connections() - server.handshakes(), 1);
     });
 }

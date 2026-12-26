@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{
     CREATED, LIMIT, Scratch, UNREADABLE_SIGN_IN, body, done, engine, engine_on, engine_over,
     engine_without_retries, fast, give_up, input, message, new_thread, new_thread_with, open,
-    prompt, settings, turn,
+    plan_engine, prompt, settings, turn,
 };
 use crate::acp::ErrorClass;
 use crate::approvals::{self, Mode, ReviewModel, Verdict};
@@ -661,7 +661,7 @@ fn a_large_tool_result_in_the_kept_tail_keeps_its_start_and_end() {
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const REMOVED: &str = "[An image was here. A compaction removed it.]";
 
-fn write_png(scratch: &Scratch, name: &str) {
+pub(super) fn write_png(scratch: &Scratch, name: &str) {
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG)
         .unwrap();
@@ -959,7 +959,8 @@ fn a_thread_with_a_lost_image_names_compact_which_removes_it() {
             answer("Works again.", 100),
         ])
         .await;
-        let engine = engine(&scratch, &server);
+        // Over a WebSocket the provider still has the image.
+        let engine = plan_engine(&scratch, server.url(), false);
         let thread = new_thread(&engine, &scratch, None).await;
         let sink = Recorder::new(272_000);
         assert_eq!(say(&thread, "look", &sink).await, Ok(Stop::EndTurn));
