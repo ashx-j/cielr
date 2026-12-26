@@ -35,7 +35,7 @@ use crate::limits::{TOLD_WAIT, UNREAD_MAX_BYTES, UNREAD_WAIT};
 use crate::mcp::testkit::{FakeMcp, standard};
 use crate::model::testkit::{FakeServer, Part, Reply, run, sse_body};
 use crate::prompt::instructions::without_verbatim_prefix;
-use crate::tools::test_support::{gone, in_json, in_shell, link_folder, os_pid};
+use crate::tools::test_support::{dead, gone, in_json, in_shell, link_folder, os_pid};
 
 mod background;
 mod background_series;
@@ -745,7 +745,7 @@ fn stdin_closing_ends_the_process_within_1_s_and_its_command() {
                 .unwrap();
             assert!(status.success(), "{status}");
             assert!(closed.elapsed() < Duration::from_secs(1));
-            gone(pid).await;
+            assert!(dead(pid), "the command is gone");
         });
     }
 }

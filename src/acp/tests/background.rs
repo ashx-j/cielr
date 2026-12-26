@@ -754,9 +754,11 @@ fn a_signal_to_end_kills_a_background_command_and_its_children() {
             let [shell, child] = ["shell", "child"].map(|name| scratch.work().join(name));
             let pids = [read_pid(&shell).await, read_pid(&child).await];
             send(signal, &acp);
+            let ended = Instant::now();
             assert!(acp.child.wait().await.unwrap().success(), "{signal}");
-            for pid in pids {
-                gone(pid).await;
+            while !pids.into_iter().all(dead) {
+                assert!(ended.elapsed() < Duration::from_secs(1), "one is left");
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
     }
@@ -872,7 +874,7 @@ fn a_command_the_user_stops_during_a_turn_is_gone_before_the_answer_and_told_in_
             "stopped"
         );
         assert!(turn_id(&lines[0]).is_string(), "{lines:?}");
-        gone(child).await;
+        assert!(dead(child));
         for (line, id) in lines[1..].iter().zip([4, 5]) {
             assert_eq!(*line, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
         }
